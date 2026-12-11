@@ -35,6 +35,9 @@ cargo test
 The workspace currently has tests for API models, message delivery, storage,
 preferences, localization keys, and other non-UI behaviour.
 
+Documentation-only changes (Markdown files, `docs/`, and `LICENSE`) do not start
+CI. Changes to source, Cargo files, or workflows still do.
+
 See [releasing.md](releasing.md) for the tag-driven release process.
 
 ## Dependency patches
