@@ -206,13 +206,12 @@ impl Client {
             code.chars()
                 .filter(|c| !c.is_whitespace())
                 .collect::<String>()
-        }) {
-            if !code.is_empty() {
-                headers.insert(
-                    HeaderName::from_static("totp"),
-                    HeaderValue::from_str(&code).map_err(|e| Error::Decode(e.to_string()))?,
-                );
-            }
+        }) && !code.is_empty()
+        {
+            headers.insert(
+                HeaderName::from_static("totp"),
+                HeaderValue::from_str(&code).map_err(|e| Error::Decode(e.to_string()))?,
+            );
         }
         let mut body = json!({
             "authentication": { "$type": "password", "password": password },

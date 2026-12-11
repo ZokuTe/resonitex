@@ -3,6 +3,7 @@
 //! Kept outside the per-account database so the app can find out who was signed
 //! in before opening that account's data.
 
+#[cfg(unix)]
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -325,10 +326,10 @@ impl Prefs {
         let Ok(text) = serde_json::to_string_pretty(self) else {
             return;
         };
-        let tmp = path.with_extension("json.tmp");
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
+            let tmp = path.with_extension("json.tmp");
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create(true).truncate(true).mode(0o600);
             if let Ok(mut file) = options.open(&tmp) {

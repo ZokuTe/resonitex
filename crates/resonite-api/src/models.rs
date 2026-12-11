@@ -1092,11 +1092,9 @@ impl Record {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| !e.is_empty());
-        if !has_ext {
-            if let Some(ext) = ext {
-                name.push('.');
-                name.push_str(&ext);
-            }
+        if !has_ext && let Some(ext) = ext {
+            name.push('.');
+            name.push_str(&ext);
         }
         name
     }
