@@ -1,0 +1,742 @@
+{
+ "Object": {
+  "ID": "__UUID__",
+  "Components": {
+   "ID": "__UUID__",
+   "Data": [
+    {
+     "Type": "FrooxEngine.Grabbable",
+     "Data": {
+      "ID": "__UUID__",
+      "persistent-ID": "__UUID__",
+      "UpdateOrder": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "Enabled": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "ReparentOnRelease": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "PreserveUserSpace": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "DestroyOnRelease": {
+       "ID": "__UUID__",
+       "Data": false
+      },
+      "GrabPriority": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "GrabPriorityWhenGrabbed": {
+       "ID": "__UUID__",
+       "Data": null
+      },
+      "CustomCanGrabCheck": {
+       "ID": "__UUID__",
+       "Data": {
+        "Target": null
+       }
+      },
+      "EditModeOnly": {
+       "ID": "__UUID__",
+       "Data": false
+      },
+      "AllowSteal": {
+       "ID": "__UUID__",
+       "Data": false
+      },
+      "DropOnDisable": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "ActiveUserFilter": {
+       "ID": "__UUID__",
+       "Data": "Disabled"
+      },
+      "OnlyUsers": {
+       "ID": "__UUID__",
+       "Data": []
+      },
+      "Scalable": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "Receivable": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "AllowOnlyPhysicalGrab": {
+       "ID": "__UUID__",
+       "Data": false
+      },
+      "_grabber": {
+       "ID": "__UUID__",
+       "Data": null
+      },
+      "_lastParent": {
+       "ID": "__UUID__",
+       "Data": null
+      },
+      "_lastParentIsUserSpace": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "__legacyActiveUserRootOnly-ID": "__UUID__"
+     }
+    },
+    {
+     "Type": "FrooxEngine.StaticTexture2D",
+     "Data": {
+      "ID": "__VAR_texture2dUid__",
+      "persistent-ID": "__UUID__",
+      "UpdateOrder": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "Enabled": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "URL": {
+       "ID": "__UUID__",
+       "Data": "@__ASSET_URI__"
+      },
+      "FilterMode": {
+       "ID": "__UUID__",
+       "Data": "Anisotropic"
+      },
+      "AnisotropicLevel": {
+       "ID": "__UUID__",
+       "Data": 16
+      },
+      "Uncompressed": {
+       "ID": "__UUID__",
+       "Data": false
+      },
+      "DirectLoad": {
+       "ID": "__UUID__",
+       "Data": false
+      },
+      "ForceExactVariant": {
+       "ID": "__UUID__",
+       "Data": false
+      },
+      "PreferredFormat": {
+       "ID": "__UUID__",
+       "Data": null
+      },
+      "MipMapBias": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "IsNormalMap": {
+       "ID": "__UUID__",
+       "Data": false
+      },
+      "WrapModeU": {
+       "ID": "__UUID__",
+       "Data": "Repeat"
+      },
+      "WrapModeV": {
+       "ID": "__UUID__",
+       "Data": "Repeat"
+      },
+      "PowerOfTwoAlignThreshold": {
+       "ID": "__UUID__",
+       "Data": 0.05
+      },
+      "CrunchCompressed": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "MaxSize": {
+       "ID": "__UUID__",
+       "Data": null
+      },
+      "MipMaps": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "MipMapFilter": {
+       "ID": "__UUID__",
+       "Data": "Box"
+      },
+      "Readable": {
+       "ID": "__UUID__",
+       "Data": false
+      }
+     }
+    },
+    {
+     "Type": "FrooxEngine.ItemTextureThumbnailSource",
+     "Data": {
+      "ID": "__UUID__",
+      "persistent-ID": "__UUID__",
+      "UpdateOrder": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "Enabled": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "Texture": {
+       "ID": "__UUID__",
+       "Data": "__VAR_texture2dUid__"
+      },
+      "Crop": {
+       "ID": "__UUID__",
+       "Data": null
+      }
+     }
+    },
+    {
+     "Type": "FrooxEngine.SnapPlane",
+     "Data": {
+      "ID": "__UUID__",
+      "persistent-ID": "__UUID__",
+      "UpdateOrder": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "Enabled": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "Normal": {
+       "ID": "__UUID__",
+       "Data": [
+        0,
+        0,
+        1
+       ]
+      },
+      "SnapParent": {
+       "ID": "__UUID__",
+       "Data": null
+      }
+     }
+    },
+    {
+     "Type": "FrooxEngine.ReferenceProxy",
+     "Data": {
+      "ID": "__UUID__",
+      "persistent-ID": "__UUID__",
+      "UpdateOrder": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "Enabled": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "Reference": {
+       "ID": "__UUID__",
+       "Data": "__VAR_texture2dUid__"
+      },
+      "SpawnInstanceOnTrigger": {
+       "ID": "__UUID__",
+       "Data": false
+      }
+     }
+    },
+    {
+     "Type": "FrooxEngine.AssetProxy`1[[FrooxEngine.Texture2D, FrooxEngine, Version=2022.1.28.1335, Culture=neutral, PublicKeyToken=null]]",
+     "Data": {
+      "ID": "__UUID__",
+      "persistent-ID": "__UUID__",
+      "UpdateOrder": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "Enabled": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "AssetReference": {
+       "ID": "__UUID__",
+       "Data": "__VAR_texture2dUid__"
+      }
+     }
+    },
+    {
+     "Type": "FrooxEngine.UnlitMaterial",
+     "Data": {
+      "ID": "__VAR_materialId__",
+      "persistent-ID": "__UUID__",
+      "UpdateOrder": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "Enabled": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "HighPriorityIntegration": {
+       "ID": "__UUID__",
+       "Data": false
+      },
+      "TintColor": {
+       "ID": "__UUID__",
+       "Data": [
+        1,
+        1,
+        1,
+        1
+       ]
+      },
+      "Texture": {
+       "ID": "__UUID__",
+       "Data": "__VAR_texture2dUid__"
+      },
+      "TextureScale": {
+       "ID": "__UUID__",
+       "Data": [
+        1,
+        1
+       ]
+      },
+      "TextureOffset": {
+       "ID": "__UUID__",
+       "Data": [
+        0,
+        0
+       ]
+      },
+      "MaskTexture": {
+       "ID": "__UUID__",
+       "Data": null
+      },
+      "MaskScale": {
+       "ID": "__UUID__",
+       "Data": [
+        1,
+        1
+       ]
+      },
+      "MaskOffset": {
+       "ID": "__UUID__",
+       "Data": [
+        0,
+        0
+       ]
+      },
+      "MaskMode": {
+       "ID": "__UUID__",
+       "Data": "MultiplyAlpha"
+      },
+      "BlendMode": {
+       "ID": "__UUID__",
+       "Data": "Alpha"
+      },
+      "AlphaCutoff": {
+       "ID": "__UUID__",
+       "Data": 0.5
+      },
+      "UseVertexColors": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "Sidedness": {
+       "ID": "__UUID__",
+       "Data": "Double"
+      },
+      "ZWrite": {
+       "ID": "__UUID__",
+       "Data": "Auto"
+      },
+      "OffsetTexture": {
+       "ID": "__UUID__",
+       "Data": null
+      },
+      "OffsetMagnitude": {
+       "ID": "__UUID__",
+       "Data": [
+        0,
+        0
+       ]
+      },
+      "OffsetTextureScale": {
+       "ID": "__UUID__",
+       "Data": [
+        1,
+        1
+       ]
+      },
+      "OffsetTextureOffset": {
+       "ID": "__UUID__",
+       "Data": [
+        0,
+        0
+       ]
+      },
+      "PolarUVmapping": {
+       "ID": "__UUID__",
+       "Data": false
+      },
+      "PolarPower": {
+       "ID": "__UUID__",
+       "Data": 1
+      },
+      "StereoTextureTransform": {
+       "ID": "__UUID__",
+       "Data": false
+      },
+      "RightEyeTextureScale": {
+       "ID": "__UUID__",
+       "Data": [
+        1,
+        1
+       ]
+      },
+      "RightEyeTextureOffset": {
+       "ID": "__UUID__",
+       "Data": [
+        0,
+        0
+       ]
+      },
+      "DecodeAsNormalMap": {
+       "ID": "__UUID__",
+       "Data": false
+      },
+      "UseBillboardGeometry": {
+       "ID": "__UUID__",
+       "Data": false
+      },
+      "UsePerBillboardScale": {
+       "ID": "__UUID__",
+       "Data": false
+      },
+      "UsePerBillboardRotation": {
+       "ID": "__UUID__",
+       "Data": false
+      },
+      "UsePerBillboardUV": {
+       "ID": "__UUID__",
+       "Data": false
+      },
+      "BillboardSize": {
+       "ID": "__UUID__",
+       "Data": [
+        0.005,
+        0.005
+       ]
+      },
+      "OffsetFactor": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "OffsetUnits": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "RenderQueue": {
+       "ID": "__UUID__",
+       "Data": -1
+      },
+      "_unlit-ID": "__UUID__",
+      "_unlitBillboard-ID": "__UUID__"
+     }
+    },
+    {
+     "Type": "FrooxEngine.QuadMesh",
+     "Data": {
+      "ID": "__VAR_quadMeshUid__",
+      "persistent-ID": "__UUID__",
+      "UpdateOrder": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "Enabled": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "HighPriorityIntegration": {
+       "ID": "__UUID__",
+       "Data": false
+      },
+      "OverrideBoundingBox": {
+       "ID": "__UUID__",
+       "Data": false
+      },
+      "OverridenBoundingBox": {
+       "ID": "__UUID__",
+       "Data": {
+        "Min": [
+         0,
+         0,
+         0
+        ],
+        "Max": [
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "Rotation": {
+       "ID": "__UUID__",
+       "Data": [
+        0,
+        0,
+        0,
+        1
+       ]
+      },
+      "Size": {
+       "ID": "__VAR_quadMeshSizeUid__",
+       "Data": [
+        "__RATIO_X__",
+        "__RATIO_Y__"
+       ]
+      },
+      "UVScale": {
+       "ID": "__UUID__",
+       "Data": [
+        1,
+        1
+       ]
+      },
+      "ScaleUVWithSize": {
+       "ID": "__UUID__",
+       "Data": false
+      },
+      "UVOffset": {
+       "ID": "__UUID__",
+       "Data": [
+        0,
+        0
+       ]
+      },
+      "DualSided": {
+       "ID": "__UUID__",
+       "Data": false
+      },
+      "UseVertexColors": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "UpperLeftColor": {
+       "ID": "__UUID__",
+       "Data": [
+        1,
+        1,
+        1,
+        1
+       ]
+      },
+      "LowerLeftColor": {
+       "ID": "__UUID__",
+       "Data": [
+        1,
+        1,
+        1,
+        1
+       ]
+      },
+      "LowerRightColor": {
+       "ID": "__UUID__",
+       "Data": [
+        1,
+        1,
+        1,
+        1
+       ]
+      },
+      "UpperRightColor": {
+       "ID": "__UUID__",
+       "Data": [
+        1,
+        1,
+        1,
+        1
+       ]
+      }
+     }
+    },
+    {
+     "Type": "FrooxEngine.MeshRenderer",
+     "Data": {
+      "ID": "__UUID__",
+      "persistent-ID": "__UUID__",
+      "UpdateOrder": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "Enabled": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "Mesh": {
+       "ID": "__UUID__",
+       "Data": "__VAR_quadMeshUid__"
+      },
+      "Materials": {
+       "ID": "__UUID__",
+       "Data": [
+        {
+         "ID": "__UUID__",
+         "Data": "__VAR_materialId__"
+        }
+       ]
+      },
+      "MaterialPropertyBlocks": {
+       "ID": "__UUID__",
+       "Data": []
+      },
+      "ShadowCastMode": {
+       "ID": "__UUID__",
+       "Data": "On"
+      },
+      "MotionVectorMode": {
+       "ID": "__UUID__",
+       "Data": "Object"
+      },
+      "SortingOrder": {
+       "ID": "__UUID__",
+       "Data": 0
+      }
+     }
+    },
+    {
+     "Type": "FrooxEngine.BoxCollider",
+     "Data": {
+      "ID": "__UUID__",
+      "persistent-ID": "__UUID__",
+      "UpdateOrder": {
+       "ID": "__UUID__",
+       "Data": 1000000
+      },
+      "Enabled": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "Offset": {
+       "ID": "__UUID__",
+       "Data": [
+        0,
+        0,
+        0
+       ]
+      },
+      "Type": {
+       "ID": "__UUID__",
+       "Data": "NoCollision"
+      },
+      "Mass": {
+       "ID": "__UUID__",
+       "Data": 1
+      },
+      "CharacterCollider": {
+       "ID": "__UUID__",
+       "Data": false
+      },
+      "IgnoreRaycasts": {
+       "ID": "__UUID__",
+       "Data": false
+      },
+      "Size": {
+       "ID": "__VAR_boxColliderSizeUid__",
+       "Data": [
+        0.7071067,
+        0.7071067,
+        0
+       ]
+      }
+     }
+    },
+    {
+     "Type": "FrooxEngine.Float2ToFloat3SwizzleDriver",
+     "Data": {
+      "ID": "__UUID__",
+      "persistent-ID": "__UUID__",
+      "UpdateOrder": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "Enabled": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "Source": {
+       "ID": "__UUID__",
+       "Data": "__VAR_quadMeshSizeUid__"
+      },
+      "Target": {
+       "ID": "__UUID__",
+       "Data": "__VAR_boxColliderSizeUid__"
+      },
+      "X": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "Y": {
+       "ID": "__UUID__",
+       "Data": 1
+      },
+      "Z": {
+       "ID": "__UUID__",
+       "Data": -1
+      }
+     }
+    }
+   ]
+  },
+  "Name": {
+   "ID": "__UUID__",
+   "Data": "__FILENAME__"
+  },
+  "Tag": {
+   "ID": "__UUID__",
+   "Data": null
+  },
+  "Active": {
+   "ID": "__UUID__",
+   "Data": true
+  },
+  "Persistent-ID": "__UUID__",
+  "Position": {
+   "ID": "__UUID__",
+   "Data": [
+    0.8303015,
+    1.815294,
+    0.494639724
+   ]
+  },
+  "Rotation": {
+   "ID": "__UUID__",
+   "Data": [
+    1.05315749e-7,
+    0.0222634021,
+    -1.08297385e-7,
+    0.999752164
+   ]
+  },
+  "Scale": {
+   "ID": "__UUID__",
+   "Data": [
+    0.9999994,
+    0.999999464,
+    0.99999994
+   ]
+  },
+  "OrderOffset": {
+   "ID": "__UUID__",
+   "Data": 0
+  },
+  "ParentReference": "__UUID__",
+  "Children": []
+ },
+ "TypeVersions": {
+  "FrooxEngine.Grabbable": 2,
+  "FrooxEngine.QuadMesh": 1,
+  "FrooxEngine.BoxCollider": 1
+ }
+}

@@ -1,0 +1,2014 @@
+{
+ "Object": {
+  "ID": "__UUID__",
+  "Components": {
+   "ID": "__UUID__",
+   "Data": [
+    {
+     "Type": "FrooxEngine.ObjectRoot",
+     "Data": {
+      "ID": "__UUID__",
+      "persistent-ID": "__UUID__",
+      "UpdateOrder": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "Enabled": {
+       "ID": "__UUID__",
+       "Data": true
+      }
+     }
+    },
+    {
+     "Type": "FrooxEngine.StaticBinary",
+     "Data": {
+      "ID": "__VAR_var0__",
+      "persistent-ID": "__UUID__",
+      "UpdateOrder": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "Enabled": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "URL": {
+       "ID": "__UUID__",
+       "Data": "@__ASSET_URI__"
+      }
+     }
+    },
+    {
+     "Type": "FrooxEngine.BinaryExportable",
+     "Data": {
+      "ID": "__UUID__",
+      "persistent-ID": "__UUID__",
+      "UpdateOrder": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "Enabled": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "Binary": {
+       "ID": "__UUID__",
+       "Data": "__VAR_var0__"
+      }
+     }
+    },
+    {
+     "Type": "FrooxEngine.FileMetadata",
+     "Data": {
+      "ID": "__VAR_var1__",
+      "persistent-ID": "__UUID__",
+      "UpdateOrder": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "Enabled": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "Filename": {
+       "ID": "__UUID__",
+       "Data": "__FILENAME__"
+      },
+      "MIME": {
+       "ID": "__UUID__",
+       "Data": null
+      },
+      "IsProcessing-ID": "__UUID__"
+     }
+    },
+    {
+     "Type": "FrooxEngine.FileVisual",
+     "Data": {
+      "ID": "__UUID__",
+      "persistent-ID": "__UUID__",
+      "UpdateOrder": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "Enabled": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "MetadataSource": {
+       "ID": "__UUID__",
+       "Data": "__VAR_var1__"
+      },
+      "TypeLabel": {
+       "ID": "__UUID__",
+       "Data": "__VAR_var2__"
+      },
+      "NameLabel": {
+       "ID": "__UUID__",
+       "Data": "__VAR_var3__"
+      },
+      "FillMaterial": {
+       "ID": "__UUID__",
+       "Data": "__VAR_var4__"
+      },
+      "OutlineMaterial": {
+       "ID": "__UUID__",
+       "Data": "__VAR_var5__"
+      },
+      "TypeMaterial": {
+       "ID": "__UUID__",
+       "Data": "__VAR_var6__"
+      }
+     }
+    },
+    {
+     "Type": "FrooxEngine.Grabbable",
+     "Data": {
+      "ID": "__UUID__",
+      "persistent-ID": "__UUID__",
+      "UpdateOrder": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "Enabled": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "ReparentOnRelease": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "PreserveUserSpace": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "DestroyOnRelease": {
+       "ID": "__UUID__",
+       "Data": false
+      },
+      "GrabPriority": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "GrabPriorityWhenGrabbed": {
+       "ID": "__UUID__",
+       "Data": null
+      },
+      "CustomCanGrabCheck": {
+       "ID": "__UUID__",
+       "Data": {
+        "Target": null
+       }
+      },
+      "EditModeOnly": {
+       "ID": "__UUID__",
+       "Data": false
+      },
+      "AllowSteal": {
+       "ID": "__UUID__",
+       "Data": false
+      },
+      "DropOnDisable": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "ActiveUserFilter": {
+       "ID": "__UUID__",
+       "Data": "Disabled"
+      },
+      "OnlyUsers": {
+       "ID": "__UUID__",
+       "Data": []
+      },
+      "Scalable": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "Receivable": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "AllowOnlyPhysicalGrab": {
+       "ID": "__UUID__",
+       "Data": false
+      },
+      "_grabber": {
+       "ID": "__UUID__",
+       "Data": null
+      },
+      "_lastParent": {
+       "ID": "__UUID__",
+       "Data": null
+      },
+      "_lastParentIsUserSpace": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "__legacyActiveUserRootOnly-ID": "__UUID__"
+     }
+    }
+   ]
+  },
+  "Name": {
+   "ID": "__UUID__",
+   "Data": "__FILENAME__"
+  },
+  "Tag": {
+   "ID": "__UUID__",
+   "Data": null
+  },
+  "Active": {
+   "ID": "__UUID__",
+   "Data": true
+  },
+  "Persistent-ID": "__UUID__",
+  "Position": {
+   "ID": "__UUID__",
+   "Data": [
+    1.12835562,
+    1.54872811,
+    -2.16048574
+   ]
+  },
+  "Rotation": {
+   "ID": "__UUID__",
+   "Data": [
+    0.0814014,
+    0.69532,
+    -0.07976244,
+    0.7096068
+   ]
+  },
+  "Scale": {
+   "ID": "__UUID__",
+   "Data": [
+    1.00000036,
+    0.99999994,
+    1.00000036
+   ]
+  },
+  "OrderOffset": {
+   "ID": "__UUID__",
+   "Data": 0
+  },
+  "ParentReference": "__UUID__",
+  "Children": [
+   {
+    "ID": "__UUID__",
+    "Components": {
+     "ID": "__UUID__",
+     "Data": []
+    },
+    "Name": {
+     "ID": "__UUID__",
+     "Data": "FileVisual"
+    },
+    "Tag": {
+     "ID": "__UUID__",
+     "Data": ""
+    },
+    "Active": {
+     "ID": "__UUID__",
+     "Data": true
+    },
+    "Persistent-ID": "__UUID__",
+    "Position": {
+     "ID": "__UUID__",
+     "Data": [
+      0,
+      0,
+      0
+     ]
+    },
+    "Rotation": {
+     "ID": "__UUID__",
+     "Data": [
+      0,
+      0,
+      0,
+      1
+     ]
+    },
+    "Scale": {
+     "ID": "__UUID__",
+     "Data": [
+      1,
+      1,
+      1
+     ]
+    },
+    "OrderOffset": {
+     "ID": "__UUID__",
+     "Data": 0
+    },
+    "ParentReference": "__UUID__",
+    "Children": [
+     {
+      "ID": "__UUID__",
+      "Components": {
+       "ID": "__UUID__",
+       "Data": [
+        {
+         "Type": "FrooxEngine.MeshRenderer",
+         "Data": {
+          "ID": "__UUID__",
+          "persistent-ID": "__UUID__",
+          "UpdateOrder": {
+           "ID": "__UUID__",
+           "Data": 0
+          },
+          "Enabled": {
+           "ID": "__UUID__",
+           "Data": true
+          },
+          "Mesh": {
+           "ID": "__UUID__",
+           "Data": "__VAR_var7__"
+          },
+          "Materials": {
+           "ID": "__UUID__",
+           "Data": [
+            {
+             "ID": "__UUID__",
+             "Data": "__VAR_var4__"
+            },
+            {
+             "ID": "__UUID__",
+             "Data": "__VAR_var5__"
+            },
+            {
+             "ID": "__UUID__",
+             "Data": "__VAR_var6__"
+            }
+           ]
+          },
+          "MaterialPropertyBlocks": {
+           "ID": "__UUID__",
+           "Data": []
+          },
+          "ShadowCastMode": {
+           "ID": "__UUID__",
+           "Data": "On"
+          },
+          "MotionVectorMode": {
+           "ID": "__UUID__",
+           "Data": "Object"
+          },
+          "SortingOrder": {
+           "ID": "__UUID__",
+           "Data": 0
+          }
+         }
+        },
+        {
+         "Type": "FrooxEngine.BoxCollider",
+         "Data": {
+          "ID": "__UUID__",
+          "persistent-ID": "__UUID__",
+          "UpdateOrder": {
+           "ID": "__UUID__",
+           "Data": 0
+          },
+          "Enabled": {
+           "ID": "__UUID__",
+           "Data": true
+          },
+          "Offset": {
+           "ID": "__UUID__",
+           "Data": [
+            0.180121541,
+            0,
+            0.0669048056
+           ]
+          },
+          "Type": {
+           "ID": "__UUID__",
+           "Data": "Static"
+          },
+          "Mass": {
+           "ID": "__UUID__",
+           "Data": 1
+          },
+          "CharacterCollider": {
+           "ID": "__UUID__",
+           "Data": false
+          },
+          "IgnoreRaycasts": {
+           "ID": "__UUID__",
+           "Data": false
+          },
+          "Size": {
+           "ID": "__UUID__",
+           "Data": [
+            2.360243,
+            2.5,
+            0.1516055
+           ]
+          }
+         }
+        }
+       ]
+      },
+      "Name": {
+       "ID": "__UUID__",
+       "Data": "File Mesh"
+      },
+      "Tag": {
+       "ID": "__UUID__",
+       "Data": ""
+      },
+      "Active": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "Persistent-ID": "__UUID__",
+      "Position": {
+       "ID": "__UUID__",
+       "Data": [
+        5.96046448e-8,
+        0,
+        0
+       ]
+      },
+      "Rotation": {
+       "ID": "__UUID__",
+       "Data": [
+        -1.19209275e-7,
+        0,
+        0,
+        1
+       ]
+      },
+      "Scale": {
+       "ID": "__UUID__",
+       "Data": [
+        0.04071409,
+        0.0407139659,
+        0.0407141037
+       ]
+      },
+      "OrderOffset": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "ParentReference": "__UUID__",
+      "Children": []
+     },
+     {
+      "ID": "__UUID__",
+      "Components": {
+       "ID": "__UUID__",
+       "Data": [
+        {
+         "Type": "FrooxEngine.TextRenderer",
+         "Data": {
+          "ID": "__VAR_var3__",
+          "persistent-ID": "__UUID__",
+          "UpdateOrder": {
+           "ID": "__UUID__",
+           "Data": 0
+          },
+          "Enabled": {
+           "ID": "__UUID__",
+           "Data": true
+          },
+          "HighPriorityIntegration": {
+           "ID": "__UUID__",
+           "Data": false
+          },
+          "OverrideBoundingBox": {
+           "ID": "__UUID__",
+           "Data": false
+          },
+          "OverridenBoundingBox": {
+           "ID": "__UUID__",
+           "Data": {
+            "Min": [
+             0,
+             0,
+             0
+            ],
+            "Max": [
+             0,
+             0,
+             0
+            ]
+           }
+          },
+          "Font": {
+           "ID": "__UUID__",
+           "Data": "__VAR_var8__"
+          },
+          "Text": {
+           "ID": "__UUID__",
+           "Data": "__FILE_STEM__"
+          },
+          "ParseRichText": {
+           "ID": "__UUID__",
+           "Data": true
+          },
+          "NullText": {
+           "ID": "__UUID__",
+           "Data": ""
+          },
+          "Size": {
+           "ID": "__UUID__",
+           "Data": 1
+          },
+          "HorizontalAlign": {
+           "ID": "__UUID__",
+           "Data": "Center"
+          },
+          "VerticalAlign": {
+           "ID": "__UUID__",
+           "Data": "Top"
+          },
+          "AlignmentMode": {
+           "ID": "__UUID__",
+           "Data": "Geometric"
+          },
+          "Color": {
+           "ID": "__UUID__",
+           "Data": [
+            1,
+            1,
+            1,
+            1
+           ]
+          },
+          "Materials": {
+           "ID": "__UUID__",
+           "Data": [
+            {
+             "ID": "__UUID__",
+             "Data": "__VAR_var9__"
+            }
+           ]
+          },
+          "LineHeight": {
+           "ID": "__UUID__",
+           "Data": 0.8
+          },
+          "Bounded": {
+           "ID": "__UUID__",
+           "Data": true
+          },
+          "BoundsSize": {
+           "ID": "__UUID__",
+           "Data": [
+            0.5,
+            0.2
+           ]
+          },
+          "BoundsAlignment": {
+           "ID": "__UUID__",
+           "Data": "MiddleCenter"
+          },
+          "MaskPattern": {
+           "ID": "__UUID__",
+           "Data": ""
+          },
+          "HorizontalAutoSize": {
+           "ID": "__UUID__",
+           "Data": true
+          },
+          "VerticalAutoSize": {
+           "ID": "__UUID__",
+           "Data": true
+          },
+          "CaretPosition": {
+           "ID": "__UUID__",
+           "Data": -1
+          },
+          "SelectionStart": {
+           "ID": "__UUID__",
+           "Data": -1
+          },
+          "CaretColor": {
+           "ID": "__UUID__",
+           "Data": [
+            1,
+            1,
+            1,
+            1
+           ]
+          },
+          "SelectionColor": {
+           "ID": "__UUID__",
+           "Data": [
+            0,
+            0.5,
+            0.2,
+            0.5
+           ]
+          },
+          "_legacyFontMaterial-ID": "__UUID__",
+          "_legacyAlign-ID": "__UUID__"
+         }
+        },
+        {
+         "Type": "FrooxEngine.BoxCollider",
+         "Data": {
+          "ID": "__UUID__",
+          "persistent-ID": "__UUID__",
+          "UpdateOrder": {
+           "ID": "__UUID__",
+           "Data": 0
+          },
+          "Enabled": {
+           "ID": "__UUID__",
+           "Data": true
+          },
+          "Offset": {
+           "ID": "__VAR_var10__",
+           "Data": [
+            0,
+            0.0590983443,
+            0
+           ]
+          },
+          "Type": {
+           "ID": "__UUID__",
+           "Data": "Static"
+          },
+          "Mass": {
+           "ID": "__UUID__",
+           "Data": 1
+          },
+          "CharacterCollider": {
+           "ID": "__UUID__",
+           "Data": false
+          },
+          "IgnoreRaycasts": {
+           "ID": "__UUID__",
+           "Data": false
+          },
+          "Size": {
+           "ID": "__VAR_var11__",
+           "Data": [
+            0.5113616,
+            0.09316488,
+            0
+           ]
+          }
+         }
+        },
+        {
+         "Type": "FrooxEngine.BoundingBoxDriver",
+         "Data": {
+          "ID": "__UUID__",
+          "persistent-ID": "__UUID__",
+          "UpdateOrder": {
+           "ID": "__UUID__",
+           "Data": 0
+          },
+          "Enabled": {
+           "ID": "__UUID__",
+           "Data": true
+          },
+          "BoundedSource": {
+           "ID": "__UUID__",
+           "Data": "__VAR_var3__"
+          },
+          "Size": {
+           "ID": "__UUID__",
+           "Data": "__VAR_var11__"
+          },
+          "Center": {
+           "ID": "__UUID__",
+           "Data": "__VAR_var10__"
+          },
+          "Padding": {
+           "ID": "__UUID__",
+           "Data": [
+            0,
+            0,
+            0
+           ]
+          },
+          "Scale": {
+           "ID": "__UUID__",
+           "Data": [
+            1,
+            1,
+            1
+           ]
+          }
+         }
+        }
+       ]
+      },
+      "Name": {
+       "ID": "__UUID__",
+       "Data": "NameLabel"
+      },
+      "Tag": {
+       "ID": "__UUID__",
+       "Data": ""
+      },
+      "Active": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "Persistent-ID": "__UUID__",
+      "Position": {
+       "ID": "__UUID__",
+       "Data": [
+        0.0009058714,
+        -0.08701205,
+        0.00394916534
+       ]
+      },
+      "Rotation": {
+       "ID": "__UUID__",
+       "Data": [
+        0.0009555904,
+        0.999872863,
+        0.000245468284,
+        0.01591436
+       ]
+      },
+      "Scale": {
+       "ID": "__UUID__",
+       "Data": [
+        0.3075354,
+        0.307534128,
+        0.307536483
+       ]
+      },
+      "OrderOffset": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "ParentReference": "__UUID__",
+      "Children": []
+     },
+     {
+      "ID": "__UUID__",
+      "Components": {
+       "ID": "__UUID__",
+       "Data": [
+        {
+         "Type": "FrooxEngine.TextRenderer",
+         "Data": {
+          "ID": "__VAR_var2__",
+          "persistent-ID": "__UUID__",
+          "UpdateOrder": {
+           "ID": "__UUID__",
+           "Data": 0
+          },
+          "Enabled": {
+           "ID": "__UUID__",
+           "Data": true
+          },
+          "HighPriorityIntegration": {
+           "ID": "__UUID__",
+           "Data": false
+          },
+          "OverrideBoundingBox": {
+           "ID": "__UUID__",
+           "Data": false
+          },
+          "OverridenBoundingBox": {
+           "ID": "__UUID__",
+           "Data": {
+            "Min": [
+             0,
+             0,
+             0
+            ],
+            "Max": [
+             0,
+             0,
+             0
+            ]
+           }
+          },
+          "Font": {
+           "ID": "__UUID__",
+           "Data": "__VAR_var8__"
+          },
+          "Text": {
+           "ID": "__UUID__",
+           "Data": "__FILE_EXT_UPPER__"
+          },
+          "ParseRichText": {
+           "ID": "__UUID__",
+           "Data": true
+          },
+          "NullText": {
+           "ID": "__UUID__",
+           "Data": ""
+          },
+          "Size": {
+           "ID": "__UUID__",
+           "Data": 1
+          },
+          "HorizontalAlign": {
+           "ID": "__UUID__",
+           "Data": "Center"
+          },
+          "VerticalAlign": {
+           "ID": "__UUID__",
+           "Data": "Middle"
+          },
+          "AlignmentMode": {
+           "ID": "__UUID__",
+           "Data": "Geometric"
+          },
+          "Color": {
+           "ID": "__UUID__",
+           "Data": [
+            1,
+            1,
+            1,
+            1
+           ]
+          },
+          "Materials": {
+           "ID": "__UUID__",
+           "Data": [
+            {
+             "ID": "__UUID__",
+             "Data": "__VAR_var9__"
+            }
+           ]
+          },
+          "LineHeight": {
+           "ID": "__UUID__",
+           "Data": 0.8
+          },
+          "Bounded": {
+           "ID": "__UUID__",
+           "Data": true
+          },
+          "BoundsSize": {
+           "ID": "__UUID__",
+           "Data": [
+            0.24,
+            1
+           ]
+          },
+          "BoundsAlignment": {
+           "ID": "__UUID__",
+           "Data": "MiddleCenter"
+          },
+          "MaskPattern": {
+           "ID": "__UUID__",
+           "Data": ""
+          },
+          "HorizontalAutoSize": {
+           "ID": "__UUID__",
+           "Data": true
+          },
+          "VerticalAutoSize": {
+           "ID": "__UUID__",
+           "Data": true
+          },
+          "CaretPosition": {
+           "ID": "__UUID__",
+           "Data": -1
+          },
+          "SelectionStart": {
+           "ID": "__UUID__",
+           "Data": -1
+          },
+          "CaretColor": {
+           "ID": "__UUID__",
+           "Data": [
+            1,
+            1,
+            1,
+            1
+           ]
+          },
+          "SelectionColor": {
+           "ID": "__UUID__",
+           "Data": [
+            0,
+            0.5,
+            0.2,
+            0.5
+           ]
+          },
+          "_legacyFontMaterial-ID": "__UUID__",
+          "_legacyAlign-ID": "__UUID__"
+         }
+        },
+        {
+         "Type": "FrooxEngine.BoxCollider",
+         "Data": {
+          "ID": "__UUID__",
+          "persistent-ID": "__UUID__",
+          "UpdateOrder": {
+           "ID": "__UUID__",
+           "Data": 0
+          },
+          "Enabled": {
+           "ID": "__UUID__",
+           "Data": true
+          },
+          "Offset": {
+           "ID": "__VAR_var12__",
+           "Data": [
+            -3.7252903e-9,
+            0,
+            0
+           ]
+          },
+          "Type": {
+           "ID": "__UUID__",
+           "Data": "Static"
+          },
+          "Mass": {
+           "ID": "__UUID__",
+           "Data": 1
+          },
+          "CharacterCollider": {
+           "ID": "__UUID__",
+           "Data": false
+          },
+          "IgnoreRaycasts": {
+           "ID": "__UUID__",
+           "Data": false
+          },
+          "Size": {
+           "ID": "__VAR_var13__",
+           "Data": [
+            0.1862,
+            0.08590001,
+            0
+           ]
+          }
+         }
+        },
+        {
+         "Type": "FrooxEngine.BoundingBoxDriver",
+         "Data": {
+          "ID": "__UUID__",
+          "persistent-ID": "__UUID__",
+          "UpdateOrder": {
+           "ID": "__UUID__",
+           "Data": 0
+          },
+          "Enabled": {
+           "ID": "__UUID__",
+           "Data": true
+          },
+          "BoundedSource": {
+           "ID": "__UUID__",
+           "Data": "__VAR_var2__"
+          },
+          "Size": {
+           "ID": "__UUID__",
+           "Data": "__VAR_var13__"
+          },
+          "Center": {
+           "ID": "__UUID__",
+           "Data": "__VAR_var12__"
+          },
+          "Padding": {
+           "ID": "__UUID__",
+           "Data": [
+            0,
+            0,
+            0
+           ]
+          },
+          "Scale": {
+           "ID": "__UUID__",
+           "Data": [
+            1,
+            1,
+            1
+           ]
+          }
+         }
+        }
+       ]
+      },
+      "Name": {
+       "ID": "__UUID__",
+       "Data": "TypeLabel"
+      },
+      "Tag": {
+       "ID": "__UUID__",
+       "Data": ""
+      },
+      "Active": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "Persistent-ID": "__UUID__",
+      "Position": {
+       "ID": "__UUID__",
+       "Data": [
+        0.02074349,
+        0.02509594,
+        0.00547504425
+       ]
+      },
+      "Rotation": {
+       "ID": "__UUID__",
+       "Data": [
+        0.0000305048379,
+        0.9999975,
+        -0.000117197917,
+        -0.0022352722
+       ]
+      },
+      "Scale": {
+       "ID": "__UUID__",
+       "Data": [
+        0.268987477,
+        0.2689861,
+        0.268988162
+       ]
+      },
+      "OrderOffset": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "ParentReference": "__UUID__",
+      "Children": []
+     },
+     {
+      "ID": "__UUID__",
+      "Components": {
+       "ID": "__UUID__",
+       "Data": [
+        {
+         "Type": "FrooxEngine.Panner2D",
+         "Data": {
+          "ID": "__UUID__",
+          "persistent-ID": "__UUID__",
+          "UpdateOrder": {
+           "ID": "__UUID__",
+           "Data": 0
+          },
+          "Enabled": {
+           "ID": "__UUID__",
+           "Data": true
+          },
+          "_target": {
+           "ID": "__UUID__",
+           "Data": "__VAR_var14__"
+          },
+          "_offset": {
+           "ID": "__UUID__",
+           "Data": [
+            0,
+            0
+           ]
+          },
+          "_preOffset": {
+           "ID": "__UUID__",
+           "Data": [
+            0,
+            0
+           ]
+          },
+          "_speed": {
+           "ID": "__UUID__",
+           "Data": [
+            1,
+            0
+           ]
+          },
+          "_repeat": {
+           "ID": "__UUID__",
+           "Data": [
+            1,
+            1
+           ]
+          },
+          "PingPong": {
+           "ID": "__UUID__",
+           "Data": false
+          }
+         }
+        },
+        {
+         "Type": "FrooxEngine.PBS_DualSidedMetallic",
+         "Data": {
+          "ID": "__VAR_var5__",
+          "persistent-ID": "__UUID__",
+          "UpdateOrder": {
+           "ID": "__UUID__",
+           "Data": 0
+          },
+          "Enabled": {
+           "ID": "__UUID__",
+           "Data": true
+          },
+          "HighPriorityIntegration": {
+           "ID": "__UUID__",
+           "Data": false
+          },
+          "TextureScale": {
+           "ID": "__UUID__",
+           "Data": [
+            1,
+            1
+           ]
+          },
+          "TextureOffset": {
+           "ID": "__VAR_var14__",
+           "Data": [
+            0.399169922,
+            0
+           ]
+          },
+          "AlbedoColor": {
+           "ID": "__UUID__",
+           "Data": [
+            0.25,
+            0.25,
+            0.25,
+            1
+           ]
+          },
+          "AlbedoTexture": {
+           "ID": "__UUID__",
+           "Data": null
+          },
+          "EmissiveColor": {
+           "ID": "__UUID__",
+           "Data": [
+            0,
+            0,
+            0,
+            1
+           ]
+          },
+          "EmissiveMap": {
+           "ID": "__UUID__",
+           "Data": "__VAR_var15__"
+          },
+          "NormalMap": {
+           "ID": "__UUID__",
+           "Data": null
+          },
+          "NormalScale": {
+           "ID": "__UUID__",
+           "Data": 1
+          },
+          "OcclusionMap": {
+           "ID": "__UUID__",
+           "Data": null
+          },
+          "Culling": {
+           "ID": "__UUID__",
+           "Data": "Off"
+          },
+          "AlphaHandling": {
+           "ID": "__UUID__",
+           "Data": "Opaque"
+          },
+          "AlphaClip": {
+           "ID": "__UUID__",
+           "Data": 0
+          },
+          "OffsetFactor": {
+           "ID": "__UUID__",
+           "Data": 0
+          },
+          "OffsetUnits": {
+           "ID": "__UUID__",
+           "Data": 0
+          },
+          "RenderQueue": {
+           "ID": "__UUID__",
+           "Data": -1
+          },
+          "Metallic": {
+           "ID": "__UUID__",
+           "Data": 1
+          },
+          "Smoothness": {
+           "ID": "__UUID__",
+           "Data": 0.9
+          },
+          "MetallicMap": {
+           "ID": "__UUID__",
+           "Data": null
+          },
+          "_regular-ID": "__UUID__",
+          "_transparent-ID": "__UUID__"
+         }
+        }
+       ]
+      },
+      "Name": {
+       "ID": "__UUID__",
+       "Data": "OutlineMaterial"
+      },
+      "Tag": {
+       "ID": "__UUID__",
+       "Data": ""
+      },
+      "Active": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "Persistent-ID": "__UUID__",
+      "Position": {
+       "ID": "__UUID__",
+       "Data": [
+        0,
+        0,
+        0
+       ]
+      },
+      "Rotation": {
+       "ID": "__UUID__",
+       "Data": [
+        0,
+        0,
+        0,
+        1
+       ]
+      },
+      "Scale": {
+       "ID": "__UUID__",
+       "Data": [
+        0.000407140964,
+        0.000407139567,
+        0.000407140964
+       ]
+      },
+      "OrderOffset": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "ParentReference": "__UUID__",
+      "Children": []
+     },
+     {
+      "ID": "__UUID__",
+      "Components": {
+       "ID": "__UUID__",
+       "Data": [
+        {
+         "Type": "FrooxEngine.PBS_DualSidedMetallic",
+         "Data": {
+          "ID": "__VAR_var4__",
+          "persistent-ID": "__UUID__",
+          "UpdateOrder": {
+           "ID": "__UUID__",
+           "Data": 0
+          },
+          "Enabled": {
+           "ID": "__UUID__",
+           "Data": true
+          },
+          "HighPriorityIntegration": {
+           "ID": "__UUID__",
+           "Data": false
+          },
+          "TextureScale": {
+           "ID": "__UUID__",
+           "Data": [
+            1,
+            1
+           ]
+          },
+          "TextureOffset": {
+           "ID": "__UUID__",
+           "Data": [
+            0,
+            0
+           ]
+          },
+          "AlbedoColor": {
+           "ID": "__UUID__",
+           "Data": [
+            1,
+            1,
+            1,
+            1
+           ]
+          },
+          "AlbedoTexture": {
+           "ID": "__UUID__",
+           "Data": null
+          },
+          "EmissiveColor": {
+           "ID": "__UUID__",
+           "Data": [
+            0,
+            0,
+            0,
+            1
+           ]
+          },
+          "EmissiveMap": {
+           "ID": "__UUID__",
+           "Data": null
+          },
+          "NormalMap": {
+           "ID": "__UUID__",
+           "Data": null
+          },
+          "NormalScale": {
+           "ID": "__UUID__",
+           "Data": 1
+          },
+          "OcclusionMap": {
+           "ID": "__UUID__",
+           "Data": null
+          },
+          "Culling": {
+           "ID": "__UUID__",
+           "Data": "Off"
+          },
+          "AlphaHandling": {
+           "ID": "__UUID__",
+           "Data": "Opaque"
+          },
+          "AlphaClip": {
+           "ID": "__UUID__",
+           "Data": 0
+          },
+          "OffsetFactor": {
+           "ID": "__UUID__",
+           "Data": 0
+          },
+          "OffsetUnits": {
+           "ID": "__UUID__",
+           "Data": 0
+          },
+          "RenderQueue": {
+           "ID": "__UUID__",
+           "Data": -1
+          },
+          "Metallic": {
+           "ID": "__UUID__",
+           "Data": 0
+          },
+          "Smoothness": {
+           "ID": "__UUID__",
+           "Data": 0.75
+          },
+          "MetallicMap": {
+           "ID": "__UUID__",
+           "Data": null
+          },
+          "_regular-ID": "__UUID__",
+          "_transparent-ID": "__UUID__"
+         }
+        }
+       ]
+      },
+      "Name": {
+       "ID": "__UUID__",
+       "Data": "FillMaterial"
+      },
+      "Tag": {
+       "ID": "__UUID__",
+       "Data": ""
+      },
+      "Active": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "Persistent-ID": "__UUID__",
+      "Position": {
+       "ID": "__UUID__",
+       "Data": [
+        0,
+        0,
+        0
+       ]
+      },
+      "Rotation": {
+       "ID": "__UUID__",
+       "Data": [
+        0,
+        0,
+        0,
+        1
+       ]
+      },
+      "Scale": {
+       "ID": "__UUID__",
+       "Data": [
+        0.000407140964,
+        0.000407139567,
+        0.000407140964
+       ]
+      },
+      "OrderOffset": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "ParentReference": "__UUID__",
+      "Children": []
+     },
+     {
+      "ID": "__UUID__",
+      "Components": {
+       "ID": "__UUID__",
+       "Data": [
+        {
+         "Type": "FrooxEngine.PBS_DualSidedMetallic",
+         "Data": {
+          "ID": "__VAR_var6__",
+          "persistent-ID": "__UUID__",
+          "UpdateOrder": {
+           "ID": "__UUID__",
+           "Data": 0
+          },
+          "Enabled": {
+           "ID": "__UUID__",
+           "Data": true
+          },
+          "HighPriorityIntegration": {
+           "ID": "__UUID__",
+           "Data": false
+          },
+          "TextureScale": {
+           "ID": "__UUID__",
+           "Data": [
+            1,
+            1
+           ]
+          },
+          "TextureOffset": {
+           "ID": "__UUID__",
+           "Data": [
+            0,
+            0
+           ]
+          },
+          "AlbedoColor": {
+           "ID": "__UUID__",
+           "Data": [
+            0.25,
+            0.25,
+            0.25,
+            1
+           ]
+          },
+          "AlbedoTexture": {
+           "ID": "__UUID__",
+           "Data": null
+          },
+          "EmissiveColor": {
+           "ID": "__UUID__",
+           "Data": [
+            0,
+            0,
+            0,
+            1
+           ]
+          },
+          "EmissiveMap": {
+           "ID": "__UUID__",
+           "Data": null
+          },
+          "NormalMap": {
+           "ID": "__UUID__",
+           "Data": null
+          },
+          "NormalScale": {
+           "ID": "__UUID__",
+           "Data": 1
+          },
+          "OcclusionMap": {
+           "ID": "__UUID__",
+           "Data": null
+          },
+          "Culling": {
+           "ID": "__UUID__",
+           "Data": "Off"
+          },
+          "AlphaHandling": {
+           "ID": "__UUID__",
+           "Data": "Opaque"
+          },
+          "AlphaClip": {
+           "ID": "__UUID__",
+           "Data": 0
+          },
+          "OffsetFactor": {
+           "ID": "__UUID__",
+           "Data": 0
+          },
+          "OffsetUnits": {
+           "ID": "__UUID__",
+           "Data": 0
+          },
+          "RenderQueue": {
+           "ID": "__UUID__",
+           "Data": -1
+          },
+          "Metallic": {
+           "ID": "__UUID__",
+           "Data": 0
+          },
+          "Smoothness": {
+           "ID": "__UUID__",
+           "Data": 0.8
+          },
+          "MetallicMap": {
+           "ID": "__UUID__",
+           "Data": null
+          },
+          "_regular-ID": "__UUID__",
+          "_transparent-ID": "__UUID__"
+         }
+        }
+       ]
+      },
+      "Name": {
+       "ID": "__UUID__",
+       "Data": "TypeMaterial"
+      },
+      "Tag": {
+       "ID": "__UUID__",
+       "Data": ""
+      },
+      "Active": {
+       "ID": "__UUID__",
+       "Data": true
+      },
+      "Persistent-ID": "__UUID__",
+      "Position": {
+       "ID": "__UUID__",
+       "Data": [
+        0,
+        0,
+        0
+       ]
+      },
+      "Rotation": {
+       "ID": "__UUID__",
+       "Data": [
+        0,
+        0,
+        0,
+        1
+       ]
+      },
+      "Scale": {
+       "ID": "__UUID__",
+       "Data": [
+        0.000407140964,
+        0.000407139567,
+        0.000407140964
+       ]
+      },
+      "OrderOffset": {
+       "ID": "__UUID__",
+       "Data": 0
+      },
+      "ParentReference": "__UUID__",
+      "Children": []
+     }
+    ]
+   }
+  ]
+ },
+ "Assets": [
+  {
+   "Type": "FrooxEngine.StaticMesh",
+   "Data": {
+    "ID": "__VAR_var7__",
+    "persistent": {
+     "ID": "__UUID__",
+     "Data": true
+    },
+    "UpdateOrder": {
+     "ID": "__UUID__",
+     "Data": 0
+    },
+    "Enabled": {
+     "ID": "__UUID__",
+     "Data": true
+    },
+    "URL": {
+     "ID": "__UUID__",
+     "Data": "@resdb:///3738bf6fc560f7d08d872ce12b06f4d9337ac5da415b6de6008a49ca128658ec"
+    },
+    "Readable": {
+     "ID": "__UUID__",
+     "Data": false
+    }
+   }
+  },
+  {
+   "Type": "FrooxEngine.FontChain",
+   "Data": {
+    "ID": "__VAR_var8__",
+    "persistent": {
+     "ID": "__UUID__",
+     "Data": true
+    },
+    "UpdateOrder": {
+     "ID": "__UUID__",
+     "Data": 0
+    },
+    "Enabled": {
+     "ID": "__UUID__",
+     "Data": true
+    },
+    "HighPriorityIntegration": {
+     "ID": "__UUID__",
+     "Data": false
+    },
+    "MainFont": {
+     "ID": "__UUID__",
+     "Data": "__VAR_var16__"
+    },
+    "FallbackFonts": {
+     "ID": "__UUID__",
+     "Data": [
+      {
+       "ID": "__UUID__",
+       "Data": "__VAR_var17__"
+      },
+      {
+       "ID": "__UUID__",
+       "Data": "__VAR_var18__"
+      },
+      {
+       "ID": "__UUID__",
+       "Data": "__VAR_var19__"
+      },
+      {
+       "ID": "__UUID__",
+       "Data": "__VAR_var20__"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "Type": "FrooxEngine.StaticFont",
+   "Data": {
+    "ID": "__VAR_var16__",
+    "persistent": {
+     "ID": "__UUID__",
+     "Data": true
+    },
+    "UpdateOrder": {
+     "ID": "__UUID__",
+     "Data": 0
+    },
+    "Enabled": {
+     "ID": "__UUID__",
+     "Data": true
+    },
+    "URL": {
+     "ID": "__UUID__",
+     "Data": "@resdb:///c801b8d2522fb554678f17f4597158b1af3f9be3abd6ce35d5a3112a81e2bf39"
+    },
+    "Padding": {
+     "ID": "__UUID__",
+     "Data": 1
+    },
+    "PixelRange": {
+     "ID": "__UUID__",
+     "Data": 4
+    },
+    "GlyphEmSize": {
+     "ID": "__UUID__",
+     "Data": 32
+    }
+   }
+  },
+  {
+   "Type": "FrooxEngine.StaticFont",
+   "Data": {
+    "ID": "__VAR_var17__",
+    "persistent": {
+     "ID": "__UUID__",
+     "Data": true
+    },
+    "UpdateOrder": {
+     "ID": "__UUID__",
+     "Data": 0
+    },
+    "Enabled": {
+     "ID": "__UUID__",
+     "Data": true
+    },
+    "URL": {
+     "ID": "__UUID__",
+     "Data": "@resdb:///4cac521169034ddd416c6deffe2eb16234863761837df677a910697ec5babd25"
+    },
+    "Padding": {
+     "ID": "__UUID__",
+     "Data": 1
+    },
+    "PixelRange": {
+     "ID": "__UUID__",
+     "Data": 4
+    },
+    "GlyphEmSize": {
+     "ID": "__UUID__",
+     "Data": 32
+    }
+   }
+  },
+  {
+   "Type": "FrooxEngine.StaticFont",
+   "Data": {
+    "ID": "__VAR_var18__",
+    "persistent": {
+     "ID": "__UUID__",
+     "Data": true
+    },
+    "UpdateOrder": {
+     "ID": "__UUID__",
+     "Data": 0
+    },
+    "Enabled": {
+     "ID": "__UUID__",
+     "Data": true
+    },
+    "URL": {
+     "ID": "__UUID__",
+     "Data": "@resdb:///23e7ad7cb0a5a4cf75e07c9e0848b1eb06bba15e8fa9b8cb0579fc823c532927"
+    },
+    "Padding": {
+     "ID": "__UUID__",
+     "Data": 1
+    },
+    "PixelRange": {
+     "ID": "__UUID__",
+     "Data": 4
+    },
+    "GlyphEmSize": {
+     "ID": "__UUID__",
+     "Data": 32
+    }
+   }
+  },
+  {
+   "Type": "FrooxEngine.StaticFont",
+   "Data": {
+    "ID": "__VAR_var19__",
+    "persistent": {
+     "ID": "__UUID__",
+     "Data": true
+    },
+    "UpdateOrder": {
+     "ID": "__UUID__",
+     "Data": 0
+    },
+    "Enabled": {
+     "ID": "__UUID__",
+     "Data": true
+    },
+    "URL": {
+     "ID": "__UUID__",
+     "Data": "@resdb:///415dc6290378574135b64c808dc640c1df7531973290c4970c51fdeb849cb0c5"
+    },
+    "Padding": {
+     "ID": "__UUID__",
+     "Data": 1
+    },
+    "PixelRange": {
+     "ID": "__UUID__",
+     "Data": 4
+    },
+    "GlyphEmSize": {
+     "ID": "__UUID__",
+     "Data": 32
+    }
+   }
+  },
+  {
+   "Type": "FrooxEngine.StaticFont",
+   "Data": {
+    "ID": "__VAR_var20__",
+    "persistent": {
+     "ID": "__UUID__",
+     "Data": true
+    },
+    "UpdateOrder": {
+     "ID": "__UUID__",
+     "Data": 0
+    },
+    "Enabled": {
+     "ID": "__UUID__",
+     "Data": true
+    },
+    "URL": {
+     "ID": "__UUID__",
+     "Data": "@resdb:///bcda0bcc22bab28ea4fedae800bfbf9ec76d71cc3b9f851779a35b7e438a839d"
+    },
+    "Padding": {
+     "ID": "__UUID__",
+     "Data": 1
+    },
+    "PixelRange": {
+     "ID": "__UUID__",
+     "Data": 4
+    },
+    "GlyphEmSize": {
+     "ID": "__UUID__",
+     "Data": 32
+    }
+   }
+  },
+  {
+   "Type": "FrooxEngine.TextUnlitMaterial",
+   "Data": {
+    "ID": "__VAR_var9__",
+    "persistent": {
+     "ID": "__UUID__",
+     "Data": true
+    },
+    "UpdateOrder": {
+     "ID": "__UUID__",
+     "Data": 0
+    },
+    "Enabled": {
+     "ID": "__UUID__",
+     "Data": true
+    },
+    "HighPriorityIntegration": {
+     "ID": "__UUID__",
+     "Data": false
+    },
+    "_shader-ID": "__UUID__",
+    "FontAtlas": {
+     "ID": "__UUID__",
+     "Data": null
+    },
+    "TintColor": {
+     "ID": "__UUID__",
+     "Data": [
+      1,
+      1,
+      1,
+      1
+     ]
+    },
+    "OutlineColor": {
+     "ID": "__UUID__",
+     "Data": [
+      0,
+      0,
+      0,
+      1
+     ]
+    },
+    "BackgroundColor": {
+     "ID": "__UUID__",
+     "Data": [
+      0,
+      0,
+      0,
+      1
+     ]
+    },
+    "AutoBackgroundColor": {
+     "ID": "__UUID__",
+     "Data": true
+    },
+    "GlyphRenderMethod": {
+     "ID": "__UUID__",
+     "Data": "MSDF"
+    },
+    "PixelRange": {
+     "ID": "__UUID__",
+     "Data": 4
+    },
+    "FaceDilate": {
+     "ID": "__UUID__",
+     "Data": 0
+    },
+    "OutlineThickness": {
+     "ID": "__UUID__",
+     "Data": 0
+    },
+    "FaceSoftness": {
+     "ID": "__UUID__",
+     "Data": 0
+    },
+    "BlendMode": {
+     "ID": "__UUID__",
+     "Data": "Alpha"
+    },
+    "Sidedness": {
+     "ID": "__UUID__",
+     "Data": "Double"
+    },
+    "ZWrite": {
+     "ID": "__UUID__",
+     "Data": "Auto"
+    },
+    "ZTest": {
+     "ID": "__UUID__",
+     "Data": "LessOrEqual"
+    },
+    "OffsetFactor": {
+     "ID": "__UUID__",
+     "Data": 0
+    },
+    "OffsetUnits": {
+     "ID": "__UUID__",
+     "Data": 0
+    },
+    "RenderQueue": {
+     "ID": "__UUID__",
+     "Data": -1
+    }
+   }
+  },
+  {
+   "Type": "FrooxEngine.StaticTexture2D",
+   "Data": {
+    "ID": "__VAR_var15__",
+    "persistent": {
+     "ID": "__UUID__",
+     "Data": true
+    },
+    "UpdateOrder": {
+     "ID": "__UUID__",
+     "Data": 0
+    },
+    "Enabled": {
+     "ID": "__UUID__",
+     "Data": true
+    },
+    "URL": {
+     "ID": "__UUID__",
+     "Data": "@resdb:///274f0d4ea4bce93abc224c9ae9f9a97a9a396b382c5338f71c738d1591dd5c35.webp"
+    },
+    "FilterMode": {
+     "ID": "__UUID__",
+     "Data": "Anisotropic"
+    },
+    "AnisotropicLevel": {
+     "ID": "__UUID__",
+     "Data": 8
+    },
+    "Uncompressed": {
+     "ID": "__UUID__",
+     "Data": false
+    },
+    "DirectLoad": {
+     "ID": "__UUID__",
+     "Data": false
+    },
+    "ForceExactVariant": {
+     "ID": "__UUID__",
+     "Data": false
+    },
+    "PreferredFormat": {
+     "ID": "__UUID__",
+     "Data": null
+    },
+    "MipMapBias": {
+     "ID": "__UUID__",
+     "Data": 0
+    },
+    "IsNormalMap": {
+     "ID": "__UUID__",
+     "Data": false
+    },
+    "WrapModeU": {
+     "ID": "__UUID__",
+     "Data": "Repeat"
+    },
+    "WrapModeV": {
+     "ID": "__UUID__",
+     "Data": "Repeat"
+    },
+    "PowerOfTwoAlignThreshold": {
+     "ID": "__UUID__",
+     "Data": 0.05
+    },
+    "CrunchCompressed": {
+     "ID": "__UUID__",
+     "Data": true
+    },
+    "MaxSize": {
+     "ID": "__UUID__",
+     "Data": null
+    },
+    "MipMaps": {
+     "ID": "__UUID__",
+     "Data": true
+    },
+    "MipMapFilter": {
+     "ID": "__UUID__",
+     "Data": "Box"
+    },
+    "Readable": {
+     "ID": "__UUID__",
+     "Data": false
+    }
+   }
+  }
+ ],
+ "TypeVersions": {
+  "FrooxEngine.Grabbable": 2,
+  "FrooxEngine.BoxCollider": 1,
+  "FrooxEngine.TextRenderer": 5
+ }
+}

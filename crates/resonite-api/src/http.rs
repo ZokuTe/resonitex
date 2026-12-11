@@ -1,0 +1,883 @@
+//! Thin HTTP layer over the public Resonite API.
+
+use crate::error::{Error, Result};
+use crate::models::{
+    AssetInfo, Contact, LoginResponse, Membership, Message, PlatformInfo, PreprocessDiff, Record,
+    Session, SessionQuery, StorageQuota, UploadPlan, UploadedChunk, User, WorldSearch,
+    WorldSearchResponse,
+};
+use crate::status::{
+    RESONITE_STATUS_HEARTBEAT, RESONITE_STATUS_INCIDENTS, RESONITE_STATUS_PAGE,
+    RESONITE_STEAM_APP_ID, STEAM_NEWS_URL, StatusFeed, StatusHeartbeatResponse,
+    StatusIncidentHistory, StatusPage, SteamNewsItem, SteamNewsResponse,
+};
+use std::collections::HashMap;
+
+use chrono::{DateTime, Utc};
+use reqwest::header::{
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue,
+};
+use serde_json::{Value, json};
+
+pub const API_BASE: &str = "https://api.resonite.com";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Auth {
+    pub user_id: String,
+    pub token: String,
+}
+
+impl Auth {
+    pub fn header_value(&self) -> String {
+        format!("res {}:{}", self.user_id, self.token)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Client {
+    http: reqwest::Client,
+    /// No redirects and no Resonite auth: upload URLs are one-shot signed
+    /// endpoints on the archive host.
+    archive: reqwest::Client,
+    base: String,
+    /// SHA-256 of this install's machine id, sent as the `UID` header.
+    uid: String,
+    auth: Option<Auth>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OnlineStats {
+    pub users: u64,
+    pub sessions: u64,
+    pub registered_users: u64,
+    pub present_users: u64,
+    pub away_users: u64,
+    pub visible_sessions: u64,
+    pub hidden_sessions: u64,
+    pub active_sessions: u64,
+    pub instance_count: u64,
+    pub users_in_vr: u64,
+    pub users_in_screen: u64,
+    pub users_on_desktop: u64,
+    pub users_on_mobile: u64,
+    pub users_in_visible_public_sessions: u64,
+    pub users_in_visible_semi_accessible_sessions: u64,
+    pub users_in_hidden_sessions: u64,
+    pub users_in_private_sessions: u64,
+    pub users_by_session_access_level: HashMap<String, u64>,
+    pub users_by_client_type: HashMap<String, u64>,
+    pub captured_at: Option<DateTime<Utc>>,
+}
+
+impl Client {
+    pub fn new(uid: String) -> Self {
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("Resonitex/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .unwrap_or_default();
+        let archive = reqwest::Client::builder()
+            .user_agent(concat!("Resonitex/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default();
+        Self {
+            http,
+            archive,
+            base: API_BASE.to_string(),
+            uid,
+            auth: None,
+        }
+    }
+
+    pub fn auth(&self) -> Option<&Auth> {
+        self.auth.as_ref()
+    }
+
+    pub fn set_auth(&mut self, auth: Option<Auth>) {
+        self.auth = auth;
+    }
+
+    fn headers(&self) -> Result<HeaderMap> {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("uid"),
+            HeaderValue::from_str(&self.uid).map_err(|e| Error::Decode(e.to_string()))?,
+        );
+        if let Some(auth) = &self.auth {
+            headers.insert(
+                AUTHORIZATION,
+                HeaderValue::from_str(&auth.header_value())
+                    .map_err(|e| Error::Decode(e.to_string()))?,
+            );
+        }
+        Ok(headers)
+    }
+
+    async fn send(&self, req: reqwest::RequestBuilder) -> Result<Value> {
+        let mut attempt = 0u32;
+        let mut next = Some(req);
+        loop {
+            let Some(request) = next.take() else {
+                return Err(Error::Network("request could not be cloned".into()));
+            };
+            let retry = request.try_clone();
+            match self.send_once(request).await {
+                Ok(value) => return Ok(value),
+                Err(error) if attempt < 1 && retry.is_some() && is_retryable(&error) => {
+                    let delay = 400 * u64::from(attempt + 1);
+                    tracing::warn!(
+                        attempt,
+                        delay_ms = delay,
+                        error = %error,
+                        "retrying API request"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    next = retry;
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn send_once(&self, req: reqwest::RequestBuilder) -> Result<Value> {
+        let response = req.headers(self.headers()?).send().await?;
+        let url = response.url().clone();
+        let status = response.status();
+        let encoding = response
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let declared = response.content_length();
+        let text = response.text().await.unwrap_or_default();
+        tracing::debug!(
+            %url,
+            %status,
+            ?encoding,
+            ?declared,
+            bytes = text.len(),
+            "api response"
+        );
+        if !status.is_success() {
+            return Err(Error::Api {
+                status: status.as_u16(),
+                body: text.trim().to_string(),
+            });
+        }
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&text).map_err(|e| {
+            tracing::warn!(
+                %url,
+                %status,
+                ?encoding,
+                bytes = text.len(),
+                error = %e,
+                "api json decode failed"
+            );
+            Error::Decode(format!("{e}: {text}"))
+        })
+    }
+
+    pub async fn platform(&self) -> Result<PlatformInfo> {
+        let value = self
+            .send(self.http.get(format!("{}/platform", self.base)))
+            .await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    /// Create a user session. `totp` is only required when 2FA is enabled.
+    pub async fn login(
+        &self,
+        username: &str,
+        password: &str,
+        totp: Option<&str>,
+        secret_machine_id: &str,
+    ) -> Result<LoginResponse> {
+        let mut headers = self.headers()?;
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if let Some(code) = totp.map(|code| {
+            code.chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+        }) {
+            if !code.is_empty() {
+                headers.insert(
+                    HeaderName::from_static("totp"),
+                    HeaderValue::from_str(&code).map_err(|e| Error::Decode(e.to_string()))?,
+                );
+            }
+        }
+        let mut body = json!({
+            "authentication": { "$type": "password", "password": password },
+            "secretMachineId": secret_machine_id,
+            "rememberMe": true,
+        });
+        if username.contains('@') {
+            body["email"] = json!(username);
+        } else {
+            body["username"] = json!(username);
+        }
+        let response = self
+            .http
+            .post(format!("{}/userSessions", self.base))
+            .headers(headers)
+            .json(&body)
+            .send()
+            .await?;
+        let status = response.status();
+        let encoding = response
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let text = response.text().await.unwrap_or_default();
+        tracing::debug!(%status, ?encoding, bytes = text.len(), "userSessions response");
+        if !status.is_success() {
+            return Err(Error::Api {
+                status: status.as_u16(),
+                body: text.trim().to_string(),
+            });
+        }
+        parse_login(&text)
+    }
+
+    pub async fn logout(&self) -> Result<()> {
+        let Some(auth) = self.auth.clone() else {
+            return Ok(());
+        };
+        let url = format!("{}/userSessions/{}/{}", self.base, auth.user_id, auth.token);
+        let response = self
+            .http
+            .delete(url)
+            .headers(self.headers()?)
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(Error::Api {
+                status: response.status().as_u16(),
+                body: response.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(())
+    }
+
+    pub async fn me(&self) -> Result<User> {
+        let auth = self.auth.as_ref().ok_or(Error::NotSignedIn)?;
+        self.user_by_id(&auth.user_id).await
+    }
+
+    pub async fn user_by_id(&self, id: &str) -> Result<User> {
+        let value = self
+            .send(self.http.get(format!("{}/users/{id}", self.base)))
+            .await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    pub async fn user_by_name(&self, username: &str) -> Result<User> {
+        let value = self
+            .send(
+                self.http
+                    .get(format!("{}/users/{username}", self.base))
+                    .query(&[("byUsername", "true")]),
+            )
+            .await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    pub async fn search_users(&self, partial: &str) -> Result<Vec<User>> {
+        let value = self
+            .send(
+                self.http
+                    .get(format!("{}/users", self.base))
+                    .query(&[("name", partial)]),
+            )
+            .await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    pub async fn contacts(&self) -> Result<Vec<Contact>> {
+        let auth = self.auth.as_ref().ok_or(Error::NotSignedIn)?;
+        let value = self
+            .send(
+                self.http
+                    .get(format!("{}/users/{}/contacts", self.base, auth.user_id)),
+            )
+            .await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    /// Fetch messages between us and `user`. `max_items = None` returns the
+    /// full history, latest first.
+    pub async fn messages_with(&self, user: &str, max_items: Option<u32>) -> Result<Vec<Message>> {
+        let auth = self.auth.as_ref().ok_or(Error::NotSignedIn)?;
+        let mut query = vec![("user".to_string(), user.to_string())];
+        if let Some(max) = max_items {
+            query.push(("maxItems".into(), max.to_string()));
+        }
+        let value = self
+            .send(
+                self.http
+                    .get(format!("{}/users/{}/messages", self.base, auth.user_id))
+                    .query(&query),
+            )
+            .await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    pub async fn recent_messages(&self, max_items: u32) -> Result<Vec<Message>> {
+        let auth = self.auth.as_ref().ok_or(Error::NotSignedIn)?;
+        let value = self
+            .send(
+                self.http
+                    .get(format!("{}/users/{}/messages", self.base, auth.user_id))
+                    .query(&[("maxItems", max_items.to_string())]),
+            )
+            .await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    pub async fn unread_messages(&self) -> Result<Vec<Message>> {
+        let auth = self.auth.as_ref().ok_or(Error::NotSignedIn)?;
+        let value = self
+            .send(
+                self.http
+                    .get(format!("{}/users/{}/messages", self.base, auth.user_id))
+                    .query(&[("unread", "true".to_string())]),
+            )
+            .await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    pub async fn sessions(&self, query: &SessionQuery) -> Result<Vec<Session>> {
+        let value = self
+            .send(
+                self.http
+                    .get(format!("{}/sessions", self.base))
+                    .query(&query.to_query()),
+            )
+            .await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    /// Paged discovery search used by the world browser. The endpoint is
+    /// authenticated but returns public/listed records; `owner_id` narrows it
+    /// to "my worlds" or a group's worlds.
+    pub async fn search_worlds(&self, search: &WorldSearch) -> Result<WorldSearchResponse> {
+        self.auth.as_ref().ok_or(Error::NotSignedIn)?;
+        let mut headers = self.headers()?;
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let value = self
+            .send(
+                self.http
+                    .post(format!("{}/records/pagedSearch", self.base))
+                    .headers(headers)
+                    .json(search),
+            )
+            .await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    /// Groups the signed-in user belongs to, used by the group-world filter.
+    pub async fn memberships(&self) -> Result<Vec<Membership>> {
+        let auth = self.auth.as_ref().ok_or(Error::NotSignedIn)?;
+        let value = self
+            .send(
+                self.http
+                    .get(format!("{}/users/{}/memberships", self.base, auth.user_id)),
+            )
+            .await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    pub async fn session(&self, session_id: &str) -> Result<Session> {
+        let value = self
+            .send(
+                self.http
+                    .get(format!("{}/sessions/{session_id}", self.base)),
+            )
+            .await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    pub async fn records(&self, path: Option<&str>) -> Result<Vec<Record>> {
+        let auth = self.auth.as_ref().ok_or(Error::NotSignedIn)?;
+        self.records_for(&auth.user_id, path).await
+    }
+
+    /// Records for a user or group inventory. Group IDs start with `G-`;
+    /// everything else is treated as a user.
+    pub async fn records_for(&self, owner: &str, path: Option<&str>) -> Result<Vec<Record>> {
+        self.auth.as_ref().ok_or(Error::NotSignedIn)?;
+        let owner_type = if owner.starts_with("G-") {
+            "groups"
+        } else {
+            "users"
+        };
+        let mut request = self
+            .http
+            .get(format!("{}/{}/{}/records", self.base, owner_type, owner));
+        if let Some(path) = path.filter(|path| !path.is_empty()) {
+            request = request.query(&[("path", path)]);
+        }
+        let value = self.send(request).await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    pub async fn record(&self, record_id: &str) -> Result<Record> {
+        let auth = self.auth.as_ref().ok_or(Error::NotSignedIn)?;
+        self.record_for(&auth.user_id, record_id).await
+    }
+
+    pub async fn record_for(&self, owner: &str, record_id: &str) -> Result<Record> {
+        self.auth.as_ref().ok_or(Error::NotSignedIn)?;
+        let owner_type = if owner.starts_with("G-") {
+            "groups"
+        } else {
+            "users"
+        };
+        let value = self
+            .send(self.http.get(format!(
+                "{}/{}/{}/records/{record_id}",
+                self.base, owner_type, owner
+            )))
+            .await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    pub async fn save_record(&self, record: &Record) -> Result<Record> {
+        let auth = self.auth.as_ref().ok_or(Error::NotSignedIn)?;
+        let mut headers = self.headers()?;
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let value = self
+            .send(
+                self.http
+                    .put(format!(
+                        "{}/users/{}/records/{}",
+                        self.base, auth.user_id, record.id
+                    ))
+                    .headers(headers)
+                    .json(record),
+            )
+            .await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    pub async fn delete_record(&self, record_id: &str) -> Result<()> {
+        let auth = self.auth.as_ref().ok_or(Error::NotSignedIn)?;
+        let response = self
+            .http
+            .delete(format!(
+                "{}/users/{}/records/{record_id}",
+                self.base, auth.user_id
+            ))
+            .headers(self.headers()?)
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(Error::Api {
+                status: response.status().as_u16(),
+                body: response.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(())
+    }
+
+    pub async fn storage(&self) -> Result<StorageQuota> {
+        let auth = self.auth.as_ref().ok_or(Error::NotSignedIn)?;
+        let value = self
+            .send(
+                self.http
+                    .get(format!("{}/users/{}/storage", self.base, auth.user_id)),
+            )
+            .await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    pub async fn asset_info(&self, hash: &str) -> Result<AssetInfo> {
+        let value = self
+            .send(self.http.get(format!("{}/assets/{hash}", self.base)))
+            .await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    /// Run Resonite's preprocess step for a record and return the assets that
+    /// still need uploading. The server names the polling id `id`; accept the
+    /// older alias too.
+    pub async fn preprocess_record(&self, record: &Record) -> Result<Vec<PreprocessDiff>> {
+        let auth = self.auth.as_ref().ok_or(Error::NotSignedIn)?;
+        let mut headers = self.headers()?;
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let path = format!(
+            "{}/users/{}/records/{}/preprocess",
+            self.base, auth.user_id, record.id
+        );
+        let mut value = self
+            .send(self.http.post(&path).headers(headers).json(record))
+            .await?;
+        let mut polls = 0;
+        while value
+            .get("state")
+            .and_then(Value::as_str)
+            .is_some_and(|state| state.eq_ignore_ascii_case("preprocessing"))
+        {
+            if polls >= 30 {
+                return Err(Error::Local("record preprocessing timed out".into()));
+            }
+            let id = value
+                .get("id")
+                .or_else(|| value.get("preprocessId"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::Decode("preprocess response has no id".into()))?;
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            value = self
+                .send(
+                    self.http
+                        .get(format!("{path}/{id}"))
+                        .headers(self.headers()?),
+                )
+                .await?;
+            polls += 1;
+        }
+        let state = value
+            .get("state")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::Decode("preprocess response has no state".into()))?;
+        if !state.eq_ignore_ascii_case("success") {
+            let reason = value
+                .get("failReason")
+                .and_then(Value::as_str)
+                .unwrap_or("record preprocessing failed");
+            return Err(Error::Local(reason.to_string()));
+        }
+        serde_json::from_value(
+            value
+                .get("resultDiffs")
+                .cloned()
+                .unwrap_or_else(|| Value::Array(Vec::new())),
+        )
+        .map_err(Error::from)
+    }
+
+    /// Upload one asset through Resonite's signed, one-shot upload flow. The
+    /// archive host must be `skyfrost-archive.resonite.com`; its signed URL is
+    /// never followed through a redirect, and the API token is never sent to it.
+    pub async fn upload_asset(&self, hash: &str, bytes: &[u8]) -> Result<()> {
+        let auth = self.auth.as_ref().ok_or(Error::NotSignedIn)?;
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(Error::Local("invalid asset hash".into()));
+        }
+        if bytes.is_empty() {
+            return Err(Error::Local("asset is empty".into()));
+        }
+        let upload_path = format!(
+            "{}/users/{}/assets/{}/upload?size={}",
+            self.base,
+            auth.user_id,
+            hash,
+            bytes.len()
+        );
+        let value = self
+            .send(
+                self.http
+                    .post(upload_path)
+                    .headers(self.headers()?)
+                    .header(CONTENT_LENGTH, 0),
+            )
+            .await?;
+        let mut plan: UploadPlan = serde_json::from_value(value)?;
+        if plan.hash != hash || plan.total_bytes != bytes.len() as u64 {
+            return Err(Error::Decode("upload plan does not match the asset".into()));
+        }
+        validate_upload_endpoint(&plan.upload_endpoint)?;
+
+        let chunk_size = if plan.chunk_size == 0 {
+            bytes.len()
+        } else {
+            plan.chunk_size as usize
+        };
+        let mut uploaded = Vec::new();
+        for (index, chunk) in bytes.chunks(chunk_size.max(1)).enumerate() {
+            let mut request = self
+                .archive
+                .put(&plan.upload_endpoint)
+                .header("Upload-Key", &plan.upload_key)
+                .header(CONTENT_TYPE, "application/octet-stream");
+            if plan.is_direct_upload {
+                request = request.header("Upload-Timestamp", &plan.created_on);
+            } else {
+                request = request.header("Part-Number", (index + 1).to_string());
+            }
+            let response = request.body(chunk.to_vec()).send().await?;
+            if !response.status().is_success() {
+                return Err(Error::Api {
+                    status: response.status().as_u16(),
+                    body: response.text().await.unwrap_or_default(),
+                });
+            }
+            if !plan.is_direct_upload {
+                let header_etag = response
+                    .headers()
+                    .get(reqwest::header::ETAG)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string);
+                let key = match header_etag {
+                    Some(key) => key,
+                    None => {
+                        let text = response.text().await.unwrap_or_default();
+                        serde_json::from_str::<Value>(&text)
+                            .ok()
+                            .and_then(|value| value.get("ETag")?.as_str().map(str::to_string))
+                            .ok_or_else(|| Error::Decode("upload response has no ETag".into()))?
+                    }
+                };
+                uploaded.push(UploadedChunk {
+                    index: index as u64,
+                    key,
+                });
+            }
+        }
+
+        if !plan.is_direct_upload {
+            plan.chunks = Some(uploaded);
+            let url = format!(
+                "{}/users/{}/assets/{}/upload/{}",
+                self.base, auth.user_id, hash, plan.id
+            );
+            let mut headers = self.headers()?;
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            let response = self
+                .http
+                .patch(url)
+                .headers(headers)
+                .json(&plan)
+                .send()
+                .await?;
+            if !response.status().is_success() {
+                return Err(Error::Api {
+                    status: response.status().as_u16(),
+                    body: response.text().await.unwrap_or_default(),
+                });
+            }
+        }
+
+        for attempt in 0..45 {
+            let response = self
+                .archive
+                .head(format!("https://assets.resonite.com/{hash}"))
+                .send()
+                .await;
+            if response.is_ok_and(|response| response.status().is_success()) {
+                return Ok(());
+            }
+            if attempt == 44 {
+                return Err(Error::Local(
+                    "Resonite did not finish storing the uploaded asset".into(),
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        Ok(())
+    }
+
+    /// Fetch raw asset bytes from the public CDN. Callers must pass a validated
+    /// 64-character hash, not an arbitrary URL.
+    pub async fn asset_bytes(&self, hash: &str) -> Result<Vec<u8>> {
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(Error::Local("invalid asset hash".into()));
+        }
+        let response = self
+            .archive
+            .get(format!("https://assets.resonite.com/{hash}"))
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(Error::Api {
+                status: response.status().as_u16(),
+                body: String::new(),
+            });
+        }
+        Ok(response.bytes().await?.to_vec())
+    }
+
+    pub async fn online_stats(&self) -> Result<OnlineStats> {
+        let value = self
+            .send(self.http.get(format!("{}/stats/onlineStats", self.base)))
+            .await?;
+        Ok(parse_online_stats(&value))
+    }
+
+    /// Public Uptime Kuma page definition plus the heartbeat/uptime feed.
+    pub async fn status_feed(&self) -> Result<StatusFeed> {
+        let page = self
+            .public_json::<StatusPage>(self.http.get(RESONITE_STATUS_PAGE))
+            .await?;
+        let heartbeats = self
+            .public_json::<StatusHeartbeatResponse>(self.http.get(RESONITE_STATUS_HEARTBEAT))
+            .await?;
+        // Incident history is a separate Uptime Kuma endpoint. It is optional:
+        // a status page that has never recorded an incident may not expose it.
+        let mut incident_history = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..4 {
+            let mut request = self.http.get(RESONITE_STATUS_INCIDENTS);
+            if let Some(cursor) = cursor.as_deref() {
+                request = request.query(&[("cursor", cursor)]);
+            }
+            let Ok(history) = self.public_json::<StatusIncidentHistory>(request).await else {
+                break;
+            };
+            incident_history.extend(history.incidents);
+            cursor = history.next_cursor;
+            if !history.has_more || cursor.is_none() {
+                break;
+            }
+        }
+        Ok(StatusFeed {
+            page,
+            heartbeat_list: heartbeats.heartbeat_list,
+            uptime_list: heartbeats.uptime_list,
+            incident_history,
+        })
+    }
+
+    /// Steam's public news endpoint for the Resonite app. No API key or
+    /// Resonite token is sent.
+    pub async fn steam_news(&self) -> Result<Vec<SteamNewsItem>> {
+        let value = self
+            .public_json::<SteamNewsResponse>(self.http.get(STEAM_NEWS_URL).query(&[
+                ("appid", RESONITE_STEAM_APP_ID),
+                ("count", "12"),
+                ("maxlength", "900"),
+                ("format", "json"),
+            ]))
+            .await?;
+        Ok(value.appnews.newsitems)
+    }
+
+    async fn public_json<T: serde::de::DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<T> {
+        let response = request.send().await?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(Error::Api {
+                status: status.as_u16(),
+                body: text.trim().to_string(),
+            });
+        }
+        serde_json::from_str(&text).map_err(|e| Error::Decode(format!("{e}: {text}")))
+    }
+}
+
+fn validate_upload_endpoint(url: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| Error::Local("invalid upload URL".into()))?;
+    let trusted = parsed.scheme() == "https"
+        && parsed.host_str() == Some("skyfrost-archive.resonite.com")
+        && parsed.port().is_none()
+        && parsed.username().is_empty()
+        && parsed.password().is_none();
+    if !trusted {
+        return Err(Error::Local("untrusted upload URL".into()));
+    }
+    Ok(())
+}
+
+/// The API wraps session data in `{"entity": {...}}`; older deployments return
+/// it flat. Accept both.
+fn parse_login(text: &str) -> Result<LoginResponse> {
+    let value: Value = serde_json::from_str(text)?;
+    let entity = value.get("entity").cloned().unwrap_or(value);
+    serde_json::from_value(entity).map_err(|e| Error::Decode(format!("{e}: {text}")))
+}
+
+fn parse_online_stats(value: &Value) -> OnlineStats {
+    let number = |key: &str| value.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let map = |key: &str| -> HashMap<String, u64> {
+        value
+            .get(key)
+            .and_then(Value::as_object)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|(name, count)| count.as_u64().map(|count| (name.clone(), count)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let sum = |key: &str| -> u64 { map(key).values().copied().sum() };
+    let visible_sessions = sum("visibleSessionsByAccessLevel");
+    let hidden_sessions = sum("hiddenSessionsByAccessLevel");
+    let active_sessions =
+        sum("activeVisibleSessionsByAccessLevel") + sum("activeHiddenSessionsByAccessLevel");
+    let registered_users = number("registeredUsers");
+    let present_users = number("presentUsers");
+    let away_users = number("awayUsers");
+    let users = if registered_users > 0 {
+        registered_users
+    } else {
+        present_users + away_users
+    };
+    OnlineStats {
+        users,
+        sessions: visible_sessions + hidden_sessions,
+        registered_users,
+        present_users,
+        away_users,
+        visible_sessions,
+        hidden_sessions,
+        active_sessions,
+        instance_count: number("instanceCount"),
+        users_in_vr: number("usersInVR"),
+        users_in_screen: number("usersInScreen"),
+        users_on_desktop: number("usersOnDesktop"),
+        users_on_mobile: number("usersOnMobile"),
+        users_in_visible_public_sessions: number("usersInVisiblePublicSessions"),
+        users_in_visible_semi_accessible_sessions: number("usersInVisibleSemiAccessibleSessions"),
+        users_in_hidden_sessions: number("usersInHiddenSessions"),
+        users_in_private_sessions: number("usersInPrivateSessions"),
+        users_by_session_access_level: map("usersBySessionAccessLevel"),
+        users_by_client_type: map("usersByClientType"),
+        captured_at: value
+            .get("captureTimestamp")
+            .and_then(Value::as_str)
+            .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+            .map(|time| time.with_timezone(&Utc)),
+    }
+}
+
+fn is_retryable(error: &Error) -> bool {
+    match error {
+        Error::Network(_) | Error::Decode(_) => true,
+        Error::Api { status, .. } => *status == 429 || *status >= 500,
+        _ => false,
+    }
+}
+
+/// Format a timestamp the way the API expects for `fromTime`.
+pub fn iso8601(time: DateTime<Utc>) -> String {
+    time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_accepts_wrapped_and_flat_responses() {
+        let wrapped = r#"{"entity":{"userId":"U-1","token":"abc="},"success":true}"#;
+        assert_eq!(parse_login(wrapped).unwrap().user_id, "U-1");
+        assert_eq!(parse_login(wrapped).unwrap().token, "abc=");
+
+        let flat = r#"{"userId":"U-2","token":"def="}"#;
+        assert_eq!(parse_login(flat).unwrap().user_id, "U-2");
+    }
+}

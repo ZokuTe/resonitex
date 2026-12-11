@@ -1,0 +1,1197 @@
+//! Backend actor: HTTP calls, the SignalR connection, and command handling.
+//!
+//! The UI never touches the network directly. It sends [`Command`]s and
+//! receives [`Event`]s, which keeps all blocking or async work off the render
+//! thread and gives one place to reason about reconnects.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use resonite_api::http::OnlineStats;
+use resonite_api::models::PlatformInfo;
+use resonite_api::models::{
+    Contact, ContactStatus, Message, OnlineStatus, Record, Session, SessionQuery, Status,
+    StorageQuota, User, WorldSearch,
+};
+use resonite_api::status::{StatusFeed, SteamNewsItem};
+use resonite_api::{Auth, Client, Error as ApiError, Hub, HubEvent};
+use serde_json::{Value, json};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+
+use crate::prefs::StoredAuth;
+
+#[derive(Debug)]
+pub enum Command {
+    Login {
+        username: String,
+        password: String,
+        totp: Option<String>,
+        machine_id: String,
+    },
+    Resume {
+        auth: StoredAuth,
+    },
+    Logout,
+    RefreshContacts,
+    LoadThread {
+        peer_id: String,
+    },
+    SendText {
+        peer_id: String,
+        body: String,
+        id: String,
+        at: DateTime<Utc>,
+    },
+    MarkRead {
+        peer_id: String,
+        ids: Vec<String>,
+    },
+    ContactAction {
+        peer_id: String,
+        username: String,
+        action: ContactAction,
+    },
+    SearchUsers {
+        query: String,
+    },
+    RefreshStats,
+    Ping,
+    SetOnlineStatus(OnlineStatus),
+    HeartbeatStatus,
+    LoadInventory {
+        owner: String,
+        path: String,
+    },
+    OpenInventoryLink {
+        owner: String,
+        target: String,
+    },
+    RefreshStorage,
+    CreateFolder {
+        path: String,
+        name: String,
+    },
+    DeleteRecord {
+        path: String,
+        id: String,
+    },
+    UploadInventory {
+        path: String,
+        local: PathBuf,
+    },
+    PasteInventoryLink {
+        path: String,
+        uri: String,
+    },
+    LoadWorlds {
+        seq: u64,
+        search: WorldSearch,
+        append: bool,
+    },
+    LoadGroupWorlds {
+        seq: u64,
+    },
+    LoadWorldDetail {
+        seq: u64,
+        owner: String,
+        id: String,
+    },
+    LoadSessions {
+        seq: u64,
+        query: SessionQuery,
+    },
+    LoadSession {
+        seq: u64,
+        id: String,
+    },
+    LoadServerStatus {
+        seq: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContactAction {
+    Add,
+    Accept,
+    Ignore,
+    Remove,
+}
+
+#[derive(Debug)]
+pub enum Event {
+    LoginOk {
+        user_id: String,
+        token: String,
+        username: String,
+    },
+    LoginFailed(ApiError),
+    LoggedOut,
+    Me(User),
+    Contacts(Vec<Contact>),
+    ContactUpdated(Contact),
+    ContactsDone,
+    Telemetry {
+        users: u64,
+        sessions: u64,
+    },
+    Incoming(Message),
+    Sent(Message),
+    Read {
+        ids: Vec<String>,
+        recipient: String,
+    },
+    Status(Status),
+    Session(Session),
+    SessionRemoved(String),
+    Thread {
+        peer_id: String,
+        messages: Vec<Message>,
+    },
+    ThreadFailed {
+        peer_id: String,
+        error: ApiError,
+    },
+    SearchResults {
+        query: String,
+        users: Vec<User>,
+    },
+    HubConnected,
+    HubDisconnected(String),
+    Reconnecting(u64),
+    SendFailed {
+        id: String,
+    },
+    Inventory {
+        owner: String,
+        path: String,
+        records: Vec<Record>,
+    },
+    InventoryLink {
+        owner: String,
+        owner_name: String,
+        path: String,
+        label: String,
+    },
+    InventoryFailed {
+        path: String,
+        error: ApiError,
+    },
+    InventoryStorage(StorageQuota),
+    InventoryProgress {
+        path: String,
+        stage: UploadStage,
+        done: u64,
+        total: u64,
+    },
+    InventoryUploaded {
+        path: String,
+        record: Record,
+    },
+    InventoryDeleted {
+        path: String,
+    },
+    Worlds {
+        seq: u64,
+        records: Vec<Record>,
+        has_more_results: bool,
+        append: bool,
+    },
+    WorldsFailed {
+        seq: u64,
+        error: ApiError,
+    },
+    WorldDetail {
+        seq: u64,
+        record: Record,
+    },
+    WorldDetailFailed {
+        seq: u64,
+        error: ApiError,
+    },
+    Sessions {
+        seq: u64,
+        sessions: Vec<Session>,
+    },
+    SessionsFailed {
+        seq: u64,
+        error: ApiError,
+    },
+    SessionDetail {
+        seq: u64,
+        session: Session,
+    },
+    SessionDetailFailed {
+        seq: u64,
+        error: ApiError,
+    },
+    ServerStatus {
+        seq: u64,
+        status: ServerStatusData,
+    },
+    ServerStatusFailed {
+        seq: u64,
+        error: ApiError,
+    },
+    Error(ApiError),
+}
+
+/// Everything the status page needs, fetched as one refresh. Individual
+/// upstreams are allowed to fail without taking the whole page down.
+#[derive(Debug)]
+pub struct ServerStatusData {
+    pub platform: Option<PlatformInfo>,
+    pub stats: Option<OnlineStats>,
+    pub feed: Option<StatusFeed>,
+    pub news: Vec<SteamNewsItem>,
+    pub fetched_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadStage {
+    Reading,
+    Preprocessing,
+    Uploading,
+    Saving,
+}
+
+#[derive(Clone)]
+pub struct Net {
+    tx: UnboundedSender<Command>,
+}
+
+impl Net {
+    pub fn spawn(
+        runtime: &tokio::runtime::Handle,
+        uid: String,
+        events: UnboundedSender<Event>,
+    ) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        runtime.spawn(async move {
+            Actor::new(uid, events).run(rx).await;
+        });
+        let heartbeat_tx = tx.clone();
+        runtime.spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                ticker.tick().await;
+                if heartbeat_tx.send(Command::HeartbeatStatus).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { tx }
+    }
+
+    pub fn send(&self, command: Command) {
+        let _ = self.tx.send(command);
+    }
+}
+
+struct Actor {
+    uid: String,
+    client: Client,
+    events: UnboundedSender<Event>,
+    auth: Option<Auth>,
+    me: Option<String>,
+    hub: Option<Hub>,
+    hub_events: Option<UnboundedReceiver<HubEvent>>,
+    hub_connected: bool,
+    had_hub: bool,
+    pending_catch_up: bool,
+    known_keys: HashSet<String>,
+    pending_reads: Vec<Value>,
+    online_status: OnlineStatus,
+    status_session_id: String,
+    status_hash_salt: String,
+}
+
+impl Actor {
+    fn new(uid: String, events: UnboundedSender<Event>) -> Self {
+        Self {
+            client: Client::new(uid.clone()),
+            uid,
+            events,
+            auth: None,
+            me: None,
+            hub: None,
+            hub_events: None,
+            hub_connected: false,
+            had_hub: false,
+            pending_catch_up: false,
+            known_keys: HashSet::new(),
+            pending_reads: Vec::new(),
+            online_status: OnlineStatus::Online,
+            status_session_id: uuid::Uuid::new_v4().to_string(),
+            status_hash_salt: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+
+    fn online_is_invisible(&self) -> bool {
+        matches!(self.online_status, OnlineStatus::Invisible)
+    }
+
+    /// Tell the hub where this client is present. `Invisible` is broadcast as
+    /// an offline/absent status, matching Resonite's own chat clients.
+    fn broadcast_status(&self) {
+        if !self.hub_connected {
+            return;
+        }
+        let (Some(me), Some(hub)) = (self.me.as_deref(), self.hub.as_ref()) else {
+            return;
+        };
+        let hidden = self.online_is_invisible();
+        let wire_status = if hidden {
+            OnlineStatus::Offline.wire_name()
+        } else {
+            self.online_status.wire_name()
+        };
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let status = json!({
+            "userId": me,
+            "onlineStatus": wire_status,
+            "lastStatusChange": now,
+            "lastPresenceTimestamp": now,
+            "userSessionId": self.status_session_id,
+            "isPresent": !hidden,
+            "currentSessionIndex": -1,
+            "sessions": [],
+            "appVersion": concat!("Resonitex ", env!("CARGO_PKG_VERSION")),
+            "outputDevice": null,
+            "isMobile": false,
+            "compatibilityHash": "YPDxN4N9fu7ZgV+Nr/AHQw==",
+            "sessionType": "ChatClient",
+            "hashSalt": self.status_hash_salt,
+        });
+        let routing = json!({"group": 1, "targetIds": null});
+        let _ = hub.send("BroadcastStatus", vec![status, routing]);
+    }
+
+    fn emit(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+
+    async fn run(mut self, mut commands: UnboundedReceiver<Command>) {
+        loop {
+            if self.hub_events.is_some() {
+                let mut events = self.hub_events.take();
+                let event = {
+                    let receiver = events.as_mut().expect("hub receiver");
+                    tokio::select! {
+                        command = commands.recv() => {
+                            self.hub_events = events;
+                            match command {
+                                Some(command) => self.handle(command).await,
+                                None => break,
+                            }
+                            continue;
+                        }
+                        event = receiver.recv() => event,
+                    }
+                };
+                self.hub_events = events;
+                match event {
+                    Some(event) => {
+                        self.on_hub(event);
+                        if self.pending_catch_up && self.hub_connected {
+                            self.pending_catch_up = false;
+                            self.catch_up().await;
+                        }
+                    }
+                    None => {
+                        self.hub = None;
+                        self.hub_events = None;
+                        self.hub_connected = false;
+                    }
+                }
+            } else {
+                match commands.recv().await {
+                    Some(command) => self.handle(command).await,
+                    None => break,
+                }
+            }
+        }
+    }
+
+    async fn handle(&mut self, command: Command) {
+        match command {
+            Command::Login {
+                username,
+                password,
+                totp,
+                machine_id,
+            } => {
+                self.hub = None;
+                self.hub_events = None;
+                self.hub_connected = false;
+                self.had_hub = false;
+                self.pending_catch_up = false;
+                let result = self
+                    .client
+                    .login(&username, &password, totp.as_deref(), &machine_id)
+                    .await;
+                match result {
+                    Ok(login) => {
+                        let auth = Auth {
+                            user_id: login.user_id.clone(),
+                            token: login.token.clone(),
+                        };
+                        self.client.set_auth(Some(auth.clone()));
+                        self.auth = Some(auth);
+                        self.me = Some(login.user_id.clone());
+                        self.emit(Event::LoginOk {
+                            user_id: login.user_id,
+                            token: login.token,
+                            username,
+                        });
+                        self.bootstrap().await;
+                    }
+                    Err(error) => self.emit(Event::LoginFailed(error)),
+                }
+            }
+            Command::Resume { auth } => {
+                let session = Auth {
+                    user_id: auth.user_id.clone(),
+                    token: auth.token.clone(),
+                };
+                self.client.set_auth(Some(session.clone()));
+                self.auth = Some(session);
+                self.me = Some(auth.user_id);
+                self.bootstrap().await;
+            }
+            Command::Logout => {
+                if self.client.auth().is_some() {
+                    let _ = self.client.logout().await;
+                }
+                self.client.set_auth(None);
+                self.auth = None;
+                self.me = None;
+                self.hub = None;
+                self.hub_events = None;
+                self.hub_connected = false;
+                self.had_hub = false;
+                self.pending_catch_up = false;
+                self.known_keys.clear();
+                self.pending_reads.clear();
+                self.emit(Event::LoggedOut);
+            }
+            Command::RefreshContacts => {
+                self.fetch_contacts().await;
+            }
+            Command::LoadThread { peer_id } => {
+                if self.me.is_none() {
+                    return;
+                }
+                match self.client.messages_with(&peer_id, Some(100)).await {
+                    Ok(mut messages) => {
+                        messages.reverse();
+                        self.emit(Event::Thread { peer_id, messages });
+                    }
+                    Err(error) => self.emit(Event::ThreadFailed { peer_id, error }),
+                }
+            }
+            Command::SendText {
+                peer_id,
+                body,
+                id,
+                at,
+            } => {
+                if !self.hub_connected {
+                    self.emit(Event::SendFailed { id });
+                    return;
+                }
+                let Some(me) = self.me.clone() else {
+                    self.emit(Event::SendFailed { id });
+                    return;
+                };
+                if let Some(hub) = &self.hub {
+                    let payload = json!({
+                        "id": id,
+                        "ownerId": me,
+                        "senderId": me,
+                        "recipientId": peer_id,
+                        "messageType": "Text",
+                        "content": body,
+                        "sendTime": at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                        "lastUpdateTime": at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    });
+                    if !hub.send("SendMessage", vec![payload]) {
+                        self.emit(Event::SendFailed { id });
+                    }
+                } else {
+                    self.emit(Event::SendFailed { id });
+                }
+            }
+            Command::MarkRead { peer_id, ids } => {
+                if ids.is_empty() {
+                    return;
+                }
+                let payload = json!({
+                    "senderId": peer_id,
+                    "ids": ids,
+                    "readTime": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                });
+                let sent = self.hub_connected
+                    && self
+                        .hub
+                        .as_ref()
+                        .map(|hub| hub.send("MarkMessagesRead", vec![payload.clone()]))
+                        .unwrap_or(false);
+                if !sent {
+                    self.pending_reads.push(payload);
+                }
+            }
+            Command::ContactAction {
+                peer_id,
+                username,
+                action,
+            } => {
+                self.contact_action(peer_id, username, action).await;
+            }
+            Command::SearchUsers { query } => {
+                let query = query.trim().to_string();
+                if query.is_empty() {
+                    self.emit(Event::SearchResults {
+                        query,
+                        users: Vec::new(),
+                    });
+                    return;
+                }
+                let users = if query.starts_with("U-") {
+                    self.client
+                        .user_by_id(&query)
+                        .await
+                        .map(|u| vec![u])
+                        .unwrap_or_default()
+                } else {
+                    self.client.search_users(&query).await.unwrap_or_default()
+                };
+                self.emit(Event::SearchResults { query, users });
+            }
+            Command::RefreshStats => self.refresh_stats().await,
+            Command::LoadInventory { owner, path } => {
+                match self.client.records_for(&owner, Some(&path)).await {
+                    Ok(records) => self.emit(Event::Inventory {
+                        owner,
+                        path,
+                        records,
+                    }),
+                    Err(error) if is_auth_error(&error) => self.clear_session(),
+                    Err(error) => self.emit(Event::InventoryFailed { path, error }),
+                }
+            }
+            Command::OpenInventoryLink { owner, target } => {
+                self.open_inventory_link(owner, target).await;
+            }
+            Command::RefreshStorage => {
+                if let Ok(storage) = self.client.storage().await {
+                    self.emit(Event::InventoryStorage(storage));
+                }
+            }
+            Command::CreateFolder { path, name } => {
+                let Some(me) = self.me.clone() else {
+                    return;
+                };
+                let record = match crate::inventory::new_directory(&me, &path, &name) {
+                    Ok(record) => record,
+                    Err(detail) => {
+                        self.emit(Event::Error(ApiError::Local(detail)));
+                        return;
+                    }
+                };
+                match self.client.save_record(&record).await {
+                    Ok(record) => self.emit(Event::InventoryUploaded { path, record }),
+                    Err(error) if is_auth_error(&error) => self.clear_session(),
+                    Err(error) => self.emit(Event::InventoryFailed { path, error }),
+                }
+            }
+            Command::DeleteRecord { path, id } => match self.client.delete_record(&id).await {
+                Ok(()) => self.emit(Event::InventoryDeleted { path }),
+                Err(error) if is_auth_error(&error) => self.clear_session(),
+                Err(error) => self.emit(Event::InventoryFailed { path, error }),
+            },
+            Command::UploadInventory { path, local } => {
+                self.upload_inventory(path, local).await;
+            }
+            Command::PasteInventoryLink { path, uri } => {
+                self.paste_inventory_link(path, uri).await;
+            }
+            Command::LoadWorlds {
+                seq,
+                search,
+                append,
+            } => match self.client.search_worlds(&search).await {
+                Ok(response) => self.emit(Event::Worlds {
+                    seq,
+                    records: response.records,
+                    has_more_results: response.has_more_results,
+                    append,
+                }),
+                Err(error) if is_auth_error(&error) => self.clear_session(),
+                Err(error) => self.emit(Event::WorldsFailed { seq, error }),
+            },
+            Command::LoadGroupWorlds { seq } => match self.client.memberships().await {
+                Ok(memberships) => {
+                    let mut records: Vec<Record> = Vec::new();
+                    for group in memberships.iter().take(24) {
+                        let search = WorldSearch {
+                            count: 40,
+                            owner_id: Some(group.id.clone()),
+                            ..WorldSearch::default()
+                        };
+                        if let Ok(response) = self.client.search_worlds(&search).await {
+                            for record in response.records {
+                                if !records.iter().any(|seen| seen.id == record.id) {
+                                    records.push(record);
+                                }
+                            }
+                        }
+                    }
+                    records.sort_by(|a, b| {
+                        b.last_modification_time
+                            .cmp(&a.last_modification_time)
+                            .then_with(|| a.name.cmp(&b.name))
+                    });
+                    self.emit(Event::Worlds {
+                        seq,
+                        records,
+                        has_more_results: false,
+                        append: false,
+                    });
+                }
+                Err(error) if is_auth_error(&error) => self.clear_session(),
+                Err(error) => self.emit(Event::WorldsFailed { seq, error }),
+            },
+            Command::LoadWorldDetail { seq, owner, id } => {
+                match self.client.record_for(&owner, &id).await {
+                    Ok(record) => self.emit(Event::WorldDetail { seq, record }),
+                    Err(error) if is_auth_error(&error) => self.clear_session(),
+                    Err(error) => self.emit(Event::WorldDetailFailed { seq, error }),
+                }
+            }
+            Command::LoadSessions { seq, query } => match self.client.sessions(&query).await {
+                Ok(sessions) => self.emit(Event::Sessions { seq, sessions }),
+                Err(error) if is_auth_error(&error) => self.clear_session(),
+                Err(error) => self.emit(Event::SessionsFailed { seq, error }),
+            },
+            Command::LoadSession { seq, id } => match self.client.session(&id).await {
+                Ok(session) => self.emit(Event::SessionDetail { seq, session }),
+                Err(error) if is_auth_error(&error) => self.clear_session(),
+                Err(error) => self.emit(Event::SessionDetailFailed { seq, error }),
+            },
+            Command::LoadServerStatus { seq } => {
+                let platform = self.client.platform().await.ok();
+                let stats = self.client.online_stats().await.ok();
+                let feed = self.client.status_feed().await.ok();
+                let news = self.client.steam_news().await.unwrap_or_default();
+                if platform.is_none() && stats.is_none() && feed.is_none() && news.is_empty() {
+                    self.emit(Event::ServerStatusFailed {
+                        seq,
+                        error: ApiError::Local(
+                            "Resonite platform, stats and status page are unreachable".into(),
+                        ),
+                    });
+                } else {
+                    self.emit(Event::ServerStatus {
+                        seq,
+                        status: ServerStatusData {
+                            platform,
+                            stats,
+                            feed,
+                            news,
+                            fetched_at: Utc::now(),
+                        },
+                    });
+                }
+            }
+            Command::Ping => {
+                if let Some(hub) = &self.hub {
+                    let _ = hub.send(
+                        "RequestStatus",
+                        vec![Value::Null, json!(self.online_is_invisible())],
+                    );
+                }
+            }
+            Command::SetOnlineStatus(status) => {
+                self.online_status = status;
+                self.broadcast_status();
+            }
+            Command::HeartbeatStatus => {
+                if !self.online_is_invisible() {
+                    self.broadcast_status();
+                }
+            }
+        }
+    }
+
+    async fn bootstrap(&mut self) {
+        // `/users/{id}` is public, so it cannot prove the token is valid.
+        // `/users/{id}/contacts` is the first authenticated call and therefore
+        // the real session check.
+        match self.client.me().await {
+            Ok(user) => {
+                self.me = Some(user.id.clone());
+                self.emit(Event::Me(user));
+            }
+            Err(error) if is_auth_error(&error) => {
+                self.clear_session();
+                return;
+            }
+            Err(error) => self.emit(Event::Error(error)),
+        }
+
+        let contacts_ok = self.fetch_contacts().await;
+        if self.auth.is_none() {
+            return;
+        }
+        if contacts_ok {
+            if let Ok(messages) = self.client.recent_messages(100).await {
+                self.emit(Event::Thread {
+                    peer_id: String::new(),
+                    messages,
+                });
+            }
+        }
+        self.connect_hub();
+        self.refresh_stats().await;
+    }
+
+    fn clear_session(&mut self) {
+        self.client.set_auth(None);
+        self.auth = None;
+        self.me = None;
+        self.hub = None;
+        self.hub_events = None;
+        self.hub_connected = false;
+        self.had_hub = false;
+        self.pending_catch_up = false;
+        self.pending_reads.clear();
+        self.emit(Event::LoggedOut);
+    }
+
+    /// The hub only delivers live events; after a reconnect, pull the tail of
+    /// the message history so anything missed while offline shows up.
+    async fn catch_up(&mut self) {
+        if let Ok(messages) = self.client.recent_messages(100).await {
+            self.emit(Event::Thread {
+                peer_id: String::new(),
+                messages,
+            });
+        }
+    }
+
+    async fn refresh_stats(&self) {
+        if let Ok(stats) = self.client.online_stats().await {
+            self.emit(Event::Telemetry {
+                users: stats.users,
+                sessions: stats.sessions,
+            });
+        }
+    }
+
+    async fn fetch_contacts(&mut self) -> bool {
+        match self.client.contacts().await {
+            Ok(contacts) => {
+                self.emit(Event::Contacts(contacts));
+                self.emit(Event::ContactsDone);
+                true
+            }
+            Err(error) if is_auth_error(&error) => {
+                self.clear_session();
+                false
+            }
+            Err(error) => {
+                self.emit(Event::Error(error));
+                false
+            }
+        }
+    }
+
+    fn connect_hub(&mut self) {
+        let (Some(auth), Some(me)) = (self.auth.clone(), self.me.clone()) else {
+            return;
+        };
+        let _ = me;
+        let (hub, events) = Hub::connect(auth, self.uid.clone());
+        self.hub = Some(hub);
+        self.hub_events = Some(events);
+        self.hub_connected = false;
+    }
+
+    fn on_hub(&mut self, event: HubEvent) {
+        match event {
+            HubEvent::Connected => {
+                let first = !self.had_hub;
+                self.had_hub = true;
+                self.pending_catch_up = !first;
+                self.hub_connected = true;
+                self.known_keys.clear();
+                self.emit(Event::HubConnected);
+                let pending_reads = std::mem::take(&mut self.pending_reads);
+                let mut still_pending = Vec::new();
+                if let Some(hub) = &self.hub {
+                    hub.stream("contacts", "InitializeContacts", Vec::new());
+                    let _ = hub.send(
+                        "RequestStatus",
+                        vec![Value::Null, json!(self.online_is_invisible())],
+                    );
+                    self.broadcast_status();
+                    for payload in pending_reads {
+                        if !hub.send("MarkMessagesRead", vec![payload.clone()]) {
+                            still_pending.push(payload);
+                        }
+                    }
+                }
+                self.pending_reads = still_pending;
+            }
+            HubEvent::Disconnected(reason) => {
+                self.hub_connected = false;
+                self.emit(Event::HubDisconnected(reason));
+            }
+            HubEvent::Reconnecting { in_secs, .. } => {
+                self.hub_connected = false;
+                self.emit(Event::Reconnecting(in_secs));
+            }
+            HubEvent::StreamItem { label, item } if label == "contacts" => {
+                if let Ok(contact) = serde_json::from_value::<Contact>(item) {
+                    self.emit(Event::ContactUpdated(contact));
+                }
+            }
+            HubEvent::StreamDone { label, .. } if label == "contacts" => {
+                self.emit(Event::ContactsDone);
+            }
+            HubEvent::StreamItem { .. } | HubEvent::StreamDone { .. } => {}
+            HubEvent::Invocation { ref target, .. } => {
+                if let Some(contact) = event.contact() {
+                    self.emit(Event::ContactUpdated(contact));
+                }
+                if let Some(message) = event.message("ReceiveMessage") {
+                    let sender = message.sender_id.clone();
+                    self.emit(Event::Incoming(message));
+                    if let Some(hub) = &self.hub {
+                        let _ = hub.send(
+                            "RequestStatus",
+                            vec![json!(sender), json!(self.online_is_invisible())],
+                        );
+                    }
+                }
+                if let Some(message) = event.message("MessageSent") {
+                    self.emit(Event::Sent(message));
+                }
+                if let Some((ids, recipient)) = event.messages_read() {
+                    self.emit(Event::Read { ids, recipient });
+                }
+                if let Some(status) = event.status() {
+                    if let Some(hub) = &self.hub {
+                        for session in &status.sessions {
+                            if let Some(key) = session.broadcast_key.as_ref() {
+                                if self.known_keys.insert(key.clone()) {
+                                    let _ = hub.send("ListenOnKey", vec![json!(key)]);
+                                }
+                            }
+                        }
+                    }
+                    self.emit(Event::Status(status));
+                }
+                if let Some(session) = event.session() {
+                    self.emit(Event::Session(session));
+                }
+                if let Some(session_id) = event.removed_session() {
+                    self.emit(Event::SessionRemoved(session_id));
+                }
+                tracing::debug!(event = %target, "hub invocation");
+            }
+        }
+    }
+
+    async fn open_inventory_link(&mut self, owner: String, target: String) {
+        if target.starts_with("R-") {
+            match self.client.record_for(&owner, &target).await {
+                Ok(record) => {
+                    if record.is_link() {
+                        if let Some(uri) = record.asset_uri.as_deref() {
+                            if let Some((next_owner, next_target)) = parse_resrec(uri) {
+                                return Box::pin(self.open_inventory_link(next_owner, next_target))
+                                    .await;
+                            }
+                        }
+                    }
+                    let parent = record.path.unwrap_or_default();
+                    let path = if parent.is_empty() {
+                        record.name.clone()
+                    } else {
+                        format!("{parent}\\{}", record.name)
+                    };
+                    self.emit(Event::InventoryLink {
+                        owner,
+                        owner_name: record.owner_name.unwrap_or_default(),
+                        path,
+                        label: record.name,
+                    });
+                }
+                Err(error) if is_auth_error(&error) => self.clear_session(),
+                Err(error) => self.emit(Event::InventoryFailed {
+                    path: target,
+                    error,
+                }),
+            }
+        } else {
+            let path = target.replace('/', "\\");
+            let label = path.rsplit('\\').next().unwrap_or(&path).to_string();
+            self.emit(Event::InventoryLink {
+                owner,
+                owner_name: String::new(),
+                path,
+                label,
+            });
+        }
+    }
+
+    async fn paste_inventory_link(&mut self, path: String, uri: String) {
+        let Some(me) = self.me.clone() else {
+            return;
+        };
+        let Some((owner, target)) = parse_resrec(&uri) else {
+            self.emit(Event::InventoryFailed {
+                path,
+                error: ApiError::Local("Clipboard does not contain a resrec link.".into()),
+            });
+            return;
+        };
+        let name = if target.starts_with("R-") {
+            match self.client.record_for(&owner, &target).await {
+                Ok(record) if record.is_directory() || record.is_link() => record.name,
+                Ok(_) => {
+                    self.emit(Event::InventoryFailed {
+                        path,
+                        error: ApiError::Local("That link is not a folder.".into()),
+                    });
+                    return;
+                }
+                Err(error) if is_auth_error(&error) => {
+                    self.clear_session();
+                    return;
+                }
+                Err(error) => {
+                    self.emit(Event::InventoryFailed { path, error });
+                    return;
+                }
+            }
+        } else {
+            target
+                .rsplit('\\')
+                .next()
+                .filter(|name| !name.is_empty())
+                .unwrap_or("Inventory link")
+                .to_string()
+        };
+        let record = match crate::inventory::new_link(&me, &path, &name, &uri) {
+            Ok(record) => record,
+            Err(detail) => {
+                self.emit(Event::InventoryFailed {
+                    path,
+                    error: ApiError::Local(detail),
+                });
+                return;
+            }
+        };
+        match self.client.save_record(&record).await {
+            Ok(record) => self.emit(Event::InventoryUploaded { path, record }),
+            Err(error) if is_auth_error(&error) => self.clear_session(),
+            Err(error) => self.emit(Event::InventoryFailed { path, error }),
+        }
+    }
+
+    async fn upload_inventory(&mut self, path: String, local: PathBuf) {
+        let Some(me) = self.me.clone() else {
+            return;
+        };
+        let filename = local
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("upload")
+            .to_string();
+        let _ = self.events.send(Event::InventoryProgress {
+            path: path.clone(),
+            stage: UploadStage::Reading,
+            done: 0,
+            total: 1,
+        });
+        let data = match tokio::fs::read(&local).await {
+            Ok(data) => data,
+            Err(error) => {
+                self.emit(Event::InventoryFailed {
+                    path,
+                    error: ApiError::Local(format!("Could not read {filename}: {error}")),
+                });
+                return;
+            }
+        };
+        let mime = crate::inventory::mime_for(&filename);
+        let upload =
+            match crate::inventory::prepare_upload(&me, &self.uid, &path, &filename, mime, data) {
+                Ok(upload) => upload,
+                Err(detail) => {
+                    self.emit(Event::InventoryFailed {
+                        path,
+                        error: ApiError::Local(detail),
+                    });
+                    return;
+                }
+            };
+
+        let _ = self.events.send(Event::InventoryProgress {
+            path: path.clone(),
+            stage: UploadStage::Preprocessing,
+            done: 0,
+            total: upload.assets.len() as u64,
+        });
+        let diffs = match self.client.preprocess_record(&upload.record).await {
+            Ok(diffs) => diffs,
+            Err(error) if is_auth_error(&error) => {
+                self.clear_session();
+                return;
+            }
+            Err(error) => {
+                self.emit(Event::InventoryFailed { path, error });
+                return;
+            }
+        };
+        let missing: Vec<_> = upload
+            .assets
+            .iter()
+            .filter(|asset| {
+                diffs
+                    .iter()
+                    .any(|diff| diff.hash == asset.hash && !diff.is_uploaded)
+            })
+            .collect();
+        let total = missing.len() as u64;
+        let mut done = 0;
+        for asset in missing {
+            let _ = self.events.send(Event::InventoryProgress {
+                path: path.clone(),
+                stage: UploadStage::Uploading,
+                done,
+                total,
+            });
+            if let Err(error) = self.client.upload_asset(&asset.hash, &asset.data).await {
+                if is_auth_error(&error) {
+                    self.clear_session();
+                } else {
+                    self.emit(Event::InventoryFailed { path, error });
+                }
+                return;
+            }
+            done += 1;
+        }
+
+        let _ = self.events.send(Event::InventoryProgress {
+            path: path.clone(),
+            stage: UploadStage::Saving,
+            done,
+            total,
+        });
+        match self.client.save_record(&upload.record).await {
+            Ok(record) => self.emit(Event::InventoryUploaded { path, record }),
+            Err(error) if is_auth_error(&error) => self.clear_session(),
+            Err(error) => self.emit(Event::InventoryFailed { path, error }),
+        }
+    }
+
+    async fn contact_action(&mut self, peer_id: String, username: String, action: ContactAction) {
+        let Some(me) = self.me.clone() else {
+            return;
+        };
+        let contacts = self.client.contacts().await.unwrap_or_default();
+        let existing = contacts.iter().find(|c| c.id == peer_id).cloned();
+        let status = match action {
+            ContactAction::Add | ContactAction::Accept => ContactStatus::Accepted,
+            ContactAction::Ignore | ContactAction::Remove => ContactStatus::Ignored,
+        };
+        let is_accepted = existing.as_ref().map(|c| c.is_accepted).unwrap_or(false);
+        let username = existing
+            .as_ref()
+            .and_then(|c| c.contact_username.clone())
+            .unwrap_or(username);
+        let latest = existing
+            .as_ref()
+            .and_then(|c| c.latest_message_time)
+            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+            .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string());
+        let payload = json!({
+            "id": peer_id,
+            "contactUsername": username,
+            "ownerId": me,
+            "contactStatus": status,
+            "isAccepted": is_accepted,
+            "userStatus": {},
+            "profile": existing.as_ref().and_then(|c| c.profile.clone()).map(|p| serde_json::to_value(p).unwrap_or(Value::Null)).unwrap_or(Value::Null),
+            "latestMessageTime": latest,
+        });
+        let Some(hub) = &self.hub else {
+            self.emit(Event::Error(ApiError::Hub(
+                "not connected to the Resonite hub".into(),
+            )));
+            return;
+        };
+        match hub.invoke("UpdateContact", vec![payload]).await {
+            Ok(Value::Bool(true)) => {
+                let _ = self.fetch_contacts().await;
+                if self.auth.is_none() {
+                    return;
+                }
+                self.emit(Event::ContactUpdated(Contact {
+                    id: peer_id,
+                    owner_id: Some(me),
+                    contact_username: Some(username),
+                    contact_status: status,
+                    is_accepted,
+                    profile: existing.as_ref().and_then(|c| c.profile.clone()),
+                    latest_message_time: existing.as_ref().and_then(|c| c.latest_message_time),
+                    user_status: existing.as_ref().and_then(|c| c.user_status.clone()),
+                }));
+            }
+            Ok(value) => self.emit(Event::Error(ApiError::Hub(format!(
+                "contact update rejected: {value}"
+            )))),
+            Err(error) => self.emit(Event::Error(error)),
+        }
+    }
+}
+
+pub(crate) fn parse_resrec(uri: &str) -> Option<(String, String)> {
+    let rest = uri.trim().strip_prefix("resrec:///")?;
+    let (owner, target) = rest.split_once('/')?;
+    if owner.is_empty() || target.is_empty() {
+        return None;
+    }
+    let target = percent_decode(target.trim_start_matches('/')).replace('/', "\\");
+    Some((owner.to_string(), target))
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let Ok(hex) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
+                out.push(hex);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub(crate) fn is_auth_error(error: &ApiError) -> bool {
+    match error {
+        ApiError::Api { status, .. } => *status == 401 || *status == 403,
+        _ => false,
+    }
+}

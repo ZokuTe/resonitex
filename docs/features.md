@@ -1,0 +1,230 @@
+# Feature guide
+
+Everything below is user-facing behaviour. Implementation notes live in
+[architecture.md](architecture.md); API details live in [api.md](api.md).
+
+## Messages first
+
+- Real-time conversations over Resonite, with history loaded from the server and
+  cached locally.
+- Unread counts, read receipts, day separators, grouped bubbles, and explicit
+  delivery states: Sending, Sent, Read, or Not delivered with a Retry. A retry
+  reuses the original message id, so a message whose echo was lost is not
+  duplicated on the server.
+- Session-invite cards show the world, host, population, and access level, and
+  let you copy the session link.
+- Voice messages are decoded and played in place (Ogg Vorbis, WAV, MP3, FLAC).
+  Object messages show the record thumbnail, item name, size, and a copyable
+  `resrec` link instead of a generic "sent an item" label.
+- Opening a chat refreshes it from Resonite in the background. The message
+  endpoint caps a request at 100 items, so the window loads the latest 100
+  messages per conversation.
+
+## Resonite rich text
+
+Resonite user content is not plain text. Display names, messages, session and
+world titles, invite descriptions, and profile bios can all contain
+[rich text formatting](https://wiki.resonite.com/Text_formatting). Resonitex
+renders those tags with a deliberate visual policy rather than reproducing
+every tag literally:
+
+- **Message bodies** honour inline emphasis (`<b>`, `<i>`, `<u>`, `<s>`), colour,
+  alpha, and `<mark>`. Uniform `<size>` is honoured but clamped to 80–140% (or
+  10–22 px); line height follows the clamped size.
+- **Display names, conversation previews, chat headers, status lines, activity
+  rows, contact details, dialogs, banners, and invite names** use text-only
+  mode. Tags are stripped, so the app's own type hierarchy, colours, and
+  truncation win.
+- **Profile and invite descriptions** use emphasis mode: bold, italic,
+  underline, and strikethrough are allowed; colour, size, mark, and font are
+  locked to the card's styles.
+
+The parser also handles `<br>`, `<noparse>`, `<closeall>`/`<closeallblock>`,
+named/branding colours, short hex colours, alpha, overlapping/unclosed tags,
+and uppercase/lowercase transforms. Font family, alignment, line height,
+sprite/glyph images, gradients, sub/sup baseline shifts, and no-break spans are
+parsed but not applied; smallcaps is approximated as uppercase. See
+[architecture.md](architecture.md#rich-text) for the implementation.
+
+## Personal inventory
+
+The Inventory page is a small file manager for the signed-in account's own
+Resonite inventory. Folders, objects, worlds, voice clips, links, and public
+shared folders all appear without a separate catalog.
+
+- **Two views**: icons and a details table. The chosen view is remembered in
+  `prefs.json`.
+- **Folders live in their own strip** above the item grid, with the same card
+  width but half the height. Your folders are faintly amber; somebody else's and
+  links are faintly blue; public shared folders carry a small blue corner mark.
+  Item cards have no extra icon plate — the card itself is the surface.
+- **Breadcrumbs, up, refresh, search, and storage usage**, with the same
+  right-hand details panel as chats and contacts: a full, uncropped preview image
+  (when the record has one), type, size, dates, owner, record id, asset URI,
+  thumbnail URI, description, tags, and copy/open/delete actions.
+- **Download** the underlying file with a save dialog. Image records use the
+  source texture; audio records use the `.ogg`. The wrapper is not what gets
+  saved.
+- **Upload** a file into the current folder (25 MiB limit). Images become
+  Resonite image objects, other files become generic file objects; both are
+  preprocessed, uploaded, and saved as ordinary records, so they can be spawned
+  in game. A progress strip shows reading, preprocessing, uploading, and saving.
+- **Create folder** and **delete record**. Every deletion opens a confirmation
+  dialog. Folder deletion additionally requires typing `DELETE`, because it
+  removes everything inside the folder.
+- **Ctrl+C / Ctrl+V**: copy the selected record's `resrec` link, or paste a
+  `resrec:///` folder link into the current folder to save it as a Resonite
+  hyperlink record.
+- **Shared and group inventory links open in-app.** A `resrec:///G-...` or
+  `resrec:///U-...` folder link is resolved by path or record id, then loaded
+  read-only. Nested folder links can be followed too. The home button returns to
+  your own inventory; downloads still work, but upload, create-folder, and
+  delete are hidden while viewing someone else's inventory.
+
+## Worlds and sessions
+
+The Worlds page is a discovery browser for Resonite records and the live
+sessions built from them.
+
+- **Categories**: all worlds, featured, MMC26, published worlds, active
+  sessions, friends' sessions, headless sessions, social, avatars, games, art,
+  tutorials, education, random, my worlds, and group worlds.
+- **Search and pagination**: the search box accepts a world name or tag. Pages
+  hold 60 records; the range in the header is the current server window, and the
+  arrows move between pages without resetting the category.
+- **World cards** show the 360° thumbnail, name, owner, active-session count,
+  and visit count. Session cards show the host, current/max users, access
+  level, and headless/public badges. The list refreshes live.
+- **Details**: selecting a card opens the right-hand pane with a draggable
+  equirectangular panorama, description, tags, dates, record/session ids, and
+  the matching active sessions. Links can be opened in Resonite, copied as
+  `resrec:///` / `ressession:///`, or opened on `go.resonite.com`.
+- **Session filters**: include ended sessions, keep empty headless sessions, or
+  require a minimum number of active users. Search also matches host names.
+- **Panorama**: world and session thumbnails are monoscopic 360° photographs.
+  Drag the preview to pan around the world.
+
+## Server status
+
+The Server status page combines four independent public sources in one view:
+
+- **Platform**: platform name, Steam app id, and support identity.
+- **Stats**: online users, total sessions, active sessions, instances, VR users,
+  and the access/client breakdown used by the service cards.
+- **Status page**: monitor groups, current state, 24-hour uptime, ping, and
+  recent heartbeat bars. The page-wide badge follows the worst current monitor
+  state. Incident history is grouped by date, with active maintenance entries
+  included as a fallback.
+- **Steam updates**: the public announcement feed with title, date, cleaned
+  summary, and a link to the Steam post. No Steam Web API key is required.
+
+The page refreshes on demand from the header. Each source is fetched
+independently, so an unavailable status page does not hide the API stats or
+Steam feed.
+
+## Contacts and relationships
+
+- Friends, incoming requests, outgoing requests, and online presence (including
+  the current world when Resonite publishes it).
+- Accept, ignore, cancel, and remove contacts; add someone by username or a
+  pasted `U-` user id.
+- Private notes, tags, and pinning per contact. These never leave the machine.
+- Account registration date from the user API, last-seen dates, and an activity
+  log of presence, world changes, and contact events.
+- Search conversations and filter contacts by all / online / requests.
+
+## Interface languages
+
+- English, 简体中文, and 日本語, built on
+  [Project Fluent](https://github.com/projectfluent/fluent-rs). The first launch
+  follows the desktop locale; Settings → Appearance → Language switches
+  immediately and is remembered per install.
+- Relative times, dates, weekday labels, plural counts, activity entries, and
+  validation/network errors are localized alongside the chrome, so switching
+  languages does not leave a half-English screen behind.
+- Activity entries follow later language changes instead of freezing the
+  language that was active when they happened.
+
+## Desktop notifications
+
+- Uses the desktop's freedesktop notification service. A dedicated worker thread
+  owns the D-Bus calls, so a slow or missing daemon never blocks rendering.
+- Settings → Notifications has a master switch and independent switches for
+  direct messages, session invites, join requests, friend requests, accepted
+  friend requests, friends online, friends offline, friend session changes,
+  inventory uploads, inventory downloads, message delivery failures, connection
+  loss/recovery, and new status-page incidents.
+- **Only when in background** is on by default: nothing pops up while the
+  Resonitex window is focused. Messages for the conversation already open are
+  never duplicated as desktop notifications.
+- Presence notifications are off by default because they are noisy; every
+  category can be enabled independently. A test button verifies the notification
+  daemon without waiting for a real event.
+- Notification text follows the selected interface language.
+
+## System tray and window behaviour
+
+- A tray icon is created at startup. Left click shows the window; the menu also
+  offers **Show Resonitex** and **Quit Resonitex**.
+- Settings → Appearance → Window controls what the window close button does:
+  quit (the default) or **Close to tray**.
+- Closing to the tray keeps the view, network session, local store and event
+  pipeline alive without a mapped window. Incoming messages still produce
+  desktop notifications, and the tray reopens the same in-memory state instead
+  of reconnecting from scratch. Choosing **Quit** ends the process immediately.
+
+## Steam launch options and data relocation
+
+Settings → Game builds a Steam launch options line that starts with `%command%`
+and supports the common value arguments: `-DataPath`, `-CachePath`,
+`-LogsPath`, `-Device`, `-Join`, `-Open`, `-CloudProfile`, `-LoadAssembly`, plus
+the usual flags and free-form extra arguments. Copy the line into Steam →
+Resonite → Properties → Launch Options.
+
+The same page can copy the current data and cache directories to new paths and
+then points the launch options at them. It never deletes the originals; verify
+the copy before removing the old folders. The fields and the guide link follow
+the Resonite wiki:
+`https://wiki.resonite.com/Command_line_arguments` and
+`https://wiki.resonite.com/Tutorial:Relocating_and_deleting_cache_and_data`.
+
+## Online status
+
+Clicking the account avatar opens the status menu: **Looking to socialize**,
+**Online**, **Away**, **Busy** or **Invisible**. The selection is stored in
+`prefs.json` and refreshed every 30 seconds so it does not expire. Invisible is
+sent as an absent/offline presence while the client keeps receiving messages,
+and the status is rebroadcast after a reconnect.
+
+## Settings and game tools
+
+The settings window is a small workspace rather than one long scroll. Centered
+icon tabs cover **Account**, **Appearance**, **Notifications**, **Game**, **Data**
+and **About**, with group labels in a left column and flat separated rows. The
+main navigation sidebar can be collapsed or expanded, stays out of the way at
+56 px by default, and remembers the chosen width.
+
+- **Appearance** changes the accent colour (amber, blue, green, rose), interface
+  language, sidebar expansion and close-to-tray behaviour without restarting.
+- **Notifications** keeps the per-event switches and test button.
+- **Game** discovers the Steam installation and the Resonite data/cache/log
+  directories. Each detected directory has an open-folder button. The newest
+  regular log is shown in a scrollable monospace view.
+- **Launch command** assembles the common switches (`-Screen`, `-Invisible`,
+  `-Verbose`, `-SkipIntroTutorial`, `-NoUI`, `-Kiosk`, `-ForceNoVoice`) plus an
+  editable extra-arguments field. The result can be copied straight into Steam's
+  Resonite launch options. Reference pages:
+  [data and cache directories](https://wiki.resonite.com/Data_and_cache_directories),
+  [log files](https://wiki.resonite.com/Log_files), and
+  [command line arguments](https://wiki.resonite.com/Command_line_arguments).
+- **Data** keeps the database path, cached-message count and clear-history
+  action.
+
+## Local-first
+
+- One SQLite database per Resonite account, so multiple accounts never mix notes
+  or history.
+- Cached contacts and messages are readable while offline. The hub reconnects on
+  its own; idempotent HTTP reads retry once on a transport error, and a failed
+  conversation load can be retried by opening it again.
+- No telemetry, no analytics, and no third-party servers.

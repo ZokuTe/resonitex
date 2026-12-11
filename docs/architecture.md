@@ -1,0 +1,148 @@
+# Architecture and design
+
+Resonitex is a Rust + GPUI desktop app. The UI is intentionally plain: a rail, a
+list, and either a conversation or a profile. This document covers how the
+pieces fit together, not how to use the app. For user-facing behaviour see
+[features.md](features.md); for endpoints see [api.md](api.md).
+
+## Workspace layout
+
+```text
+crates/resonite-api/   typed REST client, models, SignalR JSON client
+crates/resonitex/
+  src/net.rs           network actor: auth, HTTP, hub, reconnects
+  src/game.rs          Resonite/Steam directory discovery, logs, launch args
+  src/store.rs         per-account SQLite cache
+  src/state.rs         app state and event handling
+  src/views/           login, chats, inventory, contacts, activity, settings
+  src/ui/              text input, avatars, rich text, buttons, icons
+  assets/icons/        Lucide-derived SVGs
+  assets/resonite/     BRSON object wrappers for inventory uploads
+```
+
+The `resonite-api` crate has no UI dependency. It owns models, HTTP calls, the
+SignalR hub client, and the public server-status fetch. The `resonitex` crate
+owns GPUI, application state, local storage, and the feature views.
+
+## Threading and data flow
+
+Network work runs on a small Tokio runtime; GPUI owns the render thread. The
+network actor receives commands over a channel and emits plain events back, so
+the UI never awaits I/O. Event handlers run on the UI thread and update state;
+views are rendered from that state.
+
+SQLite is used on the UI thread only. This keeps ordering obvious and avoids a
+second actor or lock around the cache. Slow network work is always detached from
+the render path.
+
+Each account gets its own SQLite database. The app stores contacts, message
+history, per-contact notes and tags, last-seen data, activity entries, and
+cached avatar metadata there. The token and small preferences live in
+`prefs.json`; see [development.md](development.md#sign-in-and-local-data).
+
+## Design
+
+Graphite surfaces, one amber accent, 1px hairlines, no gradients or shadows. The
+three-pane layout is a rail, a list, and either a conversation or a profile.
+Sarasa UI keeps Latin names and CJK display names on the same baseline. Icons are
+monochrome SVG masks so the accent stays meaningful.
+
+The settings screen borrows layout and spacing ideas from Sonora, but no GPL
+code is copied; Resonitex remains MIT. The visual language is deliberately
+quiet: muted text, a single accent colour, and no decorative effects.
+
+## Rich text
+
+The renderer lives in `crates/resonitex/src/ui/rtf.rs`. Resonite user content can
+contain [rich text formatting](https://wiki.resonite.com/Text_formatting), but
+reproducing every tag literally would let user content repaint the app. The
+renderer therefore parses tags and applies a fixed visual policy:
+
+- **Message bodies** honour inline emphasis (`<b>`, `<i>`, `<u>`, `<s>`), colour,
+  alpha, and `<mark>`. Uniform `<size>` is honoured but clamped to 80–140% (or
+  10–22 px); line height follows the clamped size.
+- **Display names, conversation previews, chat headers, status lines, activity
+  rows, contact details, dialogs, banners, and invite names** use text-only
+  mode. Tags are stripped, so the app's own type hierarchy, colours, and
+  truncation win.
+- **Profile and invite descriptions** use emphasis mode: bold, italic,
+  underline, and strikethrough are allowed; colour, size, mark, and font are
+  locked to the card's styles.
+
+The parser handles `<br>`, `<noparse>`, `<closeall>`/`<closeallblock>`,
+named/branding colours, short hex colours, alpha, overlapping/unclosed tags,
+and uppercase/lowercase transforms. Font family, alignment, line height,
+sprite/glyph images, gradients, sub/sup baseline shifts, and no-break spans are
+parsed but not applied; smallcaps is approximated as uppercase.
+
+## Inventory
+
+Inventory uses the same records the game uses, so folders, objects, worlds,
+voice clips, links, and public shared folders appear without a separate
+catalog. The client reads `/users/{id}/records` and record metadata, and uses
+the record's asset tags to find the real file behind an object.
+
+Uploads wrap the chosen file in a Resonite object (image or generic file), then
+run the same preprocess/upload/save sequence as the game. Deletes and folder
+creation use the normal record API. Shared and group inventories are loaded
+read-only from `/groups/{id}/records` or `/users/{id}/records`; nested folder
+links are resolved by path or record id.
+
+## Worlds and panorama
+
+World categories use `POST /records/pagedSearch`; session categories use
+`GET /sessions`, and group worlds are collected from the account's memberships.
+Live session rows update from the hub's `ReceiveSessionUpdate` and
+`RemoveSession` events.
+
+World and session thumbnails are monoscopic 360° equirectangular photographs.
+The preview projects them into a rectilinear view and pans with the pointer.
+GPUI does not expose a stable custom render-pass hook, so the projection runs in
+Rust and produces a `RenderImage`; no second surface or readback loop is needed.
+
+## Server status
+
+The status page fetches four independent public sources, so one failure does not
+hide the others:
+
+- `GET /platform` for platform identity.
+- `GET /stats/onlineStats` for population and session counts.
+- `status.resonite.com` (Uptime Kuma) for monitors, uptime, heartbeats, and
+  incident history.
+- Steam's public `ISteamNews/GetNewsForApp` for appid `2519830`.
+
+Steam requests use the anonymous public endpoint and never receive the Resonite
+token. Endpoint details are in [api.md](api.md).
+
+## Localization
+
+English, 简体中文, and 日本語 use [Project Fluent](https://github.com/projectfluent/fluent-rs).
+Every translation lives in `crates/resonitex/locales/<locale>/main.ftl`; a test
+checks that all three locales expose the same keys. English is the fallback.
+
+Activity entries store a Fluent key plus its arguments rather than a rendered
+string. When the language changes, old rows are localized again instead of
+freezing the language that was active when they happened. Relative times,
+dates, weekday labels, plural counts, and validation/network errors are also
+localized.
+
+## Notifications
+
+Desktop notifications use `notify-rust`. A dedicated worker thread owns the
+D-Bus calls and receives notification jobs over an mpsc channel, so a slow or
+missing notification daemon never blocks rendering. The feature flags live in
+`prefs.json`; message notifications are suppressed for the conversation that is
+already focused.
+
+## Window lifecycle and tray
+
+Closing to the tray does not just hide the window. The window is destroyed and
+the `Root` entity is moved into a `HiddenRoot` global, which keeps the network
+actor, SQLite store, and event loop alive without a mapped surface. The tray
+reopens the stored entity and attaches a new window to it, so state is preserved
+and no reconnect is needed. The tray poll loop lives at app level, not inside a
+window, so it survives window destruction.
+
+The tray uses `tray-icon`'s KSNI backend, which needs only a StatusNotifierItem
+host and no GTK or AppIndicator system libraries. The icon is drawn
+programmatically in RGBA and follows the selected accent colour.

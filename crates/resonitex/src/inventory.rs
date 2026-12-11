@@ -1,0 +1,691 @@
+//! Turning a local file into a Resonite inventory object.
+//!
+//! Resonite does not accept arbitrary files as spawnable inventory items: the
+//! record's `assetUri` must point at a BRSON DataTree. The wrappers below are
+//! verbatim Resonite object dumps (MIT-licensed, from Cyberia) with placeholders
+//! for the source asset, file name, and image aspect ratio.
+
+use std::collections::HashMap;
+use std::io::Write;
+
+use chrono::Utc;
+use resonite_api::models::{DBAsset, Record, RecordVersion};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+const BRSON_HEADER: &[u8; 9] = b"FrDT\0\0\0\0\x03";
+const DATATREE_VERSION: &str = "2026.8.7.887";
+const FILE_OBJECT_TEMPLATE: &str = include_str!("../assets/resonite/file-object.json");
+const IMAGE_OBJECT_TEMPLATE: &str = include_str!("../assets/resonite/image-object.json");
+pub const DELETE_CONFIRMATION: &str = "DELETE";
+const FILE_THUMBNAIL_URI: &str =
+    "resdb:///8ed80703e48c3d1556093927b67298f3d5e10315e9f782ec56fc49d6366f09b7.webp";
+
+#[derive(Debug, Clone)]
+pub struct PreparedAsset {
+    pub data: Vec<u8>,
+    pub hash: String,
+    pub uri: String,
+    pub bytes: u64,
+}
+
+impl PreparedAsset {
+    fn new(data: Vec<u8>, filename: &str, mime_type: &str) -> Result<Self, String> {
+        if data.is_empty() {
+            return Err("The file is empty.".into());
+        }
+        let hash = hex::encode(Sha256::digest(&data));
+        let extension = safe_extension(filename, mime_type);
+        Ok(Self {
+            bytes: data.len() as u64,
+            uri: format!("resdb:///{hash}.{extension}"),
+            hash,
+            data,
+        })
+    }
+}
+
+/// Record plus the assets that must exist before the record can be saved.
+#[derive(Debug, Clone)]
+pub struct InventoryUpload {
+    pub record: Record,
+    pub assets: Vec<PreparedAsset>,
+}
+
+pub fn prepare_upload(
+    owner_id: &str,
+    machine_id: &str,
+    parent_path: &str,
+    filename: &str,
+    mime_type: &str,
+    data: Vec<u8>,
+) -> Result<InventoryUpload, String> {
+    if data.len() > 25 * 1024 * 1024 {
+        return Err("Files larger than 25 MiB are not supported.".into());
+    }
+    let filename = clean_filename(filename)?;
+    let source = PreparedAsset::new(data, &filename, mime_type)?;
+    let (assets, asset_uri, thumbnail_uri, display_name, extra_tags) =
+        if mime_type.starts_with("image/") {
+            let wrapper = build_image_object_asset(&source, &filename)?;
+            (
+                vec![source.clone(), wrapper.clone()],
+                wrapper.uri,
+                Some(source.uri.clone()),
+                file_stem(&filename),
+                vec!["image".to_string(), format!("texture_asset:{}", source.uri)],
+            )
+        } else {
+            let wrapper = build_file_object_asset(&source, &filename)?;
+            (
+                vec![source.clone(), wrapper.clone()],
+                wrapper.uri,
+                Some(FILE_THUMBNAIL_URI.to_string()),
+                filename.clone(),
+                vec![
+                    "raw_file".to_string(),
+                    format!("raw_file_asset:{}", source.uri),
+                    format!("resonitex_file_size:{}", source.bytes),
+                    format!("resonitex_file_mime:{}", encode_tag(mime_type)),
+                ],
+            )
+        };
+
+    let now = Utc::now();
+    let tags = {
+        let mut tags = vec![display_name.clone(), "inventory".into(), "resonitex".into()];
+        tags.extend(extra_tags);
+        tags
+    };
+    let record = Record {
+        id: format!("R-{}", uuid::Uuid::new_v4()),
+        owner_id: Some(owner_id.to_string()),
+        owner_name: None,
+        asset_uri: Some(asset_uri),
+        thumbnail_uri,
+        name: display_name,
+        description: None,
+        record_type: Some("object".into()),
+        path: Some(parent_path.to_string()),
+        tags,
+        version: Some(RecordVersion {
+            global_version: 0,
+            local_version: 1,
+            last_modifying_user_id: Some(owner_id.to_string()),
+            last_modifying_machine_id: Some(machine_id.to_string()),
+        }),
+        asset_manifest: assets
+            .iter()
+            .map(|asset| DBAsset {
+                hash: asset.hash.clone(),
+                bytes: asset.bytes,
+            })
+            .collect(),
+        is_public: false,
+        is_for_patrons: false,
+        is_listed: false,
+        is_read_only: false,
+        is_deleted: false,
+        creation_time: Some(now),
+        last_modification_time: Some(now),
+        first_publish_time: None,
+        visits: 0,
+        rating: 0.0,
+        random_order: 0,
+    };
+    Ok(InventoryUpload { record, assets })
+}
+
+pub fn new_directory(owner_id: &str, parent_path: &str, name: &str) -> Result<Record, String> {
+    let name = clean_filename(name)?;
+    let now = Utc::now();
+    Ok(Record {
+        id: format!("R-{}", uuid::Uuid::new_v4()),
+        owner_id: Some(owner_id.to_string()),
+        owner_name: None,
+        asset_uri: None,
+        thumbnail_uri: None,
+        name,
+        description: None,
+        record_type: Some("directory".into()),
+        path: Some(parent_path.to_string()),
+        tags: Vec::new(),
+        version: Some(RecordVersion {
+            global_version: 0,
+            local_version: 1,
+            last_modifying_user_id: Some(owner_id.to_string()),
+            last_modifying_machine_id: None,
+        }),
+        asset_manifest: Vec::new(),
+        is_public: false,
+        is_for_patrons: false,
+        is_listed: false,
+        is_read_only: false,
+        is_deleted: false,
+        creation_time: Some(now),
+        last_modification_time: Some(now),
+        first_publish_time: None,
+        visits: 0,
+        rating: 0.0,
+        random_order: 0,
+    })
+}
+
+pub fn new_link(
+    owner_id: &str,
+    parent_path: &str,
+    name: &str,
+    uri: &str,
+) -> Result<Record, String> {
+    let name = clean_filename(name)?;
+    if !uri.starts_with("resrec:///") {
+        return Err("Only resrec inventory links can be saved.".into());
+    }
+    let now = Utc::now();
+    Ok(Record {
+        id: format!("R-{}", uuid::Uuid::new_v4()),
+        owner_id: Some(owner_id.to_string()),
+        owner_name: None,
+        asset_uri: Some(uri.to_string()),
+        thumbnail_uri: None,
+        name,
+        description: None,
+        record_type: Some("link".into()),
+        path: Some(parent_path.to_string()),
+        tags: vec!["resonitex".into(), "link".into()],
+        version: Some(RecordVersion {
+            global_version: 0,
+            local_version: 1,
+            last_modifying_user_id: Some(owner_id.to_string()),
+            last_modifying_machine_id: None,
+        }),
+        asset_manifest: Vec::new(),
+        is_public: false,
+        is_for_patrons: false,
+        is_listed: false,
+        is_read_only: false,
+        is_deleted: false,
+        creation_time: Some(now),
+        last_modification_time: Some(now),
+        first_publish_time: None,
+        visits: 0,
+        rating: 0.0,
+        random_order: 0,
+    })
+}
+
+pub fn mime_for(filename: &str) -> &'static str {
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "ogg" | "oga" => "audio/ogg",
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "webm" => "video/webm",
+        "mp4" => "video/mp4",
+        "pdf" => "application/pdf",
+        "json" => "application/json",
+        "txt" => "text/plain",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+fn clean_filename(filename: &str) -> Result<String, String> {
+    let filename = filename.trim();
+    if filename.is_empty() || filename.chars().count() > 255 {
+        return Err("Invalid file name.".into());
+    }
+    if filename
+        .chars()
+        .any(|c| c.is_control() || c == '/' || c == '\\')
+        || matches!(filename, "." | "..")
+    {
+        return Err("Invalid file name.".into());
+    }
+    Ok(filename.to_string())
+}
+
+fn safe_extension(filename: &str, mime_type: &str) -> String {
+    let from_name = filename.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+    let clean: String = from_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(16)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if !clean.is_empty() {
+        return clean;
+    }
+    match mime_type {
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "audio/ogg" => "ogg",
+        "audio/webm" => "webm",
+        "audio/mpeg" => "mp3",
+        "application/pdf" => "pdf",
+        _ => "bin",
+    }
+    .to_string()
+}
+
+fn file_stem(filename: &str) -> String {
+    match filename.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem.to_string(),
+        _ => filename.to_string(),
+    }
+}
+
+fn encode_tag(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                (byte as char).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect()
+}
+
+fn build_image_object_asset(
+    source: &PreparedAsset,
+    filename: &str,
+) -> Result<PreparedAsset, String> {
+    let (width, height) = image_dimensions(&source.data).unwrap_or((1, 1));
+    let ratio = f64::from(height.max(1)) / f64::from(width.max(1));
+    let (size_x, size_y) = if ratio > 1.0 {
+        (ratio, 1.0)
+    } else {
+        (1.0, ratio)
+    };
+    let stem = file_stem(filename);
+    let wrapper = render_object_template(
+        IMAGE_OBJECT_TEMPLATE,
+        &[
+            ("__ASSET_URI__", json!(source.uri)),
+            ("__FILENAME__", json!(stem)),
+            ("__RATIO_X__", json!(size_x)),
+            ("__RATIO_Y__", json!(size_y)),
+        ],
+    )?;
+    PreparedAsset::new(
+        encode_brson_datatree(wrapper)?,
+        &format!("{stem}.brson"),
+        "application/octet-stream",
+    )
+}
+
+fn build_file_object_asset(
+    source: &PreparedAsset,
+    filename: &str,
+) -> Result<PreparedAsset, String> {
+    let stem = file_stem(filename);
+    let extension_label = filename
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_uppercase())
+        .unwrap_or_default();
+    let wrapper = render_object_template(
+        FILE_OBJECT_TEMPLATE,
+        &[
+            ("__ASSET_URI__", json!(source.uri)),
+            ("__FILE_STEM__", json!(stem)),
+            ("__FILE_EXT_UPPER__", json!(extension_label)),
+            ("__FILENAME__", json!(filename)),
+        ],
+    )?;
+    PreparedAsset::new(
+        encode_brson_datatree(wrapper)?,
+        &format!("{stem}.brson"),
+        "application/octet-stream",
+    )
+}
+
+fn substitute_template(
+    value: &mut Value,
+    subs: &[(&str, Value)],
+    named: &mut HashMap<String, String>,
+) {
+    match value {
+        Value::String(text) => {
+            if text == "__UUID__" {
+                *text = uuid::Uuid::new_v4().to_string();
+                return;
+            }
+            let variable = text
+                .strip_prefix("__VAR_")
+                .and_then(|rest| rest.strip_suffix("__"))
+                .map(str::to_string);
+            if let Some(variable) = variable {
+                *text = named
+                    .entry(variable)
+                    .or_insert_with(|| uuid::Uuid::new_v4().to_string())
+                    .clone();
+                return;
+            }
+            let mut replacement = None;
+            for (placeholder, substitution) in subs {
+                match substitution {
+                    Value::String(with) => {
+                        if text.contains(placeholder) {
+                            *text = text.replace(placeholder, with);
+                        }
+                    }
+                    other if text == placeholder => {
+                        replacement = Some(other.clone());
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(replacement) = replacement {
+                *value = replacement;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                substitute_template(item, subs, named);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                substitute_template(item, subs, named);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn render_object_template(template: &str, subs: &[(&str, Value)]) -> Result<Value, String> {
+    let mut value: Value = serde_json::from_str(template).map_err(|error| error.to_string())?;
+    substitute_template(&mut value, subs, &mut HashMap::new());
+    Ok(value)
+}
+
+fn canonical_component_type(name: &str) -> String {
+    if name.starts_with('[') {
+        return name.to_string();
+    }
+    if let Some((base, generic)) = name.split_once("`1[[") {
+        if let Some(argument) = generic
+            .strip_suffix("]]")
+            .and_then(|value| value.split(',').next())
+        {
+            return format!("[FrooxEngine]{base}<[FrooxEngine]{argument}>");
+        }
+    }
+    format!("[FrooxEngine]{name}")
+}
+
+fn index_component_types(value: &mut Value, types: &mut Vec<String>) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                index_component_types(item, types);
+            }
+        }
+        Value::Object(map) => {
+            if map.contains_key("Data") {
+                if let Some(Value::String(name)) = map.get("Type") {
+                    if name.starts_with("FrooxEngine.") || name.starts_with("[FrooxEngine]") {
+                        let canonical = canonical_component_type(name);
+                        let index = types
+                            .iter()
+                            .position(|existing| existing == &canonical)
+                            .unwrap_or_else(|| {
+                                types.push(canonical);
+                                types.len() - 1
+                            });
+                        map.insert("Type".into(), json!(index));
+                    }
+                }
+            }
+            for child in map.values_mut() {
+                index_component_types(child, types);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn normalize_component_indexes(value: &mut bson::Bson) -> Result<(), String> {
+    match value {
+        bson::Bson::Array(items) => {
+            for item in items {
+                normalize_component_indexes(item)?;
+            }
+        }
+        bson::Bson::Document(document) => {
+            if let Some(component_type) = document.get_mut("Type") {
+                if let bson::Bson::Int64(index) = component_type {
+                    *component_type = bson::Bson::Int32(
+                        i32::try_from(*index).map_err(|_| "BRSON component type index overflow")?,
+                    );
+                }
+            }
+            for (_, child) in document.iter_mut() {
+                normalize_component_indexes(child)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn brson_feature_flags() -> bson::Document {
+    let mut flags = bson::Document::new();
+    for name in [
+        "ColorManagement",
+        "ResetGUID",
+        "ProtoFlux",
+        "TEXTURE_QUALITY",
+        "TypeManagement",
+        "ALIGNER_FILTERING",
+        "PhotonDust",
+        "Awwdio",
+        "NetCore",
+        "RESONITE_LINK",
+    ] {
+        flags.insert(name, bson::Bson::Int64(0));
+    }
+    flags
+}
+
+fn encode_brson_datatree(mut rendered: Value) -> Result<Vec<u8>, String> {
+    let mut types = Vec::new();
+    index_component_types(&mut rendered["Object"], &mut types);
+
+    let mut type_versions = bson::Document::new();
+    if let Some(versions) = rendered["TypeVersions"].as_object() {
+        for (name, version) in versions {
+            let version = version
+                .as_i64()
+                .ok_or_else(|| format!("Invalid DataTree type version for {name}"))?;
+            type_versions.insert(
+                canonical_component_type(name),
+                bson::Bson::Int32(
+                    i32::try_from(version).map_err(|_| "DataTree type version overflow")?,
+                ),
+            );
+        }
+    }
+
+    let mut object = bson::serialize_to_bson(&rendered["Object"])
+        .map_err(|error| format!("BRSON object encoding failed: {error}"))?;
+    normalize_component_indexes(&mut object)?;
+    let mut root = bson::Document::new();
+    root.insert("VersionNumber", DATATREE_VERSION);
+    root.insert("FeatureFlags", brson_feature_flags());
+    root.insert("Types", types);
+    root.insert("TypeVersions", type_versions);
+    root.insert("Object", object);
+    let bson = root
+        .to_vec()
+        .map_err(|error| format!("BRSON serialization failed: {error}"))?;
+
+    let mut output = BRSON_HEADER.to_vec();
+    {
+        let mut compressor = brotli::CompressorWriter::new(&mut output, 4096, 6, 22);
+        compressor
+            .write_all(&bson)
+            .and_then(|_| compressor.flush())
+            .map_err(|error| format!("BRSON compression failed: {error}"))?;
+    }
+    Ok(output)
+}
+
+pub(crate) fn image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    fn be_u16(data: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from(u16::from_be_bytes([
+            *data.get(at)?,
+            *data.get(at + 1)?,
+        ])))
+    }
+    fn le_u16(data: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from(u16::from_le_bytes([
+            *data.get(at)?,
+            *data.get(at + 1)?,
+        ])))
+    }
+
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let width = u32::from_be_bytes(data.get(16..20)?.try_into().ok()?);
+        let height = u32::from_be_bytes(data.get(20..24)?.try_into().ok()?);
+        return (width > 0 && height > 0).then_some((width, height));
+    }
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        return Some((le_u16(data, 6)?, le_u16(data, 8)?));
+    }
+    if data.starts_with(b"RIFF") && data.get(8..12) == Some(&b"WEBP"[..]) {
+        return match data.get(12..16)? {
+            b"VP8X" => {
+                let width = 1
+                    + u32::from(*data.get(24)?)
+                    + (u32::from(*data.get(25)?) << 8)
+                    + (u32::from(*data.get(26)?) << 16);
+                let height = 1
+                    + u32::from(*data.get(27)?)
+                    + (u32::from(*data.get(28)?) << 8)
+                    + (u32::from(*data.get(29)?) << 16);
+                Some((width, height))
+            }
+            b"VP8 " if data.get(23..26) == Some(&[0x9d, 0x01, 0x2a][..]) => {
+                Some((le_u16(data, 26)? & 0x3fff, le_u16(data, 28)? & 0x3fff))
+            }
+            _ => None,
+        };
+    }
+    if data.starts_with(&[0xff, 0xd8]) {
+        let mut cursor = 2;
+        while cursor + 9 <= data.len() {
+            if data[cursor] != 0xff {
+                return None;
+            }
+            let marker = data[cursor + 1];
+            if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+                return Some((be_u16(data, cursor + 7)?, be_u16(data, cursor + 5)?));
+            }
+            cursor += 2 + be_u16(data, cursor + 2)? as usize;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_upload_has_a_wrapper_and_source_manifest() {
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0";
+        let upload = prepare_upload(
+            "U-me",
+            "machine",
+            "Inventory\\Screenshots",
+            "shot.png",
+            "image/png",
+            png.to_vec(),
+        )
+        .expect("upload");
+        assert_eq!(upload.assets.len(), 2);
+        assert!(upload.assets[1].data.starts_with(b"FrDT"));
+        assert!(upload.record.thumbnail_uri.is_some());
+        assert!(
+            upload
+                .record
+                .tags
+                .iter()
+                .any(|tag| tag.starts_with("texture_asset:resdb:///"))
+        );
+        assert_eq!(upload.record.asset_manifest.len(), 2);
+        assert_eq!(
+            upload.record.path.as_deref(),
+            Some("Inventory\\Screenshots")
+        );
+    }
+
+    #[test]
+    fn file_upload_keeps_the_original_name_and_raw_asset_tag() {
+        let upload = prepare_upload(
+            "U-me",
+            "machine",
+            "Inventory",
+            "notes.txt",
+            "text/plain",
+            b"hello".to_vec(),
+        )
+        .expect("upload");
+        assert_eq!(upload.record.name, "notes.txt");
+        assert_eq!(upload.assets.len(), 2);
+        assert!(upload.assets[1].data.starts_with(b"FrDT"));
+        assert!(
+            upload
+                .record
+                .tags
+                .iter()
+                .any(|tag| tag.starts_with("raw_file_asset:resdb:///"))
+        );
+    }
+
+    #[test]
+    fn links_keep_the_resrec_uri_and_parent_path() {
+        let record = new_link(
+            "U-me",
+            "Inventory\\Shared",
+            "Resonite Essentials",
+            "resrec:///G-Resonite/Inventory/Resonite Essentials",
+        )
+        .expect("link");
+        assert_eq!(record.record_type.as_deref(), Some("link"));
+        assert_eq!(record.path.as_deref(), Some("Inventory\\Shared"));
+        assert_eq!(
+            record.asset_uri.as_deref(),
+            Some("resrec:///G-Resonite/Inventory/Resonite Essentials")
+        );
+    }
+
+    #[test]
+    fn rejects_path_traversal_names() {
+        assert!(
+            prepare_upload(
+                "U-me",
+                "m",
+                "Inventory",
+                "../evil.txt",
+                "text/plain",
+                b"x".to_vec()
+            )
+            .is_err()
+        );
+    }
+}

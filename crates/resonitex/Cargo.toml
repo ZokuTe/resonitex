@@ -1,0 +1,42 @@
+[package]
+name = "resonitex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A quiet desktop companion for Resonite contacts and messages"
+
+[[bin]]
+name = "resonitex"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+bson = { version = "3.1.0", features = ["serde", "serde_json-1"] }
+brotli = "9.1.5"
+chrono.workspace = true
+hex.workspace = true
+gpui = { version = "0.3.0", default-features = false, features = ["wayland"] }
+gpui_platform = { version = "0.3.0", default-features = false, features = ["wayland"] }
+notify-rust = "4.19.0"
+tray-icon = { version = "0.28.0", default-features = false, features = ["ksni"] }
+open = "5"
+resonite-api = { path = "../resonite-api" }
+rfd = "0.18.0"
+rodio = "0.23.0"
+reqwest.workspace = true
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-segmentation = "1.14"
+uuid.workspace = true
+fluent-bundle = "0.16.0"
+fluent-langneg = "0.14.2"
+unic-langid = "0.9.6"
+sys-locale = "0.3.2"
+image = "0.25.10"
+smallvec = "1.15"
