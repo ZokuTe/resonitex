@@ -35,6 +35,8 @@ cargo test
 The workspace currently has tests for API models, message delivery, storage,
 preferences, localization keys, and other non-UI behaviour.
 
+See [releasing.md](releasing.md) for the tag-driven release process.
+
 ## Dependency patches
 
 GPUI 0.3 documents two optional Linux patches that are not in any upstream
