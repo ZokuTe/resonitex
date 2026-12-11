@@ -364,7 +364,7 @@ impl Root {
             .border_b_1()
             .border_color(theme::c(theme::BORDER))
             .text_size(px(theme::FS_MICRO))
-            .text_color(theme::c(theme::accent_hover()))
+            .text_color(theme::c(theme::accent()))
             .child(stage)
             .child(
                 div()
@@ -482,9 +482,9 @@ impl Root {
                 // that is shared without being a link.
                 let shared = record.is_public && !record.is_link();
                 let (bg, border, icon_color) = if own {
-                    (0x292418, 0x3d3523, theme::accent())
+                    (theme::DARK_YELLOW, theme::SUB_YELLOW, theme::HERO_YELLOW)
                 } else {
-                    (0x1a2530, 0x2b3d4f, theme::BLUE)
+                    (theme::DARK_CYAN, theme::SUB_CYAN, theme::HERO_CYAN)
                 };
                 folder_cards.push(
                     div()
@@ -499,14 +499,16 @@ impl Root {
                         .rounded(px(theme::RADIUS_MD))
                         .overflow_hidden()
                         .border_1()
-                        .border_color(theme::c(if is_selected {
-                            theme::accent_dim()
+                        .border_color(if is_selected {
+                            theme::accent_line()
                         } else {
-                            border
-                        }))
+                            theme::c(border)
+                        })
                         .bg(theme::c(if is_selected { theme::CARD } else { bg }))
                         .cursor_pointer()
-                        .hover(|s| s.bg(theme::c(theme::HOVER)))
+                        .when(!is_selected, |el| {
+                            el.hover(|s| s.bg(theme::c(theme::HOVER)))
+                        })
                         .on_click(cx.listener({
                             let id = id.clone();
                             move |this, event: &gpui::ClickEvent, window, cx| {
@@ -540,7 +542,7 @@ impl Root {
                                     .w(px(7.0))
                                     .h(px(7.0))
                                     .rounded(px(2.0))
-                                    .bg(theme::c(theme::BLUE)),
+                                    .bg(theme::c(theme::HERO_CYAN)),
                             )
                         })
                         .into_any_element(),
@@ -566,14 +568,18 @@ impl Root {
                     .overflow_hidden()
                     .rounded(px(theme::RADIUS_MD))
                     .border_1()
-                    .border_color(theme::c(if selected {
-                        theme::accent_dim()
+                    .border_color(if selected {
+                        theme::accent_line()
                     } else {
-                        theme::BORDER
+                        theme::c(theme::BORDER)
+                    })
+                    .bg(theme::c(if selected {
+                        theme::accent_wash()
+                    } else {
+                        theme::PANEL
                     }))
-                    .bg(theme::c(if selected { theme::CARD } else { theme::PANEL }))
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme::c(theme::HOVER)))
+                    .when(!selected, |el| el.hover(|s| s.bg(theme::c(theme::HOVER))))
                     .on_click(cx.listener({
                         let id = id.clone();
                         move |this, event: &gpui::ClickEvent, window, cx| {
@@ -676,8 +682,10 @@ impl Root {
                     .border_b_1()
                     .border_color(theme::c(theme::BORDER))
                     .cursor_pointer()
-                    .when(is_selected, |el| el.bg(theme::c(theme::CARD)))
-                    .hover(|s| s.bg(theme::c(theme::HOVER)))
+                    .when(is_selected, |el| el.bg(theme::c(theme::accent_wash())))
+                    .when(!is_selected, |el| {
+                        el.hover(|s| s.bg(theme::c(theme::HOVER)))
+                    })
                     .on_click(cx.listener({
                         let id = id.clone();
                         move |this, event: &gpui::ClickEvent, window, cx| {

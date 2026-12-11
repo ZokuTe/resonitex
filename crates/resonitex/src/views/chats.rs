@@ -53,8 +53,8 @@ impl Root {
                     .px(px(8.0))
                     .rounded(px(theme::RADIUS_MD))
                     .cursor_pointer()
-                    .when(is_active, |el| el.bg(theme::c(theme::ACTIVE)))
-                    .hover(|s| s.bg(theme::c(theme::HOVER)))
+                    .when(is_active, |el| el.bg(theme::c(theme::accent_wash())))
+                    .when(!is_active, |el| el.hover(|s| s.bg(theme::c(theme::HOVER))))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_thread(peer.clone(), window, cx);
                     }));
@@ -64,7 +64,7 @@ impl Root {
                         person,
                         34.0,
                         if is_active {
-                            theme::ACTIVE
+                            theme::accent_wash()
                         } else {
                             theme::PANEL
                         },
@@ -337,7 +337,7 @@ impl Root {
                                         el.child(badge(
                                             self.l10n.text("status-demo"),
                                             theme::accent_dim(),
-                                            theme::accent_hover(),
+                                            theme::accent(),
                                         ))
                                     }),
                             )
@@ -599,10 +599,16 @@ impl Root {
             .px(px(8.0))
             .rounded(px(theme::RADIUS_MD))
             .cursor_pointer()
-            .when(active, |el| el.bg(theme::c(theme::ACTIVE)))
-            .hover(|s| s.bg(theme::c(theme::HOVER)))
+            .when(active, |el| el.bg(theme::c(theme::accent_wash())))
+            .when(!active, |el| el.hover(|s| s.bg(theme::c(theme::HOVER))))
             .on_click(on_click)
-            .child(avatar_with_dot(&self.avatars, person, 32.0, ring, true))
+            .child(avatar_with_dot(
+                &self.avatars,
+                person,
+                32.0,
+                if active { theme::accent_wash() } else { ring },
+                true,
+            ))
             .child(
                 div()
                     .flex_1()
@@ -630,8 +636,8 @@ impl Root {
                             .when(person.is_incoming(), |el| {
                                 el.child(badge(
                                     self.l10n.text("status-request"),
-                                    0x2a2118,
-                                    theme::accent_hover(),
+                                    theme::accent_dim(),
+                                    theme::accent(),
                                 ))
                             })
                             .when(person.is_outgoing(), |el| {
@@ -787,7 +793,7 @@ fn render_message(
                     .ml(px(3.0))
                     .cursor_pointer()
                     .text_color(theme::c(theme::accent()))
-                    .hover(|s| s.text_color(theme::c(theme::accent_hover())))
+                    .hover(|s| s.text_color(theme::c(theme::accent())))
                     .on_click(cx.listener(move |this, _, _, cx| this.retry_message(&id, cx)))
                     .child(l10n.text("common-retry")),
             );
@@ -824,13 +830,17 @@ fn sound_bubble(
         .px(px(11.0))
         .py(px(8.0))
         .rounded(px(9.0))
-        .bg(theme::c(if outgoing {
-            theme::OUTGOING
+        .bg(if outgoing {
+            theme::outgoing()
         } else {
-            theme::INCOMING
-        }))
+            theme::c(theme::INCOMING)
+        })
         .border_1()
-        .border_color(theme::c(theme::BORDER))
+        .border_color(if outgoing {
+            theme::outgoing_border()
+        } else {
+            theme::c(theme::BORDER)
+        })
         .child(
             div()
                 .id(gpui::SharedString::from(format!("audio-{}", message.id)))
@@ -934,13 +944,17 @@ fn object_bubble(
         .flex_col()
         .rounded(px(9.0))
         .overflow_hidden()
-        .bg(theme::c(if outgoing {
-            theme::OUTGOING
+        .bg(if outgoing {
+            theme::outgoing()
         } else {
-            theme::INCOMING
-        }))
+            theme::c(theme::INCOMING)
+        })
         .border_1()
-        .border_color(theme::c(theme::BORDER));
+        .border_color(if outgoing {
+            theme::outgoing_border()
+        } else {
+            theme::c(theme::BORDER)
+        });
 
     if let Some(image) = image {
         card = card.child(
@@ -1067,13 +1081,17 @@ fn text_bubble(body: &str, outgoing: bool) -> AnyElement {
         .px(px(12.0))
         .py(px(8.0))
         .rounded(px(9.0))
-        .bg(theme::c(if outgoing {
-            theme::OUTGOING
+        .bg(if outgoing {
+            theme::outgoing()
         } else {
-            theme::INCOMING
-        }))
+            theme::c(theme::INCOMING)
+        })
         .border_1()
-        .border_color(theme::c(if outgoing { 0x382c1f } else { theme::BORDER }))
+        .border_color(if outgoing {
+            theme::outgoing_border()
+        } else {
+            theme::c(theme::BORDER)
+        })
         .child(text)
         .into_any_element()
 }
@@ -1111,13 +1129,17 @@ fn invite_bubble(body: &str, outgoing: bool, l10n: &Localizer) -> AnyElement {
         .gap(px(8.0))
         .p(px(12.0))
         .rounded(px(9.0))
-        .bg(theme::c(if outgoing {
-            theme::OUTGOING
+        .bg(if outgoing {
+            theme::outgoing()
         } else {
-            theme::INCOMING
-        }))
+            theme::c(theme::INCOMING)
+        })
         .border_1()
-        .border_color(theme::c(if outgoing { 0x382c1f } else { theme::BORDER }))
+        .border_color(if outgoing {
+            theme::outgoing_border()
+        } else {
+            theme::c(theme::BORDER)
+        })
         .child(
             div()
                 .flex()
@@ -1185,13 +1207,17 @@ fn meta_bubble(icon_name: &'static str, title: &str, detail: &str, outgoing: boo
         .px(px(12.0))
         .py(px(8.0))
         .rounded(px(9.0))
-        .bg(theme::c(if outgoing {
-            theme::OUTGOING
+        .bg(if outgoing {
+            theme::outgoing()
         } else {
-            theme::INCOMING
-        }))
+            theme::c(theme::INCOMING)
+        })
         .border_1()
-        .border_color(theme::c(theme::BORDER))
+        .border_color(if outgoing {
+            theme::outgoing_border()
+        } else {
+            theme::c(theme::BORDER)
+        })
         .child(icon(icon_name, 14.0, theme::c(theme::TEXT_MUTED)))
         .child(
             div()

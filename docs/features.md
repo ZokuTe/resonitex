@@ -55,8 +55,9 @@ shared folders all appear without a separate catalog.
 - **Two views**: icons and a details table. The chosen view is remembered in
   `prefs.json`.
 - **Folders live in their own strip** above the item grid, with the same card
-  width but half the height. Your folders are faintly amber; somebody else's and
-  links are faintly blue; public shared folders carry a small blue corner mark.
+  width but half the height. Your folders are faintly yellow; somebody else's
+  and links are faintly blue; public shared folders carry a small blue corner
+  mark.
   Item cards have no extra icon plate — the card itself is the surface.
 - **Breadcrumbs, up, refresh, search, and storage usage**, with the same
   right-hand details panel as chats and contacts: a full, uncropped preview image
@@ -204,8 +205,9 @@ and **About**, with group labels in a left column and flat separated rows. The
 main navigation sidebar can be collapsed or expanded, stays out of the way at
 56 px by default, and remembers the chosen width.
 
-- **Appearance** changes the accent colour (amber, blue, green, rose), interface
-  language, sidebar expansion and close-to-tray behaviour without restarting.
+- **Appearance** changes the accent colour (yellow, green, red, purple, cyan,
+  or orange), interface language, sidebar expansion and close-to-tray behaviour
+  without restarting.
 - **Notifications** keeps the per-event switches and test button.
 - **Game** discovers the Steam installation and the Resonite data/cache/log
   directories. Each detected directory has an open-folder button. The newest

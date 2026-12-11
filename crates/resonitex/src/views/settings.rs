@@ -158,7 +158,7 @@ impl Root {
                                 el.child(crate::ui::widgets::badge(
                                     self.l10n.text("status-demo"),
                                     theme::accent_dim(),
-                                    theme::accent_hover(),
+                                    theme::accent(),
                                 ))
                             }),
                     )
@@ -272,8 +272,8 @@ impl Root {
             .accent
             .as_deref()
             .map(Accent::from_code)
-            .unwrap_or(Accent::Amber);
-        let mut accents = div().flex().flex_wrap().gap(px(8.0));
+            .unwrap_or(Accent::Orange);
+        let mut accents = div().flex().flex_wrap().gap(px(6.0)).w_full();
         for accent in Accent::ALL {
             let selected = current == accent;
             accents = accents.child(
@@ -285,21 +285,21 @@ impl Root {
                     .items_center()
                     .gap(px(7.0))
                     .h(px(32.0))
-                    .px(px(10.0))
+                    .px(px(9.0))
                     .rounded_full()
                     .border_1()
-                    .border_color(theme::c(if selected {
-                        theme::accent_dim()
+                    .border_color(if selected {
+                        theme::accent_line()
                     } else {
-                        theme::BORDER
-                    }))
+                        theme::c(theme::BORDER)
+                    })
                     .bg(theme::c(if selected {
                         theme::accent_dim()
                     } else {
                         theme::PANEL
                     }))
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme::c(theme::HOVER)))
+                    .when(!selected, |el| el.hover(|s| s.bg(theme::c(theme::HOVER))))
                     .on_click(cx.listener(move |this, _, _, cx| this.set_accent(accent, cx)))
                     .child(
                         div()
@@ -311,7 +311,7 @@ impl Root {
                         div()
                             .text_size(px(theme::FS_SMALL))
                             .text_color(theme::c(if selected {
-                                theme::accent_hover()
+                                theme::accent()
                             } else {
                                 theme::TEXT_DIM
                             }))
@@ -1174,24 +1174,24 @@ fn settings_tab_pill(
         .px(px(12.0))
         .rounded_full()
         .border_1()
-        .border_color(theme::c(if active {
-            theme::accent_dim()
+        .border_color(if active {
+            theme::accent_line()
         } else {
-            theme::BORDER
-        }))
+            theme::c(theme::BORDER)
+        })
         .bg(theme::c(if active {
             theme::accent_dim()
         } else {
             theme::PANEL
         }))
         .cursor_pointer()
-        .hover(|s| s.bg(theme::c(theme::HOVER)))
+        .when(!active, |el| el.hover(|s| s.bg(theme::c(theme::HOVER))))
         .on_click(on_click)
         .child(icon(
             tab.icon(),
             13.0,
             if active {
-                theme::c(theme::accent_hover())
+                theme::c(theme::accent())
             } else {
                 theme::c(theme::TEXT_MUTED)
             },
@@ -1200,7 +1200,7 @@ fn settings_tab_pill(
             div()
                 .text_size(px(theme::FS_SMALL))
                 .text_color(if active {
-                    theme::c(theme::accent_hover())
+                    theme::c(theme::accent())
                 } else {
                     theme::c(theme::TEXT_DIM)
                 })
@@ -1249,8 +1249,8 @@ fn setting_row(
         .py(px(11.0))
         .child(
             div()
-                .flex_1()
-                .min_w_0()
+                .w(px(176.0))
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
@@ -1268,7 +1268,7 @@ fn setting_row(
                         .child(description),
                 ),
         )
-        .child(control)
+        .child(div().flex_1().min_w_0().flex().justify_end().child(control))
         .into_any_element()
 }
 
@@ -1417,7 +1417,7 @@ fn switch_toggle(
                 .size(px(16.0))
                 .rounded_full()
                 .bg(theme::c(if active {
-                    theme::accent_hover()
+                    theme::accent()
                 } else {
                     theme::TEXT_MUTED
                 })),
@@ -1489,7 +1489,7 @@ fn notification_toggle(
                         .size(px(14.0))
                         .rounded_full()
                         .bg(theme::c(if active {
-                            theme::accent_hover()
+                            theme::accent()
                         } else {
                             theme::TEXT_MUTED
                         })),

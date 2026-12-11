@@ -52,7 +52,7 @@ pub fn avatar(
         .bg(tint)
         .overflow_hidden()
         .flex_shrink_0()
-        .text_color(theme::c(0xf2f3f5))
+        .text_color(theme::c(theme::TEXT))
         .text_size(px((size * 0.36).max(10.0)))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .line_height(px(size));
@@ -169,12 +169,12 @@ pub fn danger_button(
         .px(px(14.0))
         .rounded(px(theme::RADIUS_SM))
         .border_1()
-        .border_color(theme::c(0x4a2a28))
+        .border_color(theme::c(theme::SUB_RED))
         .text_color(theme::c(theme::RED))
         .text_size(px(theme::FS_SMALL + 0.5))
         .font_weight(gpui::FontWeight::MEDIUM)
         .cursor_pointer()
-        .hover(|s| s.bg(theme::c(0x241817)))
+        .hover(|s| s.bg(theme::c(theme::DARK_RED)))
         .on_click(on_click)
         .child(label.into())
 }
@@ -231,24 +231,24 @@ pub fn filter_pill(
         .rounded_full()
         .border_1()
         .border_color(if active {
-            theme::c(theme::accent_dim())
+            theme::accent_line()
         } else {
             theme::c(theme::BORDER)
         })
         .bg(if active {
-            theme::c(0x211a12)
+            theme::c(theme::accent_dim())
         } else {
             theme::c(theme::PANEL)
         })
         .text_size(px(theme::FS_SMALL - 0.5))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(if active {
-            theme::c(theme::accent_hover())
+            theme::c(theme::accent())
         } else {
             theme::c(theme::TEXT_DIM)
         })
         .cursor_pointer()
-        .hover(|s| s.bg(theme::c(theme::HOVER)))
+        .when(!active, |el| el.hover(|s| s.bg(theme::c(theme::HOVER))))
         .on_click(on_click)
         .child(label)
 }
@@ -346,7 +346,7 @@ pub fn initials_avatar(id: &str, name: &str, size: f32) -> impl IntoElement {
         .flex_shrink_0()
         .rounded_full()
         .bg(tint)
-        .text_color(theme::c(0xf2f3f5))
+        .text_color(theme::c(theme::TEXT))
         .text_size(px((size * 0.36).max(10.0)))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .child(initial)

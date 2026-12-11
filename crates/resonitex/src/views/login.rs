@@ -149,7 +149,11 @@ impl Root {
                     })
                     .text_size(px(13.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme::c(theme::on_accent()))
+                    .text_color(theme::c(if busy {
+                        theme::TEXT_MUTED
+                    } else {
+                        theme::on_accent()
+                    }))
                     .cursor_pointer()
                     .when(!busy, |el| {
                         el.hover(|s| s.bg(theme::c(theme::accent_hover())))

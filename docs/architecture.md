@@ -42,14 +42,15 @@ cached avatar metadata there. The token and small preferences live in
 
 ## Design
 
-Graphite surfaces, one amber accent, 1px hairlines, no gradients or shadows. The
-three-pane layout is a rail, a list, and either a conversation or a profile.
+Resonite's neutral palette, one of six switchable hero accents, 1px hairlines,
+no gradients or shadows. The three-pane layout is a rail, a list, and either a
+conversation or a profile.
 Sarasa UI keeps Latin names and CJK display names on the same baseline. Icons are
 monochrome SVG masks so the accent stays meaningful.
 
 The settings screen borrows layout and spacing ideas from Sonora, but no GPL
 code is copied; Resonitex remains MIT. The visual language is deliberately
-quiet: muted text, a single accent colour, and no decorative effects.
+quiet: muted text, one accent colour at a time, and no decorative effects.
 
 ## Rich text
 

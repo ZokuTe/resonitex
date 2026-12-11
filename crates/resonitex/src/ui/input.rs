@@ -67,7 +67,6 @@ pub struct InputStyle {
     pub radius: f32,
     pub bg: u32,
     pub border: u32,
-    pub border_focused: u32,
     pub masked: bool,
 }
 
@@ -80,7 +79,6 @@ impl Default for InputStyle {
             radius: theme::RADIUS_SM,
             bg: theme::PANEL_SOFT,
             border: theme::BORDER,
-            border_focused: theme::BORDER_STRONG,
             masked: false,
         }
     }
@@ -712,11 +710,11 @@ impl Render for Input {
             .px(px(style.padding_x))
             .bg(theme::c(style.bg))
             .border_1()
-            .border_color(theme::c(if focused {
-                style.border_focused
+            .border_color(if focused {
+                theme::c(theme::accent())
             } else {
-                style.border
-            }))
+                theme::c(style.border)
+            })
             .rounded(px(style.radius))
             .overflow_hidden()
             .track_focus(&self.focus_handle)

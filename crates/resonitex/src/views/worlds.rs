@@ -274,8 +274,8 @@ impl Root {
                         .px(px(8.0))
                         .rounded(px(theme::RADIUS_SM))
                         .cursor_pointer()
-                        .when(selected, |el| el.bg(theme::c(theme::ACTIVE)))
-                        .hover(|s| s.bg(theme::c(theme::HOVER)))
+                        .when(selected, |el| el.bg(theme::c(theme::accent_wash())))
+                        .when(!selected, |el| el.hover(|s| s.bg(theme::c(theme::HOVER))))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_world_category(*category, cx);
                         }))
@@ -533,14 +533,14 @@ impl Root {
                     .overflow_hidden()
                     .rounded(px(theme::RADIUS_MD))
                     .border_1()
-                    .border_color(theme::c(if active {
-                        theme::accent_dim()
+                    .border_color(if active {
+                        theme::accent_line()
                     } else {
-                        theme::BORDER
-                    }))
+                        theme::c(theme::BORDER)
+                    })
                     .bg(theme::c(theme::PANEL))
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme::c(theme::HOVER)))
+                    .when(!active, |el| el.hover(|s| s.bg(theme::c(theme::HOVER))))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_world(record.clone(), cx);
                     }))
@@ -642,14 +642,14 @@ impl Root {
                 if session.headless_host {
                     badges = badges.child(badge(
                         self.l10n.text("worlds-headless"),
-                        0x24313a,
+                        theme::DARK_CYAN,
                         theme::BLUE,
                     ));
                 }
                 if session.is_public() {
                     badges = badges.child(badge(
                         self.l10n.text("worlds-public"),
-                        0x243a2c,
+                        theme::DARK_GREEN,
                         theme::GREEN,
                     ));
                 }
@@ -662,14 +662,14 @@ impl Root {
                     .overflow_hidden()
                     .rounded(px(theme::RADIUS_MD))
                     .border_1()
-                    .border_color(theme::c(if active {
-                        theme::accent_dim()
+                    .border_color(if active {
+                        theme::accent_line()
                     } else {
-                        theme::BORDER
-                    }))
+                        theme::c(theme::BORDER)
+                    })
                     .bg(theme::c(theme::PANEL))
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme::c(theme::HOVER)))
+                    .when(!active, |el| el.hover(|s| s.bg(theme::c(theme::HOVER))))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_session(current.clone(), cx);
                     }))

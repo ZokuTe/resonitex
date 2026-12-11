@@ -205,7 +205,7 @@ impl Root {
                         "settings",
                         16.0,
                         if settings_active {
-                            theme::c(theme::TEXT)
+                            theme::c(theme::accent())
                         } else {
                             theme::c(theme::TEXT_MUTED)
                         },
@@ -252,14 +252,14 @@ impl Root {
                 .cursor_pointer()
                 .when(expanded, |el| el.w_full().px(px(9.0)))
                 .when(!expanded, |el| el.w(px(40.0)).justify_center())
-                .when(active, |el| el.bg(theme::c(theme::ACTIVE)))
-                .hover(|s| s.bg(theme::c(theme::HOVER)))
+                .when(active, |el| el.bg(theme::c(theme::accent_wash())))
+                .when(!active, |el| el.hover(|s| s.bg(theme::c(theme::HOVER))))
                 .on_click(cx.listener(move |this, _, _, cx| this.set_page(page, cx)))
                 .child(icon(
                     page.icon(),
                     18.0,
                     if active {
-                        theme::c(theme::TEXT)
+                        theme::c(theme::accent())
                     } else {
                         theme::c(theme::TEXT_MUTED)
                     },
@@ -382,7 +382,7 @@ impl Root {
         if let Some(banner) = self.banner.clone() {
             let (bg, border, fg, icon_name) = match banner.tone {
                 BannerTone::Info => (theme::CARD, theme::BORDER_STRONG, theme::TEXT, "check"),
-                BannerTone::Error => (0x241817, 0x4a2a28, theme::RED, "alert"),
+                BannerTone::Error => (theme::DARK_RED, theme::SUB_RED, theme::RED, "alert"),
             };
             layer = layer.child(
                 div()
@@ -660,7 +660,8 @@ fn status_menu_row(
         .px(px(10.0))
         .rounded(px(theme::RADIUS_SM))
         .cursor_pointer()
-        .hover(|s| s.bg(theme::c(theme::HOVER)))
+        .when(active, |el| el.bg(theme::c(theme::accent_wash())))
+        .when(!active, |el| el.hover(|s| s.bg(theme::c(theme::HOVER))))
         .on_click(on_click)
         .child(
             div()

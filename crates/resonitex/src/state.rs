@@ -779,9 +779,6 @@ pub struct Root {
 impl Root {
     pub fn new(cx: &mut Context<Self>, backend: Backend) -> Self {
         let prefs = backend.prefs.clone();
-        if let Some(accent) = prefs.accent.as_deref() {
-            theme::set_accent(theme::Accent::from_code(accent));
-        }
         let me_id = prefs
             .auth
             .as_ref()
@@ -813,6 +810,9 @@ impl Root {
     ) -> Self {
         let debug = std::env::var("RESONITEX_DEBUG").is_ok();
         let prefs = backend.prefs.clone();
+        if let Some(accent) = prefs.accent.as_deref() {
+            theme::set_accent(theme::Accent::from_code(accent));
+        }
         let language = prefs
             .language
             .as_deref()
