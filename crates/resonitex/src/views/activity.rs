@@ -121,7 +121,7 @@ impl Root {
             .bg(theme::c(theme::BG))
             .child(
                 div()
-                    .h(px(theme::HEADER_HEIGHT))
+                    .h(px(theme::COMPACT_HEADER_HEIGHT))
                     .flex_shrink_0()
                     .flex()
                     .items_center()

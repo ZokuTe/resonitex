@@ -28,7 +28,8 @@ of moving a tag that has already been published.
 
 ## Checklist
 
-1. Make sure `main` is green in the CI workflow and the worktree is clean.
+1. Run the CI workflow manually (or confirm the latest manual run is green) and
+   make sure the worktree is clean.
 2. Bump `[workspace.package].version` in `Cargo.toml`.
 3. Refresh `Cargo.lock` and run the local checks:
 

@@ -220,6 +220,7 @@ pub const TITLEBAR_HEIGHT: f32 = 44.0;
 pub const WINDOW_RADIUS: f32 = 12.0;
 pub const HEADER_HEIGHT: f32 = 88.0;
 pub const CHAT_HEADER_HEIGHT: f32 = 72.0;
+pub const COMPACT_HEADER_HEIGHT: f32 = 56.0;
 pub const FS_MICRO: f32 = 10.5;
 pub const FS_SMALL: f32 = 12.2;
 pub const FS_BODY: f32 = 13.4;
