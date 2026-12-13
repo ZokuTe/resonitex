@@ -54,4 +54,4 @@ MIT. See [LICENSE](LICENSE).
 
 ---
 
-This project was developed by a large language model (LLM) with no human participation in the implementation. It has not been reviewed, tested, or validated by a human. No guarantee is made about code quality, correctness, security, maintainability, or fitness for any purpose. The software is provided "as is", and you use it at your own risk.
+This project was developed by a large language model (LLM). No guarantee is made about code quality, correctness, security, maintainability, or fitness for any purpose. The software is provided "as is", and you use it at your own risk.
