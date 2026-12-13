@@ -9,6 +9,7 @@ use crate::ui::widgets::{avatar, icon, icon_button, section_label};
 mod activity;
 mod chats;
 mod contacts;
+mod discover;
 pub(crate) mod inventory;
 mod login;
 mod settings;
@@ -37,6 +38,7 @@ impl Root {
         let content = match page {
             Page::Chats => self.render_chats(window, cx),
             Page::Worlds => self.render_worlds(window, cx),
+            Page::Discover => self.render_discover(window, cx),
             Page::Status => self.render_status(window, cx),
             Page::Inventory => self.render_inventory(window, cx),
             Page::Contacts => self.render_contacts_page(window, cx),
@@ -222,6 +224,7 @@ impl Root {
         for page in [
             Page::Chats,
             Page::Worlds,
+            Page::Discover,
             Page::Status,
             Page::Inventory,
             Page::Contacts,
@@ -231,6 +234,7 @@ impl Root {
             let id = match page {
                 Page::Chats => "rail-chats",
                 Page::Worlds => "rail-worlds",
+                Page::Discover => "rail-discover",
                 Page::Status => "rail-status",
                 Page::Inventory => "rail-inventory",
                 Page::Contacts => "rail-contacts",
@@ -331,6 +335,7 @@ impl Root {
         self.l10n.text(match page {
             Page::Chats => "chats-title",
             Page::Worlds => "nav-worlds",
+            Page::Discover => "discover-title",
             Page::Status => "nav-status",
             Page::Inventory => "nav-inventory",
             Page::Contacts => "contacts-title",

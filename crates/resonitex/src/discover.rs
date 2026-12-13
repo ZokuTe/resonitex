@@ -1,0 +1,860 @@
+//! Read-only clients for the two community Resonite item indexes.
+//!
+//! These services are undocumented and volunteer-run. Keep all parsing and
+//! endpoint knowledge here so a change on either side stays contained.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use crate::i18n::Language;
+
+const UNIPOCKET_API: &str = "https://api.uni-pocket.com/api";
+const REDX_API: &str = "https://redx.adamski2003.lol";
+const USER_AGENT: &str = concat!("Resonitex/", env!("CARGO_PKG_VERSION"));
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoverSource {
+    All,
+    UniPocket,
+    RedX,
+}
+
+impl DiscoverSource {
+    pub const ALL: [Self; 3] = [Self::All, Self::UniPocket, Self::RedX];
+
+    fn includes_unipocket(self) -> bool {
+        matches!(self, Self::All | Self::UniPocket)
+    }
+
+    fn includes_redx(self) -> bool {
+        matches!(self, Self::All | Self::RedX)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoverCategory {
+    All,
+    Avatars,
+    Models,
+    Worlds,
+    Audio,
+    Visuals,
+    Other,
+}
+
+impl DiscoverCategory {
+    pub const ALL: [Self; 7] = [
+        Self::All,
+        Self::Avatars,
+        Self::Models,
+        Self::Worlds,
+        Self::Audio,
+        Self::Visuals,
+        Self::Other,
+    ];
+
+    /// RedX accepts record types and object types in the same `type` filter.
+    fn redx_types(self) -> &'static [&'static str] {
+        match self {
+            Self::All => &[],
+            Self::Avatars => &["common_avatar"],
+            Self::Models => &["model"],
+            Self::Worlds => &["world"],
+            Self::Audio => &["audio"],
+            Self::Visuals => &["texture", "material", "video"],
+            Self::Other => &[
+                "common_tooltip",
+                "facet",
+                "virtual_keyboard",
+                "uix",
+                "world_orb",
+                "binary",
+                "text",
+                "other",
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DiscoverItem {
+    pub item_id: Option<String>,
+    pub title: String,
+    pub owner_id: String,
+    pub owner_name: String,
+    pub record_id: Option<String>,
+    pub record_type: String,
+    pub object_type: Option<String>,
+    pub description: String,
+    pub tags: Vec<String>,
+    pub thumbnail: Option<String>,
+    pub asset_uri: Option<String>,
+    pub spawn_uri: Option<String>,
+    pub path: Option<String>,
+    pub updated: Option<String>,
+    pub source_unipocket: bool,
+    pub source_redx: bool,
+}
+
+impl DiscoverItem {
+    pub fn key(&self) -> String {
+        if let Some(record_id) = &self.record_id {
+            return format!("{}/{}", self.owner_id, record_id);
+        }
+        if let Some(item_id) = &self.item_id {
+            return format!("up:{item_id}");
+        }
+        format!("{}:{}", self.owner_id, self.title)
+    }
+
+    pub fn record_uri(&self) -> Option<String> {
+        let record_id = self.record_id.as_ref()?;
+        if self.owner_id.is_empty() {
+            return None;
+        }
+        Some(format!("resrec:///{}/{}", self.owner_id, record_id))
+    }
+
+    pub fn category(&self) -> DiscoverCategory {
+        detect_category(
+            &self.record_type,
+            self.object_type.as_deref(),
+            &self.tags,
+            &self.title,
+        )
+    }
+
+    fn merge(&mut self, other: DiscoverItem) {
+        self.source_unipocket |= other.source_unipocket;
+        self.source_redx |= other.source_redx;
+        if self.description.is_empty() {
+            self.description = other.description;
+        }
+        if self.thumbnail.is_none() {
+            self.thumbnail = other.thumbnail;
+        }
+        if self.asset_uri.is_none() {
+            self.asset_uri = other.asset_uri;
+        }
+        if self.spawn_uri.is_none() {
+            self.spawn_uri = other.spawn_uri;
+        }
+        if self.path.is_none() {
+            self.path = other.path;
+        }
+        if self.item_id.is_none() {
+            self.item_id = other.item_id;
+        }
+        for tag in other.tags {
+            if !self.tags.iter().any(|existing| existing == &tag) {
+                self.tags.push(tag);
+            }
+        }
+    }
+}
+
+/// Fetch both indexes and return a mixed, de-duplicated result.
+pub async fn load(
+    query: String,
+    source: DiscoverSource,
+    category: DiscoverCategory,
+    language: Language,
+) -> Result<Vec<DiscoverItem>, String> {
+    let client = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(18))
+        .build()
+        .map_err(|error| error.to_string())?;
+
+    let query = query.trim().to_string();
+    let unipocket = async {
+        if !source.includes_unipocket() {
+            return Ok(Vec::new());
+        }
+        let result = if query.is_empty() {
+            recent_unipocket(&client, language).await
+        } else {
+            search_unipocket(&client, &query, language).await
+        };
+        result.map(|items| {
+            items
+                .into_iter()
+                .filter(|item| category == DiscoverCategory::All || item.category() == category)
+                .collect::<Vec<_>>()
+        })
+    };
+    let redx = async {
+        if !source.includes_redx() {
+            return Ok(Vec::new());
+        }
+        search_redx(&client, &query, category).await
+    };
+
+    let (unipocket, redx) = tokio::join!(unipocket, redx);
+    let mut errors = Vec::new();
+    let unipocket = match unipocket {
+        Ok(items) => items,
+        Err(error) => {
+            tracing::warn!(%error, "UniPocket discover request failed");
+            errors.push(format!("UniPocket: {error}"));
+            Vec::new()
+        }
+    };
+    let redx = match redx {
+        Ok(items) => items,
+        Err(error) => {
+            tracing::warn!(%error, "RedX discover request failed");
+            errors.push(format!("RedX: {error}"));
+            Vec::new()
+        }
+    };
+
+    let items = merge_sources(unipocket, redx);
+    if items.is_empty() && !errors.is_empty() {
+        return Err(errors.join(" · "));
+    }
+    Ok(items)
+}
+
+async fn recent_unipocket(
+    client: &reqwest::Client,
+    language: Language,
+) -> Result<Vec<DiscoverItem>, String> {
+    let response = client
+        .get(format!("{UNIPOCKET_API}/timeline"))
+        .query(&[("size", "60")])
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    let response = response
+        .error_for_status()
+        .map_err(|error| error.to_string())?;
+    let events: Vec<UpEvent> = response.json().await.map_err(|error| error.to_string())?;
+    let mut seen = HashSet::new();
+    let mut items = Vec::new();
+    for event in events {
+        let Some(item) = event.item else {
+            continue;
+        };
+        let Some(item) = normalize_unipocket(item, language) else {
+            continue;
+        };
+        if seen.insert(item.key()) {
+            items.push(item);
+        }
+    }
+    Ok(items)
+}
+
+async fn search_unipocket(
+    client: &reqwest::Client,
+    query: &str,
+    language: Language,
+) -> Result<Vec<DiscoverItem>, String> {
+    let response = client
+        .get(format!("{UNIPOCKET_API}/search"))
+        .query(&[("q", query), ("size", "40"), ("page", "1")])
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    let response = response
+        .error_for_status()
+        .map_err(|error| error.to_string())?;
+    let search: UpSearch = response.json().await.map_err(|error| error.to_string())?;
+    Ok(search
+        .items
+        .into_iter()
+        .filter_map(|item| normalize_unipocket(item, language))
+        .collect())
+}
+
+async fn search_redx(
+    client: &reqwest::Client,
+    query: &str,
+    category: DiscoverCategory,
+) -> Result<Vec<DiscoverItem>, String> {
+    let size = if query.is_empty() { "30" } else { "40" };
+    let mut params: Vec<(&str, &str)> = vec![("q", query), ("size", size), ("from", "0")];
+    for kind in category.redx_types() {
+        params.push(("type", kind));
+    }
+    let response = client
+        .get(format!("{REDX_API}/search.json"))
+        .query(&params)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    let response = response
+        .error_for_status()
+        .map_err(|error| error.to_string())?;
+    let search: RedxSearch = response.json().await.map_err(|error| error.to_string())?;
+    Ok(search
+        .hits
+        .into_iter()
+        .filter_map(normalize_redx)
+        .filter(|item| category == DiscoverCategory::All || item.category() == category)
+        .collect())
+}
+
+fn merge_sources(unipocket: Vec<DiscoverItem>, redx: Vec<DiscoverItem>) -> Vec<DiscoverItem> {
+    let mut output = Vec::new();
+    let mut positions = HashMap::new();
+    let max = unipocket.len().max(redx.len());
+    for index in 0..max {
+        for item in [unipocket.get(index).cloned(), redx.get(index).cloned()]
+            .into_iter()
+            .flatten()
+        {
+            let key = item.key();
+            if let Some(position) = positions.get(&key).copied() {
+                let existing: &mut DiscoverItem = &mut output[position];
+                existing.merge(item);
+            } else {
+                positions.insert(key, output.len());
+                output.push(item);
+            }
+        }
+    }
+    output
+}
+
+fn normalize_unipocket(item: UpItem, language: Language) -> Option<DiscoverItem> {
+    let object = item.object;
+    if object.id.is_empty() {
+        return None;
+    }
+    let title = {
+        let localized = item.title.pick(language);
+        if localized.trim().is_empty() {
+            object.name
+        } else {
+            localized
+        }
+    };
+    let tags: Vec<String> = item
+        .tags
+        .into_iter()
+        .map(|tag| tag.pick(language))
+        .filter(|tag| !tag.trim().is_empty())
+        .collect();
+    let object_type = object.object_type.filter(|value| !value.is_empty());
+    let record_type = if object.record_type.is_empty() {
+        "object".to_string()
+    } else {
+        object.record_type
+    };
+    let item_id = if item.id.is_empty() {
+        None
+    } else {
+        Some(item.id)
+    };
+    Some(DiscoverItem {
+        item_id,
+        title,
+        owner_id: object.owner_id,
+        owner_name: object.owner_name,
+        record_id: Some(object.id),
+        record_type,
+        object_type,
+        description: item.description.pick(language),
+        tags,
+        thumbnail: object.thumbnail_uri.as_deref().and_then(asset_url),
+        asset_uri: object.asset_uri,
+        spawn_uri: None,
+        path: Some(object.path).filter(|path| !path.is_empty()),
+        updated: Some(item.updated_at).filter(|value| !value.is_empty()),
+        source_unipocket: true,
+        source_redx: false,
+    })
+}
+
+fn normalize_redx(record: RedxRecord) -> Option<DiscoverItem> {
+    if record.id.is_empty() {
+        return None;
+    }
+    let owner_id = record.owner_id;
+    let record_type = if record.record_type.is_empty() {
+        "object".to_string()
+    } else {
+        record.record_type
+    };
+    let object_type = record.object_type.filter(|value| !value.is_empty());
+    let tags = record
+        .tags
+        .into_iter()
+        .filter(|tag| !tag.starts_with("raw_file_asset:") && !tag.starts_with("clip_asset:"))
+        .collect::<Vec<_>>();
+    let title = if record.name.is_empty() {
+        record.id.clone()
+    } else {
+        record.name
+    };
+    Some(DiscoverItem {
+        item_id: None,
+        title,
+        owner_id,
+        owner_name: record.owner_name,
+        record_id: Some(record.id),
+        record_type,
+        object_type,
+        description: String::new(),
+        tags,
+        thumbnail: record.thumbnail_uri.as_deref().and_then(asset_url),
+        asset_uri: record.asset_uri,
+        spawn_uri: record.spawn_uri,
+        path: record.path.filter(|path| !path.is_empty()),
+        updated: None,
+        source_unipocket: false,
+        source_redx: true,
+    })
+}
+
+fn asset_url(uri: &str) -> Option<String> {
+    resonite_api::models::asset_url(uri)
+}
+
+fn detect_category(
+    record_type: &str,
+    object_type: Option<&str>,
+    tags: &[String],
+    title: &str,
+) -> DiscoverCategory {
+    let record_type = record_type.to_ascii_lowercase();
+    let object_type = object_type.unwrap_or_default().to_ascii_lowercase();
+    let mut haystack = tags.join(" ").to_ascii_lowercase();
+    haystack.push(' ');
+    haystack.push_str(&title.to_ascii_lowercase());
+
+    if record_type == "world" || object_type.contains("world") || haystack.contains("world") {
+        return DiscoverCategory::Worlds;
+    }
+    if object_type.contains("avatar") || haystack.contains("avatar") {
+        return DiscoverCategory::Avatars;
+    }
+    if object_type.contains("model") || haystack.contains("3d model") || haystack.contains("model")
+    {
+        return DiscoverCategory::Models;
+    }
+    if object_type.contains("audio") || haystack.contains("audio") || haystack.contains("sound") {
+        return DiscoverCategory::Audio;
+    }
+    if object_type.contains("texture")
+        || object_type.contains("material")
+        || object_type.contains("video")
+        || object_type.contains("image")
+        || haystack.contains("texture")
+        || haystack.contains("material")
+        || haystack.contains("video")
+    {
+        return DiscoverCategory::Visuals;
+    }
+    DiscoverCategory::Other
+}
+
+#[derive(Debug, Deserialize)]
+struct UpSearch {
+    #[serde(default)]
+    items: Vec<UpItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpEvent {
+    #[serde(default)]
+    item: Option<UpItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpItem {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    title: Localized,
+    #[serde(default)]
+    description: Localized,
+    #[serde(default)]
+    tags: Vec<UpTag>,
+    #[serde(default)]
+    object: UpObject,
+    #[serde(default, rename = "updatedAt")]
+    updated_at: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct UpObject {
+    #[serde(default)]
+    id: String,
+    #[serde(default, rename = "ownerId")]
+    owner_id: String,
+    #[serde(default, rename = "ownerName")]
+    owner_name: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default, rename = "recordType")]
+    record_type: String,
+    #[serde(default, rename = "objectType")]
+    object_type: Option<String>,
+    #[serde(default, rename = "assetUri")]
+    asset_uri: Option<String>,
+    #[serde(default, rename = "thumbnailUri")]
+    thumbnail_uri: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct UpTag {
+    #[serde(default)]
+    en: String,
+    #[serde(default)]
+    ja: String,
+    #[serde(default)]
+    ko: String,
+}
+
+impl UpTag {
+    fn pick(&self, language: Language) -> String {
+        let preferred = match language {
+            Language::Ja => &self.ja,
+            Language::Zh | Language::En => &self.en,
+        };
+        [preferred, &self.en, &self.ja, &self.ko]
+            .into_iter()
+            .find(|value| !value.trim().is_empty())
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct Localized {
+    #[serde(default)]
+    en: String,
+    #[serde(default)]
+    ja: String,
+    #[serde(default)]
+    ko: String,
+}
+
+impl Localized {
+    fn pick(&self, language: Language) -> String {
+        let preferred = match language {
+            Language::Ja => &self.ja,
+            Language::Zh | Language::En => &self.en,
+        };
+        [preferred, &self.en, &self.ja, &self.ko]
+            .into_iter()
+            .find(|value| !value.trim().is_empty())
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RedxSearch {
+    #[serde(default)]
+    hits: Vec<RedxRecord>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RedxRecord {
+    #[serde(default, rename = "ownerId")]
+    owner_id: String,
+    #[serde(default, rename = "ownerName")]
+    owner_name: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default, rename = "recordType")]
+    record_type: String,
+    #[serde(default, rename = "objectType")]
+    object_type: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default, rename = "assetUri")]
+    asset_uri: Option<String>,
+    #[serde(default, rename = "spawnUri")]
+    spawn_uri: Option<String>,
+    #[serde(default, rename = "thumbnailUri")]
+    thumbnail_uri: Option<String>,
+}
+
+/// Demo data for `--demo`; it deliberately uses the same shape as the live
+/// clients so the page can be inspected without touching either service.
+pub fn demo_items(language: Language) -> Vec<DiscoverItem> {
+    let copy = |en: &str, ja: &str, zh: &str| match language {
+        Language::Ja => ja.to_string(),
+        Language::Zh => zh.to_string(),
+        Language::En => en.to_string(),
+    };
+    let mut items = vec![
+        demo_item(
+            Some("040f2df5-7465-4ff4-a9f9-40ac4ad7a2f4"),
+            "Lens flare MK.III : MirPASEC",
+            "U-mirpasec",
+            "MirPASEC",
+            "R-01a26961-780b-75ac-a8a7-f283f4536c68",
+            "object",
+            None,
+            copy(
+                "A softer lens flare with adjustable halos and light shafts. The halo now passes through walls.",
+                "ハローと光条を調整したレンズフレア。ハローが壁を透過するようになりました。",
+                "调整了光晕与光束的镜头光晕。光晕现在可以穿透墙壁。",
+            ),
+            &["Art", "Tool"],
+            Some("resdb:///ad007fc07789abbbc4f9aeb5c63722d0aba065f977ec049b0a3f480d6501744f.webp"),
+            Some("resdb:///6b905625c55d8656b0f8bb9b2d9a55a6111a7f8fc1bcf59351425d4cd7cb220f.brson"),
+            "Inventory\\MirPASEC items\\Decorations\\Lens flare MK.III",
+            true,
+            false,
+        ),
+        demo_item(
+            Some("3d05224e-6a39-4ecc-8afe-df774175e679"),
+            "Realistic panda",
+            "U-MarkN",
+            "MarkN",
+            "R-01a17da9-d112-76e5-b11a-adb7c92c4b97",
+            "object",
+            Some("common_avatar"),
+            copy(
+                "A giant panda avatar with a viewpoint on its back and room for eight passengers.",
+                "背中に視点があり、8人まで乗れるジャイアントパンダのアバター。",
+                "视角位于背上的大熊猫 avatar，最多可以搭载八个人。",
+            ),
+            &["Avatar", "3D model"],
+            Some("resdb:///ec919995b69b24b710be7d2936f2d0f7b86590ce3252c2e407c8d53e52f0655f.webp"),
+            Some("resdb:///a70e7daa535b45ec5234050deb416c7139ee92a3ee0b61943d3a08e4cfe0a50d.brson"),
+            "Inventory\\Avatars\\Free avatars",
+            true,
+            true,
+        ),
+        demo_item(
+            None,
+            "Avatar",
+            "G-Creator-Jam",
+            "Creator Jam",
+            "R-20fd5979-65f0-43b1-a2a6-b2bb79888c0b",
+            "object",
+            Some("common_avatar"),
+            copy(
+                "A small common avatar from the Creator Jam public folder.",
+                "Creator Jam の公開フォルダにある小さな共通アバター。",
+                "Creator Jam 公共文件夹里的一个小型通用 avatar。",
+            ),
+            &["common_avatar", "avatar"],
+            Some("resdb:///8ba1ae7e8531ba34903440f57ef0abc3118c749b5cea879d3d4f03c8329550b8.webp"),
+            Some("resdb:///b4dd53e90d0a10e502ec18515c72ab224b9167d4a171fde6aa64c10b10a210ba.brson"),
+            "Inventory\\Creator Jam Public\\Avatars\\IK less Avatars",
+            false,
+            true,
+        ),
+        demo_item(
+            None,
+            "EffectSequencer",
+            "U-KPere",
+            "K-Pere",
+            "R-019fbba2-f965-7c87-89dd-a0de151dcc58",
+            "object",
+            None,
+            copy(
+                "A panel for turning the active effects of a performance on and off.",
+                "演出のアクティブを On/Off できるシーケンサパネル。",
+                "用于开关演出效果的活动面板。",
+            ),
+            &["Tool", "UniFesta Kotobuki"],
+            Some("resdb:///c8cbdc22213befb7f585f3fd962b9390f4021c010bb05f61bc404d029ea174d0.webp"),
+            Some("resdb:///7664154c7bb487eb624cf0e9cd3e3927a4a4d19342d401b2c3ef917c9ea5bd9d.brson"),
+            "Inventory\\K-Pere Share\\Mobile Effects",
+            true,
+            false,
+        ),
+        demo_item(
+            None,
+            "MusicalClock",
+            "U-KPere",
+            "K-Pere",
+            "R-01a0a57e-40a6-4f6d-9a3c-7f1e3c8b2a10",
+            "object",
+            None,
+            copy(
+                "A musical clock with three animations and a small shelf for a favourite item.",
+                "3種類のアニメーションと、お気に入りを置ける小さな棚があるからくり時計。",
+                "带三种动画和一个小搁板的音乐时钟。",
+            ),
+            &["Art", "toy"],
+            None,
+            Some("resdb:///6b905625c55d8656b0f8bb9b2d9a55a6111a7f8fc1bcf59351425d4cd7cb220f.brson"),
+            "Inventory\\K-Pere Share\\Decorations",
+            false,
+            true,
+        ),
+        demo_item(
+            None,
+            "Neon Conservatory",
+            "U-DemoMori",
+            "Mori",
+            "R-01a1c8f0-3b1c-4f6e-9a71-5e1c3d2b4a60",
+            "world",
+            Some("world"),
+            copy(
+                "A quiet glasshouse of neon ferns and slow rain, built for late-night conversations.",
+                "ネオンのシダと静かな雨の温室。夜更かしの会話のために作られました。",
+                "安静的霓虹蕨类温室，适合深夜聊天。",
+            ),
+            &["Social", "World"],
+            Some("resdb:///8ba1ae7e8531ba34903440f57ef0abc3118c749b5cea879d3d4f03c8329550b8.webp"),
+            None,
+            "Inventory\\Worlds\\Neon Conservatory",
+            false,
+            true,
+        ),
+        demo_item(
+            None,
+            "Group Photo Camera",
+            "U-yoshi1123-",
+            "Yoshi",
+            "R-01a2c8f0-1b2c-4f6e-8a71-5e1c3d2b4a61",
+            "object",
+            None,
+            copy(
+                "A camera that arranges everyone in frame and uploads the result to Misskey.",
+                "全員をフレームに収めて Misskey にアップロードするカメラ。",
+                "把所有人排进画面并上传到 Misskey 的相机。",
+            ),
+            &["Tool", "Camera"],
+            Some("resdb:///e0ff16209820c7303cfc56057a24e747146dabdf59408f90fb698595a014a3dc.webp"),
+            Some("resdb:///6b905625c55d8656b0f8bb9b2d9a55a6111a7f8fc1bcf59351425d4cd7cb220f.brson"),
+            "Inventory\\Yoshi\\Tools",
+            true,
+            false,
+        ),
+        demo_item(
+            None,
+            "Photogrammetry offering box",
+            "U-1nPBv5krLt2",
+            "Nyaaot",
+            "R-01a19ca2-c9b9-713d-8271-4c3944654902",
+            "object",
+            None,
+            copy(
+                "A photogrammetry scan of a small offering box, useful for shrine and market builds.",
+                "小さな賽銭箱のフォトグラメトリスキャン。神社や市場の建築に。",
+                "一个小型供奉箱的摄影测量扫描，适合神社或市场场景。",
+            ),
+            &["Asset", "3D model"],
+            Some("resdb:///0572de2d28710052f9c7c443b7536dcbe4059a78e0ea4880996b8f632804e85f.webp"),
+            Some("resdb:///1eb2188fd66712d356acf7e56142c0f8a1750505b37c59afba3f81ab771df502.brson"),
+            "Inventory\\Nyaaot\\Props",
+            false,
+            true,
+        ),
+    ];
+    for item in &mut items {
+        item.spawn_uri = item.record_uri();
+    }
+    items
+}
+
+#[allow(clippy::too_many_arguments)]
+fn demo_item(
+    item_id: Option<&str>,
+    title: &str,
+    owner_id: &str,
+    owner_name: &str,
+    record_id: &str,
+    record_type: &str,
+    object_type: Option<&str>,
+    description: String,
+    tags: &[&str],
+    thumbnail: Option<&str>,
+    asset_uri: Option<&str>,
+    path: &str,
+    source_unipocket: bool,
+    source_redx: bool,
+) -> DiscoverItem {
+    DiscoverItem {
+        item_id: item_id.map(str::to_string),
+        title: title.to_string(),
+        owner_id: owner_id.to_string(),
+        owner_name: owner_name.to_string(),
+        record_id: Some(record_id.to_string()),
+        record_type: record_type.to_string(),
+        object_type: object_type.map(str::to_string),
+        description,
+        tags: tags.iter().map(|tag| tag.to_string()).collect(),
+        thumbnail: thumbnail.and_then(asset_url),
+        asset_uri: asset_uri.map(str::to_string),
+        spawn_uri: None,
+        path: Some(path.to_string()),
+        updated: None,
+        source_unipocket,
+        source_redx,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn localized_text_prefers_the_selected_language() {
+        let text = Localized {
+            en: "English".into(),
+            ja: "日本語".into(),
+            ko: "한국어".into(),
+        };
+        assert_eq!(text.pick(Language::En), "English");
+        assert_eq!(text.pick(Language::Ja), "日本語");
+        assert_eq!(text.pick(Language::Zh), "English");
+    }
+
+    #[test]
+    fn duplicate_records_merge_sources_and_keep_editorial_copy() {
+        let up = DiscoverItem {
+            title: "Curated".into(),
+            owner_id: "U-1".into(),
+            record_id: Some("R-1".into()),
+            description: "Description".into(),
+            source_unipocket: true,
+            ..Default::default()
+        };
+        let redx = DiscoverItem {
+            title: "Raw".into(),
+            owner_id: "U-1".into(),
+            record_id: Some("R-1".into()),
+            source_redx: true,
+            asset_uri: Some("resdb:///x.brson".into()),
+            ..Default::default()
+        };
+        let merged = merge_sources(vec![up], vec![redx]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].title, "Curated");
+        assert!(merged[0].source_unipocket);
+        assert!(merged[0].source_redx);
+        assert_eq!(merged[0].asset_uri.as_deref(), Some("resdb:///x.brson"));
+    }
+
+    #[test]
+    fn categories_follow_record_and_object_types() {
+        assert_eq!(
+            detect_category("world", None, &[], "Somewhere"),
+            DiscoverCategory::Worlds
+        );
+        assert_eq!(
+            detect_category("object", Some("common_avatar"), &[], "Person"),
+            DiscoverCategory::Avatars
+        );
+        assert_eq!(
+            detect_category("object", Some("texture"), &[], "Wall"),
+            DiscoverCategory::Visuals
+        );
+        assert_eq!(
+            detect_category("object", None, &["Audio".into()], "Clip"),
+            DiscoverCategory::Audio
+        );
+    }
+}

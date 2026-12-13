@@ -8,7 +8,7 @@ inventory in one window.
 
 ![Chat view](docs/chat.png)
 
-*Screenshot from `--demo`; every name, world, and message is fictional.*
+*Screenshot from `--demo`; conversations and contact data are fictional. The discovery page includes a few public sample items.*
 
 ## Run
 

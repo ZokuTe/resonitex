@@ -1,5 +1,6 @@
 mod assets;
 mod demo;
+mod discover;
 mod format;
 mod game;
 mod i18n;

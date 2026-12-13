@@ -16,6 +16,7 @@ use resonite_api::models::{
 };
 use resonite_api::session_hash;
 
+use crate::discover::{DiscoverCategory, DiscoverItem, DiscoverSource};
 use crate::format;
 use crate::i18n::{Language, Localizer};
 use crate::net::{self, Command, ContactAction, Net, UploadStage};
@@ -126,6 +127,7 @@ impl SettingsTab {
 pub enum Page {
     Chats,
     Worlds,
+    Discover,
     Status,
     Inventory,
     Contacts,
@@ -138,6 +140,7 @@ impl Page {
         match self {
             Self::Chats => "chat",
             Self::Worlds => "world",
+            Self::Discover => "compass",
             Self::Status => "server",
             Self::Inventory => "inbox",
             Self::Contacts => "users",
@@ -573,6 +576,10 @@ pub enum UiEvent {
         cache_to: PathBuf,
     },
     UpdateCheck(Result<Option<crate::update::UpdateInfo>, String>),
+    Discover {
+        seq: u64,
+        result: Result<Vec<DiscoverItem>, String>,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -738,6 +745,16 @@ pub struct Root {
     pub(crate) panorama_source: Option<Arc<crate::ui::panorama::Equirect>>,
     pub(crate) panorama_frame: Option<Arc<RenderImage>>,
     panorama_frame_at: Option<std::time::Instant>,
+
+    pub(crate) discover_search: Entity<Input>,
+    pub(crate) discover_source: DiscoverSource,
+    pub(crate) discover_category: DiscoverCategory,
+    pub(crate) discover_items: Vec<DiscoverItem>,
+    pub(crate) discover_loading: bool,
+    pub(crate) discover_error: Option<String>,
+    pub(crate) discover_query: String,
+    pub(crate) discover_selected: Option<String>,
+    discover_seq: u64,
 
     pub(crate) selected_peer: Option<String>,
     pub(crate) page_contact: Option<String>,
@@ -966,6 +983,18 @@ impl Root {
                 },
             )
         });
+        let discover_search = cx.new(|cx| {
+            Input::new(
+                cx,
+                l10n.text("discover-search-placeholder"),
+                InputStyle {
+                    height: 32.0,
+                    font_size: 12.5,
+                    padding_x: 9.0,
+                    ..Default::default()
+                },
+            )
+        });
         let folder_input = cx.new(|cx| {
             Input::new(
                 cx,
@@ -1055,6 +1084,7 @@ impl Root {
                 .as_deref()
                 .and_then(|p| match p {
                     "worlds" => Some(Page::Worlds),
+                    "discover" => Some(Page::Discover),
                     "status" => Some(Page::Status),
                     "inventory" => Some(Page::Inventory),
                     "contacts" => Some(Page::Contacts),
@@ -1180,6 +1210,15 @@ impl Root {
             panorama_source: None,
             panorama_frame: None,
             panorama_frame_at: None,
+            discover_search,
+            discover_source: DiscoverSource::All,
+            discover_category: DiscoverCategory::All,
+            discover_items: Vec::new(),
+            discover_loading: false,
+            discover_error: None,
+            discover_query: String::new(),
+            discover_selected: None,
+            discover_seq: 0,
             events: Vec::new(),
             contact_filter: ContactFilter::All,
             activity_filter: ActivityFilter::All,
@@ -1266,6 +1305,14 @@ impl Root {
         cx.subscribe(&root.world_search, |this, _, event, cx| {
             if matches!(event, InputEvent::Submitted) {
                 this.reload_worlds(cx);
+            }
+        })
+        .detach();
+        cx.subscribe(&root.discover_search, |this, _, event, cx| {
+            if matches!(event, InputEvent::Submitted) {
+                this.run_discover_search(cx);
+            } else if matches!(event, InputEvent::Changed) {
+                cx.notify();
             }
         })
         .detach();
@@ -1357,6 +1404,9 @@ impl Root {
             self.ensure_contact_selection();
             if self.page == Page::Worlds {
                 self.reload_worlds(cx);
+            }
+            if self.page == Page::Discover {
+                self.reload_discover(cx);
             }
             if self.page == Page::Status {
                 self.load_server_status(cx);
@@ -1567,6 +1617,40 @@ impl Root {
                 }
                 cx.notify();
             }
+            UiEvent::Discover { seq, result } => {
+                if seq != self.discover_seq {
+                    return;
+                }
+                self.discover_loading = false;
+                match result {
+                    Ok(items) => {
+                        self.discover_items = items;
+                        self.discover_error = None;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "discover request failed");
+                        self.discover_items.clear();
+                        self.discover_error = Some(error);
+                    }
+                }
+                if let Some(selected) = self.discover_selected.clone()
+                    && !self
+                        .discover_items
+                        .iter()
+                        .any(|item| item.key() == selected)
+                {
+                    self.discover_selected = None;
+                }
+                let thumbnails: Vec<String> = self
+                    .discover_items
+                    .iter()
+                    .filter_map(|item| item.thumbnail.clone())
+                    .collect();
+                for url in thumbnails {
+                    self.ensure_asset_image(&url);
+                }
+                cx.notify();
+            }
             UiEvent::Avatar {
                 user_id,
                 url,
@@ -1768,6 +1852,9 @@ impl Root {
                 }
                 if self.page == Page::Worlds {
                     self.reload_worlds(cx);
+                }
+                if self.page == Page::Discover {
+                    self.reload_discover(cx);
                 }
                 if self.page == Page::Status {
                     self.load_server_status(cx);
@@ -4355,6 +4442,7 @@ impl Root {
                 }
             }
             Page::Worlds => self.reload_worlds(cx),
+            Page::Discover => self.reload_discover(cx),
             Page::Status => self.load_server_status(cx),
             Page::Inventory => self.refresh_inventory(cx),
             Page::Contacts => self.refresh_contacts(cx),
@@ -4384,6 +4472,7 @@ impl Root {
             match page {
                 Page::Chats => "chats",
                 Page::Worlds => "worlds",
+                Page::Discover => "discover",
                 Page::Status => "status",
                 Page::Inventory => "inventory",
                 Page::Contacts => "contacts",
@@ -4401,6 +4490,9 @@ impl Root {
         }
         if page == Page::Worlds && self.worlds.is_empty() && !self.worlds_loading {
             self.reload_worlds(cx);
+        }
+        if page == Page::Discover && self.discover_items.is_empty() && !self.discover_loading {
+            self.reload_discover(cx);
         }
         if page == Page::Status && self.status_data.is_none() && !self.status_loading {
             self.load_server_status(cx);
@@ -4471,6 +4563,128 @@ impl Root {
         self.prefs.check_updates_on_startup = Some(enabled);
         self.prefs.save();
         cx.notify();
+    }
+
+    pub(crate) fn set_discover_source(&mut self, source: DiscoverSource, cx: &mut Context<Self>) {
+        if self.discover_source == source {
+            return;
+        }
+        self.discover_source = source;
+        self.reload_discover(cx);
+    }
+
+    pub(crate) fn set_discover_category(
+        &mut self,
+        category: DiscoverCategory,
+        cx: &mut Context<Self>,
+    ) {
+        if self.discover_category == category {
+            return;
+        }
+        self.discover_category = category;
+        self.reload_discover(cx);
+    }
+
+    pub(crate) fn run_discover_search(&mut self, cx: &mut Context<Self>) {
+        self.reload_discover(cx);
+    }
+
+    pub(crate) fn reload_discover(&mut self, cx: &mut Context<Self>) {
+        let query = self.discover_search.read(cx).text().trim().to_string();
+        self.discover_query = query.clone();
+        self.discover_selected = None;
+        self.discover_error = None;
+        self.discover_items.clear();
+
+        if self.demo {
+            let mut items = crate::discover::demo_items(self.l10n.language());
+            items.retain(|item| match self.discover_source {
+                DiscoverSource::All => true,
+                DiscoverSource::UniPocket => item.source_unipocket,
+                DiscoverSource::RedX => item.source_redx,
+            });
+            if self.discover_category != DiscoverCategory::All {
+                items.retain(|item| item.category() == self.discover_category);
+            }
+            self.discover_items = items;
+            self.discover_loading = false;
+            let thumbnails: Vec<String> = self
+                .discover_items
+                .iter()
+                .filter_map(|item| item.thumbnail.clone())
+                .collect();
+            for url in thumbnails {
+                self.ensure_asset_image(&url);
+            }
+            cx.notify();
+            return;
+        }
+
+        self.discover_seq += 1;
+        let seq = self.discover_seq;
+        let source = self.discover_source;
+        let category = self.discover_category;
+        let language = self.l10n.language();
+        let tx = self.ui_tx.clone();
+        self.discover_loading = true;
+        self.runtime.spawn(async move {
+            let result = crate::discover::load(query, source, category, language).await;
+            let _ = tx.send(UiEvent::Discover { seq, result }).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn select_discover(&mut self, key: String, cx: &mut Context<Self>) {
+        let Some(item) = self
+            .discover_items
+            .iter()
+            .find(|item| item.key() == key)
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(url) = item.thumbnail.as_deref() {
+            self.ensure_asset_image(url);
+        }
+        self.discover_selected = Some(key);
+        cx.notify();
+    }
+
+    pub(crate) fn close_discover(&mut self, cx: &mut Context<Self>) {
+        self.discover_selected = None;
+        cx.notify();
+    }
+
+    pub(crate) fn copy_discover_record(&mut self, cx: &mut Context<Self>) {
+        let Some(uri) = self
+            .discover_selected
+            .as_ref()
+            .and_then(|key| self.discover_items.iter().find(|item| &item.key() == key))
+            .and_then(DiscoverItem::record_uri)
+        else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(uri));
+        self.notify_info(self.l10n.text("discover-copied-record"));
+        cx.notify();
+    }
+
+    pub(crate) fn open_discover_page(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self
+            .discover_selected
+            .as_ref()
+            .and_then(|key| self.discover_items.iter().find(|item| &item.key() == key))
+        else {
+            return;
+        };
+        let Some(item_id) = item.item_id.as_deref() else {
+            return;
+        };
+        let locale = match self.l10n.language() {
+            Language::Ja => "ja",
+            Language::En | Language::Zh => "en",
+        };
+        cx.open_url(&format!("https://uni-pocket.com/{locale}/items/{item_id}"));
     }
 
     pub(crate) fn set_accent(&mut self, accent: theme::Accent, cx: &mut Context<Self>) {
@@ -4684,6 +4898,9 @@ impl Root {
         }
         self.apply_placeholders(cx);
         self.refresh_threads();
+        if self.page == Page::Discover {
+            self.reload_discover(cx);
+        }
         cx.notify();
     }
 
@@ -4699,6 +4916,7 @@ impl Root {
         let tag = self.l10n.text("placeholder-tag");
         let inventory_search = self.l10n.text("placeholder-inventory-search");
         let world_search = self.l10n.text("placeholder-world-search");
+        let discover_search = self.l10n.text("discover-search-placeholder");
         let folder_name = self.l10n.text("placeholder-folder-name");
         let delete_confirm = self.l10n.text("placeholder-delete-confirm");
         let game_args = self.l10n.text("placeholder-game-args");
@@ -4724,6 +4942,8 @@ impl Root {
             .update(cx, |input, cx| input.set_placeholder(inventory_search, cx));
         self.world_search
             .update(cx, |input, cx| input.set_placeholder(world_search, cx));
+        self.discover_search
+            .update(cx, |input, cx| input.set_placeholder(discover_search, cx));
         self.folder_input
             .update(cx, |input, cx| input.set_placeholder(folder_name, cx));
         self.delete_confirm

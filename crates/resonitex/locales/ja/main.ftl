@@ -316,6 +316,44 @@ inventory-type-audio = オーディオ
 inventory-type-texture = テクスチャ
 inventory-type-file = ファイル
 
+# 発見
+discover-title = 発見
+discover-search-placeholder = UniPocket と RedX を検索
+discover-sources = ソース
+discover-source-all = すべてのソース
+discover-source-unipocket = UniPocket
+discover-source-redx = RedX
+discover-source-both = ミックス
+discover-source-unknown = 不明
+discover-categories = カテゴリ
+discover-cat-all = すべて
+discover-cat-avatars = アバター
+discover-cat-models = モデル
+discover-cat-worlds = ワールド
+discover-cat-audio = オーディオ
+discover-cat-visuals = ビジュアル
+discover-cat-other = その他
+discover-subtitle-browse = UniPocket と RedX の公開アイテム
+discover-subtitle-results = UniPocket と RedX から { $count } 件
+discover-subtitle-loading = コミュニティインデックスを照会中…
+discover-subtitle-error = コミュニティインデックスを利用できません
+discover-loading = コミュニティインデックスを検索中
+discover-loading-body = UniPocket と RedX から公開アイテムを取得しています。
+discover-empty = アイテムが見つかりません
+discover-empty-body = 別の語句、ソース、カテゴリを試してください。
+discover-error = コミュニティインデックスに接続できません。
+discover-open-page = アイテムページを開く
+discover-copy-record = レコードリンクをコピー
+discover-copied-record = レコードリンクをコピーしました。
+discover-details = 詳細
+discover-category = カテゴリ
+discover-path = パス
+discover-record = レコード
+discover-updated = 更新
+discover-tags = タグ
+discover-description = 説明
+discover-no-description = 説明はありません。
+
 # ワールドとセッション
 nav-worlds = ワールド
 placeholder-world-search = ワールドやタグを検索

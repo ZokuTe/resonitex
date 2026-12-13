@@ -354,6 +354,44 @@ weekday-fri = Fri
 weekday-sat = Sat
 weekday-sun = Sun
 
+# Discover
+discover-title = Discover
+discover-search-placeholder = Search UniPocket and RedX
+discover-sources = Sources
+discover-source-all = All sources
+discover-source-unipocket = UniPocket
+discover-source-redx = RedX
+discover-source-both = Mixed
+discover-source-unknown = Unknown
+discover-categories = Categories
+discover-cat-all = Everything
+discover-cat-avatars = Avatars
+discover-cat-models = Models
+discover-cat-worlds = Worlds
+discover-cat-audio = Audio
+discover-cat-visuals = Visuals
+discover-cat-other = Other
+discover-subtitle-browse = Public items from UniPocket and RedX
+discover-subtitle-results = { $count } results from UniPocket and RedX
+discover-subtitle-loading = Querying community indexes…
+discover-subtitle-error = Community indexes are unavailable
+discover-loading = Searching community indexes
+discover-loading-body = Querying UniPocket and RedX for public items.
+discover-empty = Nothing found
+discover-empty-body = Try a different term, source, or category.
+discover-error = Could not reach the community indexes.
+discover-open-page = Open item page
+discover-copy-record = Copy record link
+discover-copied-record = Record link copied.
+discover-details = Details
+discover-category = Category
+discover-path = Path
+discover-record = Record
+discover-updated = Updated
+discover-tags = Tags
+discover-description = Description
+discover-no-description = No description provided.
+
 # Worlds and sessions
 nav-worlds = Worlds
 placeholder-world-search = Search worlds and tags

@@ -21,6 +21,7 @@ icons!(
     "alert",
     "chat",
     "check",
+    "compass",
     "chevron-down",
     "chevron-left",
     "chevron-right",

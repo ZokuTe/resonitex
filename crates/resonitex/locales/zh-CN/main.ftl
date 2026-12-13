@@ -316,6 +316,44 @@ inventory-type-audio = 音频
 inventory-type-texture = 纹理
 inventory-type-file = 文件
 
+# 发现
+discover-title = 发现
+discover-search-placeholder = 搜索 UniPocket 与 RedX
+discover-sources = 来源
+discover-source-all = 全部来源
+discover-source-unipocket = UniPocket
+discover-source-redx = RedX
+discover-source-both = 混合
+discover-source-unknown = 未知
+discover-categories = 分类
+discover-cat-all = 全部
+discover-cat-avatars = 角色
+discover-cat-models = 模型
+discover-cat-worlds = 世界
+discover-cat-audio = 音频
+discover-cat-visuals = 视觉
+discover-cat-other = 其他
+discover-subtitle-browse = 浏览 UniPocket 与 RedX 的公开物品
+discover-subtitle-results = 来自 UniPocket 与 RedX 的 { $count } 个结果
+discover-subtitle-loading = 正在查询社区索引…
+discover-subtitle-error = 社区索引暂时不可用
+discover-loading = 正在搜索社区索引
+discover-loading-body = 正在从 UniPocket 与 RedX 获取公开物品。
+discover-empty = 没有找到物品
+discover-empty-body = 试试其他关键词、来源或分类。
+discover-error = 无法连接社区索引。
+discover-open-page = 打开发布页
+discover-copy-record = 复制记录链接
+discover-copied-record = 已复制记录链接。
+discover-details = 详情
+discover-category = 分类
+discover-path = 路径
+discover-record = 记录
+discover-updated = 更新
+discover-tags = 标签
+discover-description = 简介
+discover-no-description = 暂无简介。
+
 # 世界与房间
 nav-worlds = 世界
 placeholder-world-search = 搜索世界或标签

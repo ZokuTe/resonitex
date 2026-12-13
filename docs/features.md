@@ -105,6 +105,31 @@ sessions built from them.
 - **Panorama**: world and session thumbnails are monoscopic 360° photographs.
   Drag the preview to pan around the world.
 
+## Item discovery
+
+The Discover page mixes two public Resonite item indexes in one quiet card
+grid:
+
+- **Sources**: All, UniPocket and RedX. UniPocket contributes curated,
+  localized metadata and a recent-updates feed; RedX contributes raw records,
+  folders and world records. Results with the same record id are merged and
+  marked as coming from both.
+- **Categories**: everything, avatars, models, worlds, audio, visuals and other.
+  The category narrows the RedX query and filters UniPocket copies locally.
+- **Search**: Enter or the search icon queries both services. The page keeps
+  working when one source is down, and falls back to a clear error with a retry
+  only when both are unavailable.
+- **Cards** show the public thumbnail, source badge, title, creator and
+  category. Selecting one opens a detail pane with the description, path,
+  record URI, tags and dates. Thumbnails are cached locally, and the record
+  link can be copied.
+- **Demo data** is used in `--demo`, so the page can be inspected without
+  touching either community service.
+
+The API details and availability notes are in
+[community-indexers.md](community-indexers.md). Neither index is required for
+the rest of the app.
+
 ## Server status
 
 The Server status page combines four independent public sources in one view:
@@ -231,6 +256,6 @@ main navigation sidebar can be collapsed or expanded, stays out of the way at
 - Cached contacts and messages are readable while offline. The hub reconnects on
   its own; idempotent HTTP reads retry once on a transport error, and a failed
   conversation load can be retried by opening it again.
-- No telemetry and no analytics. The optional update check is the only request
-  outside Resonite and the public status/Steam feeds; it contacts the GitHub
-  Releases API.
+- No telemetry and no analytics. Outside Resonite, the app only contacts the
+  public status/Steam feeds, the GitHub Releases update check, and — when the
+  Discover page is used — the UniPocket and RedX community indexes.
