@@ -221,6 +221,8 @@ main navigation sidebar can be collapsed or expanded, stays out of the way at
   [command line arguments](https://wiki.resonite.com/Command_line_arguments).
 - **Data** keeps the database path, cached-message count and clear-history
   action.
+- **About** shows the version and credits, checks the public GitHub Releases
+  feed, and links to a newer release. Startup checks can be disabled.
 
 ## Local-first
 
@@ -229,4 +231,6 @@ main navigation sidebar can be collapsed or expanded, stays out of the way at
 - Cached contacts and messages are readable while offline. The hub reconnects on
   its own; idempotent HTTP reads retry once on a transport error, and a failed
   conversation load can be retried by opening it again.
-- No telemetry, no analytics, and no third-party servers.
+- No telemetry and no analytics. The optional update check is the only request
+  outside Resonite and the public status/Steam feeds; it contacts the GitHub
+  Releases API.

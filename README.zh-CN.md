@@ -28,13 +28,6 @@ cargo run -p resonitex -- --demo  # 使用虚构的本地数据，不联网
 - 同一时间只能登录一个账户。
 - 仅支持 Wayland。X11 支持在构建时被禁用。
 
-## 致谢
-
-- Resonite 及其 API 由 Yellow Dog Man Studios 开发。Resonitex 是非官方项目，与其没有关联。
-- 协议细节参考了社区项目 [resonitepy](https://github.com/brodokk/resonitepy)、[ReCon](https://github.com/Nutcake/ReCon) 和 [ResoNet-Lib](https://github.com/Reso-Net/ResoNet-Lib)。
-- 库存上传封装和 BRSON 编码方式改编自 [Cyberia](https://git.gay/zutyosh/Cyberia)（MIT，Copyright (c) 2026 Zutyo.sh）。
-- [Lucide](https://lucide.dev) 图标（ISC）、[GPUI](https://github.com/zed-industries/zed)（Apache-2.0）、Sarasa Gothic（SIL OFL，系统字体）。
-
 ## 许可证
 
 MIT。见 [LICENSE](LICENSE)。

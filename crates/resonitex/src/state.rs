@@ -572,6 +572,7 @@ pub enum UiEvent {
         data_to: PathBuf,
         cache_to: PathBuf,
     },
+    UpdateCheck(Result<Option<crate::update::UpdateInfo>, String>),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -704,6 +705,7 @@ pub struct Root {
     pub(crate) asset_image_failed: HashSet<String>,
     pub(crate) audio: AudioState,
 
+    pub(crate) update: crate::update::UpdateState,
     pub(crate) status_data: Option<net::ServerStatusData>,
     pub(crate) status_loading: bool,
     status_incidents_seen: Option<HashSet<u64>>,
@@ -1142,6 +1144,7 @@ impl Root {
             asset_image_pending: HashSet::new(),
             asset_image_failed: HashSet::new(),
             audio: AudioState::default(),
+            update: crate::update::UpdateState::default(),
             status_data: None,
             status_loading: false,
             status_incidents_seen: None,
@@ -1415,6 +1418,10 @@ impl Root {
             .detach();
         }
 
+        if !self.demo && self.prefs.auto_check_updates() {
+            self.check_updates(cx);
+        }
+
         if self.demo {
             self.load_cached(cx);
         } else if self.screen == Screen::Main {
@@ -1544,6 +1551,22 @@ impl Root {
     fn on_ui_event(&mut self, event: UiEvent, cx: &mut Context<Self>) {
         match event {
             UiEvent::Net(event) => self.on_net(event, cx),
+            UiEvent::UpdateCheck(result) => {
+                self.update.checking = false;
+                self.update.checked = true;
+                match result {
+                    Ok(available) => {
+                        self.update.available = available;
+                        self.update.error = None;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "update check failed");
+                        self.update.available = None;
+                        self.update.error = Some(error);
+                    }
+                }
+                cx.notify();
+            }
             UiEvent::Avatar {
                 user_id,
                 url,
@@ -4426,6 +4449,27 @@ impl Root {
         self.prefs.save();
         self.net.send(Command::SetOnlineStatus(status));
         self.user_menu_open = false;
+        cx.notify();
+    }
+
+    pub(crate) fn check_updates(&mut self, cx: &mut Context<Self>) {
+        if self.update.checking {
+            return;
+        }
+        self.update.checking = true;
+        self.update.error = None;
+        cx.notify();
+
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = crate::update::check().await;
+            let _ = tx.send(UiEvent::UpdateCheck(result)).await;
+        });
+    }
+
+    pub(crate) fn set_auto_check_updates(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.prefs.check_updates_on_startup = Some(enabled);
+        self.prefs.save();
         cx.notify();
     }
 

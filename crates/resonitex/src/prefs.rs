@@ -283,11 +283,17 @@ pub struct Prefs {
     pub online_status: Option<String>,
     #[serde(default)]
     pub close_action: CloseAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_updates_on_startup: Option<bool>,
     #[serde(default)]
     pub game_launch: crate::game::LaunchOptions,
 }
 
 impl Prefs {
+    pub fn auto_check_updates(&self) -> bool {
+        self.check_updates_on_startup.unwrap_or(true)
+    }
+
     pub fn path() -> PathBuf {
         let base = std::env::var("XDG_CONFIG_HOME")
             .map(PathBuf::from)
@@ -383,6 +389,15 @@ mod tests {
         assert!(prefs.notifications.enabled);
         assert!(prefs.notifications.direct_messages);
         assert_eq!(prefs.close_action, CloseAction::Quit);
+    }
+
+    #[test]
+    fn update_checks_default_on_and_can_be_disabled() {
+        let prefs: Prefs = serde_json::from_str("{}").unwrap();
+        assert!(prefs.auto_check_updates());
+
+        let prefs: Prefs = serde_json::from_str(r#"{"check_updates_on_startup":false}"#).unwrap();
+        assert!(!prefs.auto_check_updates());
     }
 
     #[test]

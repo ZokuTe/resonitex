@@ -28,13 +28,6 @@ cargo run -p resonitex -- --demo  # 架空のローカルデータを使用し�
 - 同時にサインインできるアカウントは 1 つだけです。
 - Wayland 専用です。X11 サポートはビルド時に無効化されています。
 
-## クレジット
-
-- Resonite とその API は Yellow Dog Man Studios によるものです。Resonitex は非公式であり、同社とは関係ありません。
-- プロトコルの詳細はコミュニティプロジェクト [resonitepy](https://github.com/brodokk/resonitepy)、[ReCon](https://github.com/Nutcake/ReCon)、[ResoNet-Lib](https://github.com/Reso-Net/ResoNet-Lib) を参考にしました。
-- インベントリアップロード用のラッパーと BRSON エンコード手法は [Cyberia](https://git.gay/zutyosh/Cyberia)（MIT、Copyright (c) 2026 Zutyo.sh）を基にしています。
-- [Lucide](https://lucide.dev) アイコン（ISC）、[GPUI](https://github.com/zed-industries/zed)（Apache-2.0）、Sarasa Gothic（SIL OFL、システムフォント）。
-
 ## ライセンス
 
 MIT。[LICENSE](LICENSE) を参照してください。

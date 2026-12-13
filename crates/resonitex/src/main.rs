@@ -12,6 +12,7 @@ mod store;
 mod theme;
 mod tray;
 mod ui;
+mod update;
 mod views;
 
 use std::time::Duration;

@@ -1096,7 +1096,7 @@ impl Root {
         )]
     }
 
-    fn settings_about(&mut self, _cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn settings_about(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let about = div()
             .flex()
             .flex_col()
@@ -1131,28 +1131,166 @@ impl Root {
                     .text_color(theme::c(theme::TEXT_MUTED))
                     .child(self.l10n.text("settings-disclaimer")),
             )
+            .child(div().flex().items_center().gap(px(14.0)).child(text_link(
+                "settings-api-link",
+                self.l10n.text("settings-api-docs"),
+                "https://wiki.resonite.com/API",
+            )))
+            .into_any_element();
+
+        let updates = self.settings_updates(cx);
+        let credits = self.settings_credits();
+
+        vec![
+            settings_group(self.l10n.text("settings-about"), vec![about]),
+            settings_group(self.l10n.text("settings-updates"), updates),
+            settings_group(self.l10n.text("settings-credits"), vec![credits]),
+        ]
+    }
+
+    fn settings_updates(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let checking = self.update.checking;
+        let available = self.update.available.clone();
+        let status = if checking {
+            self.l10n.text("settings-update-checking")
+        } else if self.update.error.is_some() {
+            self.l10n.text("settings-update-error")
+        } else if let Some(update) = available.as_ref() {
+            self.l10n.text_with(
+                "settings-update-available",
+                &[("version", update.version.as_str())],
+            )
+        } else if self.update.checked {
+            self.l10n.text("settings-update-current")
+        } else {
+            self.l10n.text("settings-update-not-checked")
+        };
+
+        let check_label = if checking {
+            self.l10n.text("settings-update-checking")
+        } else {
+            self.l10n.text("settings-update-check")
+        };
+        let mut actions = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(secondary_button(
+                "settings-update-check",
+                check_label,
+                cx.listener(|this, _, _, cx| this.check_updates(cx)),
+            ));
+        if let Some(update) = available.as_ref() {
+            let url = update.url.clone();
+            actions = actions.child(secondary_button(
+                "settings-update-open",
+                self.l10n.text("settings-update-open"),
+                move |_, _, _| {
+                    let _ = open::that(url.clone());
+                },
+            ));
+        }
+
+        let status_row = div()
+            .flex()
+            .items_center()
+            .gap(px(16.0))
+            .px(px(14.0))
+            .py(px(12.0))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
-                    .items_center()
-                    .gap(px(14.0))
-                    .child(text_link(
-                        "settings-api-link",
-                        self.l10n.text("settings-api-docs"),
-                        "https://wiki.resonite.com/API",
-                    ))
+                    .flex_col()
+                    .gap(px(2.0))
                     .child(
                         div()
-                            .text_size(px(10.5))
-                            .text_color(theme::c(theme::TEXT_FAINT))
-                            .child(self.l10n.text("settings-font-credit")),
+                            .text_size(px(12.5))
+                            .text_color(theme::c(theme::TEXT))
+                            .child(self.l10n.text("settings-update-label")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .line_height(px(15.0))
+                            .text_color(theme::c(theme::TEXT_MUTED))
+                            .child(status),
                     ),
             )
+            .child(actions)
             .into_any_element();
-        vec![settings_group(
-            self.l10n.text("settings-about"),
-            vec![about],
-        )]
+
+        let auto = setting_row(
+            "settings-update-auto",
+            self.l10n.text("settings-update-auto"),
+            self.l10n.text("settings-update-auto-description"),
+            switch_toggle(
+                self.prefs.auto_check_updates(),
+                cx.listener(|this, _, _, cx| {
+                    let enabled = !this.prefs.auto_check_updates();
+                    this.set_auto_check_updates(enabled, cx);
+                }),
+            ),
+        );
+
+        vec![status_row, auto]
+    }
+
+    fn settings_credits(&self) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .px(px(14.0))
+            .py(px(12.0))
+            .child(credit_text(self.l10n.text("settings-credit-resonite")))
+            .child(credit_link_row(
+                self.l10n.text("settings-credit-protocol"),
+                vec![
+                    text_link(
+                        "credit-resonitepy",
+                        "resonitepy",
+                        "https://github.com/brodokk/resonitepy",
+                    ),
+                    text_link("credit-recon", "ReCon", "https://github.com/Nutcake/ReCon"),
+                    text_link(
+                        "credit-resonet-lib",
+                        "ResoNet-Lib",
+                        "https://github.com/Reso-Net/ResoNet-Lib",
+                    ),
+                ],
+            ))
+            .child(credit_link_row(
+                self.l10n.text("settings-credit-cyberia"),
+                vec![text_link(
+                    "credit-cyberia",
+                    "Cyberia (MIT)",
+                    "https://git.gay/zutyosh/Cyberia",
+                )],
+            ))
+            .child(credit_link_row(
+                self.l10n.text("settings-credit-oss"),
+                vec![
+                    text_link("credit-lucide", "Lucide", "https://lucide.dev"),
+                    text_link(
+                        "credit-gpui",
+                        "GPUI",
+                        "https://github.com/zed-industries/zed",
+                    ),
+                    text_link(
+                        "credit-sarasa",
+                        "Sarasa Gothic",
+                        "https://github.com/be5invis/Sarasa-Gothic",
+                    ),
+                ],
+            ))
+            .child(div().flex().items_center().child(text_link(
+                "credit-third-party",
+                self.l10n.text("settings-third-party"),
+                "https://github.com/ZokuTe/resonitex/blob/main/THIRD_PARTY.md",
+            )))
+            .into_any_element()
     }
 }
 
@@ -1495,6 +1633,32 @@ fn notification_toggle(
                         })),
                 ),
         )
+        .into_any_element()
+}
+
+fn credit_text(text: impl Into<gpui::SharedString>) -> AnyElement {
+    div()
+        .text_size(px(11.5))
+        .line_height(px(17.0))
+        .text_color(theme::c(theme::TEXT_MUTED))
+        .child(text.into())
+        .into_any_element()
+}
+
+fn credit_link_row(text: impl Into<gpui::SharedString>, links: Vec<AnyElement>) -> AnyElement {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .line_height(px(17.0))
+                .text_color(theme::c(theme::TEXT_MUTED))
+                .child(text.into()),
+        )
+        .children(links)
         .into_any_element()
 }
 

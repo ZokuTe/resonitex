@@ -4974,6 +4974,7 @@ dependencies = [
  "rfd",
  "rodio",
  "rusqlite",
+ "semver",
  "serde",
  "serde_json",
  "sha2",

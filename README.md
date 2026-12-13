@@ -35,19 +35,6 @@ These are deliberate gaps rather than half-working features:
 - One signed-in account at a time.
 - Wayland only. X11 support is disabled at build time.
 
-## Credits
-
-- Resonite and its API are by Yellow Dog Man Studios. Resonitex is unofficial and
-  not affiliated with them.
-- Protocol details were cross-checked against the community
-  [resonitepy](https://github.com/brodokk/resonitepy),
-  [ReCon](https://github.com/Nutcake/ReCon), and
-  [ResoNet-Lib](https://github.com/Reso-Net/ResoNet-Lib).
-- Inventory upload wrappers and the BRSON encoding approach are adapted from
-  [Cyberia](https://git.gay/zutyosh/Cyberia) (MIT, Copyright (c) 2026 Zutyo.sh).
-- [Lucide](https://lucide.dev) icons (ISC), [GPUI](https://github.com/zed-industries/zed)
-  (Apache-2.0), Sarasa Gothic (SIL OFL, system font).
-
 ## License
 
 MIT. See [LICENSE](LICENSE).

@@ -13,6 +13,7 @@ crates/resonitex/
   src/net.rs           network actor: auth, HTTP, hub, reconnects
   src/game.rs          Resonite/Steam directory discovery, logs, launch args
   src/store.rs         per-account SQLite cache
+  src/update.rs        GitHub Releases update check
   src/state.rs         app state and event handling
   src/views/           login, chats, inventory, contacts, activity, settings
   src/ui/              text input, avatars, rich text, buttons, icons
@@ -28,7 +29,8 @@ owns GPUI, application state, local storage, and the feature views.
 
 Network work runs on a small Tokio runtime; GPUI owns the render thread. The
 network actor receives commands over a channel and emits plain events back, so
-the UI never awaits I/O. Event handlers run on the UI thread and update state;
+the UI never awaits I/O. The GitHub release check is a separate one-shot request
+on the same runtime. Event handlers run on the UI thread and update state;
 views are rendered from that state.
 
 SQLite is used on the UI thread only. This keeps ordering obvious and avoids a
