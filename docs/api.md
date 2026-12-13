@@ -88,3 +88,16 @@ handled explicitly:
 - Message queries reject `maxItems` above 100.
 
 The process uses one HTTP client and one long-lived WebSocket per sign-in.
+
+## Community item indexes
+
+Public, read-only indexes of Resonite inventory records:
+
+- [UniPocket](https://uni-pocket.com) — curated items, localized metadata,
+  comments and a timeline; API at `https://api.uni-pocket.com`.
+- [RedX](https://github.com/AdamK2003/redx) — raw record and folder search;
+  public API at `https://redx.adamski2003.lol`.
+
+See [community-indexers.md](community-indexers.md) for endpoints, response
+shapes, availability notes and integration guidance. Neither service is
+official Resonite infrastructure, and neither is required by the app.
