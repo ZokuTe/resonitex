@@ -135,4 +135,4 @@ jobs:
           - Linux x86_64 (Wayland)
           - Windows x86_64
 
-          Early test build; not validated by a human. Use at your own risk."
+          Early test build. Use at your own risk."
