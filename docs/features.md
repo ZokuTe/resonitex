@@ -95,7 +95,10 @@ sessions built from them.
   arrows move between pages without resetting the category.
 - **World cards** show the 360° thumbnail, name, owner, active-session count,
   and visit count. Session cards show the host, current/max users, access
-  level, and headless/public badges. The list refreshes live.
+  level, and headless/public badges. The list refreshes live. A neutral
+  placeholder means the API published no thumbnail; session thumbnails are
+  frequently omitted. A red alert placeholder means a thumbnail URL existed
+  but could not be loaded after retries.
 - **Details**: selecting a card opens the right-hand pane with a draggable
   equirectangular panorama, description, tags, dates, record/session ids, and
   the matching active sessions. Links can be opened in Resonite, copied as
@@ -122,7 +125,8 @@ grid:
 - **Cards** show the public thumbnail, source badge, title, creator and
   category. Selecting one opens a detail pane with the description, path,
   record URI, tags and dates. Thumbnails are cached locally, and the record
-  link can be copied.
+  link can be copied. A neutral placeholder means the record has no thumbnail;
+  a red alert placeholder means its thumbnail failed to load after retries.
 - **Demo data** is used in `--demo`, so the page can be inspected without
   touching either community service.
 

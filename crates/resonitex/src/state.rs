@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
@@ -29,6 +29,7 @@ use crate::ui::input::{Input, InputEvent, InputStyle, focus};
 
 const MESSAGE_LIMIT: u32 = 600;
 const WORLD_PAGE_SIZE: u32 = 60;
+const ASSET_IMAGE_CONCURRENCY: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -710,6 +711,7 @@ pub struct Root {
     pub(crate) asset_image_dims: HashMap<String, (u32, u32)>,
     pub(crate) asset_image_pending: HashSet<String>,
     pub(crate) asset_image_failed: HashSet<String>,
+    asset_image_retries: HashMap<String, u8>,
     pub(crate) audio: AudioState,
 
     pub(crate) update: crate::update::UpdateState,
@@ -1173,6 +1175,7 @@ impl Root {
             asset_image_dims: HashMap::new(),
             asset_image_pending: HashSet::new(),
             asset_image_failed: HashSet::new(),
+            asset_image_retries: HashMap::new(),
             audio: AudioState::default(),
             update: crate::update::UpdateState::default(),
             status_data: None,
@@ -1669,7 +1672,12 @@ impl Root {
             }
             UiEvent::AssetImageFailed { url } => {
                 self.asset_image_pending.remove(&url);
-                self.asset_image_failed.insert(url);
+                let attempts = self.asset_image_retries.entry(url.clone()).or_default();
+                *attempts = attempts.saturating_add(1);
+                if *attempts >= 2 {
+                    tracing::debug!(%url, "asset image unavailable");
+                    self.asset_image_failed.insert(url);
+                }
                 cx.notify();
             }
             UiEvent::AssetImage { url, format, bytes } => {
@@ -1682,9 +1690,14 @@ impl Root {
                         self.asset_image_dims.insert(url.clone(), dims);
                     }
                     self.asset_images.insert(url.clone(), Arc::new(image));
+                    self.asset_image_retries.remove(&url);
                     if self.panorama_url.as_deref() == Some(url.as_str()) {
                         self.prepare_panorama(cx);
                     }
+                    cx.notify();
+                } else {
+                    tracing::debug!(%url, format, "asset image could not be decoded");
+                    self.asset_image_failed.insert(url);
                     cx.notify();
                 }
             }
@@ -2480,6 +2493,7 @@ impl Root {
         self.asset_image_dims.clear();
         self.asset_image_pending.clear();
         self.asset_image_failed.clear();
+        self.asset_image_retries.clear();
         self.inventory_records.clear();
         self.inventory_owner = self.me_id.clone();
         self.inventory_owner_name = None;
@@ -3121,6 +3135,8 @@ impl Root {
     }
 
     pub(crate) fn reload_worlds(&mut self, cx: &mut Context<Self>) {
+        self.asset_image_failed.clear();
+        self.asset_image_retries.clear();
         self.worlds_offset = 0;
         self.worlds_has_more = false;
         self.worlds_error = None;
@@ -3925,7 +3941,7 @@ impl Root {
     pub(crate) fn ensure_asset_image(&mut self, url: &str) {
         if self.asset_images.contains_key(url)
             || self.asset_image_failed.contains(url)
-            || !self.asset_image_pending.insert(url.to_string())
+            || self.asset_image_pending.contains(url)
         {
             return;
         }
@@ -3936,13 +3952,21 @@ impl Root {
                         self.asset_image_dims.insert(url.to_string(), dims);
                     }
                     self.asset_images.insert(url.to_string(), Arc::new(image));
-                    self.asset_image_pending.remove(url);
+                    self.asset_image_retries.remove(url);
                     return;
                 }
             }
         }
+        // Each completion pushes a notify, which lets the next batch start.
+        // Keeping the first screenful small avoids opening dozens of TLS
+        // connections at once and losing a few thumbnails to transient errors.
+        if self.asset_image_pending.len() >= ASSET_IMAGE_CONCURRENCY {
+            return;
+        }
+        self.asset_image_pending.insert(url.to_string());
         let runtime = self.runtime.clone();
         let tx = self.ui_tx.clone();
+        let client = image_client().clone();
         let url = url.to_string();
         runtime.spawn(async move {
             let Some(fetch_url) = image_fetch_url(&url) else {
@@ -3950,10 +3974,9 @@ impl Root {
                 return;
             };
             let result = async {
-                let response = reqwest::Client::new()
+                let response = client
                     .get(fetch_url)
-                    .header("User-Agent", "Resonitex/0.1.0")
-                    .timeout(Duration::from_secs(30))
+                    .timeout(Duration::from_secs(20))
                     .send()
                     .await
                     .ok()?;
@@ -4304,11 +4327,17 @@ impl Root {
         }
         let runtime = self.runtime.clone();
         let tx = self.ui_tx.clone();
+        let client = image_client().clone();
         let user_id = user_id.to_string();
         let url = url.to_string();
         runtime.spawn(async move {
             let result = async {
-                let response = reqwest::get(&url).await.ok()?;
+                let response = client
+                    .get(&url)
+                    .timeout(Duration::from_secs(20))
+                    .send()
+                    .await
+                    .ok()?;
                 if !response.status().is_success() {
                     return None;
                 }
@@ -4590,6 +4619,8 @@ impl Root {
     }
 
     pub(crate) fn reload_discover(&mut self, cx: &mut Context<Self>) {
+        self.asset_image_failed.clear();
+        self.asset_image_retries.clear();
         let query = self.discover_search.read(cx).text().trim().to_string();
         self.discover_query = query.clone();
         self.discover_selected = None;
@@ -5125,6 +5156,19 @@ pub(crate) fn parse_record(body: &str) -> Option<Record> {
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
     let record = value.get("record").cloned().unwrap_or(value);
     serde_json::from_value(record).ok()
+}
+
+fn image_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(concat!("Resonitex/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(20))
+            .pool_max_idle_per_host(16)
+            .build()
+            .unwrap_or_default()
+    })
 }
 
 fn image_fetch_url(url: &str) -> Option<String> {

@@ -326,11 +326,13 @@ impl Root {
                 let active = selected.as_deref() == Some(key.as_str());
                 let item = item.clone();
                 let click_key = key.clone();
+                let thumb_url = item.thumbnail.as_deref();
                 let thumb = item_thumbnail(
                     &self.asset_images,
-                    item.thumbnail.as_deref(),
+                    thumb_url,
                     card_width,
                     CARD_IMAGE_HEIGHT,
+                    thumb_url.is_some_and(|url| self.asset_image_failed.contains(url)),
                 );
                 let title = short_label(&plain_text(&item.title), 26);
                 let owner = short_label(&plain_text(&item.owner_name), 28);
@@ -449,11 +451,13 @@ impl Root {
             panel = panel.flex_1();
         }
 
+        let thumb_url = item.thumbnail.as_deref();
         let thumb = item_thumbnail(
             &self.asset_images,
-            item.thumbnail.as_deref(),
+            thumb_url,
             width.unwrap_or(520.0),
             220.0,
+            thumb_url.is_some_and(|url| self.asset_image_failed.contains(url)),
         );
         let record = item.record_uri();
         let category = category_label(&self.l10n, item.category());
@@ -770,6 +774,7 @@ fn item_thumbnail(
     url: Option<&str>,
     width: f32,
     height: f32,
+    failed: bool,
 ) -> AnyElement {
     if let Some(image) = url.and_then(|url| images.get(url).cloned()) {
         return img(image)
@@ -778,6 +783,11 @@ fn item_thumbnail(
             .object_fit(ObjectFit::Cover)
             .into_any_element();
     }
+    let (name, color) = if failed {
+        ("alert", theme::c(theme::RED))
+    } else {
+        ("package", theme::c(theme::TEXT_FAINT))
+    };
     div()
         .w(px(width))
         .h(px(height))
@@ -785,7 +795,7 @@ fn item_thumbnail(
         .items_center()
         .justify_center()
         .bg(theme::c(theme::CARD))
-        .child(icon("package", 22.0, theme::c(theme::TEXT_FAINT)))
+        .child(icon(name, 22.0, color))
         .into_any_element()
 }
 

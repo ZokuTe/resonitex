@@ -518,11 +518,15 @@ impl Root {
                     .unwrap_or("");
                 let visits = compact_number(world.visits);
                 let sessions = self.sessions_for_world(world).len();
+                let thumb_url = world.thumbnail_url();
                 let thumb = record_thumbnail(
                     &self.asset_images,
-                    world.thumbnail_url().as_deref(),
+                    thumb_url.as_deref(),
                     card_width,
                     104.0,
+                    thumb_url
+                        .as_deref()
+                        .is_some_and(|url| self.asset_image_failed.contains(url)),
                 );
                 div()
                     .id(gpui::SharedString::from(format!("world-card-{id}")))
@@ -631,11 +635,15 @@ impl Root {
                 let id = session.session_id.clone().unwrap_or_default();
                 let active = selected.as_deref() == Some(id.as_str());
                 let current = session.clone();
+                let thumb_url = session.thumbnail();
                 let thumb = record_thumbnail(
                     &self.asset_images,
-                    session.thumbnail().as_deref(),
+                    thumb_url.as_deref(),
                     card_width,
                     100.0,
+                    thumb_url
+                        .as_deref()
+                        .is_some_and(|url| self.asset_image_failed.contains(url)),
                 );
                 let users = session.user_count();
                 let mut badges = div().flex().items_center().gap(px(4.0));
@@ -1288,6 +1296,7 @@ fn record_thumbnail(
     url: Option<&str>,
     width: f32,
     height: f32,
+    failed: bool,
 ) -> AnyElement {
     if let Some(image) = url.and_then(|url| images.get(url).cloned()) {
         return img(image)
@@ -1296,6 +1305,11 @@ fn record_thumbnail(
             .object_fit(ObjectFit::Cover)
             .into_any_element();
     }
+    let (name, color) = if failed {
+        ("alert", theme::c(theme::RED))
+    } else {
+        ("world", theme::c(theme::TEXT_FAINT))
+    };
     div()
         .w(px(width))
         .h(px(height))
@@ -1303,7 +1317,7 @@ fn record_thumbnail(
         .items_center()
         .justify_center()
         .bg(theme::c(theme::CARD))
-        .child(icon("world", 22.0, theme::c(theme::TEXT_FAINT)))
+        .child(icon(name, 22.0, color))
         .into_any_element()
 }
 
