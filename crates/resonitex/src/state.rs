@@ -712,6 +712,7 @@ pub struct Root {
     pub(crate) asset_image_pending: HashSet<String>,
     pub(crate) asset_image_failed: HashSet<String>,
     asset_image_retries: HashMap<String, u8>,
+    asset_image_retry_at: HashMap<String, std::time::Instant>,
     pub(crate) audio: AudioState,
 
     pub(crate) update: crate::update::UpdateState,
@@ -1176,6 +1177,7 @@ impl Root {
             asset_image_pending: HashSet::new(),
             asset_image_failed: HashSet::new(),
             asset_image_retries: HashMap::new(),
+            asset_image_retry_at: HashMap::new(),
             audio: AudioState::default(),
             update: crate::update::UpdateState::default(),
             status_data: None,
@@ -1672,13 +1674,7 @@ impl Root {
             }
             UiEvent::AssetImageFailed { url } => {
                 self.asset_image_pending.remove(&url);
-                let attempts = self.asset_image_retries.entry(url.clone()).or_default();
-                *attempts = attempts.saturating_add(1);
-                if *attempts >= 2 {
-                    tracing::debug!(%url, "asset image unavailable");
-                    self.asset_image_failed.insert(url);
-                }
-                cx.notify();
+                self.retry_asset_image(url, cx);
             }
             UiEvent::AssetImage { url, format, bytes } => {
                 self.asset_image_pending.remove(&url);
@@ -1691,14 +1687,14 @@ impl Root {
                     }
                     self.asset_images.insert(url.clone(), Arc::new(image));
                     self.asset_image_retries.remove(&url);
+                    self.asset_image_retry_at.remove(&url);
                     if self.panorama_url.as_deref() == Some(url.as_str()) {
                         self.prepare_panorama(cx);
                     }
                     cx.notify();
                 } else {
                     tracing::debug!(%url, format, "asset image could not be decoded");
-                    self.asset_image_failed.insert(url);
-                    cx.notify();
+                    self.retry_asset_image(url, cx);
                 }
             }
             UiEvent::UploadPicked(path) => {
@@ -2494,6 +2490,7 @@ impl Root {
         self.asset_image_pending.clear();
         self.asset_image_failed.clear();
         self.asset_image_retries.clear();
+        self.asset_image_retry_at.clear();
         self.inventory_records.clear();
         self.inventory_owner = self.me_id.clone();
         self.inventory_owner_name = None;
@@ -3137,6 +3134,7 @@ impl Root {
     pub(crate) fn reload_worlds(&mut self, cx: &mut Context<Self>) {
         self.asset_image_failed.clear();
         self.asset_image_retries.clear();
+        self.asset_image_retry_at.clear();
         self.worlds_offset = 0;
         self.worlds_has_more = false;
         self.worlds_error = None;
@@ -3938,6 +3936,32 @@ impl Root {
         cx.notify();
     }
 
+    fn retry_asset_image(&mut self, url: String, cx: &mut Context<Self>) {
+        let attempts = self.asset_image_retries.entry(url.clone()).or_default();
+        *attempts = attempts.saturating_add(1);
+        if *attempts > 3 {
+            tracing::debug!(%url, "asset image unavailable after retries");
+            self.asset_image_retry_at.remove(&url);
+            self.asset_image_failed.insert(url);
+            cx.notify();
+            return;
+        }
+        // 400 ms, 800 ms, 1600 ms. The retry gate is checked in
+        // ensure_asset_image() so a render cannot start the request early.
+        let delay = Duration::from_millis(400 * (1u64 << (*attempts - 1)));
+        self.asset_image_retry_at
+            .insert(url.clone(), std::time::Instant::now() + delay);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |root, cx| {
+                root.asset_image_retry_at.remove(&url);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(crate) fn ensure_asset_image(&mut self, url: &str) {
         if self.asset_images.contains_key(url)
             || self.asset_image_failed.contains(url)
@@ -3956,6 +3980,12 @@ impl Root {
                     return;
                 }
             }
+        }
+        if let Some(at) = self.asset_image_retry_at.get(url) {
+            if std::time::Instant::now() < *at {
+                return;
+            }
+            self.asset_image_retry_at.remove(url);
         }
         // Each completion pushes a notify, which lets the next batch start.
         // Keeping the first screenful small avoids opening dozens of TLS
@@ -4621,6 +4651,7 @@ impl Root {
     pub(crate) fn reload_discover(&mut self, cx: &mut Context<Self>) {
         self.asset_image_failed.clear();
         self.asset_image_retries.clear();
+        self.asset_image_retry_at.clear();
         let query = self.discover_search.read(cx).text().trim().to_string();
         self.discover_query = query.clone();
         self.discover_selected = None;

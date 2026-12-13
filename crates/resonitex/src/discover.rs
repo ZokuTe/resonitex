@@ -58,7 +58,9 @@ impl DiscoverCategory {
     /// RedX accepts record types and object types in the same `type` filter.
     fn redx_types(self) -> &'static [&'static str] {
         match self {
-            Self::All => &[],
+            // Directories are useful for browsing but almost never carry a
+            // thumbnail; the discovery page is for items, so ask for objects.
+            Self::All => &["object"],
             Self::Avatars => &["common_avatar"],
             Self::Models => &["model"],
             Self::Worlds => &["world"],
@@ -836,6 +838,11 @@ mod tests {
         assert!(merged[0].source_unipocket);
         assert!(merged[0].source_redx);
         assert_eq!(merged[0].asset_uri.as_deref(), Some("resdb:///x.brson"));
+    }
+
+    #[test]
+    fn redx_discovery_defaults_to_objects() {
+        assert_eq!(DiscoverCategory::All.redx_types(), &["object"]);
     }
 
     #[test]

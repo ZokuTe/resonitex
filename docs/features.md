@@ -114,9 +114,9 @@ The Discover page mixes two public Resonite item indexes in one quiet card
 grid:
 
 - **Sources**: All, UniPocket and RedX. UniPocket contributes curated,
-  localized metadata and a recent-updates feed; RedX contributes raw records,
-  folders and world records. Results with the same record id are merged and
-  marked as coming from both.
+  localized metadata and a recent-updates feed; RedX contributes raw object
+  records, with world records available through the Worlds category. Results
+  with the same record id are merged and marked as coming from both.
 - **Categories**: everything, avatars, models, worlds, audio, visuals and other.
   The category narrows the RedX query and filters UniPocket copies locally.
 - **Search**: Enter or the search icon queries both services. The page keeps
