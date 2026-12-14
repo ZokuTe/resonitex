@@ -111,9 +111,15 @@ impl Root {
             .child(content);
 
         if let Some(item) = selected {
+            let detail_width = if compact {
+                (viewport_width - self.sidebar_width() - filter_width).max(320.0)
+            } else {
+                DETAIL_WIDTH
+            };
             let detail = self.render_discover_detail(
                 &item,
                 if compact { None } else { Some(DETAIL_WIDTH) },
+                detail_width,
                 cx,
             );
             if compact {
@@ -330,6 +336,7 @@ impl Root {
                     card_width,
                     CARD_IMAGE_HEIGHT,
                     thumb_url.is_some_and(|url| self.asset_image_failed.contains(url)),
+                    ObjectFit::Cover,
                 );
                 let title = short_label(&plain_text(&item.title), 26);
                 let owner = short_label(&plain_text(&item.owner_name), 28);
@@ -430,6 +437,7 @@ impl Root {
         &mut self,
         item: &DiscoverItem,
         width: Option<f32>,
+        hero_width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut panel = div()
@@ -449,12 +457,21 @@ impl Root {
         }
 
         let thumb_url = item.thumbnail.as_deref();
+        let hero_width = hero_width.max(240.0);
+        let hero_height = thumb_url
+            .and_then(|url| self.asset_image_dims.get(url).copied())
+            .map(|(width, height)| {
+                let ratio = height.max(1) as f32 / width.max(1) as f32;
+                (hero_width * ratio).clamp(180.0, (hero_width * 0.9).max(320.0))
+            })
+            .unwrap_or(220.0);
         let thumb = item_thumbnail(
             &self.asset_images,
             thumb_url,
-            width.unwrap_or(520.0),
-            220.0,
+            hero_width,
+            hero_height,
             thumb_url.is_some_and(|url| self.asset_image_failed.contains(url)),
+            ObjectFit::Contain,
         );
         let record = item.record_uri();
         let category = category_label(&self.l10n, item.category());
@@ -489,7 +506,13 @@ impl Root {
                     )
                     .child(source),
             )
-            .child(div().h(px(220.0)).w_full().overflow_hidden().child(thumb))
+            .child(
+                div()
+                    .h(px(hero_height))
+                    .w_full()
+                    .overflow_hidden()
+                    .child(thumb),
+            )
             .child(
                 div()
                     .id("discover-detail-scroll")
@@ -772,12 +795,13 @@ fn item_thumbnail(
     width: f32,
     height: f32,
     failed: bool,
+    fit: ObjectFit,
 ) -> AnyElement {
     if let Some(image) = url.and_then(|url| images.get(url).cloned()) {
         return img(image)
             .w(px(width))
             .h(px(height))
-            .object_fit(ObjectFit::Cover)
+            .object_fit(fit)
             .into_any_element();
     }
     let (name, color) = if failed {
