@@ -2349,10 +2349,16 @@ impl Root {
                 self.notify_error(self.l10n.text("media-failed"));
                 cx.notify();
             }
-            net::Event::MediaSent { id } => {
+            net::Event::MediaSent { id, thumbnail } => {
                 self.media_progress = None;
                 if let Some(store) = &self.store {
                     store.mark_delivery(&id, Delivery::Sent);
+                }
+                if let Some(url) = thumbnail {
+                    self.asset_image_failed.remove(&url);
+                    self.asset_image_retries.remove(&url);
+                    self.asset_image_retry_at.remove(&url);
+                    self.ensure_asset_image(&url);
                 }
                 if self.selected_peer.is_some() {
                     self.reload_thread(cx);
@@ -3462,6 +3468,25 @@ impl Root {
                 return;
             }
         };
+        // Show an image immediately from the bytes the user picked; the
+        // source asset is not on the archive yet, so waiting for the remote
+        // thumbnail would 404 during the upload and stay failed.
+        if let Some(url) = upload
+            .record
+            .image_url()
+            .or_else(|| upload.record.thumbnail_url())
+            && let Some(asset) = upload.assets.first()
+            && let Some(format) = detect_format(&asset.data, &url)
+            && let Some(image) = decode_image(format, &asset.data)
+        {
+            if let Some(dims) = crate::inventory::image_dimensions(&asset.data) {
+                self.asset_image_dims.insert(url.clone(), dims);
+            }
+            self.asset_images.insert(url.clone(), Arc::new(image));
+            self.asset_image_failed.remove(&url);
+            self.asset_image_retries.remove(&url);
+            self.asset_image_retry_at.remove(&url);
+        }
         let body = match serde_json::to_string(&upload.record) {
             Ok(body) => body,
             Err(error) => {

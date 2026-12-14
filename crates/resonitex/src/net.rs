@@ -191,6 +191,7 @@ pub enum Event {
     },
     MediaSent {
         id: String,
+        thumbnail: Option<String>,
     },
     ProfileUpdated {
         tagline: Option<String>,
@@ -674,6 +675,10 @@ impl Actor {
                     }
                     return;
                 }
+                let thumbnail = upload
+                    .record
+                    .image_url()
+                    .or_else(|| upload.record.thumbnail_url());
                 let message_type = if kind == crate::inventory::MessageMediaKind::Voice {
                     "Sound"
                 } else {
@@ -711,7 +716,7 @@ impl Actor {
                     .as_ref()
                     .is_some_and(|hub| hub.send("SendMessage", vec![payload]))
                 {
-                    self.emit(Event::MediaSent { id });
+                    self.emit(Event::MediaSent { id, thumbnail });
                 } else {
                     self.emit(Event::MediaFailed {
                         id,
