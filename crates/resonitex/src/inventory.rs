@@ -136,6 +136,129 @@ pub fn prepare_upload(
     Ok(InventoryUpload { record, assets })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageMediaKind {
+    Image,
+    File,
+    Voice,
+}
+
+/// Build the record and assets for an image, file or voice message. Unlike an
+/// inventory upload, the record has no path and carries `message_item` /
+/// `message_id` tags so Resonite and other clients treat it as an attachment.
+pub fn prepare_message_media(
+    owner_id: &str,
+    machine_id: &str,
+    message_id: &str,
+    filename: &str,
+    mime_type: &str,
+    data: Vec<u8>,
+    duration_ms: Option<u64>,
+) -> Result<(InventoryUpload, MessageMediaKind), String> {
+    let filename = clean_filename(filename)?;
+    let source = PreparedAsset::new(data, &filename, mime_type)?;
+    let kind = if mime_type.starts_with("audio/") && duration_ms.is_some() {
+        MessageMediaKind::Voice
+    } else if mime_type.starts_with("image/") {
+        MessageMediaKind::Image
+    } else {
+        MessageMediaKind::File
+    };
+
+    let (assets, asset_uri, thumbnail_uri, display_name, mut tags, record_type) = match kind {
+        MessageMediaKind::Image => {
+            let wrapper = build_image_object_asset(&source, &filename)?;
+            (
+                vec![source.clone(), wrapper.clone()],
+                wrapper.uri,
+                Some(source.uri.clone()),
+                file_stem(&filename),
+                vec!["image".to_string(), format!("texture_asset:{}", source.uri)],
+                "object",
+            )
+        }
+        MessageMediaKind::File => {
+            let wrapper = build_file_object_asset(&source, &filename)?;
+            (
+                vec![source.clone(), wrapper.clone()],
+                wrapper.uri,
+                Some(FILE_THUMBNAIL_URI.to_string()),
+                filename.clone(),
+                vec![
+                    "document".to_string(),
+                    "raw_file".to_string(),
+                    format!("raw_file_asset:{}", source.uri),
+                    format!("resonitex_file_size:{}", source.bytes),
+                    format!("resonitex_file_mime:{}", encode_tag(mime_type)),
+                ],
+                "object",
+            )
+        }
+        MessageMediaKind::Voice => (
+            vec![source.clone()],
+            source.uri.clone(),
+            None,
+            "Voice Message".to_string(),
+            {
+                let mut tags = vec!["voice".to_string(), "message".to_string()];
+                if let Some(duration) = duration_ms {
+                    tags.push(format!("resonitex_voice_duration_ms:{duration}"));
+                }
+                tags
+            },
+            "audio",
+        ),
+    };
+    tags.splice(
+        0..0,
+        [
+            display_name.clone(),
+            "message_item".to_string(),
+            format!("message_id:{message_id}"),
+            "resonitex".to_string(),
+        ],
+    );
+
+    let now = Utc::now();
+    let record = Record {
+        id: format!("R-{}", uuid::Uuid::new_v4()),
+        owner_id: Some(owner_id.to_string()),
+        owner_name: None,
+        asset_uri: Some(asset_uri),
+        thumbnail_uri,
+        name: display_name,
+        description: None,
+        record_type: Some(record_type.to_string()),
+        path: None,
+        tags,
+        version: Some(RecordVersion {
+            global_version: 0,
+            local_version: 1,
+            last_modifying_user_id: Some(owner_id.to_string()),
+            last_modifying_machine_id: Some(machine_id.to_string()),
+        }),
+        asset_manifest: assets
+            .iter()
+            .map(|asset| DBAsset {
+                hash: asset.hash.clone(),
+                bytes: asset.bytes,
+            })
+            .collect(),
+        is_public: false,
+        is_for_patrons: false,
+        is_listed: false,
+        is_read_only: false,
+        is_deleted: false,
+        creation_time: Some(now),
+        last_modification_time: Some(now),
+        first_publish_time: None,
+        visits: 0,
+        rating: 0.0,
+        random_order: 0,
+    };
+    Ok((InventoryUpload { record, assets }, kind))
+}
+
 pub fn new_directory(owner_id: &str, parent_path: &str, name: &str) -> Result<Record, String> {
     let name = clean_filename(name)?;
     let now = Utc::now();
@@ -655,6 +778,46 @@ mod tests {
                 .iter()
                 .any(|tag| tag.starts_with("raw_file_asset:resdb:///"))
         );
+    }
+
+    #[test]
+    fn message_media_is_tagged_and_voiced_as_audio() {
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0";
+        let (upload, kind) = prepare_message_media(
+            "U-me",
+            "machine",
+            "MSG-1",
+            "shot.png",
+            "image/png",
+            png.to_vec(),
+            None,
+        )
+        .expect("image media");
+        assert_eq!(kind, MessageMediaKind::Image);
+        assert_eq!(upload.record.path, None);
+        assert!(upload.record.tags.iter().any(|tag| tag == "message_item"));
+        assert!(
+            upload
+                .record
+                .tags
+                .iter()
+                .any(|tag| tag == "message_id:MSG-1")
+        );
+
+        let (upload, kind) = prepare_message_media(
+            "U-me",
+            "machine",
+            "MSG-2",
+            "voice.wav",
+            "audio/wav",
+            vec![0; 16],
+            Some(900),
+        )
+        .expect("voice media");
+        assert_eq!(kind, MessageMediaKind::Voice);
+        assert_eq!(upload.record.record_type.as_deref(), Some("audio"));
+        assert_eq!(upload.record.name, "Voice Message");
+        assert!(upload.record.thumbnail_uri.is_none());
     }
 
     #[test]

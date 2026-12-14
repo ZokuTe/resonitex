@@ -3,6 +3,8 @@
 //! The API is explicitly unstable; every model here is permissive about
 //! unknown fields and missing optional data.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Datelike, TimeZone, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -19,6 +21,8 @@ pub struct Profile {
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
+    pub tagline: Option<String>,
+    #[serde(default)]
     pub pronouns: Option<String>,
     #[serde(default, deserialize_with = "null_default")]
     pub tags: Vec<String>,
@@ -26,6 +30,9 @@ pub struct Profile {
     pub links: Vec<ProfileLink>,
     #[serde(default, deserialize_with = "null_default")]
     pub display_badges: Vec<Value>,
+    /// Unknown profile fields are sent back unchanged by `PUT /profile`.
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

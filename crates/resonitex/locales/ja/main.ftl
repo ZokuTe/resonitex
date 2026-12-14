@@ -316,6 +316,46 @@ inventory-type-audio = オーディオ
 inventory-type-texture = テクスチャ
 inventory-type-file = ファイル
 
+media-stage-reading = 読み込み中…
+media-stage-preprocessing = 準備中…
+media-stage-uploading = アップロード中…
+media-stage-saving = 保存中…
+media-failed = 添付ファイルを送信できませんでした。
+media-mic-unavailable = マイクを利用できません。
+media-too-large = 添付ファイルが大きすぎます。
+media-recording = 録音中です。マイクをもう一度押して送信します。
+
+common-block = ブロック
+notice-blocked = { $name } をブロックしました。
+contacts-filter-blocked = ブロック
+profile-tagline-placeholder = ひとこと
+profile-bio-placeholder = 自己紹介
+profile-saved = プロフィールを保存しました。
+profile-save-failed = プロフィールを保存できませんでした。
+profile-worlds = 公開ワールド
+profile-worlds-empty = 公開ワールドはありません。
+profile-worlds-error = 公開ワールドを読み込めません。
+
+settings-profile = プロフィール
+profile-tagline = ひとこと
+profile-bio = 自己紹介
+profile-save = プロフィールを保存
+profile-saving = 保存中…
+
+profile-worlds-loading = 公開ワールドを読み込み中…
+activity-tab-feed = フィード
+activity-tab-events = イベント
+events-subtitle = { $count } 件のイベント
+events-loading = イベントを読み込み中
+events-loading-body = Resonite の公開コミュニティカレンダーを取得しています。
+events-empty = イベントが見つかりません
+events-empty-body = 現在公開イベントはありません。
+events-error = イベントを読み込めません。
+
+event-session-opened = { $name } が { $session } を開始しました
+event-session-ended = { $name } が { $session } を離れました
+contacts-group-blocked = ブロック
+common-unblock = ブロック解除
 # 発見
 discover-title = 発見
 discover-search-placeholder = UniPocket と RedX を検索

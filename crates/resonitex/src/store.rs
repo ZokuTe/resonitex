@@ -356,15 +356,29 @@ impl Store {
         at: DateTime<Utc>,
         delivery: Delivery,
     ) {
+        self.insert_outgoing_kind(me, peer, body, id, at, delivery, "Text");
+    }
+
+    pub fn insert_outgoing_kind(
+        &self,
+        me: &str,
+        peer: &str,
+        body: &str,
+        id: &str,
+        at: DateTime<Utc>,
+        delivery: Delivery,
+        kind: &str,
+    ) {
         let _ = self.conn.execute(
             "INSERT INTO messages(id, peer_id, sender_id, recipient_id, kind, body, sent_at, read_at, delivery, inserted_at)
-             VALUES(?, ?, ?, ?, 'Text', ?, ?, NULL, ?, ?)
+             VALUES(?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
              ON CONFLICT(id) DO UPDATE SET delivery = excluded.delivery",
             params![
                 id,
                 peer,
                 me,
                 peer,
+                kind,
                 body,
                 at.timestamp_millis(),
                 delivery.wire(),

@@ -13,6 +13,10 @@ Everything below is user-facing behaviour. Implementation notes live in
   duplicated on the server.
 - Session-invite cards show the world, host, population, and access level, and
   let you copy the session link.
+- The composer sends images, files and recorded voice messages as ordinary
+  Resonite attachment records. Images and files are capped at 25 MiB; voice
+  clips at 10 MiB. Attachments use the same preprocess/archive upload flow as
+  the inventory, and failed sends stay in the conversation with a Retry state.
 - Voice messages are decoded and played in place (Ogg Vorbis, WAV, MP3, FLAC).
   Object messages show the record thumbnail, item name, size, and a copyable
   `resrec` link instead of a generic "sent an item" label.
@@ -134,6 +138,17 @@ The API details and availability notes are in
 [community-indexers.md](community-indexers.md). Neither index is required for
 the rest of the app.
 
+## Activity and events
+
+- **Feed** keeps the presence, world-move, contact and session-start/end log,
+  grouped by day and filterable by presence or contact events.
+- **Events** shows the public Resonite community calendar from
+  `events.resonite.com`, with cover images, community, local start/end time,
+  location, tags and a persistent favorite pin. Selecting an event opens its
+  web session or community page.
+- Events are fetched independently of the Resonite API, so an unavailable
+  calendar does not affect messages or presence.
+
 ## Server status
 
 The Server status page combines four independent public sources in one view:
@@ -156,8 +171,10 @@ Steam feed.
 
 - Friends, incoming requests, outgoing requests, and online presence (including
   the current world when Resonite publishes it).
-- Accept, ignore, cancel, and remove contacts; add someone by username or a
-  pasted `U-` user id.
+- Accept, ignore, cancel, remove, and block contacts; add someone by username
+  or a pasted `U-` user id. Blocked contacts have their own filter and group.
+- View a contact's public worlds, and edit your own tagline and bio from
+  Settings → Account.
 - Private notes, tags, and pinning per contact. These never leave the machine.
 - Account registration date from the user API, last-seen dates, and an activity
   log of presence, world changes, and contact events.
@@ -190,6 +207,9 @@ Steam feed.
 - Presence notifications are off by default because they are noisy; every
   category can be enabled independently. A test button verifies the notification
   daemon without waiting for a real event.
+- Message notifications are grouped per contact, include the contact avatar
+  when it is available, and open the conversation when the notification is
+  clicked.
 - Notification text follows the selected interface language.
 
 ## System tray and window behaviour
@@ -259,7 +279,10 @@ main navigation sidebar can be collapsed or expanded, stays out of the way at
   or history.
 - Cached contacts and messages are readable while offline. The hub reconnects on
   its own; idempotent HTTP reads retry once on a transport error, and a failed
-  conversation load can be retried by opening it again.
+  conversation load can be retried by opening it again. The session token is
+  extended with `PATCH /userSessions` every 30 minutes and when a stored
+  session is restored, so privacy-gated endpoints do not silently start
+  returning 403.
 - No telemetry and no analytics. Outside Resonite, the app only contacts the
   public status/Steam feeds, the GitHub Releases update check, and — when the
   Discover page is used — the UniPocket and RedX community indexes.

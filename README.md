@@ -30,8 +30,8 @@ These are deliberate gaps rather than half-working features:
   offline/absent presence while **Invisible** is selected.
 - No joining worlds from an invite (the session link can be copied).
 - There is no rename, move, drag-and-drop, or multi-select yet in the inventory.
-- Inventory uploads are capped at 25 MiB and are not attached to chat messages;
-  received object and voice messages are rendered, but the composer is text-only.
+- Chat attachments are capped at 25 MiB; recorded voice messages are capped at
+  10 MiB.
 - One signed-in account at a time.
 - Wayland only. X11 support is disabled at build time.
 

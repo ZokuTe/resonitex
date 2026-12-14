@@ -8,7 +8,9 @@ is not required to use the app.
 ## HTTP
 
 - `POST /userSessions`
+- `PATCH /userSessions` (session keep-alive)
 - `GET /users/{id}`
+- `PUT /users/{id}/profile`
 - `GET /users?name=`
 - `GET /users/{id}/contacts`
 - `GET /users/{id}/messages`
@@ -18,6 +20,13 @@ is not required to use the app.
 - `POST /records/pagedSearch`
 - `GET /users/{id}/memberships`
 - `GET /platform`
+
+## Community events
+
+- `GET https://events.resonite.com/v2/events?format_type=JSON`
+
+The public community calendar is fetched independently of the Resonite API and
+does not require an account.
 
 ## Status and Steam
 

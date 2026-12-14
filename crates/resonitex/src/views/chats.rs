@@ -515,6 +515,26 @@ impl Root {
     fn render_composer(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let has_text = !self.composer.read(cx).text().trim().is_empty();
         let can_send = has_text && self.selected_peer.is_some();
+        let recording = self.voice_recorder.as_ref().map(|recorder| {
+            let seconds = recorder.elapsed().as_secs();
+            format!("{:02}:{:02}", seconds / 60, seconds % 60)
+        });
+        let progress = self.media_progress.as_ref().map(|progress| {
+            let percent = if progress.total == 0 {
+                0
+            } else {
+                (progress.done * 100 / progress.total).min(100)
+            };
+            let stage = match progress.stage {
+                crate::net::UploadStage::Reading => self.l10n.text("media-stage-reading"),
+                crate::net::UploadStage::Preprocessing => {
+                    self.l10n.text("media-stage-preprocessing")
+                }
+                crate::net::UploadStage::Uploading => self.l10n.text("media-stage-uploading"),
+                crate::net::UploadStage::Saving => self.l10n.text("media-stage-saving"),
+            };
+            format!("{stage} {percent}%")
+        });
 
         div()
             .flex()
@@ -534,6 +554,42 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
+                    .child(icon_button(
+                        "composer-attach",
+                        "paperclip",
+                        16.0,
+                        theme::c(theme::TEXT_MUTED),
+                        cx.listener(|this, _, _, cx| this.start_media_picker(cx)),
+                    ))
+                    .child(icon_button(
+                        "composer-voice",
+                        if recording.is_some() { "pause" } else { "mic" },
+                        16.0,
+                        if recording.is_some() {
+                            theme::c(theme::RED)
+                        } else {
+                            theme::c(theme::TEXT_MUTED)
+                        },
+                        cx.listener(|this, _, _, cx| this.toggle_voice(cx)),
+                    ))
+                    .when_some(recording, |el, time| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(theme::FS_MICRO))
+                                .text_color(theme::c(theme::RED))
+                                .child(format!("● {time}")),
+                        )
+                    })
+                    .when_some(progress, |el, percent| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(theme::FS_MICRO))
+                                .text_color(theme::c(theme::TEXT_MUTED))
+                                .child(percent),
+                        )
+                    })
                     .child(self.composer.clone())
                     .child(
                         div()

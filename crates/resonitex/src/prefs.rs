@@ -287,6 +287,10 @@ pub struct Prefs {
     pub check_updates_on_startup: Option<bool>,
     #[serde(default)]
     pub game_launch: crate::game::LaunchOptions,
+    #[serde(default)]
+    pub event_favorites: Vec<String>,
+    #[serde(default)]
+    pub activity_tab: Option<String>,
 }
 
 impl Prefs {

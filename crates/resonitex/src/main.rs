@@ -1,6 +1,7 @@
 mod assets;
 mod demo;
 mod discover;
+mod events;
 mod format;
 mod game;
 mod i18n;
@@ -15,6 +16,7 @@ mod tray;
 mod ui;
 mod update;
 mod views;
+mod voice;
 
 use std::time::Duration;
 

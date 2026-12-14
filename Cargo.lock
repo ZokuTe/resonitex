@@ -2542,6 +2542,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "hound"
+version = "3.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62adaabb884c94955b19907d60019f4e145d091c75345379e70d1ee696f7854f"
+
+[[package]]
 name = "http"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4904,7 +4910,9 @@ checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "futures-channel",
  "futures-core",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -4961,11 +4969,13 @@ dependencies = [
  "brotli",
  "bson",
  "chrono",
+ "cpal",
  "fluent-bundle",
  "fluent-langneg 0.14.2",
  "gpui",
  "gpui_platform",
  "hex",
+ "hound",
  "image",
  "notify-rust",
  "open",

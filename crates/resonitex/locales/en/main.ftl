@@ -354,6 +354,46 @@ weekday-fri = Fri
 weekday-sat = Sat
 weekday-sun = Sun
 
+media-stage-reading = Reading…
+media-stage-preprocessing = Preparing…
+media-stage-uploading = Uploading…
+media-stage-saving = Saving…
+media-failed = Could not send the attachment.
+media-mic-unavailable = The microphone is unavailable.
+media-too-large = The attachment is too large.
+media-recording = Recording. Press the microphone again to send.
+
+common-block = Block
+notice-blocked = Blocked { $name }.
+contacts-filter-blocked = Blocked
+profile-tagline-placeholder = Tagline
+profile-bio-placeholder = Bio
+profile-saved = Profile saved.
+profile-save-failed = Could not save your profile.
+profile-worlds = Public worlds
+profile-worlds-empty = No public worlds.
+profile-worlds-error = Could not load public worlds.
+
+settings-profile = Profile
+profile-tagline = Tagline
+profile-bio = Bio
+profile-save = Save profile
+profile-saving = Saving…
+
+profile-worlds-loading = Loading public worlds…
+activity-tab-feed = Feed
+activity-tab-events = Events
+events-subtitle = { $count } upcoming events
+events-loading = Loading events
+events-loading-body = Fetching the public Resonite community calendar.
+events-empty = No events found
+events-empty-body = There are no public events right now.
+events-error = Could not load events.
+
+event-session-opened = { $name } opened { $session }
+event-session-ended = { $name } left { $session }
+contacts-group-blocked = Blocked
+common-unblock = Unblock
 # Discover
 discover-title = Discover
 discover-search-placeholder = Search UniPocket and RedX

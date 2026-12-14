@@ -247,6 +247,28 @@ impl Client {
         parse_login(&text)
     }
 
+    /// Extend and validate the current session. Resonite tracks the last
+    /// update time on a session; a token that is never refreshed starts
+    /// returning 403 on contacts and messages even though other endpoints
+    /// still accept it. This is the same `PATCH /userSessions` keep-alive the
+    /// official client sends.
+    pub async fn refresh_session(&self) -> Result<()> {
+        self.auth.as_ref().ok_or(Error::NotSignedIn)?;
+        let response = self
+            .http
+            .patch(format!("{}/userSessions", self.base))
+            .headers(self.headers()?)
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(Error::Api {
+                status: response.status().as_u16(),
+                body: response.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(())
+    }
+
     pub async fn logout(&self) -> Result<()> {
         let Some(auth) = self.auth.clone() else {
             return Ok(());
@@ -277,6 +299,35 @@ impl Client {
             .send(self.http.get(format!("{}/users/{id}", self.base)))
             .await?;
         Ok(serde_json::from_value(value)?)
+    }
+
+    /// Raw user payload, used when a profile update must preserve fields this
+    /// crate does not model.
+    pub async fn user_raw(&self, id: &str) -> Result<Value> {
+        self.send(self.http.get(format!("{}/users/{id}", self.base)))
+            .await
+    }
+
+    /// Replace the profile with a raw JSON object. The caller is responsible
+    /// for starting from the current profile and changing only edited fields.
+    pub async fn update_profile_raw(&self, profile: &Value) -> Result<()> {
+        let auth = self.auth.as_ref().ok_or(Error::NotSignedIn)?;
+        let mut headers = self.headers()?;
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let response = self
+            .http
+            .put(format!("{}/users/{}/profile", self.base, auth.user_id))
+            .headers(headers)
+            .json(profile)
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(Error::Api {
+                status: response.status().as_u16(),
+                body: response.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(())
     }
 
     pub async fn user_by_name(&self, username: &str) -> Result<User> {

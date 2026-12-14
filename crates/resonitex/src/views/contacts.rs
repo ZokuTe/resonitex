@@ -38,7 +38,10 @@ impl Root {
             .values()
             .filter(|p| {
                 p.contact.as_ref().is_some_and(|c| {
-                    c.is_friend() || c.is_incoming_request() || c.is_outgoing_request()
+                    c.is_friend()
+                        || c.is_incoming_request()
+                        || c.is_outgoing_request()
+                        || c.contact_status == resonite_api::models::ContactStatus::Blocked
                 })
             })
             .filter(|p| {
@@ -50,6 +53,7 @@ impl Root {
                 ContactFilter::All => true,
                 ContactFilter::Online => p.online() && !p.is_incoming() && !p.is_outgoing(),
                 ContactFilter::Requests => p.is_incoming() || p.is_outgoing(),
+                ContactFilter::Blocked => p.is_blocked(),
             })
             .cloned()
             .collect();
@@ -73,6 +77,7 @@ impl Root {
             let group = match section_of(&person) {
                 0 => self.l10n.text("contacts-group-requests"),
                 1 => self.l10n.text("contacts-group-online"),
+                3 => self.l10n.text("contacts-group-blocked"),
                 _ => self.l10n.text("contacts-group-offline"),
             };
             if group != current_group {
@@ -182,6 +187,7 @@ impl Root {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap(px(6.0))
                     .px(px(16.0))
                     .pb(px(10.0))
@@ -215,6 +221,15 @@ impl Root {
                         filter == ContactFilter::Requests,
                         cx.listener(|this, _, _, cx| {
                             this.contact_filter = ContactFilter::Requests;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(crate::ui::widgets::filter_pill(
+                        "contacts-filter-blocked",
+                        self.l10n.text("contacts-filter-blocked"),
+                        filter == ContactFilter::Blocked,
+                        cx.listener(|this, _, _, cx| {
+                            this.contact_filter = ContactFilter::Blocked;
                             cx.notify();
                         }),
                     )),
@@ -297,6 +312,7 @@ impl Root {
         show_message: bool,
     ) -> AnyElement {
         let peer = person.id.clone();
+        self.ensure_profile_worlds(&peer, cx);
         let peer_for_remove = peer.clone();
         let copy_id = peer.clone();
         let profile = person
@@ -488,6 +504,25 @@ impl Root {
                     app.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()));
                 },
             ));
+        if person.is_blocked() {
+            let unblock_peer = peer.clone();
+            actions = actions.child(secondary_button(
+                "detail-unblock",
+                self.l10n.text("common-unblock"),
+                cx.listener(move |this, _, _, cx| {
+                    this.contact_action(&unblock_peer, crate::net::ContactAction::Add, cx);
+                }),
+            ));
+        } else if is_friend || is_outgoing {
+            let block_peer = peer.clone();
+            actions = actions.child(danger_button(
+                "detail-block",
+                self.l10n.text("common-block"),
+                cx.listener(move |this, _, _, cx| {
+                    this.contact_action(&block_peer, crate::net::ContactAction::Block, cx);
+                }),
+            ));
+        }
         if !is_friend && !is_incoming && !is_outgoing {
             let add_peer = peer.clone();
             actions = actions.child(secondary_button(
@@ -530,6 +565,70 @@ impl Root {
                         .into_any_element(),
                 }),
         );
+
+        if self.profile_worlds_for.as_deref() == Some(peer.as_str()) {
+            let mut worlds = div().flex().flex_col().gap(px(3.0));
+            if self.profile_worlds_loading {
+                worlds = worlds.child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(theme::c(theme::TEXT_FAINT))
+                        .child(self.l10n.text("profile-worlds-loading")),
+                );
+            } else if self.profile_worlds_error.is_some() {
+                worlds = worlds.child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(theme::c(theme::RED))
+                        .child(self.l10n.text("profile-worlds-error")),
+                );
+            } else if self.profile_worlds.is_empty() {
+                worlds = worlds.child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(theme::c(theme::TEXT_FAINT))
+                        .child(self.l10n.text("profile-worlds-empty")),
+                );
+            } else {
+                for world in &self.profile_worlds {
+                    let owner = world.owner_id.clone().unwrap_or_default();
+                    let id = world.id.clone();
+                    let name = plain_text(&world.name);
+                    let url = format!("https://go.resonite.com/world/{owner}/{id}");
+                    worlds = worlds.child(
+                        div()
+                            .id(gpui::SharedString::from(format!("profile-world-{id}")))
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .h(px(28.0))
+                            .px(px(6.0))
+                            .rounded(px(theme::RADIUS_SM))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::c(theme::HOVER)))
+                            .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url)))
+                            .child(icon("world", 12.0, theme::c(theme::TEXT_MUTED)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .text_color(theme::c(theme::TEXT_DIM))
+                                    .child(name),
+                            ),
+                    );
+                }
+            }
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(section_label(self.l10n.text("profile-worlds")))
+                    .child(worlds),
+            );
+        }
 
         if let Some(presence) = &presence {
             let mut details = div().flex().flex_col().gap(px(7.0));
@@ -943,6 +1042,8 @@ fn request_rank(person: &Person) -> u8 {
         0
     } else if person.is_outgoing() {
         1
+    } else if person.is_blocked() {
+        3
     } else {
         2
     }
@@ -951,6 +1052,8 @@ fn request_rank(person: &Person) -> u8 {
 fn section_of(person: &Person) -> u8 {
     if person.is_incoming() || person.is_outgoing() {
         0
+    } else if person.is_blocked() {
+        3
     } else if person.online() {
         1
     } else {

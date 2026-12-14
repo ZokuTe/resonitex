@@ -10,8 +10,8 @@ use crate::state::{Dialog, Root, SettingsTab};
 use crate::theme::{self, Accent};
 use crate::ui::input::Input;
 use crate::ui::widgets::{
-    danger_button, danger_button_disabled, filter_pill, icon, icon_button, secondary_button,
-    section_label,
+    danger_button, danger_button_disabled, filter_pill, icon, icon_button, primary_button,
+    secondary_button, section_label,
 };
 
 impl Root {
@@ -257,8 +257,57 @@ impl Root {
                     .child(self.l10n.text("settings-api-description")),
             );
 
+        let profile = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(14.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .w(px(86.0))
+                            .flex_shrink_0()
+                            .text_size(px(12.0))
+                            .text_color(theme::c(theme::TEXT_MUTED))
+                            .child(self.l10n.text("profile-tagline")),
+                    )
+                    .child(div().flex_1().child(self.profile_tagline.clone())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .w(px(86.0))
+                            .flex_shrink_0()
+                            .text_size(px(12.0))
+                            .text_color(theme::c(theme::TEXT_MUTED))
+                            .child(self.l10n.text("profile-bio")),
+                    )
+                    .child(div().flex_1().child(self.profile_bio.clone())),
+            )
+            .child(div().flex().justify_end().child(primary_button(
+                "settings-profile-save",
+                if self.profile_saving {
+                    self.l10n.text("profile-saving")
+                } else {
+                    self.l10n.text("profile-save")
+                },
+                cx.listener(|this, _, _, cx| this.save_profile(cx)),
+            )));
+
         vec![
             account.into_any_element(),
+            settings_group(
+                self.l10n.text("settings-profile"),
+                vec![profile.into_any_element()],
+            ),
             settings_group(
                 self.l10n.text("settings-connection"),
                 vec![connection.into_any_element()],

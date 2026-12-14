@@ -316,6 +316,46 @@ inventory-type-audio = 音频
 inventory-type-texture = 纹理
 inventory-type-file = 文件
 
+media-stage-reading = 读取中…
+media-stage-preprocessing = 准备中…
+media-stage-uploading = 上传中…
+media-stage-saving = 保存中…
+media-failed = 无法发送附件。
+media-mic-unavailable = 麦克风不可用。
+media-too-large = 附件过大。
+media-recording = 正在录音。再次点击麦克风发送。
+
+common-block = 屏蔽
+notice-blocked = 已屏蔽 { $name }。
+contacts-filter-blocked = 已屏蔽
+profile-tagline-placeholder = 一句话介绍
+profile-bio-placeholder = 个人简介
+profile-saved = 资料已保存。
+profile-save-failed = 无法保存资料。
+profile-worlds = 公开世界
+profile-worlds-empty = 没有公开世界。
+profile-worlds-error = 无法加载公开世界。
+
+settings-profile = 资料
+profile-tagline = 一句话介绍
+profile-bio = 个人简介
+profile-save = 保存资料
+profile-saving = 正在保存…
+
+profile-worlds-loading = 正在加载公开世界…
+activity-tab-feed = 动态
+activity-tab-events = 活动
+events-subtitle = { $count } 个活动
+events-loading = 正在加载活动
+events-loading-body = 正在获取 Resonite 公共社区日历。
+events-empty = 没有找到活动
+events-empty-body = 目前没有公开活动。
+events-error = 无法加载活动。
+
+event-session-opened = { $name } 开启了 { $session }
+event-session-ended = { $name } 离开了 { $session }
+contacts-group-blocked = 已屏蔽
+common-unblock = 取消屏蔽
 # 发现
 discover-title = 发现
 discover-search-placeholder = 搜索 UniPocket 与 RedX

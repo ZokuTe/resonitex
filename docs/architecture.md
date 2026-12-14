@@ -15,6 +15,8 @@ crates/resonitex/
   src/store.rs         per-account SQLite cache
   src/update.rs        GitHub Releases update check
   src/discover.rs      UniPocket and RedX read-only clients
+  src/events.rs        public Resonite community calendar
+  src/voice.rs         microphone capture and WAV encoding
   src/state.rs         app state and event handling
   src/views/           login, chats, worlds, discover, inventory, contacts, activity, settings
   src/ui/              text input, avatars, rich text, buttons, icons
@@ -30,8 +32,9 @@ owns GPUI, application state, local storage, and the feature views.
 
 Network work runs on a small Tokio runtime; GPUI owns the render thread. The
 network actor receives commands over a channel and emits plain events back, so
-the UI never awaits I/O. The GitHub release check and the two community index
-requests are separate one-shot requests on the same runtime. Event handlers run on the UI thread and update state;
+the UI never awaits I/O. The GitHub release check, community index requests and
+the community events request are separate one-shot requests on the same
+runtime. Event handlers run on the UI thread and update state;
 views are rendered from that state.
 
 SQLite is used on the UI thread only. This keeps ordering obvious and avoids a

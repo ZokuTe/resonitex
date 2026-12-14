@@ -44,6 +44,8 @@ icons!(
     "music",
     "note",
     "package",
+    "paperclip",
+    "mic",
     "panel",
     "pause",
     "play",

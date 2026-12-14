@@ -11,12 +11,13 @@ use gpui::{
 };
 use resonite_api::Error as ApiError;
 use resonite_api::models::{
-    Contact, Message, MessageType, OnlineStatus, Record, RecordKind, Session, SessionQuery,
-    SessionType, Status, StorageQuota, User, WorldSearch,
+    Contact, ContactStatus, Message, MessageType, OnlineStatus, Record, RecordKind, Session,
+    SessionQuery, SessionType, Status, StorageQuota, User, WorldSearch,
 };
 use resonite_api::session_hash;
 
 use crate::discover::{DiscoverCategory, DiscoverItem, DiscoverSource};
+use crate::events::Event as CommunityEvent;
 use crate::format;
 use crate::i18n::{Language, Localizer};
 use crate::net::{self, Command, ContactAction, Net, UploadStage};
@@ -300,6 +301,29 @@ pub enum ContactFilter {
     All,
     Online,
     Requests,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityTab {
+    Feed,
+    Events,
+}
+
+impl ActivityTab {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Feed => "feed",
+            Self::Events => "events",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Self {
+        match code {
+            "events" => Self::Events,
+            _ => Self::Feed,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -434,6 +458,12 @@ impl Person {
             .unwrap_or(false)
     }
 
+    pub fn is_blocked(&self) -> bool {
+        self.contact
+            .as_ref()
+            .is_some_and(|contact| contact.contact_status == ContactStatus::Blocked)
+    }
+
     pub fn online(&self) -> bool {
         self.presence.as_ref().map(|p| p.online).unwrap_or(false)
     }
@@ -543,6 +573,17 @@ pub enum UiEvent {
         url: String,
     },
     UploadPicked(Option<PathBuf>),
+    MediaPicked {
+        peer_id: String,
+        path: PathBuf,
+    },
+    MediaReady {
+        peer_id: String,
+        filename: String,
+        mime: String,
+        data: Vec<u8>,
+        duration_ms: Option<u64>,
+    },
     DownloadPicked {
         url: String,
         name: String,
@@ -577,6 +618,10 @@ pub enum UiEvent {
         cache_to: PathBuf,
     },
     UpdateCheck(Result<Option<crate::update::UpdateInfo>, String>),
+    NotificationClicked {
+        peer_id: String,
+    },
+    Events(Result<Vec<CommunityEvent>, String>),
     Discover {
         seq: u64,
         result: Result<Vec<DiscoverItem>, String>,
@@ -613,6 +658,13 @@ pub struct InventoryLocation {
 }
 
 pub struct UploadView {
+    pub stage: UploadStage,
+    pub done: u64,
+    pub total: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaProgressView {
     pub stage: UploadStage,
     pub done: u64,
     pub total: u64,
@@ -714,6 +766,8 @@ pub struct Root {
     asset_image_retries: HashMap<String, u8>,
     asset_image_retry_at: HashMap<String, std::time::Instant>,
     pub(crate) audio: AudioState,
+    pub(crate) media_progress: Option<MediaProgressView>,
+    pub(crate) voice_recorder: Option<crate::voice::VoiceRecorder>,
 
     pub(crate) update: crate::update::UpdateState,
     pub(crate) status_data: Option<net::ServerStatusData>,
@@ -759,6 +813,12 @@ pub struct Root {
     pub(crate) discover_selected: Option<String>,
     discover_seq: u64,
 
+    pub(crate) profile_worlds: Vec<Record>,
+    pub(crate) profile_worlds_for: Option<String>,
+    pub(crate) profile_worlds_loading: bool,
+    pub(crate) profile_worlds_error: Option<String>,
+    profile_worlds_seq: u64,
+
     pub(crate) selected_peer: Option<String>,
     pub(crate) page_contact: Option<String>,
     pub(crate) thread_messages: Vec<StoredMessage>,
@@ -767,6 +827,10 @@ pub struct Root {
     pub(crate) detail_open: bool,
 
     pub(crate) events: Vec<crate::store::EventRow>,
+    pub(crate) activity_tab: ActivityTab,
+    pub(crate) community_events: Vec<CommunityEvent>,
+    pub(crate) community_events_loading: bool,
+    pub(crate) community_events_error: Option<String>,
     pub(crate) contact_filter: ContactFilter,
     pub(crate) activity_filter: ActivityFilter,
     pub(crate) user_menu_open: bool,
@@ -781,6 +845,9 @@ pub struct Root {
     pub(crate) add_search: Entity<Input>,
     pub(crate) note_input: Entity<Input>,
     pub(crate) tag_input: Entity<Input>,
+    pub(crate) profile_tagline: Entity<Input>,
+    pub(crate) profile_bio: Entity<Input>,
+    pub(crate) profile_saving: bool,
     pub(crate) game_extra_args: Entity<Input>,
     pub(crate) game_migration_phrase: Entity<Input>,
 
@@ -962,6 +1029,30 @@ impl Root {
                 },
             )
         });
+        let profile_tagline = cx.new(|cx| {
+            Input::new(
+                cx,
+                l10n.text("profile-tagline-placeholder"),
+                InputStyle {
+                    height: 36.0,
+                    font_size: 12.5,
+                    padding_x: 10.0,
+                    ..Default::default()
+                },
+            )
+        });
+        let profile_bio = cx.new(|cx| {
+            Input::new(
+                cx,
+                l10n.text("profile-bio-placeholder"),
+                InputStyle {
+                    height: 36.0,
+                    font_size: 12.5,
+                    padding_x: 10.0,
+                    ..Default::default()
+                },
+            )
+        });
         let inventory_search = cx.new(|cx| {
             Input::new(
                 cx,
@@ -1100,7 +1191,7 @@ impl Root {
             demo: backend.demo,
             prefs: backend.prefs.clone(),
             l10n,
-            notifier: crate::notify::Notifier::new(),
+            notifier: crate::notify::Notifier::new(backend.tx.clone()),
             sidebar_expanded: prefs.sidebar_expanded,
             online_status: prefs
                 .online_status
@@ -1179,6 +1270,8 @@ impl Root {
             asset_image_retries: HashMap::new(),
             asset_image_retry_at: HashMap::new(),
             audio: AudioState::default(),
+            media_progress: None,
+            voice_recorder: None,
             update: crate::update::UpdateState::default(),
             status_data: None,
             status_loading: false,
@@ -1224,7 +1317,20 @@ impl Root {
             discover_query: String::new(),
             discover_selected: None,
             discover_seq: 0,
+            profile_worlds: Vec::new(),
+            profile_worlds_for: None,
+            profile_worlds_loading: false,
+            profile_worlds_error: None,
+            profile_worlds_seq: 0,
             events: Vec::new(),
+            activity_tab: prefs
+                .activity_tab
+                .as_deref()
+                .map(ActivityTab::from_code)
+                .unwrap_or(ActivityTab::Feed),
+            community_events: Vec::new(),
+            community_events_loading: false,
+            community_events_error: None,
             contact_filter: ContactFilter::All,
             activity_filter: ActivityFilter::All,
             user_menu_open: false,
@@ -1238,6 +1344,9 @@ impl Root {
             add_search,
             note_input,
             tag_input,
+            profile_tagline,
+            profile_bio,
+            profile_saving: false,
             game_extra_args,
             game_migration_phrase,
             login_busy: false,
@@ -1416,6 +1525,9 @@ impl Root {
             if self.page == Page::Status {
                 self.load_server_status(cx);
             }
+            if self.page == Page::Activity && self.activity_tab == ActivityTab::Events {
+                self.load_community_events(cx);
+            }
         }
 
         // These tickers follow the entity, not the window: while Resonitex is
@@ -1446,6 +1558,9 @@ impl Root {
                         root.audio.playing = None;
                         root.audio.paused = false;
                         root.audio.duration = None;
+                        changed = true;
+                    }
+                    if root.voice_recorder.is_some() {
                         changed = true;
                     }
                     if changed {
@@ -1489,6 +1604,9 @@ impl Root {
             }
             if self.page == Page::Status {
                 self.load_server_status(cx);
+            }
+            if self.page == Page::Activity && self.activity_tab == ActivityTab::Events {
+                self.load_community_events(cx);
             }
         }
 
@@ -1622,6 +1740,30 @@ impl Root {
                 }
                 cx.notify();
             }
+            UiEvent::NotificationClicked { peer_id } => {
+                self.selected_peer = Some(peer_id.clone());
+                self.fetched_threads.remove(&peer_id);
+                self.set_page(Page::Chats, cx);
+                self.reload_thread(cx);
+                if let Some(handle) = cx.windows().into_iter().next() {
+                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                }
+                cx.notify();
+            }
+            UiEvent::Events(result) => {
+                self.community_events_loading = false;
+                match result {
+                    Ok(events) => {
+                        self.community_events = events;
+                        self.community_events_error = None;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "community events request failed");
+                        self.community_events_error = Some(error);
+                    }
+                }
+                cx.notify();
+            }
             UiEvent::Discover { seq, result } => {
                 if seq != self.discover_seq {
                     return;
@@ -1655,6 +1797,40 @@ impl Root {
                     self.ensure_asset_image(&url);
                 }
                 cx.notify();
+            }
+            UiEvent::MediaPicked { peer_id, path } => {
+                let tx = self.ui_tx.clone();
+                std::thread::spawn(move || {
+                    let filename = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("attachment")
+                        .to_string();
+                    let mime = crate::inventory::mime_for(&filename).to_string();
+                    match std::fs::read(&path) {
+                        Ok(data) => {
+                            let _ = tx.send_blocking(UiEvent::MediaReady {
+                                peer_id,
+                                filename,
+                                mime,
+                                data,
+                                duration_ms: None,
+                            });
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "could not read attachment");
+                        }
+                    }
+                });
+            }
+            UiEvent::MediaReady {
+                peer_id,
+                filename,
+                mime,
+                data,
+                duration_ms,
+            } => {
+                self.send_media_data(peer_id, filename, mime, data, duration_ms, cx);
             }
             UiEvent::Avatar {
                 user_id,
@@ -1907,6 +2083,14 @@ impl Root {
                         presence: None,
                     },
                 );
+                if let Some(profile) = user.profile.as_ref() {
+                    self.profile_tagline.update(cx, |input, cx| {
+                        input.set_text(profile.tagline.clone().unwrap_or_default(), cx)
+                    });
+                    self.profile_bio.update(cx, |input, cx| {
+                        input.set_text(profile.description.clone().unwrap_or_default(), cx)
+                    });
+                }
                 self.me = Some(user);
                 self.screen = Screen::Main;
                 cx.notify();
@@ -1973,7 +2157,7 @@ impl Root {
                     } else {
                         body
                     };
-                    self.desktop_notify(kind, summary, body, self.window_active);
+                    self.desktop_notify_message(kind, summary, body, &peer, self.window_active);
                 }
                 self.refresh_threads();
                 cx.notify();
@@ -2002,6 +2186,10 @@ impl Root {
             }
             net::Event::Session(session) => {
                 if let Some(id) = session.session_id.clone() {
+                    let known = self
+                        .sessions_list
+                        .iter()
+                        .any(|known| known.session_id.as_deref() == Some(id.as_str()));
                     if let Some(index) = self
                         .sessions_list
                         .iter()
@@ -2011,12 +2199,23 @@ impl Root {
                     } else if session.is_live() {
                         self.sessions_list.push(session.clone());
                     }
+                    if !known && session.is_live() {
+                        self.log_session_event("event-session-opened", &session);
+                    }
                     self.sessions.insert(id, session);
                     self.recompute_presence(cx);
                     cx.notify();
                 }
             }
             net::Event::SessionRemoved(id) => {
+                let removed = self
+                    .sessions_list
+                    .iter()
+                    .find(|session| session.session_id.as_deref() == Some(id.as_str()))
+                    .cloned();
+                if let Some(session) = removed {
+                    self.log_session_event("event-session-ended", &session);
+                }
                 self.sessions_list
                     .retain(|session| session.session_id.as_deref() != Some(id.as_str()));
                 if self
@@ -2135,6 +2334,84 @@ impl Root {
                     self.l10n.text("notifications-message-failed-body"),
                     self.window_active,
                 );
+            }
+            net::Event::MediaProgress { stage, done, total } => {
+                self.media_progress = Some(MediaProgressView { stage, done, total });
+                cx.notify();
+            }
+            net::Event::MediaFailed { id, error } => {
+                tracing::warn!(%error, %id, "media message failed");
+                if let Some(store) = &self.store {
+                    store.mark_delivery(&id, Delivery::Failed);
+                }
+                self.media_progress = None;
+                self.reload_thread(cx);
+                self.notify_error(self.l10n.text("media-failed"));
+                cx.notify();
+            }
+            net::Event::MediaSent { id } => {
+                self.media_progress = None;
+                if let Some(store) = &self.store {
+                    store.mark_delivery(&id, Delivery::Sent);
+                }
+                if self.selected_peer.is_some() {
+                    self.reload_thread(cx);
+                }
+                cx.notify();
+            }
+            net::Event::ProfileUpdated {
+                tagline,
+                description,
+            } => {
+                self.profile_saving = false;
+                if let Some(me) = self.me.as_mut() {
+                    let profile = me.profile.get_or_insert_with(Default::default);
+                    profile.tagline = tagline;
+                    profile.description = description;
+                }
+                self.notify_info(self.l10n.text("profile-saved"));
+                cx.notify();
+            }
+            net::Event::ProfileFailed(error) => {
+                self.profile_saving = false;
+                tracing::warn!(%error, "profile update failed");
+                self.notify_error(self.l10n.text("profile-save-failed"));
+                cx.notify();
+            }
+            net::Event::UserWorlds {
+                seq,
+                user_id,
+                records,
+            } => {
+                if seq == self.profile_worlds_seq
+                    && self.profile_worlds_for.as_deref() == Some(user_id.as_str())
+                {
+                    self.profile_worlds_loading = false;
+                    self.profile_worlds_error = None;
+                    self.profile_worlds = records;
+                    let thumbnails: Vec<String> = self
+                        .profile_worlds
+                        .iter()
+                        .filter_map(|record| record.thumbnail_url())
+                        .collect();
+                    for url in thumbnails {
+                        self.ensure_asset_image(&url);
+                    }
+                    cx.notify();
+                }
+            }
+            net::Event::UserWorldsFailed {
+                seq,
+                user_id,
+                error,
+            } => {
+                if seq == self.profile_worlds_seq
+                    && self.profile_worlds_for.as_deref() == Some(user_id.as_str())
+                {
+                    self.profile_worlds_loading = false;
+                    self.profile_worlds_error = Some(error.to_string());
+                    cx.notify();
+                }
             }
             net::Event::Inventory {
                 owner,
@@ -3044,6 +3321,221 @@ impl Root {
         self.chat_scroll.scroll_to_bottom();
         cx.notify();
         true
+    }
+
+    pub(crate) fn save_profile(&mut self, cx: &mut Context<Self>) {
+        if self.profile_saving {
+            return;
+        }
+        let tagline = self.profile_tagline.read(cx).text().trim().to_string();
+        let description = self.profile_bio.read(cx).text().trim().to_string();
+        if self.demo {
+            if let Some(me) = self.me.as_mut() {
+                let profile = me.profile.get_or_insert_with(Default::default);
+                profile.tagline = Some(tagline.clone()).filter(|value| !value.is_empty());
+                profile.description = Some(description.clone()).filter(|value| !value.is_empty());
+            }
+            self.notify_info(self.l10n.text("profile-saved"));
+            cx.notify();
+            return;
+        }
+        self.profile_saving = true;
+        self.net.send(Command::UpdateProfile {
+            tagline: Some(tagline),
+            description: Some(description),
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn ensure_profile_worlds(&mut self, user_id: &str, cx: &mut Context<Self>) {
+        if self.profile_worlds_for.as_deref() == Some(user_id) {
+            return;
+        }
+        self.profile_worlds_for = Some(user_id.to_string());
+        self.profile_worlds.clear();
+        self.profile_worlds_error = None;
+        if self.demo {
+            self.profile_worlds_loading = false;
+            cx.notify();
+            return;
+        }
+        self.profile_worlds_loading = true;
+        self.profile_worlds_seq += 1;
+        self.net.send(Command::LoadUserWorlds {
+            seq: self.profile_worlds_seq,
+            user_id: user_id.to_string(),
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn start_media_picker(&mut self, cx: &mut Context<Self>) {
+        let Some(peer) = self.selected_peer.clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        std::thread::spawn(move || {
+            let path = rfd::FileDialog::new()
+                .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
+                .add_filter("Audio", &["wav", "ogg", "mp3", "flac"])
+                .add_filter("All files", &["*"])
+                .pick_file();
+            if let Some(path) = path {
+                let _ = tx.send_blocking(UiEvent::MediaPicked {
+                    peer_id: peer,
+                    path,
+                });
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_voice(&mut self, cx: &mut Context<Self>) {
+        if let Some(recorder) = self.voice_recorder.take() {
+            match recorder.stop() {
+                Ok((data, duration_ms)) => {
+                    self.send_media_data(
+                        self.selected_peer.clone().unwrap_or_default(),
+                        "voice.wav".into(),
+                        "audio/wav".into(),
+                        data,
+                        Some(duration_ms),
+                        cx,
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "voice recording failed");
+                    self.notify_error(self.l10n.text("media-mic-unavailable"));
+                }
+            }
+        } else {
+            match crate::voice::VoiceRecorder::start() {
+                Ok(recorder) => {
+                    self.voice_recorder = Some(recorder);
+                    self.notify_info(self.l10n.text("media-recording"));
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not start the microphone");
+                    self.notify_error(self.l10n.text("media-mic-unavailable"));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn send_media_data(
+        &mut self,
+        peer_id: String,
+        filename: String,
+        mime: String,
+        data: Vec<u8>,
+        duration_ms: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if peer_id.is_empty() || self.me_id.is_empty() {
+            return;
+        }
+        let limit = if duration_ms.is_some() {
+            10 * 1024 * 1024
+        } else {
+            25 * 1024 * 1024
+        };
+        if data.len() > limit {
+            self.notify_error(self.l10n.text("media-too-large"));
+            return;
+        }
+        let id = format!("MSG-{}", uuid::Uuid::new_v4());
+        let at = Utc::now();
+        let machine_id = resonite_api::device_uid(&self.prefs.machine_id);
+        let (upload, kind) = match crate::inventory::prepare_message_media(
+            &self.me_id,
+            &machine_id,
+            &id,
+            &filename,
+            &mime,
+            data,
+            duration_ms,
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                tracing::warn!(%error, "could not prepare media message");
+                self.notify_error(self.l10n.text("media-failed"));
+                return;
+            }
+        };
+        let body = match serde_json::to_string(&upload.record) {
+            Ok(body) => body,
+            Err(error) => {
+                tracing::warn!(%error, "could not serialize media record");
+                self.notify_error(self.l10n.text("media-failed"));
+                return;
+            }
+        };
+        let wire_kind = if kind == crate::inventory::MessageMediaKind::Voice {
+            "Sound"
+        } else {
+            "Object"
+        };
+        if let Some(store) = &self.store {
+            store.insert_outgoing_kind(
+                &self.me_id,
+                &peer_id,
+                &body,
+                &id,
+                at,
+                Delivery::Pending,
+                wire_kind,
+            );
+        }
+        if self.demo {
+            if let Some(store) = &self.store {
+                store.mark_delivery(&id, Delivery::Sent);
+            }
+            self.media_progress = None;
+            self.reload_thread(cx);
+            self.refresh_threads();
+            self.chat_scroll.scroll_to_bottom();
+            cx.notify();
+            return;
+        }
+        self.media_progress = Some(MediaProgressView {
+            stage: UploadStage::Reading,
+            done: 0,
+            total: 1,
+        });
+        self.net.send(Command::SendMedia {
+            peer_id,
+            id: id.clone(),
+            at,
+            upload,
+            kind,
+        });
+        self.spawn_media_timeout(id, cx);
+        self.reload_thread(cx);
+        self.refresh_threads();
+        self.chat_scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    fn spawn_media_timeout(&self, id: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(120))
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                let failed = root
+                    .store
+                    .as_ref()
+                    .map(|store| store.mark_failed_if_pending(&id))
+                    .unwrap_or(false);
+                if failed {
+                    root.media_progress = None;
+                    root.reload_thread(cx);
+                    root.refresh_threads();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn spawn_send_timeout(&self, id: String, cx: &mut Context<Self>) {
@@ -4279,6 +4771,23 @@ impl Root {
             .get(peer)
             .map(|p| p.username.clone())
             .unwrap_or_else(|| peer.to_string());
+        if self.demo {
+            if action == ContactAction::Block {
+                if let Some(contact) = self.contacts.iter_mut().find(|c| c.id == peer) {
+                    contact.contact_status = ContactStatus::Blocked;
+                    contact.is_accepted = false;
+                }
+                if let Some(person) = self.people.get_mut(peer) {
+                    person.contact = self.contacts.iter().find(|c| c.id == peer).cloned();
+                }
+                self.notify_info(
+                    self.l10n
+                        .text_with("notice-blocked", &[("name", username.as_str())]),
+                );
+                cx.notify();
+                return;
+            }
+        }
         self.net.send(Command::ContactAction {
             peer_id: peer.to_string(),
             username: username.clone(),
@@ -4295,6 +4804,9 @@ impl Root {
             ContactAction::Remove => self
                 .l10n
                 .text_with("notice-removed", &[("name", username.as_str())]),
+            ContactAction::Block => self
+                .l10n
+                .text_with("notice-blocked", &[("name", username.as_str())]),
         };
         self.notify_info(text);
         self.dialog = Dialog::None;
@@ -4445,6 +4957,29 @@ impl Root {
             .count()
     }
 
+    fn log_session_event(&mut self, key: &str, session: &Session) {
+        let Some((friend_id, friend_name)) = session.session_users.iter().find_map(|user| {
+            let id = user.user_id.as_deref()?;
+            let person = self.people.get(id)?;
+            if !person.is_friend() {
+                return None;
+            }
+            Some((
+                id.to_string(),
+                crate::ui::rtf::plain_text(&person.display_name),
+            ))
+        }) else {
+            return;
+        };
+        let session_name = crate::ui::rtf::plain_text(session.name());
+        self.log_event(
+            "presence",
+            Some(&friend_id),
+            key,
+            &[("name", friend_name), ("session", session_name)],
+        );
+    }
+
     fn log_event(&mut self, kind: &str, user_id: Option<&str>, key: &str, args: &[(&str, String)]) {
         let pairs: Vec<(&str, &str)> = args
             .iter()
@@ -4457,6 +4992,45 @@ impl Root {
             store.log_event(kind, user_id, &detail, Some(key), json.as_deref());
             self.events = store.events(200);
         }
+    }
+
+    pub(crate) fn set_activity_tab(&mut self, tab: ActivityTab, cx: &mut Context<Self>) {
+        self.activity_tab = tab;
+        self.prefs.activity_tab = Some(tab.code().to_string());
+        self.prefs.save();
+        if tab == ActivityTab::Events && self.community_events.is_empty() {
+            self.load_community_events(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn load_community_events(&mut self, cx: &mut Context<Self>) {
+        if self.community_events_loading {
+            return;
+        }
+        self.community_events_loading = true;
+        self.community_events_error = None;
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = crate::events::fetch().await;
+            let _ = tx.send(UiEvent::Events(result)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_event_favorite(&mut self, id: String, cx: &mut Context<Self>) {
+        if let Some(index) = self
+            .prefs
+            .event_favorites
+            .iter()
+            .position(|item| item == &id)
+        {
+            self.prefs.event_favorites.remove(index);
+        } else {
+            self.prefs.event_favorites.push(id);
+        }
+        self.prefs.save();
+        cx.notify();
     }
 
     pub(crate) fn refresh_events(&mut self) {
@@ -4507,6 +5081,9 @@ impl Root {
             Page::Contacts => self.refresh_contacts(cx),
             Page::Activity => {
                 self.refresh_events();
+                if self.activity_tab == ActivityTab::Events {
+                    self.load_community_events(cx);
+                }
                 cx.notify();
             }
             Page::Settings => {
@@ -4543,6 +5120,9 @@ impl Root {
         self.prefs.save();
         if page == Page::Activity {
             self.refresh_events();
+            if self.activity_tab == ActivityTab::Events && self.community_events.is_empty() {
+                self.load_community_events(cx);
+            }
         }
         if page == Page::Inventory {
             self.load_inventory(cx);
@@ -4976,6 +5556,8 @@ impl Root {
         let add = self.l10n.text("placeholder-add-search");
         let note = self.l10n.text("placeholder-note");
         let tag = self.l10n.text("placeholder-tag");
+        let profile_tagline = self.l10n.text("profile-tagline-placeholder");
+        let profile_bio = self.l10n.text("profile-bio-placeholder");
         let inventory_search = self.l10n.text("placeholder-inventory-search");
         let world_search = self.l10n.text("placeholder-world-search");
         let discover_search = self.l10n.text("discover-search-placeholder");
@@ -5000,6 +5582,10 @@ impl Root {
             .update(cx, |input, cx| input.set_placeholder(note, cx));
         self.tag_input
             .update(cx, |input, cx| input.set_placeholder(tag, cx));
+        self.profile_tagline
+            .update(cx, |input, cx| input.set_placeholder(profile_tagline, cx));
+        self.profile_bio
+            .update(cx, |input, cx| input.set_placeholder(profile_bio, cx));
         self.inventory_search
             .update(cx, |input, cx| input.set_placeholder(inventory_search, cx));
         self.world_search
@@ -5068,6 +5654,33 @@ impl Root {
             _ => notify_rust::Urgency::Normal,
         };
         self.notifier.send(summary, body, urgency);
+    }
+
+    fn desktop_notify_message(
+        &self,
+        kind: NotificationKind,
+        summary: impl Into<String>,
+        body: impl Into<String>,
+        peer_id: &str,
+        window_active: bool,
+    ) {
+        if self.demo {
+            return;
+        }
+        let prefs = &self.prefs.notifications;
+        if !prefs.allows(kind) {
+            return;
+        }
+        if prefs.only_when_unfocused && window_active {
+            return;
+        }
+        let avatar = self
+            .people
+            .get(peer_id)
+            .and_then(|person| person.icon_url.as_deref())
+            .and_then(resonite_api::models::asset_url);
+        self.notifier
+            .send_message(summary, body, peer_id, avatar, notify_rust::Urgency::Normal);
     }
 
     fn person_for_notification(&self, id: &str) -> String {
@@ -5217,6 +5830,7 @@ fn image_fetch_url(url: &str) -> Option<String> {
             }
         }
         "thumbnails.resonite.com" => Some(parsed.to_string()),
+        "cdn.discordapp.com" | "media.discordapp.net" => Some(parsed.to_string()),
         _ => None,
     }
 }

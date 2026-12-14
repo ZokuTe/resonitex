@@ -33,6 +33,7 @@ pub enum Command {
     Resume {
         auth: StoredAuth,
     },
+    KeepAlive,
     Logout,
     RefreshContacts,
     LoadThread {
@@ -43,6 +44,13 @@ pub enum Command {
         body: String,
         id: String,
         at: DateTime<Utc>,
+    },
+    SendMedia {
+        peer_id: String,
+        id: String,
+        at: DateTime<Utc>,
+        upload: crate::inventory::InventoryUpload,
+        kind: crate::inventory::MessageMediaKind,
     },
     MarkRead {
         peer_id: String,
@@ -57,6 +65,14 @@ pub enum Command {
         query: String,
     },
     RefreshStats,
+    UpdateProfile {
+        tagline: Option<String>,
+        description: Option<String>,
+    },
+    LoadUserWorlds {
+        seq: u64,
+        user_id: String,
+    },
     Ping,
     SetOnlineStatus(OnlineStatus),
     HeartbeatStatus,
@@ -117,6 +133,7 @@ pub enum ContactAction {
     Accept,
     Ignore,
     Remove,
+    Block,
 }
 
 #[derive(Debug)]
@@ -162,6 +179,33 @@ pub enum Event {
     Reconnecting(u64),
     SendFailed {
         id: String,
+    },
+    MediaProgress {
+        stage: UploadStage,
+        done: u64,
+        total: u64,
+    },
+    MediaFailed {
+        id: String,
+        error: String,
+    },
+    MediaSent {
+        id: String,
+    },
+    ProfileUpdated {
+        tagline: Option<String>,
+        description: Option<String>,
+    },
+    ProfileFailed(String),
+    UserWorlds {
+        seq: u64,
+        user_id: String,
+        records: Vec<Record>,
+    },
+    UserWorldsFailed {
+        seq: u64,
+        user_id: String,
+        error: ApiError,
     },
     Inventory {
         owner: String,
@@ -277,6 +321,18 @@ impl Net {
             loop {
                 ticker.tick().await;
                 if heartbeat_tx.send(Command::HeartbeatStatus).is_err() {
+                    break;
+                }
+            }
+        });
+        let keepalive_tx = tx.clone();
+        runtime.spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(30 * 60));
+            // Skip the interval's immediate first tick.
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if keepalive_tx.send(Command::KeepAlive).is_err() {
                     break;
                 }
             }
@@ -458,7 +514,25 @@ impl Actor {
                 self.client.set_auth(Some(session.clone()));
                 self.auth = Some(session);
                 self.me = Some(auth.user_id);
-                self.bootstrap().await;
+                match self.client.refresh_session().await {
+                    Ok(()) => self.bootstrap().await,
+                    Err(error) if is_auth_error(&error) => self.clear_session(),
+                    Err(error) => {
+                        tracing::warn!(%error, "could not refresh the restored session");
+                        self.bootstrap().await;
+                    }
+                }
+            }
+            Command::KeepAlive => {
+                if self.auth.is_some() {
+                    match self.client.refresh_session().await {
+                        Ok(()) => {}
+                        Err(error) if is_auth_error(&error) => self.clear_session(),
+                        Err(error) => {
+                            tracing::warn!(%error, "session keep-alive failed");
+                        }
+                    }
+                }
             }
             Command::Logout => {
                 if self.client.auth().is_some() {
@@ -523,6 +597,128 @@ impl Actor {
                     self.emit(Event::SendFailed { id });
                 }
             }
+            Command::SendMedia {
+                peer_id,
+                id,
+                at,
+                upload,
+                kind,
+            } => {
+                if !self.hub_connected {
+                    self.emit(Event::MediaFailed {
+                        id,
+                        error: "Not connected".into(),
+                    });
+                    return;
+                }
+                let _ = self.events.send(Event::MediaProgress {
+                    stage: UploadStage::Preprocessing,
+                    done: 0,
+                    total: upload.assets.len() as u64,
+                });
+                let diffs = match self.client.preprocess_record(&upload.record).await {
+                    Ok(diffs) => diffs,
+                    Err(error) if is_auth_error(&error) => {
+                        self.clear_session();
+                        return;
+                    }
+                    Err(error) => {
+                        self.emit(Event::MediaFailed {
+                            id,
+                            error: error.to_string(),
+                        });
+                        return;
+                    }
+                };
+                let missing: Vec<_> = upload
+                    .assets
+                    .iter()
+                    .filter(|asset| {
+                        diffs
+                            .iter()
+                            .any(|diff| diff.hash == asset.hash && !diff.is_uploaded)
+                    })
+                    .collect();
+                let total = missing.len() as u64;
+                for (index, asset) in missing.into_iter().enumerate() {
+                    let _ = self.events.send(Event::MediaProgress {
+                        stage: UploadStage::Uploading,
+                        done: index as u64,
+                        total,
+                    });
+                    if let Err(error) = self.client.upload_asset(&asset.hash, &asset.data).await {
+                        if is_auth_error(&error) {
+                            self.clear_session();
+                        } else {
+                            self.emit(Event::MediaFailed {
+                                id,
+                                error: error.to_string(),
+                            });
+                        }
+                        return;
+                    }
+                }
+                let _ = self.events.send(Event::MediaProgress {
+                    stage: UploadStage::Saving,
+                    done: total,
+                    total,
+                });
+                if let Err(error) = self.client.save_record(&upload.record).await {
+                    if is_auth_error(&error) {
+                        self.clear_session();
+                    } else {
+                        self.emit(Event::MediaFailed {
+                            id,
+                            error: error.to_string(),
+                        });
+                    }
+                    return;
+                }
+                let message_type = if kind == crate::inventory::MessageMediaKind::Voice {
+                    "Sound"
+                } else {
+                    "Object"
+                };
+                let content = match serde_json::to_string(&upload.record) {
+                    Ok(content) => content,
+                    Err(error) => {
+                        self.emit(Event::MediaFailed {
+                            id,
+                            error: error.to_string(),
+                        });
+                        return;
+                    }
+                };
+                let Some(me) = self.me.clone() else {
+                    self.emit(Event::MediaFailed {
+                        id,
+                        error: "Not signed in".into(),
+                    });
+                    return;
+                };
+                let payload = json!({
+                    "id": id,
+                    "ownerId": me,
+                    "senderId": me,
+                    "recipientId": peer_id,
+                    "messageType": message_type,
+                    "content": content,
+                    "sendTime": at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    "lastUpdateTime": at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                });
+                if self
+                    .hub
+                    .as_ref()
+                    .is_some_and(|hub| hub.send("SendMessage", vec![payload]))
+                {
+                    self.emit(Event::MediaSent { id });
+                } else {
+                    self.emit(Event::MediaFailed {
+                        id,
+                        error: "The hub rejected the message".into(),
+                    });
+                }
+            }
             Command::MarkRead { peer_id, ids } => {
                 if ids.is_empty() {
                     return;
@@ -570,6 +766,68 @@ impl Actor {
                 self.emit(Event::SearchResults { query, users });
             }
             Command::RefreshStats => self.refresh_stats().await,
+            Command::UpdateProfile {
+                tagline,
+                description,
+            } => {
+                let Some(me) = self.me.clone() else {
+                    self.emit(Event::ProfileFailed("Not signed in".into()));
+                    return;
+                };
+                let result = async {
+                    let user = self.client.user_raw(&me).await?;
+                    let mut profile = user
+                        .get("profile")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    for (key, value) in [
+                        ("tagline", tagline.clone()),
+                        ("description", description.clone()),
+                    ] {
+                        if let Some(value) = value {
+                            let value = value.trim();
+                            if value.is_empty() {
+                                profile.remove(key);
+                            } else {
+                                profile.insert(key.to_string(), Value::String(value.to_string()));
+                            }
+                        }
+                    }
+                    self.client
+                        .update_profile_raw(&Value::Object(profile))
+                        .await
+                }
+                .await;
+                match result {
+                    Ok(()) => self.emit(Event::ProfileUpdated {
+                        tagline,
+                        description,
+                    }),
+                    Err(error) if is_auth_error(&error) => self.clear_session(),
+                    Err(error) => self.emit(Event::ProfileFailed(error.to_string())),
+                }
+            }
+            Command::LoadUserWorlds { seq, user_id } => {
+                let search = WorldSearch {
+                    count: 8,
+                    owner_id: Some(user_id.clone()),
+                    ..WorldSearch::default()
+                };
+                match self.client.search_worlds(&search).await {
+                    Ok(response) => self.emit(Event::UserWorlds {
+                        seq,
+                        user_id,
+                        records: response.records,
+                    }),
+                    Err(error) if is_auth_error(&error) => self.clear_session(),
+                    Err(error) => self.emit(Event::UserWorldsFailed {
+                        seq,
+                        user_id,
+                        error,
+                    }),
+                }
+            }
             Command::LoadInventory { owner, path } => {
                 match self.client.records_for(&owner, Some(&path)).await {
                     Ok(records) => self.emit(Event::Inventory {
@@ -1109,6 +1367,7 @@ impl Actor {
         let status = match action {
             ContactAction::Add | ContactAction::Accept => ContactStatus::Accepted,
             ContactAction::Ignore | ContactAction::Remove => ContactStatus::Ignored,
+            ContactAction::Block => ContactStatus::Blocked,
         };
         let is_accepted = existing.as_ref().map(|c| c.is_accepted).unwrap_or(false);
         let username = existing
