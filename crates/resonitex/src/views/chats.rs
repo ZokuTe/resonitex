@@ -514,11 +514,11 @@ impl Root {
 
     fn render_composer(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let has_text = !self.composer.read(cx).text().trim().is_empty();
-        let can_send = has_text && self.selected_peer.is_some();
         let recording = self.voice_recorder.as_ref().map(|recorder| {
             let seconds = recorder.elapsed().as_secs();
             format!("{:02}:{:02}", seconds / 60, seconds % 60)
         });
+        let can_send = has_text && self.selected_peer.is_some() && recording.is_none();
         let progress = self.media_progress.as_ref().map(|progress| {
             let percent = if progress.total == 0 {
                 0
@@ -533,77 +533,124 @@ impl Root {
                 crate::net::UploadStage::Uploading => self.l10n.text("media-stage-uploading"),
                 crate::net::UploadStage::Saving => self.l10n.text("media-stage-saving"),
             };
-            format!("{stage} {percent}%")
+            format!("{stage} · {percent}%")
         });
 
-        div()
+        let action = if let Some(time) = recording.clone() {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .h(px(42.0))
+                .pl(px(12.0))
+                .pr(px(4.0))
+                .rounded_full()
+                .bg(theme::alpha(theme::RED, 0.12))
+                .border_1()
+                .border_color(theme::alpha(theme::RED, 0.34))
+                .child(
+                    div()
+                        .size(px(7.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(theme::c(theme::RED)),
+                )
+                .child(
+                    div()
+                        .min_w(px(38.0))
+                        .text_size(px(theme::FS_SMALL))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::c(theme::RED))
+                        .child(time),
+                )
+                .child(
+                    div()
+                        .id("voice-cancel")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(28.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .text_color(theme::c(theme::TEXT_MUTED))
+                        .hover(|s| s.bg(theme::alpha(theme::RED, 0.16)))
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_voice(cx)))
+                        .child(icon("x", 12.0, theme::c(theme::TEXT_MUTED))),
+                )
+                .child(
+                    div()
+                        .id("voice-stop")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(34.0))
+                        .rounded_full()
+                        .bg(theme::c(theme::RED))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::c(theme::HERO_RED)))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_voice(cx)))
+                        .child(icon("stop", 12.0, theme::c(theme::BG))),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(1.0))
+                .h(px(42.0))
+                .p(px(3.0))
+                .rounded_full()
+                .bg(theme::c(theme::PANEL_SOFT))
+                .border_1()
+                .border_color(theme::c(theme::BORDER))
+                .child(composer_action(
+                    "composer-attach",
+                    "paperclip",
+                    cx.listener(|this, _, _, cx| this.start_media_picker(cx)),
+                ))
+                .child(
+                    div()
+                        .h(px(18.0))
+                        .w(px(1.0))
+                        .flex_shrink_0()
+                        .bg(theme::c(theme::BORDER)),
+                )
+                .child(composer_action(
+                    "composer-voice",
+                    "mic",
+                    cx.listener(|this, _, _, cx| this.toggle_voice(cx)),
+                ))
+                .into_any_element()
+        };
+
+        let mut inner = div()
+            .w_full()
+            .max_w(px(900.0))
+            .mx_auto()
+            .px(px(18.0))
             .flex()
-            .items_center()
-            .gap(px(8.0))
-            .flex_shrink_0()
-            .py(px(11.0))
-            .border_t_1()
-            .border_color(theme::c(theme::BORDER))
-            .bg(theme::c(theme::BG))
+            .flex_col()
+            .gap(px(6.0))
             .child(
                 div()
-                    .w_full()
-                    .max_w(px(900.0))
-                    .mx_auto()
-                    .px(px(18.0))
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(icon_button(
-                        "composer-attach",
-                        "paperclip",
-                        16.0,
-                        theme::c(theme::TEXT_MUTED),
-                        cx.listener(|this, _, _, cx| this.start_media_picker(cx)),
-                    ))
-                    .child(icon_button(
-                        "composer-voice",
-                        if recording.is_some() { "pause" } else { "mic" },
-                        16.0,
-                        if recording.is_some() {
-                            theme::c(theme::RED)
-                        } else {
-                            theme::c(theme::TEXT_MUTED)
-                        },
-                        cx.listener(|this, _, _, cx| this.toggle_voice(cx)),
-                    ))
-                    .when_some(recording, |el, time| {
-                        el.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(theme::FS_MICRO))
-                                .text_color(theme::c(theme::RED))
-                                .child(format!("● {time}")),
-                        )
-                    })
-                    .when_some(progress, |el, percent| {
-                        el.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(theme::FS_MICRO))
-                                .text_color(theme::c(theme::TEXT_MUTED))
-                                .child(percent),
-                        )
-                    })
-                    .child(self.composer.clone())
+                    .child(action)
+                    .child(div().flex_1().min_w_0().child(self.composer.clone()))
                     .child(
                         div()
                             .id("send-button")
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(40.0))
+                            .size(px(42.0))
                             .flex_shrink_0()
-                            .rounded(px(8.0))
+                            .rounded_full()
                             .bg(if can_send {
                                 theme::c(theme::accent())
                             } else {
-                                theme::c(theme::CARD)
+                                theme::c(theme::PANEL_SOFT)
                             })
                             .border_1()
                             .border_color(if can_send {
@@ -626,7 +673,26 @@ impl Root {
                                 },
                             )),
                     ),
-            )
+            );
+        if let Some(progress) = progress {
+            inner = inner.child(
+                div()
+                    .px(px(4.0))
+                    .text_size(px(theme::FS_MICRO))
+                    .text_color(theme::c(theme::TEXT_MUTED))
+                    .child(progress),
+            );
+        }
+
+        div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .py(px(11.0))
+            .border_t_1()
+            .border_color(theme::c(theme::BORDER))
+            .bg(theme::c(theme::BG))
+            .child(inner)
             .into_any_element()
     }
 
@@ -1093,6 +1159,29 @@ fn object_bubble(
         );
     }
     card.child(footer).into_any_element()
+}
+
+fn composer_action(
+    id: &'static str,
+    name: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(36.0))
+        .rounded_full()
+        .cursor_pointer()
+        .text_color(theme::c(theme::TEXT_MUTED))
+        .hover(|s| {
+            s.bg(theme::c(theme::HOVER))
+                .text_color(theme::c(theme::TEXT_DIM))
+        })
+        .on_click(on_click)
+        .child(icon(name, 16.0, theme::c(theme::TEXT_MUTED)))
+        .into_any_element()
 }
 
 /// Fit an image thumbnail inside the message column without cropping it. The

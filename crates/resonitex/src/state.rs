@@ -946,10 +946,10 @@ impl Root {
                 cx,
                 placeholder_composer,
                 InputStyle {
-                    height: 40.0,
+                    height: 42.0,
                     font_size: 13.5,
-                    padding_x: 12.0,
-                    radius: 8.0,
+                    padding_x: 14.0,
+                    radius: 21.0,
                     ..Default::default()
                 },
             )
@@ -3426,6 +3426,13 @@ impl Root {
             }
         }
         cx.notify();
+    }
+
+    pub(crate) fn cancel_voice(&mut self, cx: &mut Context<Self>) {
+        if let Some(recorder) = self.voice_recorder.take() {
+            recorder.cancel();
+            cx.notify();
+        }
     }
 
     fn send_media_data(

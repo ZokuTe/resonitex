@@ -55,6 +55,7 @@ icons!(
     "search",
     "send",
     "server",
+    "stop",
     "settings",
     "tag",
     "trash",

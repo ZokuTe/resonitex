@@ -1,3 +1,4 @@
+use chrono::{Datelike, Local};
 use gpui::{AnyElement, Context, ObjectFit, Window, div, img, prelude::*, px};
 
 use crate::events::Event;
@@ -10,11 +11,11 @@ use crate::ui::widgets::{empty_state, filter_pill, icon, section_label};
 impl Root {
     pub(crate) fn render_activity(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.activity_tab == ActivityTab::Events {
-            return self.render_events(cx);
+            return self.render_events(window, cx);
         }
         self.render_activity_feed(cx)
     }
@@ -120,6 +121,7 @@ impl Root {
         }
 
         div()
+            .w_full()
             .flex_1()
             .min_w_0()
             .h_full()
@@ -222,7 +224,7 @@ impl Root {
 }
 
 impl Root {
-    fn render_events(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_events(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let events = self.community_events.clone();
         let favorites = self.prefs.event_favorites.clone();
         let loading = self.community_events_loading;
@@ -231,6 +233,16 @@ impl Root {
         for url in thumbnails {
             self.ensure_asset_image(&url);
         }
+
+        let viewport_width: f32 = window.viewport_size().width.into();
+        let available = (viewport_width - self.sidebar_width() - 40.0).clamp(300.0, 1020.0);
+        let gap = 12.0;
+        let content_width = (available - 40.0).max(260.0);
+        let columns = ((content_width + gap) / (300.0 + 2.0 + gap))
+            .floor()
+            .clamp(1.0, 3.0);
+        let card_width =
+            ((content_width - gap * (columns - 1.0) - 2.0 * columns) / columns).clamp(260.0, 500.0);
 
         let content: AnyElement = if loading && events.is_empty() {
             empty_state(
@@ -271,25 +283,33 @@ impl Root {
             )
             .into_any_element()
         } else {
-            let mut rows = div().flex().flex_col().gap(px(7.0)).py(px(14.0));
+            let mut rows = div()
+                .w(px(content_width))
+                .flex()
+                .flex_wrap()
+                .items_start()
+                .gap(px(gap))
+                .py(px(14.0));
             for event in events {
-                rows = rows.child(event_row(
+                rows = rows.child(event_card(
                     &self.l10n,
                     &self.asset_images,
                     &event,
                     favorites.iter().any(|id| id == &event.id),
+                    card_width,
                     cx,
                 ));
             }
             div()
                 .id("events-scroll")
+                .w_full()
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
                 .child(
                     div()
                         .w_full()
-                        .max_w(px(760.0))
+                        .max_w(px(available))
                         .mx_auto()
                         .px(px(20.0))
                         .child(rows),
@@ -298,6 +318,7 @@ impl Root {
         };
 
         div()
+            .w_full()
             .flex_1()
             .min_w_0()
             .h_full()
@@ -316,7 +337,7 @@ impl Root {
                     .child(
                         div()
                             .w_full()
-                            .max_w(px(760.0))
+                            .max_w(px(available))
                             .mx_auto()
                             .px(px(20.0))
                             .flex()
@@ -380,15 +401,16 @@ fn activity_tabs(root: &Root, cx: &mut Context<Root>) -> AnyElement {
         .into_any_element()
 }
 
-fn event_row(
+fn event_card(
     l10n: &crate::i18n::Localizer,
     images: &std::collections::HashMap<String, std::sync::Arc<gpui::Image>>,
     event: &Event,
     favorite: bool,
+    width: f32,
     cx: &mut Context<Root>,
 ) -> AnyElement {
     let event_id = event.id.clone();
-    let url = event.web_url();
+    let open_url = event.web_url();
     let title = event.name.clone();
     let community = event.community_name.clone();
     let description = crate::ui::rtf::plain_text(&event.description);
@@ -408,6 +430,7 @@ fn event_row(
             }
         })
         .unwrap_or_default();
+    let date = event_date(event, l10n);
     let tags = event.tags();
     let location = event
         .location_str
@@ -416,107 +439,92 @@ fn event_row(
         .map(str::to_string);
     let image = event.image_url().and_then(|url| images.get(&url).cloned());
     let has_image = image.is_some();
-    let open_url = url.clone();
+    let cover_height = (width * 0.52).clamp(148.0, 196.0);
+    let favorite_id = event_id.clone();
 
-    let row = div()
-        .id(gpui::SharedString::from(format!("event-card-{event_id}")))
-        .flex()
-        .items_center()
-        .gap(px(12.0))
-        .p(px(10.0))
-        .rounded(px(theme::RADIUS_MD))
-        .border_1()
-        .border_color(theme::c(theme::BORDER))
-        .bg(theme::c(theme::PANEL))
-        .when(open_url.is_some(), |el| {
-            el.cursor_pointer().hover(|s| s.bg(theme::c(theme::HOVER)))
+    let cover = div()
+        .relative()
+        .w_full()
+        .h(px(cover_height))
+        .flex_shrink_0()
+        .overflow_hidden()
+        .bg(theme::c(theme::CARD))
+        .when_some(image, |el, image| {
+            el.child(img(image).size_full().object_fit(ObjectFit::Cover))
         })
-        .when_some(open_url, |el, url| {
-            el.on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url)))
-        })
-        .child(
-            div()
-                .w(px(92.0))
-                .h(px(58.0))
-                .flex_shrink_0()
-                .rounded(px(theme::RADIUS_SM))
-                .overflow_hidden()
-                .bg(theme::c(theme::CARD))
-                .when_some(image, |el, image| {
-                    el.child(img(image).size_full().object_fit(ObjectFit::Cover))
-                })
-                .when(!has_image, |el| {
-                    el.flex().items_center().justify_center().child(icon(
-                        "activity",
-                        20.0,
-                        theme::c(theme::TEXT_FAINT),
-                    ))
-                }),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(theme::FS_BODY))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::c(theme::TEXT))
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(theme::FS_MICRO))
-                        .text_color(theme::c(theme::TEXT_MUTED))
-                        .child(format!("{community} · {when}")),
-                )
-                .when_some(location, |el, location| {
-                    el.child(
-                        div()
-                            .truncate()
-                            .text_size(px(theme::FS_MICRO))
-                            .text_color(theme::c(theme::TEXT_FAINT))
-                            .child(location),
-                    )
-                })
-                .when(!description.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .truncate()
-                            .text_size(px(theme::FS_SMALL))
-                            .text_color(theme::c(theme::TEXT_DIM))
-                            .child(description),
-                    )
-                })
-                .when(!tags.is_empty(), |el| {
-                    el.child(
+        .when(!has_image, |el| {
+            el.child(
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(theme::c(theme::accent_wash()))
+                    .child(
                         div()
                             .flex()
-                            .gap(px(4.0))
-                            .children(tags.into_iter().take(3).map(crate::ui::widgets::tag)),
+                            .items_center()
+                            .justify_center()
+                            .size(px(50.0))
+                            .rounded_full()
+                            .bg(theme::alpha(theme::accent(), 0.12))
+                            .child(icon("world", 24.0, theme::c(theme::accent()))),
+                    ),
+            )
+        })
+        .when_some(date, |el, (day, month)| {
+            el.child(
+                div()
+                    .absolute()
+                    .left(px(10.0))
+                    .bottom(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .w(px(42.0))
+                    .py(px(4.0))
+                    .rounded(px(9.0))
+                    .bg(theme::alpha(theme::BG, 0.88))
+                    .border_1()
+                    .border_color(theme::alpha(theme::TEXT, 0.10))
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::c(theme::accent()))
+                            .child(day),
                     )
-                }),
-        )
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::c(theme::TEXT_MUTED))
+                            .child(month),
+                    ),
+            )
+        })
         .child(
             div()
                 .id(gpui::SharedString::from(format!(
                     "event-favorite-{event_id}"
                 )))
+                .absolute()
+                .right(px(10.0))
+                .top(px(10.0))
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(32.0))
-                .flex_shrink_0()
-                .rounded(px(theme::RADIUS_SM))
+                .size(px(30.0))
+                .rounded_full()
+                .bg(theme::alpha(theme::BG, 0.82))
+                .border_1()
+                .border_color(theme::alpha(theme::TEXT, 0.10))
                 .cursor_pointer()
                 .hover(|s| s.bg(theme::c(theme::HOVER)))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle_event_favorite(event_id.clone(), cx);
+                    cx.stop_propagation();
+                    this.toggle_event_favorite(favorite_id.clone(), cx);
                 }))
                 .child(icon(
                     "pin",
@@ -524,9 +532,101 @@ fn event_row(
                     if favorite {
                         theme::c(theme::accent())
                     } else {
-                        theme::c(theme::TEXT_FAINT)
+                        theme::c(theme::TEXT_MUTED)
                     },
                 )),
         );
-    row.into_any_element()
+
+    let mut meta = community;
+    if let Some(location) = location {
+        if !meta.is_empty() {
+            meta.push_str(" · ");
+        }
+        meta.push_str(&location);
+    }
+
+    let body = div()
+        .h(px(158.0))
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .p(px(12.0))
+        .overflow_hidden()
+        .child(
+            div()
+                .truncate()
+                .text_size(px(theme::FS_MICRO))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme::c(theme::accent()))
+                .child(when),
+        )
+        .child(
+            div()
+                .line_clamp(2)
+                .text_size(px(14.5))
+                .line_height(px(18.5))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme::c(theme::TEXT))
+                .child(title),
+        )
+        .child(
+            div()
+                .truncate()
+                .text_size(px(theme::FS_MICRO))
+                .text_color(theme::c(theme::TEXT_MUTED))
+                .child(meta),
+        )
+        .when(!description.is_empty(), |el| {
+            el.child(
+                div()
+                    .truncate()
+                    .text_size(px(theme::FS_SMALL))
+                    .line_height(px(17.0))
+                    .text_color(theme::c(theme::TEXT_DIM))
+                    .child(description),
+            )
+        })
+        .when(!tags.is_empty(), |el| {
+            el.child(
+                div()
+                    .mt(px(2.0))
+                    .flex()
+                    .gap(px(4.0))
+                    .overflow_hidden()
+                    .children(tags.into_iter().take(2).map(crate::ui::widgets::tag)),
+            )
+        });
+
+    div()
+        .id(gpui::SharedString::from(format!("event-card-{event_id}")))
+        .w(px(width))
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .rounded(px(14.0))
+        .border_1()
+        .border_color(theme::c(theme::BORDER))
+        .bg(theme::c(theme::PANEL))
+        .when(open_url.is_some(), |el| {
+            el.cursor_pointer().hover(|s| {
+                s.bg(theme::c(theme::HOVER))
+                    .border_color(theme::accent_line())
+            })
+        })
+        .when_some(open_url, |el, url| {
+            el.on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url)))
+        })
+        .child(cover)
+        .child(body)
+        .into_any_element()
+}
+
+fn event_date(event: &Event, l10n: &crate::i18n::Localizer) -> Option<(String, String)> {
+    let local = event.start()?.with_timezone(&Local);
+    let month = match l10n.language() {
+        crate::i18n::Language::En => local.format("%b").to_string().to_uppercase(),
+        _ => format!("{}月", local.month()),
+    };
+    Some((local.day().to_string(), month))
 }

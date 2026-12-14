@@ -57,6 +57,12 @@ impl VoiceRecorder {
             .map_err(|_| "Microphone thread panicked.".to_string())??;
         Ok((bytes, started.elapsed().as_millis() as u64))
     }
+
+    /// Stop the microphone and discard the clip.
+    pub fn cancel(self) {
+        let _ = self.stop.send(());
+        let _ = self.handle.join();
+    }
 }
 
 fn record(ready: Sender<Result<u32, String>>, stop: Receiver<()>) -> Result<Vec<u8>, String> {
