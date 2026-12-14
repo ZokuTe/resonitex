@@ -508,117 +508,127 @@ impl Root {
             )
             .child(
                 div()
-                    .h(px(hero_height))
-                    .w_full()
-                    .overflow_hidden()
-                    .child(thumb),
-            )
-            .child(
-                div()
                     .id("discover-detail-scroll")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(px(16.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.0))
-                    .child(rtf_label(
-                        &item.title,
-                        RtfOptions::new(19.0, 25.0, theme::TEXT).weight(gpui::FontWeight::SEMIBOLD),
-                    ))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.0))
-                            .child(icon("user-plus", 13.0, theme::c(theme::TEXT_MUTED)))
-                            .child(
-                                div()
-                                    .text_size(px(theme::FS_SMALL))
-                                    .text_color(theme::c(theme::TEXT_DIM))
-                                    .child(plain_text(&item.owner_name)),
-                            ),
+                            .h(px(hero_height))
+                            .w_full()
+                            .overflow_hidden()
+                            .child(thumb),
                     )
-                    .child(detail_row(self.l10n.text("discover-category"), category))
-                    .when_some(item.path.clone(), |el, path| {
-                        el.child(detail_row(
-                            self.l10n.text("discover-path"),
-                            path.replace('\\', " / "),
-                        ))
-                    })
-                    .when_some(record.clone(), |el, uri| {
-                        el.child(detail_row(self.l10n.text("discover-record"), uri))
-                    })
-                    .when_some(
-                        item.updated
-                            .as_deref()
-                            .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-                            .map(|value| {
-                                crate::format::full_date(
-                                    value.with_timezone(&chrono::Utc),
-                                    &self.l10n,
-                                )
-                            }),
-                        |el, updated| {
-                            el.child(detail_row(self.l10n.text("discover-updated"), updated))
-                        },
-                    )
-                    .when(!tags.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(section_label(self.l10n.text("discover-tags")))
-                                .child(
-                                    div().flex().flex_wrap().gap(px(5.0)).children(
-                                        tags.into_iter()
-                                            .map(|tag| crate::ui::widgets::tag(plain_text(&tag))),
-                                    ),
-                                ),
-                        )
-                    })
                     .child(
                         div()
+                            .p(px(16.0))
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
-                            .child(section_label(self.l10n.text("discover-description")))
-                            .child(if item.description.trim().is_empty() {
+                            .gap(px(14.0))
+                            .child(rtf_label(
+                                &item.title,
+                                RtfOptions::new(19.0, 25.0, theme::TEXT)
+                                    .weight(gpui::FontWeight::SEMIBOLD),
+                            ))
+                            .child(
                                 div()
-                                    .text_size(px(theme::FS_SMALL))
-                                    .text_color(theme::c(theme::TEXT_MUTED))
-                                    .child(self.l10n.text("discover-no-description"))
-                                    .into_any_element()
-                            } else {
-                                rtf_label(
-                                    &item.description,
-                                    RtfOptions::new(theme::FS_SMALL, 18.0, theme::TEXT_DIM)
-                                        .message(),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(7.0))
-                            .pt(px(2.0))
-                            .when(has_page, |el| {
-                                el.child(secondary_button(
-                                    "discover-open-page",
-                                    self.l10n.text("discover-open-page"),
-                                    cx.listener(|this, _, _, cx| this.open_discover_page(cx)),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .child(icon("user-plus", 13.0, theme::c(theme::TEXT_MUTED)))
+                                    .child(
+                                        div()
+                                            .text_size(px(theme::FS_SMALL))
+                                            .text_color(theme::c(theme::TEXT_DIM))
+                                            .child(plain_text(&item.owner_name)),
+                                    ),
+                            )
+                            .child(detail_row(self.l10n.text("discover-category"), category))
+                            .when_some(item.path.clone(), |el, path| {
+                                el.child(detail_row(
+                                    self.l10n.text("discover-path"),
+                                    path.replace('\\', " / "),
                                 ))
                             })
-                            .when(has_record, |el| {
-                                el.child(primary_button(
-                                    "discover-copy-record",
-                                    self.l10n.text("discover-copy-record"),
-                                    cx.listener(|this, _, _, cx| this.copy_discover_record(cx)),
-                                ))
-                            }),
+                            .when_some(record.clone(), |el, uri| {
+                                el.child(detail_row(self.l10n.text("discover-record"), uri))
+                            })
+                            .when_some(
+                                item.updated
+                                    .as_deref()
+                                    .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+                                    .map(|value| {
+                                        crate::format::full_date(
+                                            value.with_timezone(&chrono::Utc),
+                                            &self.l10n,
+                                        )
+                                    }),
+                                |el, updated| {
+                                    el.child(detail_row(
+                                        self.l10n.text("discover-updated"),
+                                        updated,
+                                    ))
+                                },
+                            )
+                            .when(!tags.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .child(section_label(self.l10n.text("discover-tags")))
+                                        .child(div().flex().flex_wrap().gap(px(5.0)).children(
+                                            tags.into_iter().map(|tag| {
+                                                crate::ui::widgets::tag(plain_text(&tag))
+                                            }),
+                                        )),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(section_label(self.l10n.text("discover-description")))
+                                    .child(if item.description.trim().is_empty() {
+                                        div()
+                                            .text_size(px(theme::FS_SMALL))
+                                            .text_color(theme::c(theme::TEXT_MUTED))
+                                            .child(self.l10n.text("discover-no-description"))
+                                            .into_any_element()
+                                    } else {
+                                        rtf_label(
+                                            &item.description,
+                                            RtfOptions::new(theme::FS_SMALL, 18.0, theme::TEXT_DIM)
+                                                .message(),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(7.0))
+                                    .pt(px(2.0))
+                                    .when(has_page, |el| {
+                                        el.child(secondary_button(
+                                            "discover-open-page",
+                                            self.l10n.text("discover-open-page"),
+                                            cx.listener(|this, _, _, cx| {
+                                                this.open_discover_page(cx)
+                                            }),
+                                        ))
+                                    })
+                                    .when(has_record, |el| {
+                                        el.child(primary_button(
+                                            "discover-copy-record",
+                                            self.l10n.text("discover-copy-record"),
+                                            cx.listener(|this, _, _, cx| {
+                                                this.copy_discover_record(cx)
+                                            }),
+                                        ))
+                                    }),
+                            ),
                     ),
             )
             .into_any_element()
