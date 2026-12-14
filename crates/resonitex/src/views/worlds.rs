@@ -523,6 +523,7 @@ impl Root {
                     thumb_url
                         .as_deref()
                         .is_some_and(|url| self.asset_image_failed.contains(url)),
+                    true,
                 );
                 div()
                     .id(gpui::SharedString::from(format!("world-card-{id}")))
@@ -640,6 +641,7 @@ impl Root {
                     thumb_url
                         .as_deref()
                         .is_some_and(|url| self.asset_image_failed.contains(url)),
+                    true,
                 );
                 let users = session.user_count();
                 let mut badges = div().flex().items_center().gap(px(4.0));
@@ -1293,13 +1295,19 @@ fn record_thumbnail(
     width: f32,
     height: f32,
     failed: bool,
+    round_top: bool,
 ) -> AnyElement {
     if let Some(image) = url.and_then(|url| images.get(url).cloned()) {
-        return img(image)
+        let mut image = img(image)
             .w(px(width))
             .h(px(height))
-            .object_fit(ObjectFit::Cover)
-            .into_any_element();
+            .object_fit(ObjectFit::Cover);
+        if round_top {
+            image = image
+                .rounded_tl(px(theme::RADIUS_MD))
+                .rounded_tr(px(theme::RADIUS_MD));
+        }
+        return image.into_any_element();
     }
     let (name, color) = if failed {
         ("alert", theme::c(theme::RED))
@@ -1313,6 +1321,10 @@ fn record_thumbnail(
         .items_center()
         .justify_center()
         .bg(theme::c(theme::CARD))
+        .when(round_top, |el| {
+            el.rounded_tl(px(theme::RADIUS_MD))
+                .rounded_tr(px(theme::RADIUS_MD))
+        })
         .child(icon(name, 22.0, color))
         .into_any_element()
 }

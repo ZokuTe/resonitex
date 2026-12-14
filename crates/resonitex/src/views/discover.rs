@@ -337,6 +337,7 @@ impl Root {
                     CARD_IMAGE_HEIGHT,
                     thumb_url.is_some_and(|url| self.asset_image_failed.contains(url)),
                     ObjectFit::Cover,
+                    true,
                 );
                 let title = short_label(&plain_text(&item.title), 26);
                 let owner = short_label(&plain_text(&item.owner_name), 28);
@@ -368,6 +369,8 @@ impl Root {
                             .h(px(CARD_IMAGE_HEIGHT))
                             .w_full()
                             .overflow_hidden()
+                            .rounded_tl(px(theme::RADIUS_MD))
+                            .rounded_tr(px(theme::RADIUS_MD))
                             .child(thumb)
                             .child(
                                 div()
@@ -472,6 +475,7 @@ impl Root {
             hero_height,
             thumb_url.is_some_and(|url| self.asset_image_failed.contains(url)),
             ObjectFit::Contain,
+            false,
         );
         let record = item.record_uri();
         let category = category_label(&self.l10n, item.category());
@@ -806,13 +810,16 @@ fn item_thumbnail(
     height: f32,
     failed: bool,
     fit: ObjectFit,
+    round_top: bool,
 ) -> AnyElement {
     if let Some(image) = url.and_then(|url| images.get(url).cloned()) {
-        return img(image)
-            .w(px(width))
-            .h(px(height))
-            .object_fit(fit)
-            .into_any_element();
+        let mut image = img(image).w(px(width)).h(px(height)).object_fit(fit);
+        if round_top {
+            image = image
+                .rounded_tl(px(theme::RADIUS_MD))
+                .rounded_tr(px(theme::RADIUS_MD));
+        }
+        return image.into_any_element();
     }
     let (name, color) = if failed {
         ("alert", theme::c(theme::RED))
@@ -826,6 +833,10 @@ fn item_thumbnail(
         .items_center()
         .justify_center()
         .bg(theme::c(theme::CARD))
+        .when(round_top, |el| {
+            el.rounded_tl(px(theme::RADIUS_MD))
+                .rounded_tr(px(theme::RADIUS_MD))
+        })
         .child(icon(name, 22.0, color))
         .into_any_element()
 }

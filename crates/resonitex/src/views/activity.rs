@@ -448,9 +448,17 @@ fn event_card(
         .h(px(cover_height))
         .flex_shrink_0()
         .overflow_hidden()
+        .rounded_tl(px(14.0))
+        .rounded_tr(px(14.0))
         .bg(theme::c(theme::CARD))
         .when_some(image, |el, image| {
-            el.child(img(image).size_full().object_fit(ObjectFit::Cover))
+            el.child(
+                img(image)
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .rounded_tl(px(14.0))
+                    .rounded_tr(px(14.0)),
+            )
         })
         .when(!has_image, |el| {
             el.child(
@@ -460,6 +468,8 @@ fn event_card(
                     .items_center()
                     .justify_center()
                     .bg(theme::c(theme::accent_wash()))
+                    .rounded_tl(px(14.0))
+                    .rounded_tr(px(14.0))
                     .child(
                         div()
                             .flex()
