@@ -351,3 +351,44 @@ pub fn initials_avatar(id: &str, name: &str, size: f32) -> impl IntoElement {
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .child(initial)
 }
+
+/// Column count and card width for a wrapping card grid.
+///
+/// `available` is the space inside the grid's horizontal padding. The result
+/// subtracts the cards' 1px borders as well as the gaps, so a row of cards
+/// fills the available width instead of leaving a strip on the right.
+pub fn card_grid(available: f32, gap: f32, target: f32) -> (f32, f32) {
+    let available = available.max(1.0);
+    let mut columns = ((available + gap) / (target + gap)).floor().max(1.0);
+    for _ in 0..24 {
+        let width = (available - gap * (columns - 1.0) - 2.0 * columns) / columns;
+        if width > target * 1.4 && columns < 24.0 {
+            columns += 1.0;
+            continue;
+        }
+        if width < target * 0.7 && columns > 1.0 {
+            columns -= 1.0;
+            continue;
+        }
+        return (columns, width.max(1.0));
+    }
+    (columns, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn card_grid_fills_the_available_width() {
+        for available in [320.0, 500.0, 700.0, 1000.0, 1418.0, 1900.0] {
+            let gap = 10.0;
+            let (columns, width) = card_grid(available, gap, 196.0);
+            let total = columns * width + (columns - 1.0) * gap + 2.0 * columns;
+            assert!(
+                (total - available).abs() < 0.01,
+                "{columns} columns at {width} fill {total}, not {available}"
+            );
+        }
+    }
+}

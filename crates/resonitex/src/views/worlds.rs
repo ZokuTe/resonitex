@@ -9,8 +9,8 @@ use crate::state::{Root, WorldCategory};
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
 use crate::ui::widgets::{
-    badge, empty_state, filter_pill, icon, icon_button, primary_button, secondary_button,
-    section_label, tag,
+    badge, card_grid, empty_state, filter_pill, icon, icon_button, primary_button,
+    secondary_button, section_label, tag,
 };
 
 const CATEGORY_WIDTH: f32 = 198.0;
@@ -47,11 +47,7 @@ impl Root {
         } else {
             PANORAMA_HEIGHT
         };
-        let columns = ((content_width + 10.0) / (CARD_WIDTH + 10.0))
-            .floor()
-            .max(1.0);
-        let card_width =
-            ((content_width - (columns - 1.0) * 10.0) / columns).clamp(CARD_WIDTH, 300.0);
+        let (_, card_width) = card_grid(content_width, 10.0, CARD_WIDTH);
         let category = self.world_category;
         let sessions_mode = category.is_sessions();
         let mut sessions = if sessions_mode {

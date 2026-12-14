@@ -9,7 +9,8 @@ use crate::state::Root;
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
 use crate::ui::widgets::{
-    badge, empty_state, icon, icon_button, primary_button, secondary_button, section_label,
+    badge, card_grid, empty_state, icon, icon_button, primary_button, secondary_button,
+    section_label,
 };
 
 const FILTER_WIDTH: f32 = 198.0;
@@ -43,11 +44,7 @@ impl Root {
             - 40.0
             - if detail_column { DETAIL_WIDTH } else { 0.0 })
         .max(CARD_WIDTH);
-        let columns = ((content_width + 10.0) / (CARD_WIDTH + 10.0))
-            .floor()
-            .max(1.0);
-        let card_width =
-            ((content_width - (columns - 1.0) * 10.0) / columns).clamp(CARD_WIDTH, 300.0);
+        let (_, card_width) = card_grid(content_width, 10.0, CARD_WIDTH);
 
         let thumbnails: Vec<String> = self
             .discover_items
