@@ -127,12 +127,11 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             dist/*.tar.gz dist/*.zip dist/SHA256SUMS \
             --title "$GITHUB_REF_NAME" \
-            --prerelease \
-            --latest=false \
-            --notes "$GITHUB_REF_NAME pre-release.
+            --latest \
+            --notes "$GITHUB_REF_NAME release.
 
           Prebuilt binaries:
           - Linux x86_64 (Wayland)
           - Windows x86_64
 
-          Early test build. Use at your own risk."
+          See the README for requirements and limitations."

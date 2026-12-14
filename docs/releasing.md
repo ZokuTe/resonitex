@@ -3,7 +3,7 @@
 Releases are tag-driven. Pushing a tag named `v*` runs
 [`.github/workflows/release.yml`](../.github/workflows/release.yml), which builds
 the Linux and Windows binaries, packages them, writes checksums, and publishes a
-GitHub pre-release.
+GitHub release.
 
 ## Versioning
 
@@ -23,8 +23,8 @@ Cargo: 0.1.0
 Tag:   v0.1.0
 ```
 
-Pre-release builds use `alpha.N`; bump to `alpha.2`, `beta.1`, and so on instead
-of moving a tag that has already been published.
+Tags are immutable once published. If a build is wrong, cut the next version
+instead of moving an existing release tag.
 
 ## Checklist
 
@@ -57,7 +57,7 @@ workflow separately.
 | --- | --- | --- |
 | Linux x86_64 | `ubuntu-latest` | `resonitex-<tag>-x86_64-linux.tar.gz` |
 | Windows x86_64 | `windows-latest` | `resonitex-<tag>-x86_64-windows.zip` |
-| Publish release | `ubuntu-latest` | GitHub pre-release with both archives and `SHA256SUMS` |
+| Publish release | `ubuntu-latest` | GitHub release with both archives and `SHA256SUMS` |
 
 Each archive contains the executable, `README.md`, and `LICENSE`. The Linux job
 installs the same development libraries as CI before building. Both build jobs
@@ -67,12 +67,8 @@ The publish job downloads both artifacts, runs `sha256sum`, and calls
 `gh release create` with:
 
 - the tag as title
-- `--prerelease`
-- `--latest=false`
+- `--latest`
 - a short plain-text description
-
-The current workflow always creates a **pre-release**. For a stable release,
-change `--prerelease` and `--latest=false` in the workflow.
 
 ## Verify a release
 
@@ -144,13 +140,12 @@ gh release create v0.1.0 \
   --repo ZokuTe/resonitex \
   *.tar.gz *.zip SHA256SUMS \
   --title v0.1.0 \
-  --prerelease \
-  --latest=false \
-  --notes "v0.1.0 pre-release.
+  --latest \
+  --notes "v0.1.0 release.
 
 Prebuilt binaries:
 - Linux x86_64 (Wayland)
 - Windows x86_64
 
-Early test build; not validated by a human. Use at your own risk."
+See the README for requirements and limitations."
 ```
