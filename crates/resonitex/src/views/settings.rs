@@ -997,8 +997,133 @@ impl Root {
             vec![builder_body.into_any_element()],
         );
 
+        let mods_path = self.mods_effective_path();
+        let mods_path_ok = mods_path.as_ref().is_some_and(|path| path.is_dir());
+        let mods_path_text = mods_path
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| self.l10n.text("mods-path-missing"));
+        let mods_path_row = div()
+            .flex()
+            .flex_col()
+            .gap(px(7.0))
+            .px(px(14.0))
+            .py(px(11.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(theme::MONO)
+                            .text_size(px(10.5))
+                            .text_color(theme::c(if mods_path_ok {
+                                theme::TEXT_DIM
+                            } else {
+                                theme::YELLOW
+                            }))
+                            .child(mods_path_text),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme::c(theme::TEXT_FAINT))
+                            .child(self.l10n.text("mods-path-label")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(secondary_button(
+                        "settings-mods-detect",
+                        self.l10n.text("mods-path-detect"),
+                        cx.listener(|this, _, _, cx| this.detect_mods_path(cx)),
+                    ))
+                    .child(secondary_button(
+                        "settings-mods-choose",
+                        self.l10n.text("mods-path-choose"),
+                        cx.listener(|this, _, _, cx| this.pick_mods_folder(cx)),
+                    ))
+                    .when_some(self.prefs.mods_path.clone(), |el, _| {
+                        el.child(secondary_button(
+                            "settings-mods-use-detected",
+                            self.l10n.text("mods-path-use-detected"),
+                            cx.listener(|this, _, _, cx| this.clear_mods_path_override(cx)),
+                        ))
+                    })
+                    .child(secondary_button(
+                        "settings-mods-open",
+                        self.l10n.text("mods-open-folder"),
+                        cx.listener(|this, _, _, cx| this.open_mods_folder(Some("rml_mods"), cx)),
+                    ))
+                    .child(secondary_button(
+                        "settings-mods-libraries",
+                        self.l10n.text("mods-open-libraries"),
+                        cx.listener(|this, _, _, cx| this.open_mods_folder(Some("Libraries"), cx)),
+                    )),
+            )
+            .into_any_element();
+        let manifest_row = game_field_row(
+            "settings-mods-manifest",
+            self.l10n.text("mods-manifest-label"),
+            self.l10n.text("mods-manifest-desc"),
+            self.mods_manifest_input.clone(),
+            Some(
+                secondary_button(
+                    "settings-mods-manifest-save",
+                    self.l10n.text("mods-manifest-save"),
+                    cx.listener(|this, _, _, cx| this.save_mods_manifest(cx)),
+                )
+                .into_any_element(),
+            ),
+        );
+        let launch_row = div()
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .px(px(14.0))
+            .py(px(11.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme::c(theme::TEXT_DIM))
+                            .child(self.l10n.text("mods-launch-option")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .line_height(px(14.0))
+                            .text_color(theme::c(theme::TEXT_FAINT))
+                            .child(self.l10n.text("mods-launch-option-body")),
+                    ),
+            )
+            .child(secondary_button(
+                "settings-mods-rml-launch",
+                self.l10n.text("mods-rml-launch-set"),
+                cx.listener(|this, _, _, cx| this.set_rml_launch_option(cx)),
+            ))
+            .into_any_element();
+        let mods_group = settings_group(
+            self.l10n.text("settings-mods-title"),
+            vec![mods_path_row, manifest_row, launch_row],
+        );
+
         vec![
             settings_group(self.l10n.text("game-paths"), paths),
+            mods_group,
             builder,
             migration,
             log,

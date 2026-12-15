@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [日本語](README.ja.md)
 
-为 [Resonite](https://resonite.com) 打造的安静桌面伴侣：联系人、私密备注、文字消息、语音片段、桌面通知和个人库存，都放在同一个窗口里。
+为 [Resonite](https://resonite.com) 打造的安静桌面伴侣：联系人、私密备注、文字消息、语音片段、桌面通知、个人库存和 Resonite Mod 管理，都放在同一个窗口里。
 
 ![聊天界面](docs/chat.png)
 
@@ -25,6 +25,7 @@ cargo run -p resonitex -- --demo  # 使用虚构的本地数据，不联网
 - 不能从邀请直接加入世界（可以复制会话链接）。
 - 库存暂不支持重命名、移动、拖拽或多选。
 - 聊天附件限制为 25 MiB；录制的语音消息限制为 10 MiB。
+- Mod 管理暂不支持启用/禁用、拖拽安装、依赖解析，或 RML/Harmony 版本提示。
 - 同一时间只能登录一个账户。
 - 仅支持 Wayland。X11 支持在构建时被禁用。
 

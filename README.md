@@ -3,8 +3,8 @@
 [English](README.md) | [简体中文](README.zh-CN.md) | [日本語](README.ja.md)
 
 A quiet desktop companion for [Resonite](https://resonite.com): contacts, private
-notes, text messages, voice clips, desktop notifications, and your personal
-inventory in one window.
+notes, text messages, voice clips, desktop notifications, your personal
+inventory, and Resonite mod management in one window.
 
 ![Chat view](docs/chat.png)
 
@@ -32,6 +32,8 @@ These are deliberate gaps rather than half-working features:
 - There is no rename, move, drag-and-drop, or multi-select yet in the inventory.
 - Chat attachments are capped at 25 MiB; recorded voice messages are capped at
   10 MiB.
+- Mod management does not yet support enable/disable toggles, drag-and-drop
+  installation, dependency resolution, or RML/Harmony version alerts.
 - One signed-in account at a time.
 - Wayland only. X11 support is disabled at build time.
 

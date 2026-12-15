@@ -9,6 +9,7 @@ pieces fit together, not how to use the app. For user-facing behaviour see
 
 ```text
 crates/resonite-api/   typed REST client, models, SignalR JSON client
+crates/resonite-mod/   manifest, mod models, store, download, deletion, discovery
 crates/resonitex/
   src/net.rs           network actor: auth, HTTP, hub, reconnects
   src/game.rs          Resonite/Steam directory discovery, logs, launch args
@@ -16,17 +17,21 @@ crates/resonitex/
   src/update.rs        GitHub Releases update check
   src/discover.rs      UniPocket and RedX read-only clients
   src/events.rs        public Resonite community calendar
+  src/mods.rs          mod-manager handle, Tokio tasks, progress events, demo mods
   src/voice.rs         microphone capture and WAV encoding
   src/state.rs         app state and event handling
-  src/views/           login, chats, worlds, discover, inventory, contacts, activity, settings
+  src/views/           login, chats, worlds, discover, mods, inventory, contacts, activity, settings
   src/ui/              text input, avatars, rich text, buttons, icons
   assets/icons/        Lucide-derived SVGs
   assets/resonite/     BRSON object wrappers for inventory uploads
 ```
 
 The `resonite-api` crate has no UI dependency. It owns models, HTTP calls, the
-SignalR hub client, and the public server-status fetch. The `resonitex` crate
-owns GPUI, application state, local storage, and the feature views.
+SignalR hub client, and the public server-status fetch. The `resonite-mod` crate
+is also UI-independent and owns the Resonite mod manifest, mod models, machine
+level SQLite store, transactional downloader/deleter, and installed-mod
+discovery. The `resonitex` crate owns GPUI, application state, local storage,
+and the feature views.
 
 ## Threading and data flow
 
@@ -37,14 +42,22 @@ the community events request are separate one-shot requests on the same
 runtime. Event handlers run on the UI thread and update state;
 views are rendered from that state.
 
-SQLite is used on the UI thread only. This keeps ordering obvious and avoids a
-second actor or lock around the cache. Slow network work is always detached from
-the render path.
+SQLite is used on the UI thread only for account data. This keeps ordering
+obvious and avoids a second actor or lock around the cache. Slow network work is
+always detached from the render path.
 
 Each account gets its own SQLite database. The app stores contacts, message
 history, per-contact notes and tags, last-seen data, activity entries, and
 cached avatar metadata there. The token and small preferences live in
 `prefs.json`; see [development.md](development.md#sign-in-and-local-data).
+
+Mod management is machine-level rather than per-account. `ModsHandle` owns a
+`tokio::sync::Mutex<resonite_mod::ModManager>` and spawns Tokio tasks for
+manifest loads, discovery, installs, updates, and uninstalls; progress and
+results return through the same `UiEvent` channel as other async work. The
+manager serializes file mutations, while chat networking stays independent. Mod
+state is stored in `mods.db` under the app data directory, and the manifest
+cache lives under the app cache directory.
 
 ## Design
 
@@ -153,6 +166,36 @@ window, so it survives window destruction.
 The tray uses `tray-icon`'s KSNI backend, which needs only a StatusNotifierItem
 host and no GTK or AppIndicator system libraries. The icon is drawn
 programmatically in RGBA and follows the selected accent colour.
+
+## Mod management
+
+`crates/resonite-mod` is an independent implementation of the Resolute mod
+workflow:
+
+- **Manifest**: `ManifestClient` downloads and caches
+  `resonite-mod-manifest/main/manifest.json`, with a 6-hour TTL, atomic cache
+  writes, stale-cache fallback, and optional custom URL. `load_manifest`
+  converts the raw JSON into `Mod` / `ModVersion` / `ModArtifact` values.
+- **Store**: `ModStore` is a machine-level SQLite database of installed mods.
+  Loading a manifest overlays stored `installed_version` values, preserves
+  versions removed from the manifest, and repairs matching unrecognized records.
+- **Install transaction**: artifacts stream to `<file>.new` while SHA-256 is
+  computed; checksum mismatches remove the temporary file. Existing files are
+  moved to `<file>.old`, `.new` files are renamed into place, and any failure
+  rolls back earlier finalized artifacts. Old backups are deleted only after
+  the new version is committed.
+- **Discovery**: `discover_mods` matches artifact paths/checksums first, then
+  scans `rml_mods/` and `rml_libs/` by filename. Unknown files become
+  `Unrecognized` mods with stable path-based IDs; known filenames become an
+  unknown version marker.
+- **UI/actor**: `src/mods.rs` runs manager calls on a Tokio task behind a mutex,
+  forwards `InstallProgress`/`Finished` events to `UiEvent::Mods`, and supports
+  cancellation with an atomic flag. `views/mods.rs` renders the filter rail,
+  row list, and detail pane; `game.rs` supplies Resonite path detection and
+  launch-option serialization.
+
+Detailed reference material, including behavioural caveats and Resolute
+compatibility notes, is in [mod-management/README.md](mod-management/README.md).
 
 ## Project references
 

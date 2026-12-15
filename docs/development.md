@@ -77,3 +77,19 @@ $XDG_DATA_HOME/resonitex/<user-id>.db     # ~/.local/share/resonitex/U-...db
 
 Deleting that file removes the cached history, notes, tags, and avatar cache for
 that account.
+
+Machine-level mod state is stored separately:
+
+```text
+$XDG_DATA_HOME/resonitex/mods.db                 # ~/.local/share/resonitex/mods.db
+$XDG_CACHE_HOME/resonitex/mod-manifest.json       # ~/.cache/resonitex/mod-manifest.json
+```
+
+`mods.db` keeps installed mod records and the manifest cache keeps the last
+downloaded Resonite Mod Manifest. They are shared by all accounts. In `--demo`
+mode the mod store is in memory and the demo mod list is fictional; no real mod
+files are read or written.
+
+The pure mod logic lives in `crates/resonite-mod` and has tests for manifest
+parsing, path safety, checksum/filename discovery, store persistence, merge
+repair, and transactional install/rollback behaviour.

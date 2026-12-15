@@ -140,6 +140,58 @@ The API details and availability notes are in
 [community-indexers.md](community-indexers.md). Neither index is required for
 the rest of the app.
 
+## Mod management
+
+The Mods page manages Resonite mod installations from the public Resonite Mod
+Manifest, with the same on-disk layout Resolute uses (`rml_mods/`, `rml_libs/`,
+`Libraries/`).
+
+- **Index**: downloads and caches `manifest.json` (6-hour TTL, stale-cache
+  fallback), parses all mod metadata, versions, artifacts, dependencies,
+  conflicts, authors, tags, flags and platforms. Refresh forces a fresh
+  manifest download. A custom manifest URL can be set under Settings → Game.
+- **Browse and search**: All / Installed / Updates filters, category filter,
+  search over names/ids/descriptions/authors/tags, and an optional Show
+  deprecated switch. Each row shows the installed and latest versions and an
+  Install or Update action; selecting a row opens a details pane.
+- **Details**: version selector, description, authors, links, tags/platforms,
+  artifact list with destination and copyable SHA-256, dependency/conflict
+  lists, and changelog. Install, update, downgrade, reinstall and uninstall act
+  on the selected version; uninstall asks for confirmation.
+- **Installation**: downloads each artifact to `<file>.new`, streams SHA-256,
+  rejects checksum mismatches, backs up an existing file as `<file>.old`, and
+  only replaces it after verification. A failure rolls back already finalized
+  files; old backups are removed after success. Downloads show per-artifact
+  progress and can be cancelled.
+- **Updates**: Update all queues every installed mod with a newer version.
+  Updates are serialized, remove artifacts that existed only in the old
+  version, and report success/failure per mod.
+- **Discovery**: scans the Resonite folder for installed mods by exact
+  artifact SHA-256 first, then falls back to filenames in `rml_mods/` and
+  `rml_libs/`. Unknown files are retained as Unrecognized mods rather than
+  ignored; matching unrecognized records are repaired into known mods on the
+  next load. Discovery runs once automatically after a valid path becomes
+  available and can be repeated from the header.
+- **Resonite path**: uses Steam detection from `game.rs`; a detected path can
+  be overridden with a folder picker. The page warns when the path is missing,
+  and can open `rml_mods/` or `Libraries/`. Settings → Game exposes
+  auto-detect, choose folder, open folders, custom manifest URL, and a one-click
+  RML launch option.
+- **Prerequisites**: the filter panel shows RML and Harmony installation state
+  and can install `com.resonitemodloader.ResoniteModLoader` and
+  `net.pardeike.harmony` from the manifest.
+- **Storage**: installed state is machine-level in
+  `$XDG_DATA_HOME/resonitex/mods.db`, separate from per-account chat databases;
+  the manifest cache is in `$XDG_CACHE_HOME/resonitex/mod-manifest.json`.
+- **Demo**: `--demo` provides fictional mod data and never touches the disk,
+  network, or mod store.
+
+Not yet implemented: enable/disable toggles, drag-and-drop Mod installation,
+automatic dependency resolution, and RML/Harmony version alerts.
+
+The backend lives in the `resonite-mod` workspace crate; architecture and
+Resolute compatibility notes are in [mod-management/README.md](mod-management/README.md).
+
 ## Activity and events
 
 - **Feed** keeps the presence, world-move, contact and session-start/end log,

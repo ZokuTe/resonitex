@@ -1,0 +1,500 @@
+//! Machine-level mod manager handle and demo data.
+//!
+//! The pure manifest/store/download/discovery logic lives in the
+//! `resonite-mod` crate. This module wires it to Resonitex's Tokio runtime and
+//! UI event channel so the render thread never performs mod I/O.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use async_channel::Sender;
+use resonite_mod::{
+    InstallProgress, LoadedMods, ManifestConfig, Mod, ModArtifact, ModAuthor, ModIndex, ModManager,
+    ModStore, ModVersion,
+};
+use semver::Version;
+use tokio::runtime::Handle;
+use tokio::sync::Mutex;
+
+use crate::state::UiEvent;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModAction {
+    Install,
+    Update,
+    Uninstall,
+}
+
+pub enum ModsEvent {
+    Loaded {
+        seq: u64,
+        result: Result<LoadedMods, String>,
+    },
+    Discovered {
+        seq: u64,
+        result: Result<ModIndex, String>,
+    },
+    Progress {
+        mod_id: String,
+        name: String,
+        version: String,
+        progress: InstallProgress,
+    },
+    Finished {
+        mod_id: String,
+        name: String,
+        action: ModAction,
+        version: Option<String>,
+        result: Result<(), String>,
+    },
+}
+
+#[derive(Clone)]
+pub struct ModsHandle {
+    manager: Arc<Mutex<ModManager>>,
+    cancel: Arc<AtomicBool>,
+    runtime: Handle,
+    ui_tx: Sender<UiEvent>,
+}
+
+impl ModsHandle {
+    pub fn new(runtime: Handle, ui_tx: Sender<UiEvent>, demo: bool) -> Self {
+        let store = if demo {
+            ModStore::open_in_memory()
+        } else {
+            ModStore::open(store_path()).or_else(|error| {
+                tracing::error!(%error, "unable to open mods.db; using an in-memory store");
+                ModStore::open_in_memory()
+            })
+        }
+        .unwrap_or_else(|error| {
+            panic!("unable to create in-memory mod store: {error}");
+        });
+        let manifest = ManifestConfig::default().with_cache(cache_dir().join("mod-manifest.json"));
+        let manager = ModManager::new(PathBuf::new(), store, http_client(), manifest);
+        Self {
+            manager: Arc::new(Mutex::new(manager)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            runtime,
+            ui_tx,
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub fn load_all(
+        &self,
+        base_dest: Option<PathBuf>,
+        manifest_url: Option<String>,
+        bypass_cache: bool,
+        seq: u64,
+    ) {
+        let manager = self.manager.clone();
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = async {
+                let mut manager = manager.lock().await;
+                configure(&mut manager, base_dest, manifest_url)?;
+                manager
+                    .load_all(bypass_cache)
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+            .await;
+            let _ = tx
+                .send(UiEvent::Mods(ModsEvent::Loaded { seq, result }))
+                .await;
+        });
+    }
+
+    pub fn discover(&self, base_dest: Option<PathBuf>, manifest_url: Option<String>, seq: u64) {
+        let manager = self.manager.clone();
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = async {
+                let mut manager = manager.lock().await;
+                configure(&mut manager, base_dest, manifest_url)?;
+                manager.discover().await.map_err(|error| error.to_string())
+            }
+            .await;
+            let _ = tx
+                .send(UiEvent::Mods(ModsEvent::Discovered { seq, result }))
+                .await;
+        });
+    }
+
+    pub fn install(
+        &self,
+        base_dest: Option<PathBuf>,
+        manifest_url: Option<String>,
+        rmod: Mod,
+        version: Version,
+    ) {
+        self.spawn_install_like(base_dest, manifest_url, rmod, version, ModAction::Install);
+    }
+
+    pub fn update(
+        &self,
+        base_dest: Option<PathBuf>,
+        manifest_url: Option<String>,
+        rmod: Mod,
+        version: Version,
+    ) {
+        self.spawn_install_like(base_dest, manifest_url, rmod, version, ModAction::Update);
+    }
+
+    fn spawn_install_like(
+        &self,
+        base_dest: Option<PathBuf>,
+        manifest_url: Option<String>,
+        rmod: Mod,
+        version: Version,
+        action: ModAction,
+    ) {
+        let manager = self.manager.clone();
+        let tx = self.ui_tx.clone();
+        let cancel = self.cancel.clone();
+        self.cancel.store(false, Ordering::Relaxed);
+        let mod_id = rmod.id.clone();
+        let name = rmod.name.clone();
+        let version_text = version.to_string();
+        let progress_tx = self.ui_tx.clone();
+        let progress_mod_id = mod_id.clone();
+        let progress_name = name.clone();
+        let progress_version = version_text.clone();
+        let runtime = self.runtime.clone();
+        runtime.spawn(async move {
+            let progress = move |progress: InstallProgress| {
+                let _ = progress_tx.try_send(UiEvent::Mods(ModsEvent::Progress {
+                    mod_id: progress_mod_id.clone(),
+                    name: progress_name.clone(),
+                    version: progress_version.clone(),
+                    progress,
+                }));
+            };
+            let result = async {
+                let mut manager = manager.lock().await;
+                configure(&mut manager, base_dest, manifest_url)?;
+                match action {
+                    ModAction::Install => {
+                        manager
+                            .install(&rmod, &version, progress, Some(&cancel))
+                            .await
+                    }
+                    ModAction::Update => {
+                        manager
+                            .update(&rmod, &version, progress, Some(&cancel))
+                            .await
+                    }
+                    ModAction::Uninstall => unreachable!(),
+                }
+                .map_err(|error| error.to_string())
+            }
+            .await;
+            let _ = tx
+                .send(UiEvent::Mods(ModsEvent::Finished {
+                    mod_id,
+                    name,
+                    action,
+                    version: Some(version_text),
+                    result,
+                }))
+                .await;
+        });
+    }
+
+    pub fn uninstall(&self, base_dest: Option<PathBuf>, manifest_url: Option<String>, rmod: Mod) {
+        let manager = self.manager.clone();
+        let tx = self.ui_tx.clone();
+        let mod_id = rmod.id.clone();
+        let name = rmod.name.clone();
+        self.runtime.spawn(async move {
+            let result = async {
+                let mut manager = manager.lock().await;
+                configure(&mut manager, base_dest, manifest_url)?;
+                manager
+                    .uninstall(&rmod)
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+            .await;
+            let _ = tx
+                .send(UiEvent::Mods(ModsEvent::Finished {
+                    mod_id,
+                    name,
+                    action: ModAction::Uninstall,
+                    version: rmod.installed_version.map(|version| version.to_string()),
+                    result,
+                }))
+                .await;
+        });
+    }
+}
+
+fn configure(
+    manager: &mut ModManager,
+    base_dest: Option<PathBuf>,
+    manifest_url: Option<String>,
+) -> Result<(), String> {
+    manager.set_base_dest(base_dest.unwrap_or_default());
+    let mut config = manager.manifest_config().clone();
+    config
+        .set_url(manifest_url.as_deref())
+        .map_err(|error| error.to_string())?;
+    manager.set_manifest_config(config);
+    Ok(())
+}
+
+fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent(concat!("Resonitex/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(15))
+        .build()
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "unable to build mod HTTP client; using default");
+            reqwest::Client::new()
+        })
+}
+
+pub fn store_path() -> PathBuf {
+    crate::store::data_dir().join("mods.db")
+}
+
+pub fn cache_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("RESONITEX_CACHE_DIR") {
+        return PathBuf::from(dir);
+    }
+    std::env::var("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+            PathBuf::from(home).join(".cache")
+        })
+        .join("resonitex")
+}
+
+/// Fictional data used by `--demo`; no filesystem, network, or store access.
+pub fn demo_mods() -> ModIndex {
+    fn artifact(filename: &str, sha: &str) -> ModArtifact {
+        ModArtifact {
+            url: format!("https://example.com/mods/{filename}"),
+            sha256: sha.to_owned(),
+            filename: Some(filename.to_owned()),
+            install_location: Some(
+                if filename.ends_with(".dll") && filename.contains("Harmony") {
+                    "/Libraries"
+                } else {
+                    "/rml_mods"
+                }
+                .to_owned(),
+            ),
+        }
+    }
+
+    fn version(
+        semver: &str,
+        artifacts: Vec<ModArtifact>,
+        release_url: Option<&str>,
+        changelog: Option<&str>,
+        dependencies: &[(&str, &str)],
+        conflicts: &[(&str, &str)],
+    ) -> ModVersion {
+        let semver = Version::parse(semver).expect("demo semver");
+        ModVersion {
+            semver,
+            artifacts,
+            dependencies: dependencies
+                .iter()
+                .map(|(id, requirement)| ((*id).to_owned(), (*requirement).to_owned()))
+                .collect(),
+            conflicts: conflicts
+                .iter()
+                .map(|(id, requirement)| ((*id).to_owned(), (*requirement).to_owned()))
+                .collect(),
+            release_url: release_url.map(str::to_owned),
+            changelog: changelog.map(str::to_owned),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add(
+        index: &mut ModIndex,
+        id: &str,
+        name: &str,
+        description: &str,
+        category: &str,
+        author: &str,
+        tags: &[&str],
+        flags: Option<&[&str]>,
+        platforms: Option<&[&str]>,
+        installed: Option<(&str, &str)>,
+        versions: Vec<(&str, ModVersion)>,
+    ) {
+        let mut map = std::collections::BTreeMap::new();
+        let mut installed_version = None;
+        for (semver, version) in versions {
+            let parsed = Version::parse(semver).expect("demo semver");
+            if installed.is_some_and(|(installed, _)| installed == semver) {
+                installed_version = Some(parsed.clone());
+            }
+            map.insert(parsed, version);
+        }
+        index.insert(
+            id.to_owned(),
+            Mod {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                description: description.to_owned(),
+                category: category.to_owned(),
+                authors: vec![ModAuthor {
+                    name: author.to_owned(),
+                    url: Some("https://example.com".to_owned()),
+                    icon: None,
+                    support: None,
+                }],
+                source_location: Some("https://github.com/example/mod".to_owned()),
+                website: Some("https://example.com/mod".to_owned()),
+                tags: Some(tags.iter().map(|tag| (*tag).to_owned()).collect()),
+                flags: flags.map(|flags| flags.iter().map(|flag| (*flag).to_owned()).collect()),
+                platforms: platforms
+                    .map(|platforms| platforms.iter().map(|p| (*p).to_owned()).collect()),
+                versions: map,
+                installed_version,
+                active: false,
+            },
+        );
+    }
+
+    let hash_a = "a".repeat(64);
+    let hash_b = "b".repeat(64);
+    let hash_c = "c".repeat(64);
+    let hash_d = "d".repeat(64);
+    let mut index = ModIndex::new();
+
+    add(
+        &mut index,
+        "com.resonitemodloader.ResoniteModLoader",
+        "Resonite Mod Loader",
+        "Loads Resonite mods and libraries at startup.",
+        "Plugins",
+        "resonite-modding-group",
+        &["core", "loader"],
+        None,
+        None,
+        Some(("2.0.0", "")),
+        vec![(
+            "2.0.0",
+            version(
+                "2.0.0",
+                vec![artifact("ResoniteModLoader.dll", &hash_a)],
+                Some("https://github.com/resonite-modding-group/ResoniteModLoader/releases"),
+                Some("Loader update with improved startup diagnostics."),
+                &[],
+                &[],
+            ),
+        )],
+    );
+    add(
+        &mut index,
+        "net.pardeike.harmony",
+        "Harmony",
+        "Runtime patching library used by ResoniteModLoader and mods.",
+        "Plugins",
+        "pardeike",
+        &["core", "library"],
+        None,
+        None,
+        Some(("2.3.3", "")),
+        vec![(
+            "2.3.3",
+            version(
+                "2.3.3",
+                vec![artifact("Harmony.dll", &hash_b)],
+                Some("https://harmony.pardeike.net/"),
+                None,
+                &[],
+                &[],
+            ),
+        )],
+    );
+    add(
+        &mut index,
+        "com.example.light-rig",
+        "Shared Light Rig",
+        "Reusable studio lighting rig for photos and worlds. Includes softboxes, rim lights, and a neutral preset.",
+        "Tools",
+        "Example Studio",
+        &["lighting", "photography", "world"],
+        None,
+        None,
+        Some(("1.2.0", "")),
+        vec![
+            (
+                "1.4.1",
+                version(
+                    "1.4.1",
+                    vec![artifact("LightRig.dll", &hash_c)],
+                    Some("https://example.com/light-rig/1.4.1"),
+                    Some("Added a neutral daylight preset and fixed the rim light falloff."),
+                    &[("net.pardeike.harmony", ">=2.0")],
+                    &[],
+                ),
+            ),
+            (
+                "1.2.0",
+                version(
+                    "1.2.0",
+                    vec![artifact("LightRig.dll", &hash_d)],
+                    Some("https://example.com/light-rig/1.2.0"),
+                    None,
+                    &[("net.pardeike.harmony", ">=2.0")],
+                    &[],
+                ),
+            ),
+        ],
+    );
+    add(
+        &mut index,
+        "com.example.avatar-toolkit",
+        "Avatar Toolkit",
+        "Batch rename avatar bones, validate materials, and export a shareable avatar manifest.",
+        "Avatars",
+        "Example Studio",
+        &["avatar", "utility"],
+        None,
+        Some(&["windows", "linux"]),
+        None,
+        vec![(
+            "0.9.0",
+            version(
+                "0.9.0",
+                vec![artifact("AvatarToolkit.dll", &hash_a)],
+                Some("https://example.com/avatar-toolkit/0.9.0"),
+                Some("First public beta."),
+                &[("net.pardeike.harmony", ">=2.0")],
+                &[("com.example.old-avatar", "<1.0")],
+            ),
+        )],
+    );
+
+    let unrecognized = Mod::new_unrecognized("LegacyShader.dll", "rml_mods", &hash_b);
+    index.insert(unrecognized.id.clone(), unrecognized);
+    index
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_mods_cover_updates_and_unrecognized() {
+        let mods = demo_mods();
+        assert!(mods.values().any(|rmod| rmod.has_update()));
+        assert!(mods.values().any(|rmod| rmod.is_unrecognized()));
+        assert!(mods.contains_key("com.resonitemodloader.ResoniteModLoader"));
+    }
+}

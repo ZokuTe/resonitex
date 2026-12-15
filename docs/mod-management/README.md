@@ -64,6 +64,29 @@ Resonite install directory: rml_mods/, rml_libs/, Libraries/, ...
 - A command-line interface for mod management
 - Unit or integration tests
 
+## Implementation status in Resonitex
+
+The manager is implemented in the workspace crate `crates/resonite-mod` and
+wired into the app through `crates/resonitex/src/mods.rs` and `views/mods.rs`.
+The pages and settings described in the feature guide now exist, and the
+machine-level store lives at `$XDG_DATA_HOME/resonitex/mods.db`.
+
+Deliberate improvements over Resolute while keeping the same manifest and
+on-disk layout:
+
+- atomic manifest cache writes and configurable HTTP/URL validation;
+- cumulative per-artifact progress with cancellation;
+- rollback of a failed finalize including the currently failing artifact;
+- stable path-hash IDs for unrecognized files (no same-stem collisions);
+- empty-artifact versions are refused for install and ignored by checksum
+  discovery;
+- explicit `resonite-mod` tests for parsing, path containment, checksum/filename
+  discovery, store persistence, merge repair, and transactional install.
+
+Not implemented (matching Resolute's own unimplemented list): enable/disable
+toggling, drag-and-drop installation, automatic dependency resolution, and
+RML/Harmony version alerts.
+
 ## Recommendations for Resonitex
 
 Resonitex is currently a Rust + GPUI desktop client. Mod management should be a

@@ -21,6 +21,7 @@ gpui_platform = { version = "0.3.0", default-features = false, features = ["wayl
 notify-rust = "4.19.0"
 tray-icon = { version = "0.28.0", default-features = false, features = ["ksni"] }
 open = "5"
+resonite-mod = { path = "../resonite-mod" }
 resonite-api = { path = "../resonite-api" }
 rfd = "0.18.0"
 rodio = "0.23.0"

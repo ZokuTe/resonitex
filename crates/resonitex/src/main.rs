@@ -6,6 +6,7 @@ mod format;
 mod game;
 mod i18n;
 mod inventory;
+mod mods;
 mod net;
 mod notify;
 mod prefs;
@@ -90,6 +91,7 @@ fn open_main_window(cx: &mut App) {
     let (ui_tx, ui_rx) = async_channel::unbounded();
     let (net_tx, mut net_rx) = tokio::sync::mpsc::unbounded_channel();
     let net = net::Net::spawn(&runtime, uid, net_tx);
+    let mods = mods::ModsHandle::new(runtime.clone(), ui_tx.clone(), demo);
     let forward = ui_tx.clone();
     runtime.spawn(async move {
         while let Some(event) = net_rx.recv().await {
@@ -102,6 +104,7 @@ fn open_main_window(cx: &mut App) {
     let backend = Backend {
         runtime: runtime.clone(),
         net,
+        mods,
         tx: ui_tx,
         rx: Some(ui_rx),
         prefs,

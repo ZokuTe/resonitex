@@ -20,6 +20,7 @@ use crate::discover::{DiscoverCategory, DiscoverItem, DiscoverSource};
 use crate::events::Event as CommunityEvent;
 use crate::format;
 use crate::i18n::{Language, Localizer};
+use crate::mods::{ModAction, ModsEvent, ModsHandle};
 use crate::net::{self, Command, ContactAction, Net, UploadStage};
 use crate::prefs::{CloseAction, NotificationKind, NotificationSetting, Prefs};
 use crate::store::{
@@ -130,6 +131,7 @@ pub enum Page {
     Chats,
     Worlds,
     Discover,
+    Mods,
     Status,
     Inventory,
     Contacts,
@@ -143,6 +145,7 @@ impl Page {
             Self::Chats => "chat",
             Self::Worlds => "world",
             Self::Discover => "compass",
+            Self::Mods => "package",
             Self::Status => "server",
             Self::Inventory => "inbox",
             Self::Contacts => "users",
@@ -150,6 +153,33 @@ impl Page {
             Self::Settings => "settings",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModsFilter {
+    All,
+    Installed,
+    Updates,
+}
+
+impl ModsFilter {
+    pub const ALL: [Self; 3] = [Self::All, Self::Installed, Self::Updates];
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::All => "mods-filter-all",
+            Self::Installed => "mods-filter-installed",
+            Self::Updates => "mods-filter-updates",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ModProgressView {
+    pub mod_id: String,
+    pub name: String,
+    pub version: String,
+    pub progress: resonite_mod::InstallProgress,
 }
 
 /// The explorer's left-hand categories. Session categories are fetched from
@@ -542,6 +572,7 @@ pub enum Dialog {
     NewFolder,
     DeleteRecord { id: String },
     GameMigration,
+    UninstallMod { mod_id: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -626,6 +657,8 @@ pub enum UiEvent {
         seq: u64,
         result: Result<Vec<DiscoverItem>, String>,
     },
+    Mods(ModsEvent),
+    ModsPathPicked(Option<PathBuf>),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -640,6 +673,7 @@ pub struct GameMigration {
 pub struct Backend {
     pub runtime: tokio::runtime::Handle,
     pub net: Net,
+    pub mods: ModsHandle,
     pub tx: Sender<UiEvent>,
     pub rx: Option<Receiver<UiEvent>>,
     pub prefs: Prefs,
@@ -768,6 +802,28 @@ pub struct Root {
     pub(crate) audio: AudioState,
     pub(crate) media_progress: Option<MediaProgressView>,
     pub(crate) voice_recorder: Option<crate::voice::VoiceRecorder>,
+
+    pub(crate) mods: ModsHandle,
+    pub(crate) mods_map: resonite_mod::ModIndex,
+    pub(crate) mods_loaded: bool,
+    pub(crate) mods_loading: bool,
+    pub(crate) mods_error: Option<String>,
+    pub(crate) mods_seq: u64,
+    pub(crate) mods_filter: ModsFilter,
+    pub(crate) mods_category: Option<String>,
+    pub(crate) mods_search: Entity<Input>,
+    pub(crate) mods_query: String,
+    pub(crate) mods_selected: Option<String>,
+    pub(crate) mods_selected_version: Option<semver::Version>,
+    pub(crate) mods_operations: HashMap<String, ModAction>,
+    pub(crate) mods_progress: Option<ModProgressView>,
+    pub(crate) mods_discovering: bool,
+    pub(crate) mods_discover_seq: u64,
+    pub(crate) mods_batch_updating: bool,
+    pub(crate) mods_batch_total: usize,
+    pub(crate) mods_batch_done: usize,
+    pub(crate) mods_cancelling: bool,
+    pub(crate) mods_manifest_input: Entity<Input>,
 
     pub(crate) update: crate::update::UpdateState,
     pub(crate) status_data: Option<net::ServerStatusData>,
@@ -1090,6 +1146,23 @@ impl Root {
                 },
             )
         });
+        let mods_search = cx.new(|cx| {
+            Input::new(
+                cx,
+                l10n.text("mods-search-placeholder"),
+                InputStyle {
+                    height: 32.0,
+                    font_size: 12.5,
+                    padding_x: 9.0,
+                    ..Default::default()
+                },
+            )
+        });
+        let mods_manifest_input = make_game_input(
+            cx,
+            l10n.text("mods-manifest-placeholder"),
+            prefs.mods_manifest_url.as_deref().unwrap_or(""),
+        );
         let folder_input = cx.new(|cx| {
             Input::new(
                 cx,
@@ -1180,6 +1253,7 @@ impl Root {
                 .and_then(|p| match p {
                     "worlds" => Some(Page::Worlds),
                     "discover" => Some(Page::Discover),
+                    "mods" => Some(Page::Mods),
                     "status" => Some(Page::Status),
                     "inventory" => Some(Page::Inventory),
                     "contacts" => Some(Page::Contacts),
@@ -1319,6 +1393,27 @@ impl Root {
             discover_query: String::new(),
             discover_selected: None,
             discover_seq: 0,
+            mods: backend.mods.clone(),
+            mods_map: resonite_mod::ModIndex::new(),
+            mods_loaded: false,
+            mods_loading: false,
+            mods_error: None,
+            mods_seq: 0,
+            mods_filter: ModsFilter::All,
+            mods_category: None,
+            mods_search,
+            mods_query: String::new(),
+            mods_selected: None,
+            mods_selected_version: None,
+            mods_operations: HashMap::new(),
+            mods_progress: None,
+            mods_discovering: false,
+            mods_discover_seq: 0,
+            mods_batch_updating: false,
+            mods_batch_total: 0,
+            mods_batch_done: 0,
+            mods_cancelling: false,
+            mods_manifest_input,
             profile_worlds: Vec::new(),
             profile_worlds_for: None,
             profile_worlds_loading: false,
@@ -1431,6 +1526,19 @@ impl Root {
             }
         })
         .detach();
+        cx.subscribe(&root.mods_search, |this, _, event, cx| {
+            if matches!(event, InputEvent::Changed) {
+                this.mods_query = this.mods_search.read(cx).text().to_string();
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe(&root.mods_manifest_input, |this, _, event, cx| {
+            if matches!(event, InputEvent::Submitted) {
+                this.save_mods_manifest(cx);
+            }
+        })
+        .detach();
         cx.subscribe(&root.folder_input, |this, _, event, cx| {
             if matches!(event, InputEvent::Submitted) {
                 this.create_folder(cx);
@@ -1526,6 +1634,9 @@ impl Root {
             if self.page == Page::Status {
                 self.load_server_status(cx);
             }
+            if self.page == Page::Mods {
+                self.load_demo_mods(cx);
+            }
             if self.page == Page::Activity && self.activity_tab == ActivityTab::Events {
                 self.load_community_events(cx);
             }
@@ -1605,6 +1716,9 @@ impl Root {
             }
             if self.page == Page::Status {
                 self.load_server_status(cx);
+            }
+            if self.page == Page::Mods {
+                self.reload_mods(cx, false);
             }
             if self.page == Page::Activity && self.activity_tab == ActivityTab::Events {
                 self.load_community_events(cx);
@@ -1796,6 +1910,17 @@ impl Root {
                     .collect();
                 for url in thumbnails {
                     self.ensure_asset_image(&url);
+                }
+                cx.notify();
+            }
+            UiEvent::Mods(event) => self.on_mods_event(event, cx),
+            UiEvent::ModsPathPicked(path) => {
+                if let Some(path) = path {
+                    self.prefs.mods_path = Some(path.display().to_string());
+                    self.prefs.mods_auto_discovered = false;
+                    self.prefs.save();
+                    self.mods_loaded = false;
+                    self.reload_mods(cx, false);
                 }
                 cx.notify();
             }
@@ -2044,6 +2169,9 @@ impl Root {
                 }
                 if self.page == Page::Status {
                     self.load_server_status(cx);
+                }
+                if self.page == Page::Mods && !self.mods_loaded {
+                    self.reload_mods(cx, false);
                 }
                 self.notify_info(self.l10n.text("notice-signed-in"));
             }
@@ -5140,6 +5268,7 @@ impl Root {
             }
             Page::Worlds => self.reload_worlds(cx),
             Page::Discover => self.reload_discover(cx),
+            Page::Mods => self.reload_mods(cx, true),
             Page::Status => self.load_server_status(cx),
             Page::Inventory => self.refresh_inventory(cx),
             Page::Contacts => self.refresh_contacts(cx),
@@ -5173,6 +5302,7 @@ impl Root {
                 Page::Chats => "chats",
                 Page::Worlds => "worlds",
                 Page::Discover => "discover",
+                Page::Mods => "mods",
                 Page::Status => "status",
                 Page::Inventory => "inventory",
                 Page::Contacts => "contacts",
@@ -5199,6 +5329,13 @@ impl Root {
         }
         if page == Page::Status && self.status_data.is_none() && !self.status_loading {
             self.load_server_status(cx);
+        }
+        if page == Page::Mods && !self.mods_loaded && !self.mods_loading && !self.mods_discovering {
+            if self.demo {
+                self.load_demo_mods(cx);
+            } else {
+                self.reload_mods(cx, false);
+            }
         }
         cx.notify();
     }
@@ -5656,6 +5793,12 @@ impl Root {
             .update(cx, |input, cx| input.set_placeholder(world_search, cx));
         self.discover_search
             .update(cx, |input, cx| input.set_placeholder(discover_search, cx));
+        let mods_search = self.l10n.text("mods-search-placeholder");
+        self.mods_search
+            .update(cx, |input, cx| input.set_placeholder(mods_search, cx));
+        let mods_manifest = self.l10n.text("mods-manifest-placeholder");
+        self.mods_manifest_input
+            .update(cx, |input, cx| input.set_placeholder(mods_manifest, cx));
         self.folder_input
             .update(cx, |input, cx| input.set_placeholder(folder_name, cx));
         self.delete_confirm

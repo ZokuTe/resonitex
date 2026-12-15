@@ -291,6 +291,16 @@ pub struct Prefs {
     pub event_favorites: Vec<String>,
     #[serde(default)]
     pub activity_tab: Option<String>,
+    /// Optional manual override for the Resonite install directory used by mod management.
+    #[serde(default)]
+    pub mods_path: Option<String>,
+    /// Optional custom Resonite mod manifest URL.
+    #[serde(default)]
+    pub mods_manifest_url: Option<String>,
+    #[serde(default)]
+    pub mods_show_deprecated: bool,
+    #[serde(default)]
+    pub mods_auto_discovered: bool,
 }
 
 impl Prefs {

@@ -12,6 +12,7 @@ mod contacts;
 mod discover;
 pub(crate) mod inventory;
 mod login;
+mod mods;
 mod settings;
 mod status;
 mod worlds;
@@ -39,6 +40,7 @@ impl Root {
             Page::Chats => self.render_chats(window, cx),
             Page::Worlds => self.render_worlds(window, cx),
             Page::Discover => self.render_discover(window, cx),
+            Page::Mods => self.render_mods(window, cx),
             Page::Status => self.render_status(window, cx),
             Page::Inventory => self.render_inventory(window, cx),
             Page::Contacts => self.render_contacts_page(window, cx),
@@ -225,6 +227,7 @@ impl Root {
             Page::Chats,
             Page::Worlds,
             Page::Discover,
+            Page::Mods,
             Page::Status,
             Page::Inventory,
             Page::Contacts,
@@ -238,7 +241,9 @@ impl Root {
                 Page::Status => "rail-status",
                 Page::Inventory => "rail-inventory",
                 Page::Contacts => "rail-contacts",
-                _ => "rail-activity",
+                Page::Mods => "rail-mods",
+                Page::Activity => "rail-activity",
+                Page::Settings => "rail-settings",
             };
             let label = self.page_label(page);
             let badge = if page == Page::Chats {
@@ -336,6 +341,7 @@ impl Root {
             Page::Chats => "chats-title",
             Page::Worlds => "nav-worlds",
             Page::Discover => "discover-title",
+            Page::Mods => "mods-title",
             Page::Status => "nav-status",
             Page::Inventory => "nav-inventory",
             Page::Contacts => "contacts-title",
@@ -379,6 +385,7 @@ impl Root {
                 Dialog::NewFolder => self.render_new_folder_dialog(window, cx),
                 Dialog::DeleteRecord { id } => self.render_delete_record_dialog(&id, cx),
                 Dialog::GameMigration => self.render_game_migration_dialog(window, cx),
+                Dialog::UninstallMod { mod_id } => self.render_uninstall_mod_dialog(&mod_id, cx),
                 Dialog::None => div().into_any_element(),
             };
             layer = layer.child(dialog);
