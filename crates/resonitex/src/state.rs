@@ -820,6 +820,7 @@ pub struct Root {
     profile_worlds_seq: u64,
 
     pub(crate) selected_peer: Option<String>,
+    composer_drafts: HashMap<String, String>,
     pub(crate) page_contact: Option<String>,
     pub(crate) thread_messages: Vec<StoredMessage>,
     pub(crate) thread_loading: bool,
@@ -1235,6 +1236,7 @@ impl Root {
             contact_state: HashMap::new(),
             loaded_once: false,
             selected_peer: None,
+            composer_drafts: HashMap::new(),
             page_contact: None,
             thread_messages: Vec::new(),
             thread_loading: false,
@@ -1369,10 +1371,9 @@ impl Root {
         }
         root.net.send(Command::SetOnlineStatus(root.online_status));
 
-        cx.subscribe(&root.composer, |this, _, event, cx| {
-            if matches!(event, InputEvent::Submitted) {
-                this.send_current(cx);
-            }
+        cx.subscribe(&root.composer, |this, _, event, cx| match event {
+            InputEvent::Submitted => this.send_current(cx),
+            InputEvent::Changed => this.sync_composer_draft(cx),
         })
         .detach();
         cx.subscribe(&root.chat_search, |this, _, event, cx| {
@@ -3217,6 +3218,12 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let changed = self.selected_peer.as_deref() != Some(peer.as_str());
+        if changed {
+            self.stash_composer_draft(cx);
+            let draft = self.composer_drafts.get(&peer).cloned().unwrap_or_default();
+            self.composer
+                .update(cx, |input, cx| input.set_text(draft, cx));
+        }
         self.selected_peer = Some(peer.clone());
         self.page = Page::Chats;
         self.detail_open = true;
@@ -3285,6 +3292,30 @@ impl Root {
         cx.notify();
     }
 
+    fn stash_composer_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(peer) = self.selected_peer.clone() else {
+            return;
+        };
+        let text = self.composer.read(cx).text().to_string();
+        if text.is_empty() {
+            self.composer_drafts.remove(&peer);
+        } else {
+            self.composer_drafts.insert(peer, text);
+        }
+    }
+
+    fn sync_composer_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(peer) = self.selected_peer.clone() else {
+            return;
+        };
+        let text = self.composer.read(cx).text().to_string();
+        if text.is_empty() {
+            self.composer_drafts.remove(&peer);
+        } else {
+            self.composer_drafts.insert(peer, text);
+        }
+    }
+
     pub(crate) fn send_current(&mut self, cx: &mut Context<Self>) {
         let Some(peer) = self.selected_peer.clone() else {
             return;
@@ -3294,6 +3325,7 @@ impl Root {
             return;
         }
         if self.send_to(&peer, &text, cx) {
+            self.composer_drafts.remove(&peer);
             self.composer.update(cx, |input, cx| input.clear(cx));
         }
     }

@@ -23,6 +23,8 @@ Everything below is user-facing behaviour. Implementation notes live in
 - Opening a chat refreshes it from Resonite in the background. The message
   endpoint caps a request at 100 items, so the window loads the latest 100
   messages per conversation.
+- Unsent composer text is kept per contact for the current run only; switching
+  conversations restores the draft, and a successful send clears it.
 
 ## Resonite rich text
 
