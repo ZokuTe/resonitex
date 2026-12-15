@@ -153,3 +153,9 @@ window, so it survives window destruction.
 The tray uses `tray-icon`'s KSNI backend, which needs only a StatusNotifierItem
 host and no GTK or AppIndicator system libraries. The icon is drawn
 programmatically in RGBA and follows the selected accent colour.
+
+## Project references
+
+- [Resolute deconstruction](resolute/README.md) — full notes on the Resonite mod
+  manager: architecture, manifest/data formats, Tauri commands, Vue UI, build and
+  release flow, and implementation caveats.
