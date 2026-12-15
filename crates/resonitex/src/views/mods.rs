@@ -670,30 +670,59 @@ impl Root {
         let updating = rmod.has_update();
         let installed = rmod.is_installed();
         let can_install = !rmod.is_unrecognized() && !installed && rmod.latest_semver().is_some();
-        let action_id_for_click = rmod.id.clone();
+        let action_id = rmod.id.clone();
+        let action_id_click = rmod.id.clone();
 
-        let mut right = div().flex().flex_col().items_end().gap(px(6.0));
+        let mut slot = div()
+            .w(px(104.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_end();
         if busy.is_some() {
-            right = right.child(status_pill(self.l10n.text("mods-working"), theme::accent()));
-        } else {
-            right = right.child(status_pill(label, status_color));
-        }
-        if busy.is_none() && updating {
-            right = right.child(mod_action_button(
+            slot = slot.child(row_status_button(
+                ElementId::Name(format!("mods-row-busy-{}", rmod.id).into()),
+                self.l10n.text("mods-working"),
+            ));
+        } else if updating {
+            slot = slot.child(row_action_button(
                 ElementId::Name(format!("mods-row-update-{}", rmod.id).into()),
                 self.l10n.text("mods-update"),
+                PillTone::Tonal,
                 cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.mods_request_install(action_id_for_click.clone(), None, cx);
+                    this.mods_request_install(action_id_click.clone(), None, cx);
                 }),
             ));
-        } else if busy.is_none() && can_install {
-            right = right.child(mod_action_button(
+        } else if can_install {
+            slot = slot.child(row_action_button(
                 ElementId::Name(format!("mods-row-install-{}", rmod.id).into()),
                 self.l10n.text("mods-install"),
+                PillTone::Tonal,
                 cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.mods_request_install(action_id_for_click.clone(), None, cx);
+                    this.mods_request_install(action_id_click.clone(), None, cx);
+                }),
+            ));
+        } else if installed && rmod.is_unrecognized() {
+            let uninstall_id = action_id.clone();
+            slot = slot.child(row_action_button(
+                ElementId::Name(format!("mods-row-uninstall-{}", rmod.id).into()),
+                self.l10n.text("mods-uninstall"),
+                PillTone::Danger,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.request_uninstall_mod(uninstall_id.clone(), cx);
+                }),
+            ));
+        } else if installed {
+            slot = slot.child(row_action_button(
+                ElementId::Name(format!("mods-row-reinstall-{}", rmod.id).into()),
+                self.l10n.text("mods-reinstall"),
+                PillTone::Quiet,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.mods_request_install(action_id_click.clone(), None, cx);
                 }),
             ));
         }
@@ -761,6 +790,7 @@ impl Root {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
+                            .min_w_0()
                             .child(
                                 div()
                                     .min_w_0()
@@ -775,7 +805,8 @@ impl Root {
                                     self.l10n.text("mods-deprecated"),
                                     Some(theme::RED),
                                 ))
-                            }),
+                            })
+                            .child(status_pill(label, status_color)),
                     )
                     .child(
                         div()
@@ -807,7 +838,7 @@ impl Root {
                             }),
                     ),
             )
-            .child(right)
+            .child(slot)
             .into_any_element()
     }
 
@@ -2170,6 +2201,7 @@ fn mod_status_color(rmod: &Mod) -> u32 {
 fn status_pill(label: String, color: u32) -> AnyElement {
     div()
         .flex()
+        .flex_shrink_0()
         .items_center()
         .gap(px(5.0))
         .h(px(24.0))
@@ -2435,6 +2467,76 @@ fn mod_action_button(
         .cursor_pointer()
         .hover(|s| s.bg(theme::alpha(theme::accent(), 0.24)))
         .on_click(on_click)
+        .child(label)
+        .into_any_element()
+}
+
+fn row_action_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    tone: PillTone,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let label: SharedString = label.into();
+    let fg: Rgba = match tone {
+        PillTone::Filled => theme::c(theme::on_accent()),
+        PillTone::Tonal => theme::c(theme::accent()),
+        PillTone::Quiet => theme::c(theme::TEXT_DIM),
+        PillTone::Danger => theme::c(theme::RED),
+    };
+    let mut button = div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(100.0))
+        .h(px(32.0))
+        .rounded_full()
+        .text_size(px(theme::FS_MICRO + 0.6))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(fg)
+        .cursor_pointer()
+        .on_click(on_click);
+    button = match tone {
+        PillTone::Filled => button
+            .bg(theme::c(theme::accent()))
+            .hover(|s| s.bg(theme::c(theme::accent_hover()))),
+        PillTone::Tonal => button
+            .bg(theme::c(theme::accent_dim()))
+            .hover(|s| s.bg(theme::alpha(theme::accent(), 0.24))),
+        PillTone::Quiet => button
+            .bg(theme::c(theme::PANEL_SOFT))
+            .border_1()
+            .border_color(theme::c(theme::BORDER))
+            .hover(|s| {
+                s.bg(theme::c(theme::HOVER))
+                    .text_color(theme::c(theme::TEXT))
+            }),
+        PillTone::Danger => button
+            .bg(theme::alpha(theme::RED, 0.10))
+            .border_1()
+            .border_color(theme::alpha(theme::RED, 0.24))
+            .hover(|s| s.bg(theme::alpha(theme::RED, 0.18))),
+    };
+    button.child(label).into_any_element()
+}
+
+fn row_status_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> AnyElement {
+    let label: SharedString = label.into();
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(100.0))
+        .h(px(32.0))
+        .rounded_full()
+        .bg(theme::c(theme::PANEL_SOFT))
+        .border_1()
+        .border_color(theme::c(theme::BORDER))
+        .text_size(px(theme::FS_MICRO + 0.6))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(theme::c(theme::TEXT_MUTED))
         .child(label)
         .into_any_element()
 }
