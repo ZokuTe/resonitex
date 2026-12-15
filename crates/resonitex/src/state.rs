@@ -749,7 +749,6 @@ pub struct Root {
     pub(crate) game_join: Entity<Input>,
     pub(crate) game_open: Entity<Input>,
     pub(crate) game_cloud_profile: Entity<Input>,
-    pub(crate) game_load_assembly: Entity<Input>,
     pub(crate) game_migration: GameMigration,
     pub(crate) game_migration_confirm: bool,
     pub(crate) store: Option<Store>,
@@ -1254,11 +1253,6 @@ impl Root {
             l10n.text("game-cloud-placeholder"),
             &game_launch.cloud_profile,
         );
-        let game_load_assembly = make_game_input(
-            cx,
-            l10n.text("game-load-placeholder"),
-            &game_launch.load_assembly,
-        );
         let extra_value = game_launch.extra.clone();
         let game_extra_args = cx.new(|cx| {
             let mut input = Input::new(
@@ -1322,7 +1316,6 @@ impl Root {
             game_join,
             game_open,
             game_cloud_profile,
-            game_load_assembly,
             game_migration: GameMigration::default(),
             game_migration_confirm: false,
             store,
@@ -1604,7 +1597,6 @@ impl Root {
             root.game_join.clone(),
             root.game_open.clone(),
             root.game_cloud_profile.clone(),
-            root.game_load_assembly.clone(),
         ] {
             cx.subscribe(&input, |this, _, event, cx| {
                 if matches!(event, InputEvent::Changed) {
@@ -5614,7 +5606,11 @@ impl Root {
         options.join = self.game_join.read(cx).text().trim().to_string();
         options.open = self.game_open.read(cx).text().trim().to_string();
         options.cloud_profile = self.game_cloud_profile.read(cx).text().trim().to_string();
-        options.load_assembly = self.game_load_assembly.read(cx).text().trim().to_string();
+        options.load_assembly = if self.rml_launch_enabled() {
+            crate::mods::RML_LAUNCH_ASSEMBLY.to_string()
+        } else {
+            String::new()
+        };
         options.extra = self.game_extra_args.read(cx).text().trim().to_string();
         options
     }
@@ -5623,6 +5619,13 @@ impl Root {
         self.game_launch = self.game_options(cx);
         self.prefs.game_launch = self.game_launch.clone();
         self.prefs.save();
+    }
+
+    pub(crate) fn set_rml_launch(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.prefs.mods_rml_launch = Some(enabled);
+        self.prefs.save();
+        self.save_game_options(cx);
+        cx.notify();
     }
 
     pub(crate) fn game_command(&self, cx: &App) -> String {

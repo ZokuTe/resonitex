@@ -178,8 +178,9 @@ Manifest, with the same on-disk layout Resolute uses (`rml_mods/`, `rml_libs/`,
 - **Resonite path**: uses Steam detection from `game.rs`; a detected path can
   be overridden with a folder picker. The page warns when the path is missing,
   and can open `rml_mods/` or `Libraries/`. Settings → Game exposes
-  auto-detect, choose folder, open folders, custom manifest URL, and a one-click
-  RML launch option.
+  auto-detect, choose folder, open folders, custom manifest URL, and a
+  ResoniteModLoader switch inside the Launch command card (enabled by default
+  when RML is installed).
 - **Prerequisites**: the filter panel shows RML and Harmony installation state
   and can install or update `com.resonitemodloader.ResoniteModLoader` and
   `net.pardeike.harmony`. A warning strip and the Mods rail badge flag missing,

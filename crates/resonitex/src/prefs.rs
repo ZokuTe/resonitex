@@ -301,6 +301,10 @@ pub struct Prefs {
     pub mods_show_deprecated: bool,
     #[serde(default)]
     pub mods_auto_discovered: bool,
+    /// Whether the launch command loads ResoniteModLoader. `None` enables it
+    /// automatically when RML is present in the Resonite folder.
+    #[serde(default)]
+    pub mods_rml_launch: Option<bool>,
 }
 
 impl Prefs {

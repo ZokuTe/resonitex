@@ -783,13 +783,6 @@ impl Root {
                 self.game_cloud_profile.clone(),
                 None,
             ),
-            game_field_row(
-                "game-load-assembly-row",
-                self.l10n.text("game-load-assembly"),
-                self.l10n.text("game-load-desc"),
-                self.game_load_assembly.clone(),
-                None,
-            ),
         ];
 
         let data_missing = self.game.data_dir.is_none();
@@ -918,6 +911,8 @@ impl Root {
 
         let command = self.game_command(cx);
         let copy_command = command.clone();
+        let rml_installed = self.rml_installed();
+        let rml_enabled = self.rml_launch_enabled();
         let builder_body = div()
             .flex()
             .flex_col()
@@ -928,6 +923,64 @@ impl Root {
                 self.l10n.text("game-arguments-wiki"),
                 "https://wiki.resonite.com/Command_line_arguments",
             )))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .border_t_1()
+                    .border_b_1()
+                    .border_color(theme::c(theme::BORDER))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(34.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(theme::alpha(theme::accent(), 0.12))
+                            .child(icon("package", 16.0, theme::c(theme::accent()))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme::c(theme::TEXT_DIM))
+                                    .child(self.l10n.text("game-rml-launch")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .line_height(px(14.0))
+                                    .text_color(theme::c(if rml_installed {
+                                        theme::TEXT_FAINT
+                                    } else {
+                                        theme::YELLOW
+                                    }))
+                                    .child(self.l10n.text(if rml_installed {
+                                        "game-rml-launch-desc"
+                                    } else {
+                                        "game-rml-launch-missing"
+                                    })),
+                            ),
+                    )
+                    .child(switch_toggle(
+                        rml_enabled,
+                        cx.listener(|this, _, _, cx| {
+                            let next = !this.rml_launch_enabled();
+                            this.set_rml_launch(next, cx);
+                        }),
+                    )),
+            )
             .child(
                 div()
                     .px(px(14.0))
@@ -1147,47 +1200,9 @@ impl Root {
                 .into_any_element(),
             ),
         );
-        let launch_row = div()
-            .flex()
-            .items_center()
-            .gap(px(12.0))
-            .px(px(14.0))
-            .py(px(11.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(theme::c(theme::TEXT_DIM))
-                            .child(self.l10n.text("mods-launch-option")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .line_height(px(14.0))
-                            .text_color(theme::c(theme::TEXT_FAINT))
-                            .child(self.l10n.text("mods-launch-option-body")),
-                    ),
-            )
-            .child(
-                pill_button(
-                    "settings-mods-rml-launch",
-                    Some("link"),
-                    self.l10n.text("mods-rml-launch-set"),
-                    PillTone::Tonal,
-                    cx.listener(|this, _, _, cx| this.set_rml_launch_option(cx)),
-                )
-                .into_any_element(),
-            )
-            .into_any_element();
         let mods_group = settings_group(
             self.l10n.text("settings-mods-title"),
-            vec![mods_path_row, manifest_row, launch_row],
+            vec![mods_path_row, manifest_row],
         );
 
         vec![

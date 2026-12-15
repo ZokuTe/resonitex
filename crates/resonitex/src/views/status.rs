@@ -524,7 +524,7 @@ impl Root {
                     div()
                         .mx(px(14.0))
                         .mb(px(10.0))
-                        .pl(px(12.0))
+                        .pl(px(14.0))
                         .pr(px(12.0))
                         .py(px(10.0))
                         .rounded(px(theme::RADIUS_SM))
@@ -539,10 +539,11 @@ impl Root {
                         .child(
                             div()
                                 .absolute()
-                                .left_0()
-                                .top_0()
-                                .bottom_0()
+                                .left(px(5.0))
+                                .top(px(10.0))
+                                .bottom(px(10.0))
                                 .w(px(2.0))
+                                .rounded_full()
                                 .bg(accent),
                         )
                         .child(

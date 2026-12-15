@@ -22,6 +22,7 @@ use crate::state::UiEvent;
 
 pub const RML_MOD_ID: &str = "com.resonitemodloader.ResoniteModLoader";
 pub const HARMONY_MOD_ID: &str = "net.pardeike.harmony";
+pub const RML_LAUNCH_ASSEMBLY: &str = "Libraries/ResoniteModLoader.dll";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrereqState {

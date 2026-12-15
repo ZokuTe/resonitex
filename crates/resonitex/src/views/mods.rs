@@ -1609,6 +1609,8 @@ impl Root {
                             && !self.mods_discovering
                             && self.mods_effective_path().is_some_and(|path| path.is_dir())
                         {
+                            self.prefs.mods_auto_discovered = true;
+                            self.prefs.save();
                             self.discover_mods(cx);
                         }
                     }
@@ -1966,6 +1968,27 @@ impl Root {
         self.game.game_dir.clone()
     }
 
+    pub(crate) fn rml_installed(&self) -> bool {
+        if let Some(base) = self.mods_effective_path() {
+            if base
+                .join("Libraries")
+                .join("ResoniteModLoader.dll")
+                .is_file()
+            {
+                return true;
+            }
+        }
+        self.mods_map
+            .get(RML_MOD_ID)
+            .is_some_and(|rmod| rmod.is_installed())
+    }
+
+    pub(crate) fn rml_launch_enabled(&self) -> bool {
+        self.prefs
+            .mods_rml_launch
+            .unwrap_or_else(|| self.rml_installed())
+    }
+
     pub(crate) fn mods_base_dest(&self) -> Option<PathBuf> {
         self.mods_effective_path()
     }
@@ -2066,15 +2089,6 @@ impl Root {
             let _ = std::fs::create_dir_all(&path);
         }
         let _ = open::that(path);
-    }
-
-    pub(crate) fn set_rml_launch_option(&mut self, cx: &mut Context<Self>) {
-        let value = "Libraries/ResoniteModLoader.dll";
-        self.game_load_assembly
-            .update(cx, |input, cx| input.set_text(value, cx));
-        self.save_game_options(cx);
-        self.notify_info(self.l10n.text("mods-rml-launch-set"));
-        cx.notify();
     }
 
     fn mods_filtered(&self) -> Vec<Mod> {
