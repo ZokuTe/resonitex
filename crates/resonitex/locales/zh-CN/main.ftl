@@ -783,3 +783,4 @@ mods-prereq-missing = 未安装 { $name }。最新版本是 v{ $latest }。
 mods-prereq-unknown = 已安装 { $name }，但无法识别其版本。最新版本是 v{ $latest }。
 mods-prereq-outdated = { $name } { $installed } 低于最新版本 { $latest }。
 mods-path-settings-desc = 模组会安装到 Resonite 文件夹下的 rml_mods、Libraries 或 rml_libs。
+mods-legend-title = 图标说明

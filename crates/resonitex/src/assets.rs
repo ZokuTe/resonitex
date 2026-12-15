@@ -19,6 +19,7 @@ macro_rules! icons {
 icons!(
     "activity",
     "alert",
+    "arrow-up",
     "chat",
     "check",
     "compass",

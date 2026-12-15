@@ -208,6 +208,7 @@ impl Root {
                 "refresh",
                 theme::TEXT_MUTED,
                 false,
+                self.l10n.text("mods-refresh"),
                 cx.listener(|this, _, _, cx| this.reload_mods(cx, true)),
             ))
             .child(group_divider())
@@ -216,6 +217,7 @@ impl Root {
                 "search",
                 theme::TEXT_MUTED,
                 false,
+                self.l10n.text("mods-discover"),
                 cx.listener(|this, _, _, cx| this.discover_mods(cx)),
             ))
             .child(group_divider())
@@ -228,6 +230,7 @@ impl Root {
                     theme::TEXT_FAINT
                 },
                 has_updates,
+                self.l10n.text("mods-update-all"),
                 cx.listener(|this, _, _, cx| this.update_all_mods(cx)),
             ))
             .child(group_divider())
@@ -236,6 +239,7 @@ impl Root {
                 "folder",
                 theme::TEXT_MUTED,
                 false,
+                self.l10n.text("mods-open-folder"),
                 cx.listener(|this, _, _, cx| this.open_mods_folder(Some("rml_mods"), cx)),
             ));
         let controls = div()
@@ -608,6 +612,43 @@ impl Root {
         }
         rows.push(prereq.into_any_element());
 
+        let mut legend = div()
+            .px(px(8.0))
+            .pt(px(18.0))
+            .pb(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .px(px(9.0))
+                    .pb(px(3.0))
+                    .child(section_label(self.l10n.text("mods-legend-title"))),
+            );
+        for (icon_name, label_key, color) in [
+            ("download", "mods-install", theme::TEXT_DIM),
+            ("arrow-up", "mods-update", theme::YELLOW),
+            ("refresh", "mods-reinstall", theme::TEXT_DIM),
+            ("trash", "mods-uninstall", theme::RED),
+        ] {
+            legend = legend.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .h(px(26.0))
+                    .px(px(9.0))
+                    .child(icon(icon_name, 15.0, theme::c(color)))
+                    .child(
+                        div()
+                            .text_size(px(theme::FS_MICRO + 0.5))
+                            .text_color(theme::c(theme::TEXT_MUTED))
+                            .child(self.l10n.text(label_key)),
+                    ),
+            );
+        }
+        rows.push(legend.into_any_element());
+
         div()
             .w(px(width))
             .h_full()
@@ -664,67 +705,79 @@ impl Root {
 
     fn render_mod_row(&self, rmod: &Mod, selected: bool, cx: &mut Context<Self>) -> AnyElement {
         let id = rmod.id.clone();
-        let busy = self.mods_operations.get(&rmod.id).copied();
-        let label = mod_status_label(rmod, &self.l10n);
-        let status_color = mod_status_color(rmod);
+        let busy = self.mods_operations.contains_key(&rmod.id);
+        let label = if busy {
+            self.l10n.text("mods-working")
+        } else {
+            mod_status_label(rmod, &self.l10n)
+        };
+        let status_color = if busy {
+            theme::accent()
+        } else {
+            mod_status_color(rmod)
+        };
         let updating = rmod.has_update();
         let installed = rmod.is_installed();
         let can_install = !rmod.is_unrecognized() && !installed && rmod.latest_semver().is_some();
-        let action_id = rmod.id.clone();
-        let action_id_click = rmod.id.clone();
 
         let mut slot = div()
-            .w(px(104.0))
+            .w(px(76.0))
             .flex_shrink_0()
             .flex()
             .items_center()
-            .justify_end();
-        if busy.is_some() {
-            slot = slot.child(row_status_button(
-                ElementId::Name(format!("mods-row-busy-{}", rmod.id).into()),
-                self.l10n.text("mods-working"),
-            ));
-        } else if updating {
-            slot = slot.child(row_action_button(
-                ElementId::Name(format!("mods-row-update-{}", rmod.id).into()),
-                self.l10n.text("mods-update"),
-                PillTone::Tonal,
-                cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.mods_request_install(action_id_click.clone(), None, cx);
-                }),
-            ));
-        } else if can_install {
-            slot = slot.child(row_action_button(
-                ElementId::Name(format!("mods-row-install-{}", rmod.id).into()),
-                self.l10n.text("mods-install"),
-                PillTone::Tonal,
-                cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.mods_request_install(action_id_click.clone(), None, cx);
-                }),
-            ));
-        } else if installed && rmod.is_unrecognized() {
-            let uninstall_id = action_id.clone();
-            slot = slot.child(row_action_button(
-                ElementId::Name(format!("mods-row-uninstall-{}", rmod.id).into()),
-                self.l10n.text("mods-uninstall"),
-                PillTone::Danger,
-                cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.request_uninstall_mod(uninstall_id.clone(), cx);
-                }),
-            ));
-        } else if installed {
-            slot = slot.child(row_action_button(
-                ElementId::Name(format!("mods-row-reinstall-{}", rmod.id).into()),
-                self.l10n.text("mods-reinstall"),
-                PillTone::Quiet,
-                cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.mods_request_install(action_id_click.clone(), None, cx);
-                }),
-            ));
+            .justify_end()
+            .gap(px(2.0));
+        if !busy {
+            if updating {
+                let target_id = rmod.id.clone();
+                slot = slot.child(icon_action_button(
+                    ElementId::Name(format!("mods-row-update-{}", rmod.id).into()),
+                    "arrow-up",
+                    theme::YELLOW,
+                    self.l10n.text("mods-update"),
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.mods_request_install(target_id.clone(), None, cx);
+                    }),
+                ));
+            } else if can_install {
+                let target_id = rmod.id.clone();
+                slot = slot.child(icon_action_button(
+                    ElementId::Name(format!("mods-row-install-{}", rmod.id).into()),
+                    "download",
+                    theme::TEXT_DIM,
+                    self.l10n.text("mods-install"),
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.mods_request_install(target_id.clone(), None, cx);
+                    }),
+                ));
+            } else if installed && !rmod.is_unrecognized() {
+                let target_id = rmod.id.clone();
+                slot = slot.child(icon_action_button(
+                    ElementId::Name(format!("mods-row-reinstall-{}", rmod.id).into()),
+                    "refresh",
+                    theme::TEXT_DIM,
+                    self.l10n.text("mods-reinstall"),
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.mods_request_install(target_id.clone(), None, cx);
+                    }),
+                ));
+            }
+            if installed {
+                let target_id = rmod.id.clone();
+                slot = slot.child(icon_action_button(
+                    ElementId::Name(format!("mods-row-uninstall-{}", rmod.id).into()),
+                    "trash",
+                    theme::RED,
+                    self.l10n.text("mods-uninstall"),
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.request_uninstall_mod(target_id.clone(), cx);
+                    }),
+                ));
+            }
         }
 
         let authors = rmod
@@ -2149,8 +2202,10 @@ fn group_icon_button(
     icon_name: &'static str,
     color: u32,
     active: bool,
+    tooltip: String,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let tooltip: SharedString = tooltip.into();
     div()
         .id(id)
         .flex()
@@ -2161,6 +2216,12 @@ fn group_icon_button(
         .cursor_pointer()
         .when(active, |el| el.bg(theme::alpha(theme::accent(), 0.12)))
         .when(!active, |el| el.hover(|s| s.bg(theme::c(theme::HOVER))))
+        .tooltip(move |_window, cx| {
+            cx.new(|_| TextTooltip {
+                text: tooltip.clone(),
+            })
+            .into()
+        })
         .on_click(on_click)
         .child(icon(icon_name, 15.0, theme::c(color)))
 }
@@ -2471,74 +2532,52 @@ fn mod_action_button(
         .into_any_element()
 }
 
-fn row_action_button(
+fn icon_action_button(
     id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    tone: PillTone,
+    icon_name: &'static str,
+    color: u32,
+    tooltip: String,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let label: SharedString = label.into();
-    let fg: Rgba = match tone {
-        PillTone::Filled => theme::c(theme::on_accent()),
-        PillTone::Tonal => theme::c(theme::accent()),
-        PillTone::Quiet => theme::c(theme::TEXT_DIM),
-        PillTone::Danger => theme::c(theme::RED),
-    };
-    let mut button = div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .w(px(100.0))
-        .h(px(32.0))
-        .rounded_full()
-        .text_size(px(theme::FS_MICRO + 0.6))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(fg)
-        .cursor_pointer()
-        .on_click(on_click);
-    button = match tone {
-        PillTone::Filled => button
-            .bg(theme::c(theme::accent()))
-            .hover(|s| s.bg(theme::c(theme::accent_hover()))),
-        PillTone::Tonal => button
-            .bg(theme::c(theme::accent_dim()))
-            .hover(|s| s.bg(theme::alpha(theme::accent(), 0.24))),
-        PillTone::Quiet => button
-            .bg(theme::c(theme::PANEL_SOFT))
-            .border_1()
-            .border_color(theme::c(theme::BORDER))
-            .hover(|s| {
-                s.bg(theme::c(theme::HOVER))
-                    .text_color(theme::c(theme::TEXT))
-            }),
-        PillTone::Danger => button
-            .bg(theme::alpha(theme::RED, 0.10))
-            .border_1()
-            .border_color(theme::alpha(theme::RED, 0.24))
-            .hover(|s| s.bg(theme::alpha(theme::RED, 0.18))),
-    };
-    button.child(label).into_any_element()
-}
-
-fn row_status_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> AnyElement {
-    let label: SharedString = label.into();
+    let tooltip: SharedString = tooltip.into();
     div()
         .id(id)
         .flex()
         .items_center()
         .justify_center()
-        .w(px(100.0))
-        .h(px(32.0))
+        .size(px(34.0))
+        .flex_shrink_0()
         .rounded_full()
-        .bg(theme::c(theme::PANEL_SOFT))
-        .border_1()
-        .border_color(theme::c(theme::BORDER))
-        .text_size(px(theme::FS_MICRO + 0.6))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(theme::c(theme::TEXT_MUTED))
-        .child(label)
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::alpha(color, 0.10)))
+        .tooltip(move |_window, cx| {
+            cx.new(|_| TextTooltip {
+                text: tooltip.clone(),
+            })
+            .into()
+        })
+        .on_click(on_click)
+        .child(icon(icon_name, 18.0, theme::c(color)))
         .into_any_element()
+}
+
+struct TextTooltip {
+    text: SharedString,
+}
+
+impl gpui::Render for TextTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.0))
+            .py(px(5.0))
+            .rounded(px(8.0))
+            .bg(theme::c(theme::CARD))
+            .border_1()
+            .border_color(theme::c(theme::BORDER_STRONG))
+            .text_size(px(theme::FS_MICRO))
+            .text_color(theme::c(theme::TEXT))
+            .child(self.text.clone())
+    }
 }
 
 fn title_block(title: String, subtitle: String) -> AnyElement {

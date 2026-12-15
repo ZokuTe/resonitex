@@ -783,3 +783,4 @@ mods-prereq-missing = { $name } がインストールされていません。最
 mods-prereq-unknown = { $name } はインストールされていますが、バージョンを識別できません。最新版は v{ $latest } です。
 mods-prereq-outdated = { $name } { $installed } は最新版 { $latest } より古いです。
 mods-path-settings-desc = Mod は Resonite フォルダー内の rml_mods、Libraries、rml_libs にインストールされます。
+mods-legend-title = アイコンの説明

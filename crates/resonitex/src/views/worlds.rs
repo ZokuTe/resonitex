@@ -1335,13 +1335,14 @@ fn worlds_title_block(title: String, subtitle: String) -> AnyElement {
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(1.0))
+        .gap(px(2.0))
         .child(
             div()
                 .w_full()
                 .min_w_0()
                 .whitespace_nowrap()
-                .text_size(px(theme::FS_TITLE))
+                .text_size(px(21.0))
+                .line_height(px(26.0))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(title),
         )
@@ -1350,7 +1351,7 @@ fn worlds_title_block(title: String, subtitle: String) -> AnyElement {
                 .w_full()
                 .min_w_0()
                 .whitespace_nowrap()
-                .text_size(px(theme::FS_MICRO))
+                .text_size(px(theme::FS_MICRO + 0.5))
                 .text_color(theme::c(theme::TEXT_MUTED))
                 .child(subtitle),
         )

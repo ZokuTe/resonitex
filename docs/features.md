@@ -152,8 +152,11 @@ Manifest, with the same on-disk layout Resolute uses (`rml_mods/`, `rml_libs/`,
   manifest download. A custom manifest URL can be set under Settings → Game.
 - **Browse and search**: All / Installed / Updates filters, category filter,
   search over names/ids/descriptions/authors/tags, and an optional Show
-  deprecated switch. Each row shows the installed and latest versions and an
-  Install or Update action; selecting a row opens a details pane.
+  deprecated switch. Each row shows a status pill beside the title and
+  borderless pale icon actions for Install, Update, Reinstall, and Uninstall;
+  a sidebar legend and hover tooltips explain the icons. Recognized installed
+  mods expose Reinstall and Uninstall directly in the row; selecting a row opens
+  a details pane.
 - **Details**: version selector, description, authors, links, tags/platforms,
   artifact list with destination and copyable SHA-256, dependency/conflict
   lists, and changelog. Install, update, downgrade, reinstall and uninstall act
