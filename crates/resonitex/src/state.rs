@@ -1151,18 +1151,36 @@ impl Root {
                 cx,
                 l10n.text("mods-search-placeholder"),
                 InputStyle {
-                    height: 32.0,
-                    font_size: 12.5,
-                    padding_x: 9.0,
+                    height: 40.0,
+                    font_size: 13.0,
+                    padding_x: 15.0,
+                    radius: 20.0,
+                    bg: theme::PANEL_SOFT,
+                    border: theme::BORDER,
                     ..Default::default()
                 },
             )
         });
-        let mods_manifest_input = make_game_input(
-            cx,
-            l10n.text("mods-manifest-placeholder"),
-            prefs.mods_manifest_url.as_deref().unwrap_or(""),
-        );
+        let manifest_value = prefs.mods_manifest_url.clone().unwrap_or_default();
+        let mods_manifest_input = cx.new(|cx| {
+            let mut input = Input::new(
+                cx,
+                l10n.text("mods-manifest-placeholder"),
+                InputStyle {
+                    height: 38.0,
+                    font_size: 12.0,
+                    padding_x: 12.0,
+                    radius: 12.0,
+                    bg: theme::PANEL_SOFT,
+                    border: theme::BORDER,
+                    ..Default::default()
+                },
+            );
+            if !manifest_value.is_empty() {
+                input.set_text(manifest_value, cx);
+            }
+            input
+        });
         let folder_input = cx.new(|cx| {
             Input::new(
                 cx,

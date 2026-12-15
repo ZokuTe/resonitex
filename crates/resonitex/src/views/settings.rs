@@ -10,8 +10,8 @@ use crate::state::{Dialog, Root, SettingsTab};
 use crate::theme::{self, Accent};
 use crate::ui::input::Input;
 use crate::ui::widgets::{
-    danger_button, danger_button_disabled, filter_pill, icon, icon_button, primary_button,
-    secondary_button, section_label,
+    PillTone, danger_button, danger_button_disabled, filter_pill, icon, icon_button, pill_button,
+    primary_button, secondary_button, section_label,
 };
 
 impl Root {
@@ -1006,14 +1006,55 @@ impl Root {
         let mods_path_row = div()
             .flex()
             .flex_col()
-            .gap(px(7.0))
+            .gap(px(8.0))
             .px(px(14.0))
             .py(px(11.0))
             .child(
                 div()
                     .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme::c(theme::TEXT_DIM))
+                            .child(self.l10n.text("mods-path-label")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .line_height(px(14.0))
+                            .text_color(theme::c(theme::TEXT_FAINT))
+                            .child(self.l10n.text("mods-path-settings-desc")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
                     .items_center()
                     .gap(px(8.0))
+                    .h(px(38.0))
+                    .px(px(12.0))
+                    .rounded(px(12.0))
+                    .bg(theme::c(theme::INCOMING))
+                    .border_1()
+                    .border_color(theme::alpha(
+                        if mods_path_ok {
+                            theme::BORDER
+                        } else {
+                            theme::YELLOW
+                        },
+                        0.6,
+                    ))
+                    .child(icon(
+                        "folder",
+                        14.0,
+                        theme::c(if mods_path_ok {
+                            theme::TEXT_MUTED
+                        } else {
+                            theme::YELLOW
+                        }),
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -1027,46 +1068,62 @@ impl Root {
                                 theme::YELLOW
                             }))
                             .child(mods_path_text),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(theme::c(theme::TEXT_FAINT))
-                            .child(self.l10n.text("mods-path-label")),
                     ),
             )
             .child(
                 div()
                     .flex()
                     .flex_wrap()
+                    .items_center()
                     .gap(px(6.0))
-                    .child(secondary_button(
-                        "settings-mods-detect",
-                        self.l10n.text("mods-path-detect"),
-                        cx.listener(|this, _, _, cx| this.detect_mods_path(cx)),
-                    ))
-                    .child(secondary_button(
-                        "settings-mods-choose",
-                        self.l10n.text("mods-path-choose"),
-                        cx.listener(|this, _, _, cx| this.pick_mods_folder(cx)),
-                    ))
-                    .when_some(self.prefs.mods_path.clone(), |el, _| {
-                        el.child(secondary_button(
-                            "settings-mods-use-detected",
-                            self.l10n.text("mods-path-use-detected"),
-                            cx.listener(|this, _, _, cx| this.clear_mods_path_override(cx)),
-                        ))
-                    })
-                    .child(secondary_button(
-                        "settings-mods-open",
-                        self.l10n.text("mods-open-folder"),
-                        cx.listener(|this, _, _, cx| this.open_mods_folder(Some("rml_mods"), cx)),
-                    ))
-                    .child(secondary_button(
-                        "settings-mods-libraries",
-                        self.l10n.text("mods-open-libraries"),
-                        cx.listener(|this, _, _, cx| this.open_mods_folder(Some("Libraries"), cx)),
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(px(36.0))
+                            .rounded_full()
+                            .bg(theme::c(theme::PANEL_SOFT))
+                            .border_1()
+                            .border_color(theme::c(theme::BORDER))
+                            .overflow_hidden()
+                            .child(settings_group_button(
+                                "settings-mods-detect",
+                                self.l10n.text("mods-path-detect"),
+                                cx.listener(|this, _, _, cx| this.detect_mods_path(cx)),
+                            ))
+                            .child(settings_group_divider())
+                            .child(settings_group_button(
+                                "settings-mods-choose",
+                                self.l10n.text("mods-path-choose"),
+                                cx.listener(|this, _, _, cx| this.pick_mods_folder(cx)),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(px(36.0))
+                            .rounded_full()
+                            .bg(theme::c(theme::PANEL_SOFT))
+                            .border_1()
+                            .border_color(theme::c(theme::BORDER))
+                            .overflow_hidden()
+                            .child(settings_group_button(
+                                "settings-mods-open",
+                                self.l10n.text("mods-open-folder"),
+                                cx.listener(|this, _, _, cx| {
+                                    this.open_mods_folder(Some("rml_mods"), cx)
+                                }),
+                            ))
+                            .child(settings_group_divider())
+                            .child(settings_group_button(
+                                "settings-mods-libraries",
+                                self.l10n.text("mods-open-libraries"),
+                                cx.listener(|this, _, _, cx| {
+                                    this.open_mods_folder(Some("Libraries"), cx)
+                                }),
+                            )),
+                    ),
             )
             .into_any_element();
         let manifest_row = game_field_row(
@@ -1075,9 +1132,11 @@ impl Root {
             self.l10n.text("mods-manifest-desc"),
             self.mods_manifest_input.clone(),
             Some(
-                secondary_button(
+                pill_button(
                     "settings-mods-manifest-save",
+                    Some("check"),
                     self.l10n.text("mods-manifest-save"),
+                    PillTone::Tonal,
                     cx.listener(|this, _, _, cx| this.save_mods_manifest(cx)),
                 )
                 .into_any_element(),
@@ -1098,7 +1157,7 @@ impl Root {
                     .gap(px(2.0))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(12.0))
                             .text_color(theme::c(theme::TEXT_DIM))
                             .child(self.l10n.text("mods-launch-option")),
                     )
@@ -1110,11 +1169,16 @@ impl Root {
                             .child(self.l10n.text("mods-launch-option-body")),
                     ),
             )
-            .child(secondary_button(
-                "settings-mods-rml-launch",
-                self.l10n.text("mods-rml-launch-set"),
-                cx.listener(|this, _, _, cx| this.set_rml_launch_option(cx)),
-            ))
+            .child(
+                pill_button(
+                    "settings-mods-rml-launch",
+                    Some("link"),
+                    self.l10n.text("mods-rml-launch-set"),
+                    PillTone::Tonal,
+                    cx.listener(|this, _, _, cx| this.set_rml_launch_option(cx)),
+                )
+                .into_any_element(),
+            )
             .into_any_element();
         let mods_group = settings_group(
             self.l10n.text("settings-mods-title"),
@@ -1518,6 +1582,40 @@ fn settings_tab_pill(
                 })
                 .child(label),
         )
+        .into_any_element()
+}
+
+fn settings_group_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<gpui::SharedString>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let label: gpui::SharedString = label.into();
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(34.0))
+        .px(px(11.0))
+        .cursor_pointer()
+        .text_size(px(10.8))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(theme::c(theme::TEXT_DIM))
+        .hover(|s| {
+            s.bg(theme::c(theme::HOVER))
+                .text_color(theme::c(theme::TEXT))
+        })
+        .on_click(on_click)
+        .child(label)
+        .into_any_element()
+}
+
+fn settings_group_divider() -> AnyElement {
+    div()
+        .w(px(1.0))
+        .h(px(18.0))
+        .bg(theme::c(theme::BORDER))
         .into_any_element()
 }
 

@@ -108,6 +108,70 @@ pub fn section_label(text: impl Into<SharedString>) -> impl IntoElement {
         .child(text.into().to_uppercase())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PillTone {
+    Filled,
+    Tonal,
+    Quiet,
+    Danger,
+}
+
+/// M3 Expressive-style pill button used by newer surfaces.
+pub fn pill_button(
+    id: impl Into<ElementId>,
+    icon_name: Option<&'static str>,
+    label: impl Into<SharedString>,
+    tone: PillTone,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let label: SharedString = label.into();
+    let fg: Rgba = match tone {
+        PillTone::Filled => theme::c(theme::on_accent()),
+        PillTone::Tonal => theme::c(theme::accent()),
+        PillTone::Quiet => theme::c(theme::TEXT_DIM),
+        PillTone::Danger => theme::c(theme::RED),
+    };
+    let mut button = div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(6.0))
+        .h(px(36.0))
+        .px(px(14.0))
+        .rounded_full()
+        .text_size(px(theme::FS_SMALL + 0.5))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(fg)
+        .cursor_pointer()
+        .on_click(on_click);
+    button = match tone {
+        PillTone::Filled => button
+            .bg(theme::c(theme::accent()))
+            .hover(|s| s.bg(theme::c(theme::accent_hover()))),
+        PillTone::Tonal => button
+            .bg(theme::c(theme::accent_dim()))
+            .hover(|s| s.bg(theme::alpha(theme::accent(), 0.24))),
+        PillTone::Quiet => button
+            .bg(theme::c(theme::PANEL_SOFT))
+            .border_1()
+            .border_color(theme::c(theme::BORDER))
+            .hover(|s| {
+                s.bg(theme::c(theme::HOVER))
+                    .text_color(theme::c(theme::TEXT))
+            }),
+        PillTone::Danger => button
+            .bg(theme::alpha(theme::RED, 0.12))
+            .border_1()
+            .border_color(theme::alpha(theme::RED, 0.28))
+            .hover(|s| s.bg(theme::alpha(theme::RED, 0.2))),
+    };
+    if let Some(icon_name) = icon_name {
+        button = button.child(icon(icon_name, 13.0, fg));
+    }
+    button.child(label)
+}
+
 pub fn primary_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,

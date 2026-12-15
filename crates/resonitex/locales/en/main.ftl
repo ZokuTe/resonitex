@@ -820,3 +820,4 @@ settings-mods-title = Mods
 mods-prereq-missing = { $name } is not installed. Latest is v{ $latest }.
 mods-prereq-unknown = { $name } is installed, but its version cannot be identified. Latest is v{ $latest }.
 mods-prereq-outdated = { $name } { $installed } is older than the latest version { $latest }.
+mods-path-settings-desc = Mods install into rml_mods, Libraries, or rml_libs under the Resonite folder.

@@ -1,9 +1,9 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, SharedString, Window, div,
-    prelude::*, px,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Rgba, SharedString, Window,
+    div, prelude::*, px,
 };
 use resonite_mod::{Mod, ModArtifact, ModVersion, unknown_version};
 use semver::Version;
@@ -13,13 +13,10 @@ use crate::mods::{HARMONY_MOD_ID, ModAction, ModsEvent, PrereqState, RML_MOD_ID,
 use crate::state::{Dialog, ModProgressView, ModsFilter, Page, Root, UiEvent};
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, rtf_label};
-use crate::ui::widgets::{
-    danger_button, empty_state, filter_pill, icon, icon_button, primary_button, secondary_button,
-    section_label, tag,
-};
+use crate::ui::widgets::{PillTone, empty_state, icon, pill_button, section_label};
 
-const FILTER_WIDTH: f32 = 198.0;
-const DETAIL_WIDTH: f32 = 372.0;
+const FILTER_WIDTH: f32 = 204.0;
+const DETAIL_WIDTH: f32 = 388.0;
 
 impl Root {
     pub(crate) fn render_mods(
@@ -39,7 +36,6 @@ impl Root {
             .as_ref()
             .and_then(|id| self.mods_map.get(id))
             .cloned();
-        let detail_column = !compact && selected.is_some();
 
         let loading = self.mods_loading;
         let error = self.mods_error.is_some();
@@ -68,9 +64,11 @@ impl Root {
                         .text_color(theme::c(theme::TEXT_MUTED))
                         .child(self.l10n.text("mods-error-body")),
                 )
-                .child(secondary_button(
+                .child(pill_button(
                     "mods-retry",
+                    Some("refresh"),
                     self.l10n.text("common-retry"),
+                    PillTone::Quiet,
                     cx.listener(|this, _, _, cx| this.reload_mods(cx, false)),
                 ))
                 .into_any_element()
@@ -88,6 +86,7 @@ impl Root {
         let filters = self.render_mods_filters(filter_width, cx);
         let header = self.render_mods_header(window, cx);
         let warning = self.render_mods_path_warning(cx);
+        let prereq = self.render_mods_prereq_alert(cx);
         let main = div()
             .flex_1()
             .min_w_0()
@@ -97,7 +96,7 @@ impl Root {
             .bg(theme::c(theme::BG))
             .child(header)
             .child(warning)
-            .child(self.render_mods_prereq_alert(cx))
+            .child(prereq)
             .child(content);
 
         if let Some(rmod) = selected {
@@ -134,7 +133,6 @@ impl Root {
                 .into_any_element();
         }
 
-        let _ = detail_column;
         div()
             .flex_1()
             .min_w_0()
@@ -161,7 +159,7 @@ impl Root {
         let content_width = (viewport_width
             - self.sidebar_width()
             - filter_width
-            - 40.0
+            - 48.0
             - if !compact && selected {
                 DETAIL_WIDTH
             } else {
@@ -174,7 +172,7 @@ impl Root {
         } else if content_width < 760.0 {
             210.0
         } else {
-            238.0
+            250.0
         };
         let installed = self.mods_map.values().filter(|m| m.is_installed()).count();
         let updates = self.mods_map.values().filter(|m| m.has_update()).count();
@@ -195,49 +193,62 @@ impl Root {
                 ],
             )
         };
-        let updates_disabled = updates == 0 || self.demo;
+        let has_updates = updates > 0 && !self.demo;
+        let group = div()
+            .flex()
+            .items_center()
+            .h(px(40.0))
+            .rounded_full()
+            .bg(theme::c(theme::PANEL_SOFT))
+            .border_1()
+            .border_color(theme::c(theme::BORDER))
+            .overflow_hidden()
+            .child(group_icon_button(
+                "mods-refresh",
+                "refresh",
+                theme::TEXT_MUTED,
+                false,
+                cx.listener(|this, _, _, cx| this.reload_mods(cx, true)),
+            ))
+            .child(group_divider())
+            .child(group_icon_button(
+                "mods-discover",
+                "search",
+                theme::TEXT_MUTED,
+                false,
+                cx.listener(|this, _, _, cx| this.discover_mods(cx)),
+            ))
+            .child(group_divider())
+            .child(group_icon_button(
+                "mods-update-all",
+                "download",
+                if has_updates {
+                    theme::accent()
+                } else {
+                    theme::TEXT_FAINT
+                },
+                has_updates,
+                cx.listener(|this, _, _, cx| this.update_all_mods(cx)),
+            ))
+            .child(group_divider())
+            .child(group_icon_button(
+                "mods-open-folder",
+                "folder",
+                theme::TEXT_MUTED,
+                false,
+                cx.listener(|this, _, _, cx| this.open_mods_folder(Some("rml_mods"), cx)),
+            ));
         let controls = div()
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(10.0))
             .child(div().w(px(search_width)).child(self.mods_search.clone()))
-            .child(icon_button(
-                "mods-refresh",
-                "refresh",
-                14.0,
-                theme::c(theme::TEXT_MUTED),
-                cx.listener(|this, _, _, cx| this.reload_mods(cx, true)),
-            ))
-            .child(icon_button(
-                "mods-discover",
-                "search",
-                14.0,
-                theme::c(theme::TEXT_MUTED),
-                cx.listener(|this, _, _, cx| this.discover_mods(cx)),
-            ))
-            .child(icon_button(
-                "mods-update-all",
-                "download",
-                14.0,
-                if updates_disabled {
-                    theme::c(theme::TEXT_FAINT)
-                } else {
-                    theme::c(theme::accent())
-                },
-                cx.listener(|this, _, _, cx| this.update_all_mods(cx)),
-            ))
-            .child(icon_button(
-                "mods-open-folder",
-                "folder",
-                14.0,
-                theme::c(theme::TEXT_MUTED),
-                cx.listener(|this, _, _, cx| this.open_mods_folder(Some("rml_mods"), cx)),
-            ));
+            .child(group);
 
         if narrow {
             div()
                 .w_full()
-                .h(px(theme::HEADER_HEIGHT + 30.0))
+                .h(px(theme::HEADER_HEIGHT + 34.0))
                 .flex_shrink_0()
                 .border_b_1()
                 .border_color(theme::c(theme::BORDER))
@@ -245,8 +256,8 @@ impl Root {
                 .flex_col()
                 .items_start()
                 .justify_center()
-                .gap(px(4.0))
-                .px(px(18.0))
+                .gap(px(5.0))
+                .px(px(20.0))
                 .child(title_block(self.l10n.text("mods-title"), subtitle))
                 .child(controls)
                 .into_any_element()
@@ -258,8 +269,8 @@ impl Root {
                 .border_color(theme::c(theme::BORDER))
                 .flex()
                 .items_center()
-                .gap(px(12.0))
-                .px(px(20.0))
+                .gap(px(14.0))
+                .px(px(22.0))
                 .child(
                     div()
                         .flex_1()
@@ -294,58 +305,71 @@ impl Root {
             ),
         };
         let mut buttons = div().flex().items_center().gap(px(6.0));
-        buttons = buttons.child(secondary_button(
+        buttons = buttons.child(pill_button(
             "mods-path-detect",
+            None,
             self.l10n.text("mods-path-detect"),
+            PillTone::Quiet,
             cx.listener(|this, _, _, cx| this.detect_mods_path(cx)),
         ));
-        buttons = buttons.child(secondary_button(
+        buttons = buttons.child(pill_button(
             "mods-path-choose",
+            None,
             self.l10n.text("mods-path-choose"),
+            PillTone::Tonal,
             cx.listener(|this, _, _, cx| this.pick_mods_folder(cx)),
         ));
         if self.prefs.mods_path.is_some() {
-            buttons = buttons.child(secondary_button(
+            buttons = buttons.child(pill_button(
                 "mods-path-use-detected",
+                None,
                 self.l10n.text("mods-path-use-detected"),
+                PillTone::Quiet,
                 cx.listener(|this, _, _, cx| this.clear_mods_path_override(cx)),
             ));
         }
-        div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(12.0))
-            .px(px(18.0))
-            .py(px(10.0))
-            .border_b_1()
-            .border_color(theme::c(theme::BORDER))
-            .bg(theme::c(theme::PANEL))
-            .child(icon("alert", 16.0, theme::c(theme::YELLOW)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_size(px(theme::FS_SMALL))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme::c(theme::TEXT))
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(theme::FS_MICRO))
-                            .line_height(px(15.0))
-                            .text_color(theme::c(theme::TEXT_MUTED))
-                            .child(body),
-                    ),
-            )
-            .child(buttons)
-            .into_any_element()
+        notice_wrapper(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .px(px(12.0))
+                .py(px(10.0))
+                .rounded(px(16.0))
+                .bg(theme::c(theme::PANEL))
+                .border_1()
+                .border_color(theme::alpha(theme::YELLOW, 0.26))
+                .child(icon_tile(
+                    "alert",
+                    34.0,
+                    16.0,
+                    theme::YELLOW,
+                    theme::alpha(theme::YELLOW, 0.12),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(theme::FS_SMALL + 0.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::c(theme::TEXT))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme::FS_MICRO))
+                                .line_height(px(15.0))
+                                .text_color(theme::c(theme::TEXT_MUTED))
+                                .child(body),
+                        ),
+                )
+                .child(buttons),
+        )
     }
 
     pub(crate) fn mods_prereq_alert_count(&self) -> u32 {
@@ -374,7 +398,7 @@ impl Root {
         if issues.is_empty() {
             return div().into_any_element();
         }
-        let mut rows = div().flex().flex_col().gap(px(6.0));
+        let mut rows = div().flex().flex_col().gap(px(8.0));
         for issue in issues {
             let name = self.l10n.text(issue.label_key);
             let latest_text = issue.latest.to_string();
@@ -415,8 +439,7 @@ impl Root {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(icon("alert", 14.0, theme::c(theme::YELLOW)))
+                    .gap(px(10.0))
                     .child(
                         div()
                             .flex_1()
@@ -426,47 +449,72 @@ impl Root {
                             .text_color(theme::c(theme::TEXT_DIM))
                             .child(text),
                     )
-                    .child(mod_action_button(
+                    .child(pill_button(
                         ElementId::Name(format!("mods-prereq-alert-{mod_id}").into()),
+                        Some("download"),
                         action_label,
-                        true,
+                        PillTone::Tonal,
                         cx.listener(move |this, _, _, cx| {
                             this.mods_request_install(mod_id, Some(target.clone()), cx);
                         }),
                     )),
             );
         }
-        div()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .px(px(18.0))
-            .py(px(10.0))
-            .border_b_1()
-            .border_color(theme::c(theme::BORDER))
-            .bg(theme::c(theme::PANEL))
-            .child(rows)
-            .into_any_element()
+        notice_wrapper(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(12.0))
+                .px(px(12.0))
+                .py(px(11.0))
+                .rounded(px(16.0))
+                .bg(theme::c(theme::PANEL))
+                .border_1()
+                .border_color(theme::alpha(theme::YELLOW, 0.26))
+                .child(icon_tile(
+                    "alert",
+                    34.0,
+                    16.0,
+                    theme::YELLOW,
+                    theme::alpha(theme::YELLOW, 0.12),
+                ))
+                .child(div().flex_1().min_w_0().child(rows)),
+        )
     }
 
     fn render_mods_filters(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let active_filter = self.mods_filter;
         let active_category = self.mods_category.clone();
-        let categories: BTreeSet<String> = self
+        let visible = |rmod: &&Mod| {
+            self.prefs.mods_show_deprecated || !rmod.is_deprecated() || rmod.is_installed()
+        };
+        let total = self.mods_map.values().filter(visible).count();
+        let installed = self
             .mods_map
             .values()
-            .map(|rmod| rmod.category.clone())
-            .filter(|category| !category.trim().is_empty())
-            .collect();
-        let mut rows = vec![
-            div()
-                .px(px(14.0))
-                .pt(px(16.0))
-                .pb(px(4.0))
-                .child(section_label(self.l10n.text("mods-filters")))
-                .into_any_element(),
-        ];
+            .filter(visible)
+            .filter(|rmod| rmod.is_installed())
+            .count();
+        let updates = self
+            .mods_map
+            .values()
+            .filter(visible)
+            .filter(|rmod| rmod.has_update())
+            .count();
+        let mut category_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for rmod in self.mods_map.values().filter(visible) {
+            if !rmod.category.trim().is_empty() {
+                *category_counts.entry(rmod.category.clone()).or_default() += 1;
+            }
+        }
+
+        let mut rows = vec![filter_section(self.l10n.text("mods-filters"))];
         for filter in ModsFilter::ALL {
+            let count = match filter {
+                ModsFilter::All => total,
+                ModsFilter::Installed => installed,
+                ModsFilter::Updates => updates,
+            };
             let selected = active_filter == filter;
             rows.push(filter_row(
                 ElementId::Name(format!("mods-filter-{filter:?}").into()),
@@ -476,32 +524,28 @@ impl Root {
                     ModsFilter::Updates => "download",
                 },
                 self.l10n.text(filter.label_key()),
+                Some(count.to_string()),
                 selected,
                 cx.listener(move |this, _, _, cx| this.set_mods_filter(filter, cx)),
             ));
         }
-        rows.push(
-            div()
-                .px(px(14.0))
-                .pt(px(16.0))
-                .pb(px(4.0))
-                .child(section_label(self.l10n.text("mods-categories")))
-                .into_any_element(),
-        );
+        rows.push(filter_section(self.l10n.text("mods-categories")));
         rows.push(filter_row(
             ElementId::Name("mods-category-all".into()),
             "grid",
             self.l10n.text("mods-category-all"),
+            Some(total.to_string()),
             active_category.is_none(),
             cx.listener(|this, _, _, cx| this.set_mods_category(None, cx)),
         ));
-        for (index, category) in categories.into_iter().enumerate() {
+        for (index, (category, count)) in category_counts.into_iter().enumerate() {
             let selected = active_category.as_deref() == Some(category.as_str());
             let chosen = category.clone();
             rows.push(filter_row(
                 ElementId::Name(format!("mods-category-{index}").into()),
                 "tag",
                 category,
+                Some(count.to_string()),
                 selected,
                 cx.listener(move |this, _, _, cx| {
                     this.set_mods_category(Some(chosen.clone()), cx);
@@ -512,10 +556,10 @@ impl Root {
         let deprecated = self.prefs.mods_show_deprecated;
         rows.push(
             div()
-                .px(px(14.0))
-                .pt(px(16.0))
-                .pb(px(6.0))
-                .child(filter_pill(
+                .px(px(8.0))
+                .pt(px(8.0))
+                .pb(px(2.0))
+                .child(toggle_row(
                     "mods-show-deprecated",
                     self.l10n.text("mods-show-deprecated"),
                     deprecated,
@@ -525,13 +569,17 @@ impl Root {
         );
 
         let mut prereq = div()
-            .px(px(14.0))
-            .pt(px(12.0))
+            .px(px(8.0))
+            .pt(px(18.0))
             .pb(px(10.0))
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .child(section_label(self.l10n.text("mods-prerequisites")));
+            .child(
+                div()
+                    .px(px(6.0))
+                    .child(section_label(self.l10n.text("mods-prerequisites"))),
+            );
         for (mod_id, label_key, row_id) in [
             (RML_MOD_ID, "mods-rlm", "mods-prereq-rlm"),
             (HARMONY_MOD_ID, "mods-harmony", "mods-prereq-harmony"),
@@ -592,16 +640,25 @@ impl Root {
             })
             .collect();
         div()
-            .id("mods-list-scroll")
             .w_full()
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
             .p(px(18.0))
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .children(rows)
+            .child(
+                div()
+                    .id("mods-list-scroll")
+                    .w_full()
+                    .h_full()
+                    .overflow_y_scroll()
+                    .rounded(px(18.0))
+                    .border_1()
+                    .border_color(theme::c(theme::BORDER))
+                    .bg(theme::c(theme::PANEL))
+                    .p(px(6.0))
+                    .flex()
+                    .flex_col()
+                    .children(rows),
+            )
             .into_any_element()
     }
 
@@ -615,45 +672,30 @@ impl Root {
         let can_install = !rmod.is_unrecognized() && !installed && rmod.latest_semver().is_some();
         let action_id_for_click = rmod.id.clone();
 
-        let mut right = div().flex().items_center().gap(px(8.0));
+        let mut right = div().flex().flex_col().items_end().gap(px(6.0));
         if busy.is_some() {
-            right = right.child(
-                div()
-                    .text_size(px(theme::FS_MICRO))
-                    .text_color(theme::c(theme::accent()))
-                    .child(self.l10n.text("mods-working")),
-            );
-        } else if updating {
+            right = right.child(status_pill(self.l10n.text("mods-working"), theme::accent()));
+        } else {
+            right = right.child(status_pill(label, status_color));
+        }
+        if busy.is_none() && updating {
             right = right.child(mod_action_button(
                 ElementId::Name(format!("mods-row-update-{}", rmod.id).into()),
                 self.l10n.text("mods-update"),
-                true,
                 cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.mods_request_install(action_id_for_click.clone(), None, cx);
                 }),
             ));
-        } else if can_install {
+        } else if busy.is_none() && can_install {
             right = right.child(mod_action_button(
                 ElementId::Name(format!("mods-row-install-{}", rmod.id).into()),
                 self.l10n.text("mods-install"),
-                true,
                 cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.mods_request_install(action_id_for_click.clone(), None, cx);
                 }),
             ));
-        } else if installed {
-            right = right.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .text_size(px(theme::FS_MICRO))
-                    .text_color(theme::c(theme::GREEN))
-                    .child(icon("check", 12.0, theme::c(theme::GREEN)))
-                    .child(self.l10n.text("mods-installed")),
-            );
         }
 
         let authors = rmod
@@ -672,14 +714,15 @@ impl Root {
             .id(ElementId::Name(format!("mods-row-{}", rmod.id).into()))
             .flex()
             .items_center()
-            .gap(px(11.0))
-            .p(px(10.0))
-            .rounded(px(theme::RADIUS_MD))
+            .gap(px(12.0))
+            .px(px(10.0))
+            .py(px(11.0))
+            .rounded(px(14.0))
             .border_1()
             .border_color(if selected {
                 theme::accent_line()
             } else {
-                theme::c(theme::BORDER)
+                theme::alpha(theme::TEXT, 0.0)
             })
             .bg(if selected {
                 theme::c(theme::accent_wash())
@@ -691,36 +734,28 @@ impl Root {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.select_mod(id.clone(), cx);
             }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(36.0))
-                    .flex_shrink_0()
-                    .rounded(px(theme::RADIUS_SM))
-                    .bg(theme::c(if updating {
-                        theme::accent_dim()
-                    } else {
-                        theme::CARD
-                    }))
-                    .child(icon(
-                        if rmod.is_unrecognized() {
-                            "alert"
-                        } else {
-                            "package"
-                        },
-                        17.0,
-                        theme::c(status_color),
-                    )),
-            )
+            .child(icon_tile(
+                if rmod.is_unrecognized() {
+                    "alert"
+                } else {
+                    "package"
+                },
+                42.0,
+                19.0,
+                status_color,
+                if updating {
+                    theme::c(theme::accent_dim())
+                } else {
+                    theme::c(theme::CARD)
+                },
+            ))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(3.0))
                     .child(
                         div()
                             .flex()
@@ -730,16 +765,16 @@ impl Root {
                                 div()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(theme::FS_BODY))
+                                    .text_size(px(theme::FS_BODY + 1.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme::c(theme::TEXT))
                                     .child(rmod.name.clone()),
                             )
                             .when(rmod.is_deprecated(), |el| {
-                                el.child(tag(self.l10n.text("mods-deprecated")))
-                            })
-                            .when(rmod.has_update(), |el| {
-                                el.child(tag(self.l10n.text("mods-update-available")))
+                                el.child(info_chip(
+                                    self.l10n.text("mods-deprecated"),
+                                    Some(theme::RED),
+                                ))
                             }),
                     )
                     .child(
@@ -747,6 +782,7 @@ impl Root {
                             .min_w_0()
                             .truncate()
                             .text_size(px(theme::FS_SMALL))
+                            .line_height(px(17.0))
                             .text_color(theme::c(theme::TEXT_MUTED))
                             .child(if rmod.description.trim().is_empty() {
                                 self.l10n.text("mods-no-description")
@@ -771,21 +807,7 @@ impl Root {
                             }),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_end()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .text_size(px(theme::FS_MICRO))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme::c(status_color))
-                            .child(label),
-                    )
-                    .child(right),
-            )
+            .child(right)
             .into_any_element()
     }
 
@@ -828,142 +850,108 @@ impl Root {
         let status_color = mod_status_color(rmod);
         let status_label = mod_status_label(rmod, &self.l10n);
 
-        let mut header = div()
+        let header = div()
             .flex()
             .items_center()
             .justify_between()
             .h(px(theme::COMPACT_HEADER_HEIGHT))
-            .px(px(10.0))
+            .px(px(12.0))
             .border_b_1()
             .border_color(theme::c(theme::BORDER))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
-                    .child(icon_button(
+                    .gap(px(6.0))
+                    .child(round_icon_button(
                         "mods-detail-close",
                         "x",
-                        14.0,
-                        theme::c(theme::TEXT_MUTED),
+                        30.0,
+                        theme::TEXT_MUTED,
                         cx.listener(|this, _, _, cx| this.close_mod_detail(cx)),
                     ))
                     .child(section_label(self.l10n.text("mods-details"))),
             )
-            .child(tag(if let Some(version) = installed.as_ref() {
-                self.l10n.text_with(
-                    "mods-installed-version",
-                    &[("version", version.to_string().as_str())],
-                )
-            } else {
-                self.l10n.text("mods-not-installed")
-            }));
-        if self.mods_operations.contains_key(&rmod.id) {
-            header = header.child(
-                div()
-                    .text_size(px(theme::FS_MICRO))
-                    .text_color(theme::c(theme::accent()))
-                    .child(self.l10n.text("mods-working")),
-            );
-        }
+            .child(status_pill(status_label, status_color));
 
         let mut scroll = div()
             .id("mods-detail-scroll")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .p(px(16.0))
+            .p(px(18.0))
             .flex()
             .flex_col()
-            .gap(px(14.0));
+            .gap(px(16.0));
 
-        let mut heading = div().flex().items_start().gap(px(10.0)).child(
+        scroll = scroll.child(
             div()
                 .flex()
-                .items_center()
-                .justify_center()
-                .size(px(46.0))
-                .flex_shrink_0()
-                .rounded(px(theme::RADIUS_MD))
-                .bg(theme::c(if rmod.has_update() {
-                    theme::accent_dim()
-                } else {
-                    theme::CARD
-                }))
-                .child(icon(
+                .items_start()
+                .gap(px(12.0))
+                .child(icon_tile(
                     if rmod.is_unrecognized() {
                         "alert"
                     } else {
                         "package"
                     },
-                    23.0,
-                    theme::c(status_color),
-                )),
-        );
-        heading = heading.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(3.0))
+                    58.0,
+                    27.0,
+                    status_color,
+                    if rmod.has_update() {
+                        theme::c(theme::accent_dim())
+                    } else {
+                        theme::c(theme::CARD)
+                    },
+                ))
                 .child(
                     div()
-                        .text_size(px(19.0))
-                        .line_height(px(24.0))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::c(theme::TEXT))
-                        .child(rmod.name.clone()),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
+                        .flex_1()
                         .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(theme::MONO)
-                                .text_size(px(10.5))
-                                .text_color(theme::c(theme::TEXT_MUTED))
-                                .child(rmod.id.clone()),
+                                .text_size(px(21.0))
+                                .line_height(px(26.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::c(theme::TEXT))
+                                .child(rmod.name.clone()),
                         )
-                        .child(icon_button(
-                            "mods-copy-id",
-                            "copy",
-                            12.0,
-                            theme::c(theme::TEXT_MUTED),
-                            {
-                                let id = rmod.id.clone();
-                                move |_, _, app| {
-                                    app.write_to_clipboard(ClipboardItem::new_string(id.clone()));
-                                }
-                            },
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .text_size(px(theme::FS_MICRO))
-                        .text_color(theme::c(status_color))
-                        .child(icon(
-                            if rmod.has_update() {
-                                "download"
-                            } else {
-                                "check"
-                            },
-                            11.0,
-                            theme::c(status_color),
-                        ))
-                        .child(status_label),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(theme::MONO)
+                                        .text_size(px(10.5))
+                                        .text_color(theme::c(theme::TEXT_MUTED))
+                                        .child(rmod.id.clone()),
+                                )
+                                .child(round_icon_button(
+                                    "mods-copy-id",
+                                    "copy",
+                                    26.0,
+                                    theme::TEXT_MUTED,
+                                    {
+                                        let id = rmod.id.clone();
+                                        move |_, _, app| {
+                                            app.write_to_clipboard(ClipboardItem::new_string(
+                                                id.clone(),
+                                            ));
+                                        }
+                                    },
+                                )),
+                        ),
                 ),
         );
-        scroll = scroll.child(heading);
 
         if rmod.is_unrecognized() {
             scroll = scroll.child(
@@ -971,9 +959,13 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap(px(3.0))
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(14.0))
+                    .bg(theme::c(theme::PANEL_SOFT))
                     .child(
                         div()
-                            .text_size(px(theme::FS_SMALL))
+                            .text_size(px(theme::FS_SMALL + 0.5))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme::c(theme::TEXT))
                             .child(self.l10n.text("mods-unrecognized")),
@@ -988,8 +980,7 @@ impl Root {
             );
         }
 
-        // Action buttons
-        let mut actions = div().flex().flex_wrap().items_center().gap(px(6.0));
+        let mut actions = div().flex().flex_wrap().items_center().gap(px(8.0));
         if busy.is_some() {
             if self
                 .mods_progress
@@ -1004,22 +995,25 @@ impl Root {
                             .child(self.l10n.text("mods-cancelling")),
                     );
                 } else {
-                    actions = actions.child(secondary_button(
+                    actions = actions.child(pill_button(
                         "mods-cancel",
+                        Some("x"),
                         self.l10n.text("mods-cancel"),
+                        PillTone::Quiet,
                         cx.listener(|this, _, _, cx| this.cancel_mods_operation(cx)),
                     ));
                 }
             }
         } else if let Some(selected_version) = selected_version.as_ref() {
-            let version_data = selected_data.as_ref();
-            let is_unrecognized_version = version_data.is_some_and(ModVersion::is_unrecognized);
+            let is_unrecognized_version = selected_data
+                .as_ref()
+                .is_some_and(ModVersion::is_unrecognized);
             let action_id = rmod.id.clone();
             let chosen_version = selected_version.clone();
             if let Some(installed_version) = installed.as_ref().filter(|_| !is_unrecognized_version)
             {
                 let differs = installed.as_ref() != Some(selected_version);
-                let (label, primary) = if differs {
+                if differs {
                     let label = if selected_version < installed_version {
                         self.l10n.text_with(
                             "mods-downgrade-to",
@@ -1031,14 +1025,11 @@ impl Root {
                             &[("version", selected_version.to_string().as_str())],
                         )
                     };
-                    (label, true)
-                } else {
-                    (self.l10n.text("mods-reinstall"), false)
-                };
-                if primary {
-                    actions = actions.child(primary_button(
+                    actions = actions.child(pill_button(
                         "mods-action-primary",
+                        Some("download"),
                         label,
+                        PillTone::Filled,
                         cx.listener(move |this, _, _, cx| {
                             this.mods_request_install(
                                 action_id.clone(),
@@ -1050,38 +1041,55 @@ impl Root {
                 } else {
                     let chosen = chosen_version.clone();
                     let id = action_id.clone();
-                    actions = actions.child(secondary_button(
+                    actions = actions.child(pill_button(
                         "mods-action-reinstall",
-                        label,
+                        Some("refresh"),
+                        self.l10n.text("mods-reinstall"),
+                        PillTone::Quiet,
                         cx.listener(move |this, _, _, cx| {
                             this.mods_request_install(id.clone(), Some(chosen.clone()), cx);
                         }),
                     ));
                 }
             } else if installed.is_none() && !is_unrecognized_version {
-                let chosen = chosen_version.clone();
-                actions = actions.child(primary_button(
+                actions = actions.child(pill_button(
                     "mods-action-install",
+                    Some("download"),
                     self.l10n.text("mods-install"),
+                    PillTone::Filled,
                     cx.listener(move |this, _, _, cx| {
-                        this.mods_request_install(action_id.clone(), Some(chosen.clone()), cx);
+                        this.mods_request_install(
+                            action_id.clone(),
+                            Some(chosen_version.clone()),
+                            cx,
+                        );
                     }),
                 ));
             }
             if installed.is_some() {
                 let id = rmod.id.clone();
-                actions = actions.child(danger_button(
+                actions = actions.child(pill_button(
                     "mods-action-uninstall",
+                    Some("trash"),
                     self.l10n.text("mods-uninstall"),
+                    PillTone::Danger,
                     cx.listener(move |this, _, _, cx| {
                         this.request_uninstall_mod(id.clone(), cx);
                     }),
                 ));
             }
         }
-        scroll = scroll.child(actions);
+        let has_actions = busy.is_some()
+            || selected_version.as_ref().is_some_and(|_| {
+                let is_unrecognized = selected_data
+                    .as_ref()
+                    .is_some_and(ModVersion::is_unrecognized);
+                installed.is_some() || !is_unrecognized
+            });
+        if has_actions {
+            scroll = scroll.child(actions);
+        }
 
-        // Progress
         if let Some(progress) = self
             .mods_progress
             .as_ref()
@@ -1090,7 +1098,6 @@ impl Root {
             scroll = scroll.child(progress_view(progress, &self.l10n));
         }
 
-        // Versions
         if rmod.versions.is_empty() {
             scroll = scroll.child(
                 div()
@@ -1099,62 +1106,57 @@ impl Root {
                     .child(self.l10n.text("mods-no-version")),
             );
         } else {
-            let mut versions = div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(section_label(self.l10n.text("mods-version")));
-            let mut pills = div().flex().flex_wrap().gap(px(5.0));
+            let mut chips = div().flex().flex_wrap().gap(px(6.0));
             for (version, _) in rmod.versions.iter().rev() {
                 let active = selected_version.as_ref() == Some(version);
+                let is_installed = rmod.installed_version.as_ref() == Some(version);
                 let chosen = version.clone();
                 let label = if *version == unknown_version() {
                     self.l10n.text("mods-unknown-version")
                 } else {
                     version.to_string()
                 };
-                let label = if rmod.installed_version.as_ref() == Some(version) {
-                    format!("{label} · {}", self.l10n.text("mods-installed"))
-                } else {
-                    label
-                };
-                pills = pills.child(filter_pill(
+                chips = chips.child(version_chip(
                     ElementId::Name(format!("mods-version-{}-{}", rmod.id, version).into()),
                     label,
                     active,
+                    is_installed,
                     cx.listener(move |this, _, _, cx| {
                         this.select_mod_version(chosen.clone(), cx);
                     }),
                 ));
             }
-            versions = versions.child(pills);
-            scroll = scroll.child(versions);
+            scroll = scroll.child(section_block(
+                self.l10n.text("mods-version"),
+                chips.into_any_element(),
+            ));
         }
 
-        // Tags/chips
-        let mut chips = div().flex().flex_wrap().gap(px(5.0));
-        chips = chips.child(tag(rmod.category.clone()));
+        let mut chips = div().flex().flex_wrap().gap(px(6.0));
+        chips = chips.child(info_chip(rmod.category.clone(), Some(theme::accent())));
         if rmod.is_deprecated() {
-            chips = chips.child(tag(self.l10n.text("mods-deprecated")));
+            chips = chips.child(info_chip(
+                self.l10n.text("mods-deprecated"),
+                Some(theme::RED),
+            ));
         }
         for flag in rmod.flags.clone().unwrap_or_default() {
             if flag != "deprecated" {
-                chips = chips.child(tag(flag));
+                chips = chips.child(info_chip(flag, None));
             }
         }
         if let Some(platforms) = rmod.platforms.as_ref() {
             for platform in platforms {
-                chips = chips.child(tag(platform.clone()));
+                chips = chips.child(info_chip(platform.clone(), None));
             }
         } else {
-            chips = chips.child(tag(self.l10n.text("mods-all-platforms")));
+            chips = chips.child(info_chip(self.l10n.text("mods-all-platforms"), None));
         }
         for tag_text in rmod.tags.clone().unwrap_or_default() {
-            chips = chips.child(tag(tag_text));
+            chips = chips.child(info_chip(tag_text, None));
         }
         scroll = scroll.child(chips);
 
-        // Description
         scroll = scroll.child(section_block(
             self.l10n.text("mods-description"),
             if rmod.description.trim().is_empty() {
@@ -1166,32 +1168,36 @@ impl Root {
             } else {
                 rtf_label(
                     &rmod.description,
-                    RtfOptions::new(theme::FS_SMALL, 18.0, theme::TEXT_DIM).message(),
+                    RtfOptions::new(theme::FS_SMALL, 19.0, theme::TEXT_DIM).message(),
                 )
             },
         ));
 
-        // Authors
         if !rmod.authors.is_empty() {
             let mut authors = div()
                 .flex()
                 .flex_col()
-                .gap(px(5.0))
+                .gap(px(6.0))
                 .child(section_label(self.l10n.text("mods-authors")));
             for author in &rmod.authors {
                 let mut row = div()
                     .flex()
                     .items_center()
-                    .gap(px(7.0))
+                    .gap(px(9.0))
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(12.0))
+                    .bg(theme::c(theme::PANEL_SOFT))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(22.0))
+                            .size(px(28.0))
                             .rounded_full()
                             .bg(theme::c(theme::CARD))
-                            .text_size(px(10.0))
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme::c(theme::TEXT_DIM))
                             .child(author.name.chars().next().unwrap_or('?').to_string()),
                     )
@@ -1200,27 +1206,27 @@ impl Root {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(theme::FS_SMALL))
-                            .text_color(theme::c(theme::TEXT_DIM))
+                            .text_size(px(theme::FS_SMALL + 0.2))
+                            .text_color(theme::c(theme::TEXT))
                             .child(author.name.clone()),
                     );
                 if let Some(url) = author.url.clone() {
-                    row = row.child(icon_button(
+                    row = row.child(round_icon_button(
                         ElementId::Name(format!("mods-author-link-{}", author.name).into()),
                         "external",
-                        12.0,
-                        theme::c(theme::TEXT_MUTED),
+                        28.0,
+                        theme::TEXT_MUTED,
                         move |_, _, _| {
                             let _ = open::that(&url);
                         },
                     ));
                 }
                 if let Some(url) = author.support.clone() {
-                    row = row.child(icon_button(
+                    row = row.child(round_icon_button(
                         ElementId::Name(format!("mods-author-support-{}", author.name).into()),
                         "link",
-                        12.0,
-                        theme::c(theme::TEXT_MUTED),
+                        28.0,
+                        theme::TEXT_MUTED,
                         move |_, _, _| {
                             let _ = open::that(&url);
                         },
@@ -1231,22 +1237,29 @@ impl Root {
             scroll = scroll.child(authors);
         }
 
-        // Links
-        let mut links = div().flex().flex_wrap().gap(px(10.0));
+        let mut links = div().flex().flex_wrap().gap(px(6.0));
         let mut has_links = false;
         if let Some(url) = rmod.website.clone() {
-            links = links.child(external_link(
+            links = links.child(pill_button(
                 "mods-website",
+                Some("external"),
                 self.l10n.text("mods-website"),
-                url,
+                PillTone::Quiet,
+                move |_, _, _| {
+                    let _ = open::that(&url);
+                },
             ));
             has_links = true;
         }
         if let Some(url) = rmod.source_location.clone() {
-            links = links.child(external_link(
+            links = links.child(pill_button(
                 "mods-source",
+                Some("external"),
                 self.l10n.text("mods-source"),
-                url,
+                PillTone::Quiet,
+                move |_, _, _| {
+                    let _ = open::that(&url);
+                },
             ));
             has_links = true;
         }
@@ -1254,10 +1267,14 @@ impl Root {
             .as_ref()
             .and_then(|data| data.release_url.clone())
         {
-            links = links.child(external_link(
+            links = links.child(pill_button(
                 "mods-release",
+                Some("external"),
                 self.l10n.text("mods-release"),
-                url,
+                PillTone::Quiet,
+                move |_, _, _| {
+                    let _ = open::that(&url);
+                },
             ));
             has_links = true;
         }
@@ -1268,12 +1285,11 @@ impl Root {
             ));
         }
 
-        // Selected version artifacts/dependencies/conflicts/changelog
         if let Some(version_data) = selected_data.as_ref() {
             let mut artifacts = div()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(7.0))
                 .child(section_label(self.l10n.text("mods-artifacts")));
             if version_data.artifacts.is_empty() {
                 artifacts = artifacts.child(
@@ -1284,24 +1300,24 @@ impl Root {
                 );
             }
             for (index, artifact) in version_data.artifacts.iter().enumerate() {
-                artifacts = artifacts.child(self.render_mod_artifact(rmod, artifact, index, cx));
+                artifacts = artifacts.child(self.render_mod_artifact(rmod, artifact, index));
             }
             scroll = scroll.child(artifacts);
 
             if !version_data.dependencies.is_empty() {
                 scroll = scroll.child(dependency_block(
-                    &self.l10n,
                     &self.mods_map,
                     self.l10n.text("mods-dependencies"),
                     &version_data.dependencies,
+                    false,
                 ));
             }
             if !version_data.conflicts.is_empty() {
                 scroll = scroll.child(dependency_block(
-                    &self.l10n,
                     &self.mods_map,
                     self.l10n.text("mods-conflicts"),
                     &version_data.conflicts,
+                    true,
                 ));
             }
             if let Some(changelog) = version_data
@@ -1311,10 +1327,16 @@ impl Root {
             {
                 scroll = scroll.child(section_block(
                     self.l10n.text("mods-changelog"),
-                    rtf_label(
-                        changelog,
-                        RtfOptions::new(theme::FS_SMALL, 18.0, theme::TEXT_DIM).message(),
-                    ),
+                    div()
+                        .px(px(11.0))
+                        .py(px(9.0))
+                        .rounded(px(14.0))
+                        .bg(theme::c(theme::PANEL_SOFT))
+                        .child(rtf_label(
+                            changelog,
+                            RtfOptions::new(theme::FS_SMALL, 19.0, theme::TEXT_DIM).message(),
+                        ))
+                        .into_any_element(),
                 ));
             }
         }
@@ -1322,13 +1344,7 @@ impl Root {
         panel.child(header).child(scroll).into_any_element()
     }
 
-    fn render_mod_artifact(
-        &self,
-        rmod: &Mod,
-        artifact: &ModArtifact,
-        index: usize,
-        _cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_mod_artifact(&self, rmod: &Mod, artifact: &ModArtifact, index: usize) -> AnyElement {
         let filename = artifact
             .usable_filename()
             .unwrap_or_else(|_| self.l10n.text("mods-unknown-version"));
@@ -1338,43 +1354,42 @@ impl Root {
             .unwrap_or_else(|| "/rml_mods".into());
         let url = artifact.url.clone();
         let checksum = artifact.sha256.to_lowercase();
-        let pretty_checksum = if checksum.len() > 20 {
-            format!("{}…{}", &checksum[..10], &checksum[checksum.len() - 6..])
+        let pretty_checksum = if checksum.len() > 22 {
+            format!("{}…{}", &checksum[..12], &checksum[checksum.len() - 6..])
         } else {
             checksum.clone()
         };
-        let _ = rmod;
-        let copy_id = format!("mods-copy-sha-{index}");
+        let copy_id = format!("mods-copy-sha-{}-{index}", rmod.id);
         div()
             .flex()
             .flex_col()
-            .gap(px(4.0))
-            .p(px(9.0))
-            .rounded(px(theme::RADIUS_SM))
-            .border_1()
-            .border_color(theme::c(theme::BORDER))
-            .bg(theme::c(theme::CARD))
+            .gap(px(6.0))
+            .p(px(11.0))
+            .rounded(px(14.0))
+            .bg(theme::c(theme::PANEL_SOFT))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .child(icon("file", 12.0, theme::c(theme::TEXT_MUTED)))
+                    .gap(px(8.0))
+                    .child(icon_tile(
+                        "file",
+                        30.0,
+                        14.0,
+                        theme::TEXT_DIM,
+                        theme::c(theme::CARD),
+                    ))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(theme::FS_SMALL))
+                            .text_size(px(theme::FS_SMALL + 0.4))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme::c(theme::TEXT))
                             .child(filename),
                     )
-                    .child(
-                        div()
-                            .text_size(px(theme::FS_MICRO))
-                            .text_color(theme::c(theme::TEXT_MUTED))
-                            .child(destination),
-                    ),
+                    .child(info_chip(destination, None)),
             )
             .child(
                 div()
@@ -1403,7 +1418,7 @@ impl Root {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
+                    .gap(px(4.0))
                     .child(
                         div()
                             .flex_1()
@@ -1414,11 +1429,11 @@ impl Root {
                             .text_color(theme::c(theme::TEXT_FAINT))
                             .child(pretty_checksum),
                     )
-                    .child(icon_button(
+                    .child(round_icon_button(
                         ElementId::Name(copy_id.into()),
                         "copy",
-                        11.0,
-                        theme::c(theme::TEXT_MUTED),
+                        26.0,
+                        theme::TEXT_MUTED,
                         move |_, _, app| {
                             app.write_to_clipboard(ClipboardItem::new_string(checksum.clone()));
                         },
@@ -1460,17 +1475,21 @@ impl Root {
                 .flex()
                 .justify_end()
                 .gap(px(8.0))
-                .child(secondary_button(
+                .child(pill_button(
                     "dialog-cancel-uninstall-mod",
+                    None,
                     self.l10n.text("common-cancel"),
+                    PillTone::Quiet,
                     cx.listener(|this, _, _, cx| {
                         this.dialog = Dialog::None;
                         cx.notify();
                     }),
                 ))
-                .child(danger_button(
+                .child(pill_button(
                     "dialog-confirm-uninstall-mod",
+                    Some("trash"),
                     self.l10n.text("mods-uninstall"),
+                    PillTone::Danger,
                     cx.listener(move |this, _, _, cx| {
                         this.confirm_uninstall_mod(id.clone(), cx);
                     }),
@@ -1480,7 +1499,6 @@ impl Root {
         )
     }
 }
-
 // ---------------------------------------------------------------- actions
 
 impl Root {
@@ -2045,6 +2063,81 @@ struct PrereqIssue {
 
 // ---------------------------------------------------------------- helpers
 
+fn notice_wrapper(inner: impl IntoElement) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .px(px(18.0))
+        .pt(px(12.0))
+        .child(inner)
+        .into_any_element()
+}
+
+fn icon_tile(
+    icon_name: &'static str,
+    size: f32,
+    icon_size: f32,
+    color: u32,
+    bg: Rgba,
+) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(size))
+        .flex_shrink_0()
+        .rounded(px(size * 0.34))
+        .bg(bg)
+        .child(icon(icon_name, icon_size, theme::c(color)))
+        .into_any_element()
+}
+
+fn round_icon_button(
+    id: impl Into<ElementId>,
+    icon_name: &'static str,
+    size: f32,
+    color: u32,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(size))
+        .flex_shrink_0()
+        .rounded_full()
+        .cursor_pointer()
+        .text_color(theme::c(color))
+        .hover(|s| s.bg(theme::c(theme::HOVER)))
+        .on_click(on_click)
+        .child(icon(icon_name, size * 0.46, theme::c(color)))
+}
+
+fn group_icon_button(
+    id: impl Into<ElementId>,
+    icon_name: &'static str,
+    color: u32,
+    active: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(40.0))
+        .h(px(38.0))
+        .cursor_pointer()
+        .when(active, |el| el.bg(theme::alpha(theme::accent(), 0.12)))
+        .when(!active, |el| el.hover(|s| s.bg(theme::c(theme::HOVER))))
+        .on_click(on_click)
+        .child(icon(icon_name, 15.0, theme::c(color)))
+}
+
+fn group_divider() -> impl IntoElement {
+    div().w(px(1.0)).h(px(18.0)).bg(theme::c(theme::BORDER))
+}
+
 fn mod_status_label(rmod: &Mod, l10n: &crate::i18n::Localizer) -> String {
     if rmod.is_unrecognized() {
         return l10n.text("mods-unrecognized-status");
@@ -2074,10 +2167,101 @@ fn mod_status_color(rmod: &Mod) -> u32 {
     }
 }
 
+fn status_pill(label: String, color: u32) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .h(px(24.0))
+        .px(px(9.0))
+        .rounded_full()
+        .bg(theme::alpha(color, 0.10))
+        .border_1()
+        .border_color(theme::alpha(color, 0.24))
+        .text_size(px(theme::FS_MICRO))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(theme::c(color))
+        .child(div().size(px(5.0)).rounded_full().bg(theme::c(color)))
+        .child(label)
+        .into_any_element()
+}
+
+fn info_chip(label: impl Into<SharedString>, color: Option<u32>) -> AnyElement {
+    let label: SharedString = label.into();
+    let mut chip = div()
+        .flex()
+        .items_center()
+        .h(px(24.0))
+        .px(px(9.0))
+        .rounded(px(9.0))
+        .border_1()
+        .text_size(px(theme::FS_MICRO + 0.3))
+        .font_weight(gpui::FontWeight::MEDIUM);
+    chip = if let Some(color) = color {
+        chip.bg(theme::alpha(color, 0.10))
+            .border_color(theme::alpha(color, 0.22))
+            .text_color(theme::c(color))
+    } else {
+        chip.bg(theme::c(theme::PANEL_SOFT))
+            .border_color(theme::c(theme::BORDER))
+            .text_color(theme::c(theme::TEXT_DIM))
+    };
+    chip.child(label).into_any_element()
+}
+
+fn version_chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    installed: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let label: SharedString = label.into();
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .h(px(30.0))
+        .px(px(11.0))
+        .rounded_full()
+        .border_1()
+        .cursor_pointer()
+        .text_size(px(theme::FS_SMALL - 0.2))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .when(active, |el| {
+            el.bg(theme::c(theme::accent_dim()))
+                .border_color(theme::accent_line())
+                .text_color(theme::c(theme::accent()))
+        })
+        .when(!active, |el| {
+            el.bg(theme::c(theme::PANEL_SOFT))
+                .border_color(theme::c(theme::BORDER))
+                .text_color(theme::c(theme::TEXT_DIM))
+                .hover(|s| s.bg(theme::c(theme::HOVER)))
+        })
+        .on_click(on_click)
+        .when(installed, |el| {
+            el.child(icon("check", 11.0, theme::c(theme::GREEN)))
+        })
+        .child(label)
+        .into_any_element()
+}
+
+fn filter_section(title: String) -> AnyElement {
+    div()
+        .px(px(16.0))
+        .pt(px(18.0))
+        .pb(px(6.0))
+        .child(section_label(title))
+        .into_any_element()
+}
+
 fn filter_row(
     id: impl Into<ElementId>,
     icon_name: &'static str,
     label: String,
+    trailing: Option<String>,
     selected: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
@@ -2086,17 +2270,17 @@ fn filter_row(
         .flex()
         .items_center()
         .gap(px(9.0))
-        .h(px(32.0))
+        .h(px(38.0))
         .mx(px(8.0))
-        .px(px(8.0))
-        .rounded(px(theme::RADIUS_SM))
+        .px(px(11.0))
+        .rounded_full()
         .cursor_pointer()
         .when(selected, |el| el.bg(theme::c(theme::accent_wash())))
         .when(!selected, |el| el.hover(|s| s.bg(theme::c(theme::HOVER))))
         .on_click(on_click)
         .child(icon(
             icon_name,
-            14.0,
+            15.0,
             if selected {
                 theme::c(theme::accent())
             } else {
@@ -2108,7 +2292,7 @@ fn filter_row(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(px(theme::FS_SMALL))
+                .text_size(px(theme::FS_SMALL + 0.2))
                 .text_color(if selected {
                     theme::c(theme::TEXT)
                 } else {
@@ -2116,15 +2300,78 @@ fn filter_row(
                 })
                 .child(label),
         )
+        .when_some(trailing, |el, trailing| {
+            el.child(
+                div()
+                    .text_size(px(theme::FS_MICRO))
+                    .text_color(if selected {
+                        theme::c(theme::accent())
+                    } else {
+                        theme::c(theme::TEXT_FAINT)
+                    })
+                    .child(trailing),
+            )
+        })
+        .into_any_element()
+}
+
+fn toggle_row(
+    id: impl Into<ElementId>,
+    label: String,
+    active: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .h(px(38.0))
+        .px(px(11.0))
+        .rounded_full()
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::c(theme::HOVER)))
+        .on_click(on_click)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(theme::FS_SMALL + 0.2))
+                .text_color(theme::c(theme::TEXT_DIM))
+                .child(label),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .w(px(34.0))
+                .h(px(20.0))
+                .px(px(3.0))
+                .rounded_full()
+                .bg(if active {
+                    theme::c(theme::accent())
+                } else {
+                    theme::c(theme::ACTIVE)
+                })
+                .when(active, |el| el.justify_end())
+                .when(!active, |el| el.justify_start())
+                .child(div().size(px(14.0)).rounded_full().bg(if active {
+                    theme::c(theme::on_accent())
+                } else {
+                    theme::c(theme::TEXT_MUTED)
+                })),
+        )
         .into_any_element()
 }
 
 fn prereq_row(
     id: &'static str,
     label: String,
-    installed: bool,
+    installed_latest: bool,
     installed_label: String,
-    install_label: String,
+    action_label: String,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let mut row = div()
@@ -2133,17 +2380,20 @@ fn prereq_row(
         .items_center()
         .justify_between()
         .gap(px(6.0))
-        .h(px(30.0))
+        .h(px(40.0))
+        .px(px(9.0))
+        .rounded(px(12.0))
+        .bg(theme::c(theme::PANEL_SOFT))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(px(theme::FS_MICRO))
+                .text_size(px(theme::FS_SMALL))
                 .text_color(theme::c(theme::TEXT_DIM))
                 .child(label),
         );
-    if installed {
+    if installed_latest {
         row = row.child(
             div()
                 .flex()
@@ -2155,15 +2405,11 @@ fn prereq_row(
                 .child(installed_label),
         );
     } else {
-        row = row.child(
-            div()
-                .id(ElementId::Name(id.into()))
-                .cursor_pointer()
-                .text_size(px(theme::FS_MICRO))
-                .text_color(theme::c(theme::accent()))
-                .on_click(on_click)
-                .child(install_label),
-        );
+        row = row.child(mod_action_button(
+            ElementId::Name(format!("{id}-action").into()),
+            action_label,
+            on_click,
+        ));
     }
     row.into_any_element()
 }
@@ -2171,7 +2417,6 @@ fn prereq_row(
 fn mod_action_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
-    primary: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let label: SharedString = label.into();
@@ -2180,23 +2425,15 @@ fn mod_action_button(
         .flex()
         .items_center()
         .justify_center()
-        .h(px(28.0))
-        .px(px(10.0))
-        .rounded(px(theme::RADIUS_SM))
-        .when(primary, |el| {
-            el.bg(theme::c(theme::accent()))
-                .text_color(theme::c(theme::on_accent()))
-                .hover(|s| s.bg(theme::c(theme::accent_hover())))
-        })
-        .when(!primary, |el| {
-            el.border_1()
-                .border_color(theme::c(theme::BORDER_STRONG))
-                .text_color(theme::c(theme::TEXT))
-                .hover(|s| s.bg(theme::c(theme::HOVER)))
-        })
-        .text_size(px(theme::FS_MICRO))
+        .h(px(30.0))
+        .px(px(12.0))
+        .rounded_full()
+        .bg(theme::c(theme::accent_dim()))
+        .text_color(theme::c(theme::accent()))
+        .text_size(px(theme::FS_MICRO + 0.5))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .cursor_pointer()
+        .hover(|s| s.bg(theme::alpha(theme::accent(), 0.24)))
         .on_click(on_click)
         .child(label)
         .into_any_element()
@@ -2208,13 +2445,14 @@ fn title_block(title: String, subtitle: String) -> AnyElement {
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(1.0))
+        .gap(px(3.0))
         .child(
             div()
                 .w_full()
                 .min_w_0()
                 .whitespace_nowrap()
-                .text_size(px(theme::FS_TITLE))
+                .text_size(px(22.0))
+                .line_height(px(27.0))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(title),
         )
@@ -2223,7 +2461,7 @@ fn title_block(title: String, subtitle: String) -> AnyElement {
                 .w_full()
                 .min_w_0()
                 .whitespace_nowrap()
-                .text_size(px(theme::FS_MICRO))
+                .text_size(px(theme::FS_MICRO + 0.5))
                 .text_color(theme::c(theme::TEXT_MUTED))
                 .child(subtitle),
         )
@@ -2234,27 +2472,9 @@ fn section_block(title: String, content: AnyElement) -> AnyElement {
     div()
         .flex()
         .flex_col()
-        .gap(px(5.0))
+        .gap(px(6.0))
         .child(section_label(title))
         .child(content)
-        .into_any_element()
-}
-
-fn external_link(id: &'static str, label: String, url: String) -> AnyElement {
-    div()
-        .id(ElementId::Name(id.into()))
-        .flex()
-        .items_center()
-        .gap(px(4.0))
-        .cursor_pointer()
-        .text_size(px(theme::FS_SMALL))
-        .text_color(theme::c(theme::TEXT_DIM))
-        .hover(|s| s.text_color(theme::c(theme::accent())))
-        .on_click(move |_, _, _| {
-            let _ = open::that(&url);
-        })
-        .child(label)
-        .child(icon("external", 10.0, theme::c(theme::TEXT_FAINT)))
         .into_any_element()
 }
 
@@ -2287,7 +2507,11 @@ fn progress_view(progress: &ModProgressView, l10n: &crate::i18n::Localizer) -> A
     div()
         .flex()
         .flex_col()
-        .gap(px(4.0))
+        .gap(px(6.0))
+        .px(px(11.0))
+        .py(px(10.0))
+        .rounded(px(14.0))
+        .bg(theme::c(theme::PANEL_SOFT))
         .child(
             div()
                 .flex()
@@ -2299,7 +2523,8 @@ fn progress_view(progress: &ModProgressView, l10n: &crate::i18n::Localizer) -> A
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(theme::FS_MICRO))
+                        .text_size(px(theme::FS_SMALL))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme::c(theme::TEXT))
                         .child(format!("{} v{}", progress.name, progress.version)),
                 )
@@ -2312,7 +2537,7 @@ fn progress_view(progress: &ModProgressView, l10n: &crate::i18n::Localizer) -> A
         )
         .child(
             div()
-                .h(px(4.0))
+                .h(px(6.0))
                 .w_full()
                 .rounded_full()
                 .bg(theme::c(theme::CARD))
@@ -2320,7 +2545,7 @@ fn progress_view(progress: &ModProgressView, l10n: &crate::i18n::Localizer) -> A
                 .child(
                     div()
                         .h_full()
-                        .w(px((260.0 * fraction).max(if fraction > 0.0 {
+                        .w(px((320.0 * fraction).max(if fraction > 0.0 {
                             6.0
                         } else {
                             0.0
@@ -2333,30 +2558,64 @@ fn progress_view(progress: &ModProgressView, l10n: &crate::i18n::Localizer) -> A
 }
 
 fn dependency_block(
-    l10n: &crate::i18n::Localizer,
     index: &resonite_mod::ModIndex,
     title: String,
     deps: &std::collections::HashMap<String, String>,
+    conflict: bool,
 ) -> AnyElement {
+    let color = if conflict {
+        theme::RED
+    } else {
+        theme::accent()
+    };
     let mut rows = div()
         .flex()
         .flex_col()
-        .gap(px(4.0))
+        .gap(px(6.0))
         .child(section_label(title));
     for (id, requirement) in deps {
         let name = index.get(id).map(|rmod| rmod.name.clone());
-        let label = match name {
-            Some(name) => format!("{name} ({id}) {requirement}"),
-            None => format!("{id} {requirement}"),
+        let (primary, secondary) = match name {
+            Some(name) => (name, Some(id.clone())),
+            None => (id.clone(), None),
         };
-        rows = rows.child(
-            div()
-                .text_size(px(theme::FS_SMALL))
-                .line_height(px(17.0))
-                .text_color(theme::c(theme::TEXT_DIM))
-                .child(label),
-        );
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(12.0))
+            .bg(theme::c(theme::PANEL_SOFT))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(theme::FS_SMALL))
+                            .text_color(theme::c(theme::TEXT))
+                            .child(primary),
+                    ),
+            );
+        if let Some(secondary) = secondary {
+            row = row.child(
+                div()
+                    .min_w_0()
+                    .max_w(px(150.0))
+                    .truncate()
+                    .font_family(theme::MONO)
+                    .text_size(px(9.5))
+                    .text_color(theme::c(theme::TEXT_FAINT))
+                    .child(secondary),
+            );
+        }
+        row = row.child(info_chip(requirement.clone(), Some(color)));
+        rows = rows.child(row);
     }
-    let _ = l10n;
     rows.into_any_element()
 }
