@@ -156,6 +156,6 @@ programmatically in RGBA and follows the selected accent colour.
 
 ## Project references
 
-- [Resolute deconstruction](resolute/README.md) — full notes on the Resonite mod
-  manager: architecture, manifest/data formats, Tauri commands, Vue UI, build and
-  release flow, and implementation caveats.
+- [Mod management reference](mod-management/README.md) — backend-focused notes
+  from the Resonite mod manager Resolute, limited to manifest, models, storage,
+  download/transaction, discovery, and Resonitex integration guidance.
