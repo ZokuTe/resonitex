@@ -8,7 +8,7 @@ use crate::format;
 use crate::state::Root;
 use crate::theme;
 use crate::ui::rtf::plain_text;
-use crate::ui::widgets::{empty_state, icon, secondary_button, section_label};
+use crate::ui::widgets::{empty_state, icon, page_title, secondary_button, section_label};
 
 impl Root {
     pub(crate) fn render_status(
@@ -60,6 +60,12 @@ impl Root {
                 .unwrap_or(4);
             let status = self.status_label(overall);
             let color = status_color(overall);
+            let status_icon = match overall {
+                0 => "alert",
+                1 => "check",
+                2 | 3 => "activity",
+                _ => "server",
+            };
             // The status page's own description is a Markdown paragraph in
             // English; the localized one reads better in the shell and keeps
             // the actual measurements in the cards below.
@@ -87,10 +93,15 @@ impl Root {
                 .flex_col()
                 .gap(px(16.0));
 
+            content = content.child(page_title(
+                self.l10n.text("nav-status"),
+                description.clone(),
+            ));
             content = content.child(self.render_status_hero(
                 &status,
                 color,
-                &description,
+                overall,
+                status_icon,
                 platform_name,
                 steam_id,
                 &captured,
@@ -153,7 +164,8 @@ impl Root {
         &self,
         status: &str,
         color: gpui::Rgba,
-        description: &str,
+        overall: u8,
+        status_icon: &'static str,
         platform_name: &str,
         steam_id: &str,
         captured: &str,
@@ -161,8 +173,8 @@ impl Root {
         div()
             .flex()
             .items_center()
-            .gap(px(12.0))
-            .p(px(16.0))
+            .gap(px(14.0))
+            .p(px(18.0))
             .rounded(px(theme::RADIUS_MD))
             .border_1()
             .border_color(theme::c(theme::BORDER))
@@ -171,41 +183,35 @@ impl Root {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .justify_center()
+                    .size(px(46.0))
                     .flex_shrink_0()
-                    .child(div().size(px(9.0)).rounded_full().bg(color))
-                    .child(
-                        div()
-                            .text_size(px(15.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(color)
-                            .child(status.to_string()),
-                    ),
+                    .rounded_full()
+                    .bg(theme::alpha(status_color_hex(overall), 0.14))
+                    .child(icon(status_icon, 20.0, color)),
             )
-            .child(div().w(px(1.0)).h(px(30.0)).bg(theme::c(theme::BORDER)))
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(0.0))
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(18.0))
+                            .line_height(px(23.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(color)
+                            .child(status.to_string()),
+                    )
                     .child(
                         div()
                             .truncate()
                             .text_size(px(theme::FS_SMALL))
-                            .text_color(theme::c(theme::TEXT_DIM))
-                            .child(short_text(description, 170)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .text_size(px(theme::FS_MICRO))
-                            .text_color(theme::c(theme::TEXT_FAINT))
-                            .child(format!("{platform_name} · Steam {steam_id}"))
-                            .child(format!("· {captured}")),
+                            .text_color(theme::c(theme::TEXT_MUTED))
+                            .child(format!("{platform_name} · Steam {steam_id} · {captured}")),
                     ),
             )
             .into_any_element()
@@ -243,38 +249,50 @@ impl Root {
         div()
             .flex()
             .flex_wrap()
-            .gap(px(10.0))
+            .gap(px(12.0))
             .children(cards.into_iter().map(|(label, value, icon_name, color)| {
                 div()
                     .flex_1()
-                    .min_w(px(122.0))
-                    .p(px(13.0))
+                    .min_w(px(138.0))
+                    .p(px(16.0))
                     .rounded(px(theme::RADIUS_MD))
                     .border_1()
                     .border_color(theme::c(theme::BORDER))
                     .bg(theme::c(theme::PANEL))
                     .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(icon(icon_name, 16.0, theme::c(color)))
+                    .flex_col()
+                    .gap(px(12.0))
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(px(2.0))
+                            .items_center()
+                            .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(px(theme::FS_MICRO))
-                                    .text_color(theme::c(theme::TEXT_MUTED))
-                                    .child(self.l10n.text(label)),
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(32.0))
+                                    .rounded_full()
+                                    .bg(theme::alpha(color, 0.14))
+                                    .child(icon(icon_name, 15.0, theme::c(color))),
                             )
                             .child(
                                 div()
-                                    .text_size(px(19.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme::c(theme::TEXT))
-                                    .child(value),
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(theme::FS_MICRO))
+                                    .text_color(theme::c(theme::TEXT_MUTED))
+                                    .child(self.l10n.text(label)),
                             ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(24.0))
+                            .line_height(px(28.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::c(theme::TEXT))
+                            .child(value),
                     )
                     .into_any_element()
             }))
@@ -735,14 +753,18 @@ fn incident_time(raw: &str) -> String {
     raw.get(11..16).unwrap_or(raw).to_string()
 }
 
-fn status_color(status: u8) -> gpui::Rgba {
+fn status_color_hex(status: u8) -> u32 {
     match status {
-        0 => theme::c(theme::RED),
-        2 => theme::c(theme::YELLOW),
-        3 => theme::c(theme::BLUE),
-        4 => theme::c(theme::TEXT_FAINT),
-        _ => theme::c(theme::GREEN),
+        0 => theme::RED,
+        2 => theme::YELLOW,
+        3 => theme::BLUE,
+        4 => theme::TEXT_FAINT,
+        _ => theme::GREEN,
     }
+}
+
+fn status_color(status: u8) -> gpui::Rgba {
+    theme::c(status_color_hex(status))
 }
 
 fn compact(value: u64) -> String {

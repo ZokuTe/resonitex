@@ -28,11 +28,11 @@ pub fn icon_button(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(size + 14.0))
+        .size(px(size + 24.0))
         .rounded_full()
         .cursor_pointer()
         .text_color(color)
-        .hover(|s| s.bg(theme::c(theme::HOVER)))
+        .hover(|s| s.bg(theme::alpha(theme::TEXT, 0.07)))
         .on_click(on_click)
         .child(icon(name, size, color))
 }
@@ -290,8 +290,8 @@ pub fn filter_pill(
         .flex()
         .items_center()
         .justify_center()
-        .h(px(28.0))
-        .px(px(12.0))
+        .h(px(30.0))
+        .px(px(13.0))
         .rounded_full()
         .border_1()
         .border_color(if active {
@@ -337,13 +337,13 @@ pub fn tag(tag: impl Into<SharedString>) -> impl IntoElement {
     div()
         .flex()
         .items_center()
-        .h(px(24.0))
-        .px(px(9.0))
-        .rounded(px(9.0))
-        .bg(theme::c(theme::CARD))
+        .h(px(25.0))
+        .px(px(10.0))
+        .rounded_full()
+        .bg(theme::alpha(theme::TEXT, 0.045))
         .border_1()
         .border_color(theme::c(theme::BORDER))
-        .text_size(px(theme::FS_MICRO + 0.3))
+        .text_size(px(theme::FS_MICRO + 0.4))
         .text_color(theme::c(theme::TEXT_DIM))
         .child(tag.into())
 }
@@ -358,7 +358,7 @@ pub fn empty_state(
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(10.0))
+        .gap(px(12.0))
         .size_full()
         .px(px(32.0))
         .child(
@@ -366,14 +366,16 @@ pub fn empty_state(
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(42.0))
-                .rounded_full()
-                .bg(theme::c(theme::CARD))
-                .child(icon(icon_name, 18.0, theme::c(theme::TEXT_MUTED))),
+                .size(px(56.0))
+                .rounded(px(theme::RADIUS_MD))
+                .bg(theme::c(theme::PANEL_SOFT))
+                .border_1()
+                .border_color(theme::c(theme::BORDER))
+                .child(icon(icon_name, 22.0, theme::c(theme::TEXT_MUTED))),
         )
         .child(
             div()
-                .text_size(px(theme::FS_BODY))
+                .text_size(px(15.0))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme::c(theme::TEXT_DIM))
                 .child(title.into()),
@@ -414,6 +416,64 @@ pub fn initials_avatar(id: &str, name: &str, size: f32) -> impl IntoElement {
         .text_size(px((size * 0.36).max(10.0)))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .child(initial)
+}
+
+/// A connected pill container for icon actions, matching M3 Expressive
+/// connected button groups.
+pub fn pill_group(children: Vec<gpui::AnyElement>) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .h(px(theme::CONTROL_HEIGHT))
+        .rounded_full()
+        .overflow_hidden()
+        .border_1()
+        .border_color(theme::c(theme::BORDER))
+        .bg(theme::c(theme::PANEL_SOFT))
+        .children(children)
+}
+
+pub fn pill_group_divider() -> gpui::AnyElement {
+    div()
+        .w(px(1.0))
+        .h(px(18.0))
+        .flex_shrink_0()
+        .bg(theme::c(theme::BORDER))
+        .into_any_element()
+}
+
+/// Shared page header title block for consistent hierarchy across pages.
+pub fn page_title(
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+) -> impl IntoElement {
+    let title: SharedString = title.into();
+    let subtitle: SharedString = subtitle.into();
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(px(theme::FS_PAGE_TITLE))
+                .line_height(px(theme::PAGE_TITLE_LINE))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(px(theme::FS_PAGE_SUBTITLE))
+                .text_color(theme::c(theme::TEXT_MUTED))
+                .child(subtitle),
+        )
 }
 
 /// Column count and card width for a wrapping card grid.

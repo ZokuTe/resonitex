@@ -49,8 +49,8 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .h(px(62.0))
-                    .px(px(8.0))
+                    .h(px(64.0))
+                    .px(px(10.0))
                     .rounded(px(theme::RADIUS_MD))
                     .cursor_pointer()
                     .when(is_active, |el| el.bg(theme::c(theme::accent_wash())))
@@ -158,13 +158,15 @@ impl Root {
                             .gap(px(1.0))
                             .child(
                                 div()
-                                    .text_size(px(theme::FS_TITLE))
+                                    .text_size(px(theme::FS_PAGE_TITLE))
+                                    .line_height(px(theme::PAGE_TITLE_LINE))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child(self.l10n.text("chats-list-title")),
                             )
                             .child(
                                 div()
-                                    .text_size(px(theme::FS_MICRO))
+                                    .text_size(px(theme::FS_PAGE_SUBTITLE))
+                                    .line_height(px(15.0))
                                     .text_color(theme::c(theme::TEXT_MUTED))
                                     .child(if unread > 0 {
                                         self.l10n.text_count("chats-unread", u64::from(unread))
@@ -180,7 +182,7 @@ impl Root {
             .child(
                 div()
                     .px(px(16.0))
-                    .pb(px(10.0))
+                    .pb(px(12.0))
                     .child(self.chat_search.clone()),
             )
             .child(
@@ -308,7 +310,7 @@ impl Root {
                     .child(avatar_with_dot(
                         &self.avatars,
                         person,
-                        32.0,
+                        34.0,
                         theme::BG,
                         true,
                     ))
@@ -329,7 +331,8 @@ impl Root {
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_size(px(theme::FS_TITLE))
+                                            .text_size(px(theme::FS_PAGE_TITLE))
+                                            .line_height(px(theme::PAGE_TITLE_LINE))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .child(plain_text(&person.display_name)),
                                     )
@@ -717,8 +720,8 @@ impl Root {
             .flex()
             .items_center()
             .gap(px(10.0))
-            .h(px(56.0))
-            .px(px(8.0))
+            .h(px(60.0))
+            .px(px(10.0))
             .rounded(px(theme::RADIUS_MD))
             .cursor_pointer()
             .when(active, |el| el.bg(theme::c(theme::accent_wash())))
@@ -951,7 +954,7 @@ fn sound_bubble(
         .gap(px(10.0))
         .px(px(11.0))
         .py(px(8.0))
-        .rounded(px(9.0))
+        .rounded(px(theme::RADIUS_MD))
         .bg(if outgoing {
             theme::outgoing()
         } else {
@@ -1064,7 +1067,7 @@ fn object_bubble(
         .w(px(display_w))
         .flex()
         .flex_col()
-        .rounded(px(9.0))
+        .rounded(px(theme::RADIUS_MD))
         .overflow_hidden()
         .bg(if outgoing {
             theme::outgoing()
@@ -1225,7 +1228,7 @@ fn text_bubble(body: &str, outgoing: bool) -> AnyElement {
     div()
         .px(px(12.0))
         .py(px(8.0))
-        .rounded(px(9.0))
+        .rounded(px(theme::RADIUS_MD))
         .bg(if outgoing {
             theme::outgoing()
         } else {
@@ -1273,7 +1276,7 @@ fn invite_bubble(body: &str, outgoing: bool, l10n: &Localizer) -> AnyElement {
         .flex_col()
         .gap(px(8.0))
         .p(px(12.0))
-        .rounded(px(9.0))
+        .rounded(px(theme::RADIUS_MD))
         .bg(if outgoing {
             theme::outgoing()
         } else {
@@ -1351,7 +1354,7 @@ fn meta_bubble(icon_name: &'static str, title: &str, detail: &str, outgoing: boo
         .gap(px(8.0))
         .px(px(12.0))
         .py(px(8.0))
-        .rounded(px(9.0))
+        .rounded(px(theme::RADIUS_MD))
         .bg(if outgoing {
             theme::outgoing()
         } else {

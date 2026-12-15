@@ -224,10 +224,14 @@ pub const COMPACT_HEADER_HEIGHT: f32 = 56.0;
 pub const FS_MICRO: f32 = 10.5;
 pub const FS_SMALL: f32 = 12.2;
 pub const FS_BODY: f32 = 13.4;
-pub const FS_TITLE: f32 = 15.5;
-pub const RADIUS_SM: f32 = 6.0;
-pub const RADIUS_MD: f32 = 9.0;
-pub const RADIUS_LG: f32 = 12.0;
+pub const FS_PAGE_TITLE: f32 = 21.0;
+pub const PAGE_TITLE_LINE: f32 = 26.0;
+pub const FS_PAGE_SUBTITLE: f32 = 11.2;
+pub const RADIUS_SM: f32 = 10.0;
+pub const RADIUS_MD: f32 = 16.0;
+pub const RADIUS_LG: f32 = 20.0;
+pub const RADIUS_XL: f32 = 24.0;
+pub const CONTROL_HEIGHT: f32 = 40.0;
 
 pub fn presence_color(status: Option<&crate::state::PresenceView>) -> Rgba {
     match status {

@@ -16,10 +16,15 @@ impl Root {
         let show_totp = self.show_totp;
 
         let mut form = div()
-            .w(px(352.0))
+            .w(px(392.0))
+            .p(px(26.0))
+            .rounded(px(theme::RADIUS_XL))
+            .border_1()
+            .border_color(theme::c(theme::BORDER))
+            .bg(theme::c(theme::PANEL))
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(18.0))
             .child(
                 div()
                     .flex()
@@ -30,8 +35,8 @@ impl Root {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(38.0))
-                            .rounded(px(10.0))
+                            .size(px(42.0))
+                            .rounded(px(theme::RADIUS_LG))
                             .bg(theme::c(theme::accent()))
                             .child(
                                 div()
@@ -64,7 +69,7 @@ impl Root {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(8.0))
                     .child(field(
                         &self.l10n.text("login-username"),
                         self.username_input.clone(),
@@ -139,9 +144,9 @@ impl Root {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .h(px(40.0))
+                    .h(px(44.0))
                     .w_full()
-                    .rounded(px(theme::RADIUS_SM))
+                    .rounded_full()
                     .bg(if busy {
                         theme::c(theme::ACTIVE)
                     } else {

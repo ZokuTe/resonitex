@@ -135,14 +135,16 @@ impl Root {
                             .gap(px(1.0))
                             .child(
                                 div()
-                                    .text_size(px(theme::FS_TITLE))
+                                    .text_size(px(theme::FS_PAGE_TITLE))
+                                    .line_height(px(theme::PAGE_TITLE_LINE))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child(self.l10n.text("contacts-list-title")),
                             )
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(theme::FS_MICRO))
+                                    .text_size(px(theme::FS_PAGE_SUBTITLE))
+                                    .line_height(px(15.0))
                                     .text_color(theme::c(theme::TEXT_MUTED))
                                     .child({
                                         let online = online.to_string();
@@ -181,7 +183,7 @@ impl Root {
             .child(
                 div()
                     .px(px(16.0))
-                    .pb(px(10.0))
+                    .pb(px(12.0))
                     .child(self.contact_search.clone()),
             )
             .child(
@@ -190,7 +192,7 @@ impl Root {
                     .flex_wrap()
                     .gap(px(6.0))
                     .px(px(16.0))
-                    .pb(px(10.0))
+                    .pb(px(12.0))
                     .child(crate::ui::widgets::filter_pill(
                         "contacts-filter-all",
                         self.l10n.text("contacts-filter-all"),
@@ -347,16 +349,16 @@ impl Root {
             .w_full()
             .flex()
             .flex_col()
-            .px(px(22.0))
-            .py(px(20.0))
-            .gap(px(12.0));
+            .px(px(24.0))
+            .py(px(22.0))
+            .gap(px(14.0));
 
         panel = panel.child(
             div()
                 .flex()
                 .items_start()
                 .gap(px(14.0))
-                .child(avatar_with_dot(avatars, person, 56.0, theme::BG, true))
+                .child(avatar_with_dot(avatars, person, 62.0, theme::BG, true))
                 .child(
                     div()
                         .flex_1()
@@ -366,7 +368,7 @@ impl Root {
                         .gap(px(3.0))
                         .child(rtf_label(
                             &display,
-                            RtfOptions::new(19.0, 24.0, theme::TEXT)
+                            RtfOptions::new(22.0, 28.0, theme::TEXT)
                                 .weight(gpui::FontWeight::SEMIBOLD),
                         ))
                         .child(
@@ -601,9 +603,9 @@ impl Root {
                             .flex()
                             .items_center()
                             .gap(px(7.0))
-                            .h(px(28.0))
-                            .px(px(6.0))
-                            .rounded(px(theme::RADIUS_SM))
+                            .h(px(32.0))
+                            .px(px(8.0))
+                            .rounded_full()
                             .cursor_pointer()
                             .hover(|s| s.bg(theme::c(theme::HOVER)))
                             .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url)))
@@ -705,14 +707,14 @@ impl Root {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(16.0))
-                            .rounded(px(3.0))
+                            .size(px(18.0))
+                            .rounded_full()
                             .cursor_pointer()
                             .hover(|s| s.bg(theme::c(theme::HOVER)))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.remove_tag(&tag_peer, &item_owned, cx);
                             }))
-                            .child(icon("x", 10.0, theme::c(theme::TEXT_MUTED))),
+                            .child(icon("x", 11.0, theme::c(theme::TEXT_MUTED))),
                     ),
             );
         }
@@ -961,8 +963,8 @@ impl Root {
                     .items_center()
                     .gap(px(10.0))
                     .h(px(52.0))
-                    .px(px(6.0))
-                    .rounded(px(6.0))
+                    .px(px(8.0))
+                    .rounded_full()
                     .hover(|s| s.bg(theme::c(theme::HOVER)))
                     .child(initials_avatar(&id, &display, 30.0))
                     .child(

@@ -50,14 +50,14 @@ impl Root {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(700.0))
+                    .max_w(px(740.0))
                     .mx_auto()
                     .px(px(28.0))
-                    .pt(px(32.0))
-                    .pb(px(24.0))
+                    .pt(px(34.0))
+                    .pb(px(28.0))
                     .flex()
                     .flex_col()
-                    .gap(px(24.0))
+                    .gap(px(26.0))
                     .child(
                         div()
                             .flex()
@@ -73,14 +73,15 @@ impl Root {
                             .gap(px(4.0))
                             .child(
                                 div()
-                                    .text_size(px(21.0))
+                                    .text_size(px(theme::FS_PAGE_TITLE + 1.0))
+                                    .line_height(px(theme::PAGE_TITLE_LINE + 2.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child(self.l10n.text(tab.title_key())),
                             )
                             .child(
                                 div()
-                                    .max_w(px(620.0))
-                                    .text_size(px(12.0))
+                                    .max_w(px(640.0))
+                                    .text_size(px(theme::FS_SMALL))
                                     .line_height(px(18.0))
                                     .text_color(theme::c(theme::TEXT_MUTED))
                                     .child(self.l10n.text(tab.description_key())),
@@ -568,14 +569,18 @@ impl Root {
             ),
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(10.0))
+                .px(px(14.0))
                 .py(px(10.0))
                 .child(
                     div()
                         .flex_1()
+                        .min_w(px(200.0))
                         .text_size(px(11.0))
+                        .line_height(px(16.0))
                         .text_color(theme::c(theme::TEXT_FAINT))
                         .child(self.l10n.text("game-paths-note")),
                 )
@@ -1546,8 +1551,8 @@ fn settings_tab_pill(
         .flex()
         .items_center()
         .gap(px(6.0))
-        .h(px(32.0))
-        .px(px(12.0))
+        .h(px(34.0))
+        .px(px(13.0))
         .rounded_full()
         .border_1()
         .border_color(if active {
@@ -1574,7 +1579,12 @@ fn settings_tab_pill(
         ))
         .child(
             div()
-                .text_size(px(theme::FS_SMALL))
+                .text_size(px(theme::FS_SMALL + 0.2))
+                .font_weight(if active {
+                    gpui::FontWeight::MEDIUM
+                } else {
+                    gpui::FontWeight::NORMAL
+                })
                 .text_color(if active {
                     theme::c(theme::accent())
                 } else {
@@ -1596,10 +1606,10 @@ fn settings_group_button(
         .flex()
         .items_center()
         .justify_center()
-        .h(px(34.0))
-        .px(px(11.0))
+        .h(px(36.0))
+        .px(px(12.0))
         .cursor_pointer()
-        .text_size(px(10.8))
+        .text_size(px(11.2))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(theme::c(theme::TEXT_DIM))
         .hover(|s| {
@@ -1620,25 +1630,34 @@ fn settings_group_divider() -> AnyElement {
 }
 
 fn settings_group(title: impl Into<gpui::SharedString>, rows: Vec<AnyElement>) -> AnyElement {
-    let mut list = div().flex().flex_col();
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w(px(0.0))
+        .rounded(px(theme::RADIUS_MD))
+        .border_1()
+        .border_color(theme::c(theme::BORDER))
+        .bg(theme::c(theme::PANEL))
+        .overflow_hidden();
     for (index, row) in rows.into_iter().enumerate() {
         if index > 0 {
-            list = list.child(div().h(px(1.0)).bg(theme::c(theme::BORDER)));
+            list = list.child(div().mx(px(14.0)).h(px(1.0)).bg(theme::c(theme::BORDER)));
         }
         list = list.child(row);
     }
     div()
         .flex()
         .gap(px(24.0))
-        .py(px(8.0))
+        .py(px(4.0))
         .child(
             div()
                 .w(px(126.0))
                 .flex_shrink_0()
-                .pt(px(10.0))
+                .pt(px(12.0))
                 .child(section_label(title)),
         )
-        .child(div().flex_1().min_w_0().flex().flex_col().child(list))
+        .child(list)
         .into_any_element()
 }
 
@@ -1656,7 +1675,7 @@ fn setting_row(
         .items_center()
         .gap(px(16.0))
         .px(px(14.0))
-        .py(px(11.0))
+        .py(px(12.0))
         .child(
             div()
                 .w(px(176.0))

@@ -979,9 +979,12 @@ impl Root {
                 cx,
                 placeholder_chat_search,
                 InputStyle {
-                    height: 32.0,
-                    font_size: 12.5,
-                    padding_x: 9.0,
+                    height: theme::CONTROL_HEIGHT,
+                    font_size: 13.0,
+                    padding_x: 15.0,
+                    radius: 20.0,
+                    bg: theme::PANEL_SOFT,
+                    border: theme::BORDER,
                     ..Default::default()
                 },
             )
@@ -991,9 +994,12 @@ impl Root {
                 cx,
                 placeholder_contact_search,
                 InputStyle {
-                    height: 32.0,
-                    font_size: 12.5,
-                    padding_x: 9.0,
+                    height: theme::CONTROL_HEIGHT,
+                    font_size: 13.0,
+                    padding_x: 15.0,
+                    radius: 20.0,
+                    bg: theme::PANEL_SOFT,
+                    border: theme::BORDER,
                     ..Default::default()
                 },
             )
@@ -1055,9 +1061,10 @@ impl Root {
                 cx,
                 placeholder_add_search,
                 InputStyle {
-                    height: 38.0,
+                    height: 40.0,
                     font_size: 13.0,
-                    padding_x: 11.0,
+                    padding_x: 14.0,
+                    radius: 20.0,
                     ..Default::default()
                 },
             )
@@ -1079,9 +1086,10 @@ impl Root {
                 cx,
                 placeholder_tag,
                 InputStyle {
-                    height: 30.0,
+                    height: 36.0,
                     font_size: 12.0,
-                    padding_x: 9.0,
+                    padding_x: 12.0,
+                    radius: 18.0,
                     ..Default::default()
                 },
             )
@@ -1115,9 +1123,12 @@ impl Root {
                 cx,
                 l10n.text("placeholder-inventory-search"),
                 InputStyle {
-                    height: 32.0,
-                    font_size: 12.5,
-                    padding_x: 9.0,
+                    height: theme::CONTROL_HEIGHT,
+                    font_size: 13.0,
+                    padding_x: 15.0,
+                    radius: 20.0,
+                    bg: theme::PANEL_SOFT,
+                    border: theme::BORDER,
                     ..Default::default()
                 },
             )
@@ -1127,9 +1138,12 @@ impl Root {
                 cx,
                 l10n.text("placeholder-world-search"),
                 InputStyle {
-                    height: 32.0,
-                    font_size: 12.5,
-                    padding_x: 9.0,
+                    height: theme::CONTROL_HEIGHT,
+                    font_size: 13.0,
+                    padding_x: 15.0,
+                    radius: 20.0,
+                    bg: theme::PANEL_SOFT,
+                    border: theme::BORDER,
                     ..Default::default()
                 },
             )
@@ -1139,9 +1153,12 @@ impl Root {
                 cx,
                 l10n.text("discover-search-placeholder"),
                 InputStyle {
-                    height: 32.0,
-                    font_size: 12.5,
-                    padding_x: 9.0,
+                    height: theme::CONTROL_HEIGHT,
+                    font_size: 13.0,
+                    padding_x: 15.0,
+                    radius: 20.0,
+                    bg: theme::PANEL_SOFT,
+                    border: theme::BORDER,
                     ..Default::default()
                 },
             )

@@ -6,7 +6,7 @@ use crate::format;
 use crate::state::{ActivityFilter, ActivityTab, Page, Root};
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, rtf_label};
-use crate::ui::widgets::{empty_state, filter_pill, icon, section_label};
+use crate::ui::widgets::{empty_state, filter_pill, icon, page_title, section_label};
 
 impl Root {
     pub(crate) fn render_activity(
@@ -17,10 +17,11 @@ impl Root {
         if self.activity_tab == ActivityTab::Events {
             return self.render_events(window, cx);
         }
-        self.render_activity_feed(cx)
+        self.render_activity_feed(window, cx)
     }
 
-    fn render_activity_feed(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_activity_feed(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let viewport_width: f32 = window.viewport_size().width.into();
         let filter = self.activity_filter;
         let events: Vec<_> = self
             .events
@@ -41,7 +42,8 @@ impl Root {
                 last_day = Some(day);
                 rows.push(
                     div()
-                        .pt(px(18.0))
+                        .px(px(8.0))
+                        .pt(px(14.0))
                         .pb(px(6.0))
                         .child(section_label(format::day_label(event.at, &self.l10n)))
                         .into_any_element(),
@@ -64,9 +66,9 @@ impl Root {
                 .flex()
                 .items_center()
                 .gap(px(10.0))
-                .h(px(38.0))
-                .px(px(8.0))
-                .rounded(px(6.0))
+                .h(px(44.0))
+                .px(px(12.0))
+                .rounded(px(theme::RADIUS_SM))
                 .text_size(px(12.5))
                 .text_color(theme::c(theme::TEXT_DIM))
                 .child(
@@ -120,85 +122,67 @@ impl Root {
             rows.push(row.into_any_element());
         }
 
+        let controls = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(activity_tabs(self, cx))
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(18.0))
+                    .mx(px(2.0))
+                    .bg(theme::c(theme::BORDER)),
+            )
+            .child(filter_pill(
+                "activity-all",
+                self.l10n.text("activity-filter-all"),
+                filter == ActivityFilter::All,
+                cx.listener(|this, _, _, cx| {
+                    this.activity_filter = ActivityFilter::All;
+                    cx.notify();
+                }),
+            ))
+            .child(filter_pill(
+                "activity-presence",
+                self.l10n.text("activity-filter-presence"),
+                filter == ActivityFilter::Presence,
+                cx.listener(|this, _, _, cx| {
+                    this.activity_filter = ActivityFilter::Presence;
+                    cx.notify();
+                }),
+            ))
+            .child(filter_pill(
+                "activity-contacts",
+                self.l10n.text("activity-filter-contacts"),
+                filter == ActivityFilter::Contacts,
+                cx.listener(|this, _, _, cx| {
+                    this.activity_filter = ActivityFilter::Contacts;
+                    cx.notify();
+                }),
+            ))
+            .into_any_element();
+
         div()
             .w_full()
             .flex_1()
-            .min_w_0()
+            .min_w(px(0.0))
             .h_full()
             .flex()
             .flex_col()
             .rounded_tl(px(theme::WINDOW_RADIUS))
             .bg(theme::c(theme::BG))
-            .child(
-                div()
-                    .h(px(theme::COMPACT_HEADER_HEIGHT))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(theme::c(theme::BORDER))
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(760.0))
-                            .mx_auto()
-                            .px(px(20.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(activity_tabs(self, cx))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(theme::FS_SMALL))
-                                            .text_color(theme::c(theme::TEXT_MUTED))
-                                            .child(self.l10n.text("activity-subtitle")),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(6.0))
-                                    .child(filter_pill(
-                                        "activity-all",
-                                        self.l10n.text("activity-filter-all"),
-                                        filter == ActivityFilter::All,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.activity_filter = ActivityFilter::All;
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(filter_pill(
-                                        "activity-presence",
-                                        self.l10n.text("activity-filter-presence"),
-                                        filter == ActivityFilter::Presence,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.activity_filter = ActivityFilter::Presence;
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(filter_pill(
-                                        "activity-contacts",
-                                        self.l10n.text("activity-filter-contacts"),
-                                        filter == ActivityFilter::Contacts,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.activity_filter = ActivityFilter::Contacts;
-                                            cx.notify();
-                                        }),
-                                    )),
-                            ),
-                    ),
-            )
+            .child(activity_header(
+                viewport_width,
+                self.l10n.text("activity-title"),
+                self.l10n.text("activity-subtitle"),
+                controls,
+            ))
             .child(
                 div()
                     .flex_1()
-                    .min_h_0()
+                    .min_h(px(0.0))
                     .id("activity-scroll")
                     .overflow_y_scroll()
                     .child(
@@ -207,8 +191,19 @@ impl Root {
                                 .w_full()
                                 .max_w(px(760.0))
                                 .mx_auto()
-                                .pb(px(24.0))
-                                .children(rows),
+                                .py(px(14.0))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .p(px(8.0))
+                                        .rounded(px(theme::RADIUS_MD))
+                                        .border_1()
+                                        .border_color(theme::c(theme::BORDER))
+                                        .bg(theme::c(theme::PANEL))
+                                        .children(rows),
+                                ),
                         ),
                     )
                     .when(self.events.is_empty(), |el| {
@@ -320,63 +315,80 @@ impl Root {
         div()
             .w_full()
             .flex_1()
-            .min_w_0()
+            .min_w(px(0.0))
             .h_full()
             .flex()
             .flex_col()
             .rounded_tl(px(theme::WINDOW_RADIUS))
             .bg(theme::c(theme::BG))
-            .child(
+            .child(activity_header(
+                viewport_width,
+                self.l10n.text("activity-title"),
+                self.l10n.text_with(
+                    "events-subtitle",
+                    &[("count", self.community_events.len().to_string().as_str())],
+                ),
                 div()
-                    .h(px(theme::COMPACT_HEADER_HEIGHT))
-                    .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .border_b_1()
-                    .border_color(theme::c(theme::BORDER))
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(available))
-                            .mx_auto()
-                            .px(px(20.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(activity_tabs(self, cx))
-                                    .child(
-                                        div()
-                                            .text_size(px(theme::FS_SMALL))
-                                            .text_color(theme::c(theme::TEXT_MUTED))
-                                            .child(
-                                                self.l10n.text_with(
-                                                    "events-subtitle",
-                                                    &[(
-                                                        "count",
-                                                        self.community_events
-                                                            .len()
-                                                            .to_string()
-                                                            .as_str(),
-                                                    )],
-                                                ),
-                                            ),
-                                    ),
-                            )
-                            .child(crate::ui::widgets::icon_button(
-                                "events-refresh",
-                                "refresh",
-                                14.0,
-                                theme::c(theme::TEXT_MUTED),
-                                cx.listener(|this, _, _, cx| this.load_community_events(cx)),
-                            )),
-                    ),
-            )
+                    .gap(px(4.0))
+                    .child(activity_tabs(self, cx))
+                    .child(crate::ui::widgets::icon_button(
+                        "events-refresh",
+                        "refresh",
+                        14.0,
+                        theme::c(theme::TEXT_MUTED),
+                        cx.listener(|this, _, _, cx| this.load_community_events(cx)),
+                    ))
+                    .into_any_element(),
+            ))
             .child(content)
+            .into_any_element()
+    }
+}
+
+fn activity_header(
+    viewport_width: f32,
+    title: String,
+    subtitle: String,
+    controls: AnyElement,
+) -> AnyElement {
+    let narrow = viewport_width < 1080.0;
+    if narrow {
+        div()
+            .w_full()
+            .h(px(138.0))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(theme::c(theme::BORDER))
+            .flex()
+            .flex_col()
+            .items_start()
+            .justify_center()
+            .gap(px(8.0))
+            .px(px(20.0))
+            .child(page_title(title, subtitle))
+            .child(controls)
+            .into_any_element()
+    } else {
+        div()
+            .w_full()
+            .h(px(theme::HEADER_HEIGHT))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(theme::c(theme::BORDER))
+            .flex()
+            .items_center()
+            .gap(px(16.0))
+            .px(px(20.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(page_title(title, subtitle)),
+            )
+            .child(controls)
             .into_any_element()
     }
 }
@@ -448,16 +460,16 @@ fn event_card(
         .h(px(cover_height))
         .flex_shrink_0()
         .overflow_hidden()
-        .rounded_tl(px(14.0))
-        .rounded_tr(px(14.0))
+        .rounded_tl(px(theme::RADIUS_MD))
+        .rounded_tr(px(theme::RADIUS_MD))
         .bg(theme::c(theme::CARD))
         .when_some(image, |el, image| {
             el.child(
                 img(image)
                     .size_full()
                     .object_fit(ObjectFit::Cover)
-                    .rounded_tl(px(14.0))
-                    .rounded_tr(px(14.0)),
+                    .rounded_tl(px(theme::RADIUS_MD))
+                    .rounded_tr(px(theme::RADIUS_MD)),
             )
         })
         .when(!has_image, |el| {
@@ -468,8 +480,8 @@ fn event_card(
                     .items_center()
                     .justify_center()
                     .bg(theme::c(theme::accent_wash()))
-                    .rounded_tl(px(14.0))
-                    .rounded_tr(px(14.0))
+                    .rounded_tl(px(theme::RADIUS_MD))
+                    .rounded_tr(px(theme::RADIUS_MD))
                     .child(
                         div()
                             .flex()
@@ -494,7 +506,7 @@ fn event_card(
                     .justify_center()
                     .w(px(42.0))
                     .py(px(4.0))
-                    .rounded(px(9.0))
+                    .rounded(px(theme::RADIUS_SM))
                     .bg(theme::alpha(theme::BG, 0.88))
                     .border_1()
                     .border_color(theme::alpha(theme::TEXT, 0.10))
@@ -614,7 +626,7 @@ fn event_card(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .rounded(px(14.0))
+        .rounded(px(theme::RADIUS_MD))
         .border_1()
         .border_color(theme::c(theme::BORDER))
         .bg(theme::c(theme::PANEL))

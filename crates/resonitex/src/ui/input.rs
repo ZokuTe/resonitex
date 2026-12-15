@@ -73,10 +73,10 @@ pub struct InputStyle {
 impl Default for InputStyle {
     fn default() -> Self {
         Self {
-            height: 34.0,
+            height: 38.0,
             font_size: theme::FS_BODY,
-            padding_x: 11.0,
-            radius: theme::RADIUS_SM,
+            padding_x: 12.0,
+            radius: 12.0,
             bg: theme::PANEL_SOFT,
             border: theme::BORDER,
             masked: false,

@@ -7,8 +7,8 @@ use crate::state::{Dialog, InventoryView, Root};
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, rtf_label};
 use crate::ui::widgets::{
-    danger_button, danger_button_disabled, divider, empty_state, icon, icon_button, primary_button,
-    secondary_button, section_label, tag,
+    danger_button, danger_button_disabled, divider, empty_state, icon, icon_button, pill_group,
+    pill_group_divider, primary_button, secondary_button, section_label, tag,
 };
 
 const DETAILS_WIDTH: f32 = 292.0;
@@ -202,13 +202,16 @@ impl Root {
         }
 
         let can_up = path != root_path;
-        let mut actions = div().flex().items_center().gap(px(4.0)).child(
-            div()
-                .w(px(if compact { 140.0 } else { 190.0 }))
-                .child(self.inventory_search.clone()),
-        );
-        actions = actions
-            .child(icon_button(
+        let title = if let Some(segment) = relative.last() {
+            segment.clone()
+        } else if let Some(parent) = parents.last() {
+            parent.label.clone()
+        } else {
+            self.l10n.text("inventory-all-items")
+        };
+
+        let mut view_actions = vec![
+            icon_button(
                 "inventory-view-icons",
                 "grid",
                 15.0,
@@ -218,8 +221,9 @@ impl Root {
                     theme::c(theme::TEXT_MUTED)
                 },
                 cx.listener(|this, _, _, cx| this.set_inventory_view(InventoryView::Icons, cx)),
-            ))
-            .child(icon_button(
+            )
+            .into_any_element(),
+            icon_button(
                 "inventory-view-details",
                 "list",
                 15.0,
@@ -229,9 +233,32 @@ impl Root {
                     theme::c(theme::TEXT_MUTED)
                 },
                 cx.listener(|this, _, _, cx| this.set_inventory_view(InventoryView::Details, cx)),
-            ))
-            .child(div().w(px(6.0)))
-            .child(icon_button(
+            )
+            .into_any_element(),
+        ];
+        if detail_available {
+            view_actions.push(pill_group_divider());
+            view_actions.push(
+                icon_button(
+                    "inventory-detail-toggle",
+                    "panel",
+                    15.0,
+                    if detail_open {
+                        theme::c(theme::accent())
+                    } else {
+                        theme::c(theme::TEXT_MUTED)
+                    },
+                    cx.listener(|this, _, _, cx| {
+                        this.inventory_detail_open = !this.inventory_detail_open;
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            );
+        }
+
+        let nav_actions = vec![
+            icon_button(
                 "inventory-home",
                 "home",
                 15.0,
@@ -241,8 +268,9 @@ impl Root {
                     theme::c(theme::TEXT_MUTED)
                 },
                 cx.listener(|this, _, _, cx| this.open_personal_inventory(cx)),
-            ))
-            .child(icon_button(
+            )
+            .into_any_element(),
+            icon_button(
                 "inventory-up",
                 "chevron-left",
                 15.0,
@@ -252,81 +280,93 @@ impl Root {
                     theme::c(theme::TEXT_FAINT)
                 },
                 cx.listener(|this, _, _, cx| this.inventory_up(cx)),
-            ))
-            .when(!read_only, |el| {
-                el.child(icon_button(
-                    "inventory-new-folder",
-                    "folder-plus",
-                    15.0,
-                    theme::c(theme::TEXT_DIM),
-                    cx.listener(|this, _, window, cx| this.start_new_folder(window, cx)),
-                ))
-                .child(icon_button(
-                    "inventory-upload",
-                    "upload",
-                    15.0,
-                    theme::c(theme::TEXT_DIM),
-                    cx.listener(|this, _, _, cx| this.pick_inventory_upload(cx)),
-                ))
-            })
-            .child(icon_button(
+            )
+            .into_any_element(),
+            pill_group_divider(),
+            icon_button(
                 "inventory-refresh",
                 "refresh",
                 15.0,
                 theme::c(theme::TEXT_MUTED),
                 cx.listener(|this, _, _, cx| this.refresh_inventory(cx)),
-            ))
-            .when(detail_available, |el| {
-                el.child(icon_button(
-                    "inventory-detail-toggle",
-                    "panel",
+            )
+            .into_any_element(),
+        ];
+
+        let mut actions = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .w(px(if compact { 140.0 } else { 190.0 }))
+                    .child(self.inventory_search.clone()),
+            )
+            .child(pill_group(view_actions))
+            .child(pill_group(nav_actions));
+        if !read_only {
+            actions = actions.child(pill_group(vec![
+                icon_button(
+                    "inventory-new-folder",
+                    "folder-plus",
                     15.0,
-                    if detail_open {
-                        theme::c(theme::TEXT)
-                    } else {
-                        theme::c(theme::TEXT_MUTED)
-                    },
-                    cx.listener(|this, _, _, cx| {
-                        this.inventory_detail_open = !this.inventory_detail_open;
-                        cx.notify();
-                    }),
-                ))
-            });
+                    theme::c(theme::TEXT_DIM),
+                    cx.listener(|this, _, window, cx| this.start_new_folder(window, cx)),
+                )
+                .into_any_element(),
+                icon_button(
+                    "inventory-upload",
+                    "upload",
+                    15.0,
+                    theme::c(theme::TEXT_DIM),
+                    cx.listener(|this, _, _, cx| this.pick_inventory_upload(cx)),
+                )
+                .into_any_element(),
+            ]));
+        }
 
         let mut crumbs_row = div()
-            .h(px(18.0))
+            .h(px(16.0))
             .flex()
             .items_center()
             .gap(px(2.0))
-            .min_w_0()
+            .min_w(px(0.0))
             .overflow_hidden();
-        if crumbs.is_empty() {
-            crumbs_row = crumbs_row.child(
-                div()
-                    .text_size(px(theme::FS_SMALL))
-                    .line_height(px(18.0))
-                    .text_color(theme::c(theme::TEXT_MUTED))
-                    .child(self.l10n.text("inventory-all-items")),
-            );
+        for crumb in crumbs {
+            crumbs_row = crumbs_row.child(crumb);
         }
 
-        div()
-            .h(px(theme::COMPACT_HEADER_HEIGHT))
-            .flex_shrink_0()
+        let mut title_column = div()
+            .flex_1()
+            .min_w(px(0.0))
             .flex()
-            .items_center()
-            .border_b_1()
-            .border_color(theme::c(theme::BORDER))
+            .flex_col()
+            .gap(px(1.0))
             .child(
                 div()
                     .w_full()
-                    .px(px(20.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(14.0))
-                    .child(div().flex_1().min_w_0().child(crumbs_row.children(crumbs)))
-                    .child(actions),
-            )
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_size(px(theme::FS_PAGE_TITLE))
+                    .line_height(px(theme::PAGE_TITLE_LINE))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(title),
+            );
+        if !parents.is_empty() || !relative.is_empty() {
+            title_column = title_column.child(crumbs_row);
+        }
+
+        div()
+            .h(px(84.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(14.0))
+            .px(px(20.0))
+            .border_b_1()
+            .border_color(theme::c(theme::BORDER))
+            .child(title_column)
+            .child(actions)
             .into_any_element()
     }
 
@@ -357,7 +397,7 @@ impl Root {
             crate::net::UploadStage::Saving => (self.l10n.text("inventory-stage-saving"), 0.95),
         };
         div()
-            .h(px(30.0))
+            .h(px(34.0))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -395,7 +435,7 @@ impl Root {
             .l10n
             .text_with("inventory-shared", &[("owner", owner.as_str())]);
         div()
-            .h(px(30.0))
+            .h(px(34.0))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -429,7 +469,7 @@ impl Root {
             &[("used", used.as_str()), ("total", total.as_str())],
         );
         div()
-            .h(px(30.0))
+            .h(px(34.0))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -483,30 +523,30 @@ impl Root {
                 // A link is already blue; the corner marks a public directory
                 // that is shared without being a link.
                 let shared = record.is_public && !record.is_link();
-                let (bg, border, icon_color) = if own {
-                    (theme::DARK_YELLOW, theme::SUB_YELLOW, theme::HERO_YELLOW)
-                } else {
-                    (theme::DARK_CYAN, theme::SUB_CYAN, theme::HERO_CYAN)
-                };
+                let icon_color = if own { theme::accent() } else { theme::BLUE };
                 folder_cards.push(
                     div()
                         .id(gpui::SharedString::from(format!("inventory-folder-{}", id)))
                         .w(px(154.0))
-                        .h(px(44.0))
-                        .px(px(7.0))
+                        .h(px(46.0))
+                        .px(px(10.0))
                         .relative()
                         .flex()
                         .items_center()
-                        .gap(px(5.0))
+                        .gap(px(7.0))
                         .rounded(px(theme::RADIUS_MD))
                         .overflow_hidden()
                         .border_1()
                         .border_color(if is_selected {
                             theme::accent_line()
                         } else {
-                            theme::c(border)
+                            theme::c(theme::BORDER)
                         })
-                        .bg(theme::c(if is_selected { theme::CARD } else { bg }))
+                        .bg(theme::c(if is_selected {
+                            theme::accent_wash()
+                        } else {
+                            theme::PANEL
+                        }))
                         .cursor_pointer()
                         .when(!is_selected, |el| {
                             el.hover(|s| s.bg(theme::c(theme::HOVER)))
@@ -521,14 +561,14 @@ impl Root {
                                 }
                             }
                         }))
-                        .child(icon("folder", 16.0, theme::c(icon_color)))
+                        .child(icon("folder", 17.0, theme::c(icon_color)))
                         .child(
                             div()
-                                .w(px(116.0))
-                                .h(px(16.0))
+                                .w(px(110.0))
+                                .h(px(18.0))
                                 .flex_shrink_0()
-                                .relative()
-                                .top(px(-2.0))
+                                .flex()
+                                .items_center()
                                 .truncate()
                                 .text_size(px(theme::FS_SMALL))
                                 .font_weight(gpui::FontWeight::MEDIUM)
@@ -539,11 +579,10 @@ impl Root {
                             el.child(
                                 div()
                                     .absolute()
-                                    .top(px(4.0))
-                                    .right(px(4.0))
-                                    .w(px(7.0))
-                                    .h(px(7.0))
-                                    .rounded(px(2.0))
+                                    .top(px(6.0))
+                                    .right(px(6.0))
+                                    .size(px(6.0))
+                                    .rounded_full()
                                     .bg(theme::c(theme::HERO_CYAN)),
                             )
                         })
@@ -562,8 +601,8 @@ impl Root {
                 div()
                     .id(gpui::SharedString::from(format!("inventory-tile-{}", id)))
                     .w(px(154.0))
-                    .h(px(122.0))
-                    .p(px(8.0))
+                    .h(px(126.0))
+                    .p(px(10.0))
                     .flex()
                     .flex_col()
                     .relative()
@@ -637,14 +676,14 @@ impl Root {
                     div()
                         .flex()
                         .flex_wrap()
-                        .gap(px(6.0))
-                        .mb(px(12.0))
+                        .gap(px(8.0))
+                        .mb(px(16.0))
                         .children(folder_cards),
                 );
         }
         content = content
             .child(section_label(self.l10n.text("inventory-items")))
-            .child(div().flex().flex_wrap().gap(px(6.0)).children(tiles));
+            .child(div().flex().flex_wrap().gap(px(8.0)).children(tiles));
         if files.is_empty() {
             content = content.child(
                 div()
@@ -679,8 +718,8 @@ impl Root {
                     .id(gpui::SharedString::from(format!("inventory-row-{}", id)))
                     .flex()
                     .items_center()
-                    .h(px(38.0))
-                    .px(px(10.0))
+                    .h(px(44.0))
+                    .px(px(12.0))
                     .border_b_1()
                     .border_color(theme::c(theme::BORDER))
                     .cursor_pointer()
@@ -744,8 +783,19 @@ impl Root {
             .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
-            .py(px(6.0))
-            .children(rows)
+            .p(px(20.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(theme::RADIUS_MD))
+                    .border_1()
+                    .border_color(theme::c(theme::BORDER))
+                    .bg(theme::c(theme::PANEL))
+                    .overflow_hidden()
+                    .children(rows),
+            )
             .into_any_element()
     }
 
@@ -793,9 +843,9 @@ impl Root {
             .w_full()
             .flex()
             .flex_col()
-            .px(px(18.0))
-            .py(px(16.0))
-            .gap(px(12.0));
+            .px(px(20.0))
+            .py(px(18.0))
+            .gap(px(14.0));
 
         panel = panel.child(if let Some(image) = preview_image {
             let (width, height) = detail_image_size(preview_dims);
@@ -833,7 +883,7 @@ impl Root {
                 .child(
                     div().w_full().min_w_0().child(rtf_label(
                         &name,
-                        RtfOptions::new(15.0, 20.0, theme::TEXT)
+                        RtfOptions::new(20.0, 26.0, theme::TEXT)
                             .weight(gpui::FontWeight::SEMIBOLD)
                             .message(),
                     )),
@@ -1193,10 +1243,10 @@ fn inventory_table_header(l10n: &crate::i18n::Localizer) -> AnyElement {
     div()
         .flex()
         .items_center()
-        .h(px(30.0))
-        .px(px(10.0))
+        .h(px(36.0))
+        .px(px(12.0))
         .border_b_1()
-        .border_color(theme::c(theme::BORDER_STRONG))
+        .border_color(theme::c(theme::BORDER))
         .text_size(px(theme::FS_MICRO))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(theme::c(theme::TEXT_MUTED))
@@ -1222,7 +1272,7 @@ fn record_visual(
         if let Some(image) = images.get(&url) {
             return img(image.clone())
                 .size(px(size))
-                .rounded(px(5.0))
+                .rounded(px(8.0))
                 .object_fit(ObjectFit::Cover)
                 .into_any_element();
         }

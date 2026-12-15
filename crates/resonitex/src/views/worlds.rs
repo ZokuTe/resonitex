@@ -9,8 +9,8 @@ use crate::state::{Root, WorldCategory};
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
 use crate::ui::widgets::{
-    badge, card_grid, empty_state, filter_pill, icon, icon_button, primary_button,
-    secondary_button, section_label, tag,
+    badge, card_grid, empty_state, filter_pill, icon, icon_button, pill_group, pill_group_divider,
+    primary_button, secondary_button, section_label, tag,
 };
 
 const CATEGORY_WIDTH: f32 = 198.0;
@@ -248,8 +248,8 @@ impl Root {
             rows.push(
                 div()
                     .px(px(14.0))
-                    .pt(px(14.0))
-                    .pb(px(4.0))
+                    .pt(px(15.0))
+                    .pb(px(5.0))
                     .child(section_label(self.l10n.text(section)))
                     .into_any_element(),
             );
@@ -265,10 +265,10 @@ impl Root {
                         .flex()
                         .items_center()
                         .gap(px(9.0))
-                        .h(px(32.0))
+                        .h(px(36.0))
                         .mx(px(8.0))
-                        .px(px(8.0))
-                        .rounded(px(theme::RADIUS_SM))
+                        .px(px(10.0))
+                        .rounded_full()
                         .cursor_pointer()
                         .when(selected, |el| el.bg(theme::c(theme::accent_wash())))
                         .when(!selected, |el| el.hover(|s| s.bg(theme::c(theme::HOVER))))
@@ -342,10 +342,10 @@ impl Root {
             - if preview_column { PREVIEW_WIDTH } else { 0.0 })
         .max(320.0);
         let narrow = content_width < 860.0;
-        let search_width = if content_width < 560.0 {
-            140.0
+        let search_width = if content_width < 500.0 {
+            180.0
         } else if content_width < 760.0 {
-            160.0
+            210.0
         } else {
             250.0
         };
@@ -378,8 +378,14 @@ impl Root {
         let mut controls = div()
             .flex()
             .items_center()
-            .gap(px(6.0))
-            .child(div().w(px(search_width)).child(self.world_search.clone()));
+            .flex_shrink_0()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .w(px(search_width))
+                    .flex_shrink_0()
+                    .child(self.world_search.clone()),
+            );
         if sessions_mode {
             controls = controls
                 .child(filter_pill(
@@ -405,18 +411,29 @@ impl Root {
                     ),
                     self.session_filters.min_active_users > 0,
                     cx.listener(|this, _, _, cx| this.cycle_min_active_users(cx)),
-                ));
-        }
-        controls = controls
-            .child(icon_button(
-                "worlds-refresh",
-                "refresh",
-                14.0,
-                theme::c(theme::TEXT_MUTED),
-                cx.listener(|this, _, _, cx| this.reload_worlds(cx)),
-            ))
-            .when(!sessions_mode, |el| {
-                el.child(icon_button(
+                ))
+                .child(pill_group(vec![
+                    icon_button(
+                        "worlds-refresh",
+                        "refresh",
+                        14.0,
+                        theme::c(theme::TEXT_MUTED),
+                        cx.listener(|this, _, _, cx| this.reload_worlds(cx)),
+                    )
+                    .into_any_element(),
+                ]));
+        } else {
+            controls = controls.child(pill_group(vec![
+                icon_button(
+                    "worlds-refresh",
+                    "refresh",
+                    14.0,
+                    theme::c(theme::TEXT_MUTED),
+                    cx.listener(|this, _, _, cx| this.reload_worlds(cx)),
+                )
+                .into_any_element(),
+                pill_group_divider(),
+                icon_button(
                     "worlds-prev",
                     "chevron-left",
                     14.0,
@@ -426,14 +443,15 @@ impl Root {
                         theme::c(theme::TEXT_FAINT)
                     },
                     cx.listener(|this, _, _, cx| this.previous_worlds_page(cx)),
-                ))
-                .child(
-                    div()
-                        .text_size(px(theme::FS_MICRO))
-                        .text_color(theme::c(theme::TEXT_MUTED))
-                        .child(range_pager.clone()),
                 )
-                .child(icon_button(
+                .into_any_element(),
+                div()
+                    .px(px(4.0))
+                    .text_size(px(theme::FS_MICRO + 0.4))
+                    .text_color(theme::c(theme::TEXT_MUTED))
+                    .child(range_pager.clone())
+                    .into_any_element(),
+                icon_button(
                     "worlds-next",
                     "chevron-right",
                     14.0,
@@ -443,8 +461,10 @@ impl Root {
                         theme::c(theme::TEXT_FAINT)
                     },
                     cx.listener(|this, _, _, cx| this.load_more_worlds(cx)),
-                ))
-            });
+                )
+                .into_any_element(),
+            ]));
+        }
 
         let subtitle = match if sessions_mode {
             self.sessions_error.is_some()
@@ -460,7 +480,7 @@ impl Root {
             // both becoming unreadable. Stack them and keep the header fixed.
             div()
                 .w_full()
-                .h(px(theme::HEADER_HEIGHT + 30.0))
+                .h(px(theme::HEADER_HEIGHT + 34.0))
                 .flex_shrink_0()
                 .border_b_1()
                 .border_color(theme::c(theme::BORDER))
@@ -468,8 +488,8 @@ impl Root {
                 .flex_col()
                 .items_start()
                 .justify_center()
-                .gap(px(4.0))
-                .px(px(18.0))
+                .gap(px(6.0))
+                .px(px(20.0))
                 .child(worlds_title_block(title.clone(), subtitle.clone()))
                 .child(controls)
                 .into_any_element()
@@ -550,13 +570,13 @@ impl Root {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(3.0))
-                            .p(px(9.0))
+                            .gap(px(4.0))
+                            .p(px(10.0))
                             .child(
                                 div()
                                     .w_full()
                                     .truncate()
-                                    .text_size(px(theme::FS_SMALL))
+                                    .text_size(px(theme::FS_SMALL + 0.5))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme::c(theme::TEXT))
                                     .child(short_label(&plain_text(&world.name), 26)),
@@ -684,13 +704,13 @@ impl Root {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(3.0))
-                            .p(px(9.0))
+                            .gap(px(4.0))
+                            .p(px(10.0))
                             .child(
                                 div()
                                     .w_full()
                                     .truncate()
-                                    .text_size(px(theme::FS_SMALL))
+                                    .text_size(px(theme::FS_SMALL + 0.5))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme::c(theme::TEXT))
                                     .child(short_label(&plain_text(session.name()), 26)),
@@ -777,10 +797,10 @@ impl Root {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .p(px(14.0))
+            .p(px(16.0))
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(14.0))
             .child(
                 div()
                     .flex()
@@ -789,7 +809,7 @@ impl Root {
                     .child(
                         div().w_full().child(rtf_label(
                             &world.name,
-                            RtfOptions::new(16.0, 22.0, theme::TEXT)
+                            RtfOptions::new(20.0, 26.0, theme::TEXT)
                                 .weight(gpui::FontWeight::SEMIBOLD)
                                 .message(),
                         )),
@@ -959,10 +979,10 @@ impl Root {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .p(px(14.0))
+                .p(px(16.0))
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(12.0))
                 .child(
                     div()
                         .flex()
@@ -971,7 +991,7 @@ impl Root {
                         .child(
                             div().w_full().child(rtf_label(
                                 session.name(),
-                                RtfOptions::new(16.0, 22.0, theme::TEXT)
+                                RtfOptions::new(20.0, 26.0, theme::TEXT)
                                     .weight(gpui::FontWeight::SEMIBOLD)
                                     .message(),
                             )),
@@ -1118,7 +1138,7 @@ impl Root {
             })
             .child(
                 div()
-                    .h(px(44.0))
+                    .h(px(48.0))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -1149,7 +1169,7 @@ impl Root {
             .child(
                 div()
                     .flex_shrink_0()
-                    .p(px(12.0))
+                    .p(px(14.0))
                     .border_t_1()
                     .border_color(theme::c(theme::BORDER))
                     .child(actions),
@@ -1341,8 +1361,8 @@ fn worlds_title_block(title: String, subtitle: String) -> AnyElement {
                 .w_full()
                 .min_w_0()
                 .whitespace_nowrap()
-                .text_size(px(21.0))
-                .line_height(px(26.0))
+                .text_size(px(theme::FS_PAGE_TITLE))
+                .line_height(px(theme::PAGE_TITLE_LINE))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(title),
         )
@@ -1351,7 +1371,7 @@ fn worlds_title_block(title: String, subtitle: String) -> AnyElement {
                 .w_full()
                 .min_w_0()
                 .whitespace_nowrap()
-                .text_size(px(theme::FS_MICRO + 0.5))
+                .text_size(px(theme::FS_PAGE_SUBTITLE))
                 .text_color(theme::c(theme::TEXT_MUTED))
                 .child(subtitle),
         )

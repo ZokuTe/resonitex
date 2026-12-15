@@ -9,8 +9,8 @@ use crate::state::Root;
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
 use crate::ui::widgets::{
-    badge, card_grid, empty_state, icon, icon_button, primary_button, secondary_button,
-    section_label,
+    badge, card_grid, empty_state, icon, icon_button, pill_group, pill_group_divider,
+    primary_button, secondary_button, section_label,
 };
 
 const FILTER_WIDTH: f32 = 198.0;
@@ -261,31 +261,36 @@ impl Root {
         let controls = div()
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(8.0))
             .child(
                 div()
                     .w(px(search_width))
                     .child(self.discover_search.clone()),
             )
-            .child(icon_button(
-                "discover-search",
-                "search",
-                14.0,
-                theme::c(theme::TEXT_MUTED),
-                cx.listener(|this, _, _, cx| this.run_discover_search(cx)),
-            ))
-            .child(icon_button(
-                "discover-refresh",
-                "refresh",
-                14.0,
-                theme::c(theme::TEXT_MUTED),
-                cx.listener(|this, _, _, cx| this.reload_discover(cx)),
-            ));
+            .child(pill_group(vec![
+                icon_button(
+                    "discover-search",
+                    "search",
+                    14.0,
+                    theme::c(theme::TEXT_MUTED),
+                    cx.listener(|this, _, _, cx| this.run_discover_search(cx)),
+                )
+                .into_any_element(),
+                pill_group_divider(),
+                icon_button(
+                    "discover-refresh",
+                    "refresh",
+                    14.0,
+                    theme::c(theme::TEXT_MUTED),
+                    cx.listener(|this, _, _, cx| this.reload_discover(cx)),
+                )
+                .into_any_element(),
+            ]));
 
         if narrow {
             div()
                 .w_full()
-                .h(px(theme::HEADER_HEIGHT + 30.0))
+                .h(px(theme::HEADER_HEIGHT + 34.0))
                 .flex_shrink_0()
                 .border_b_1()
                 .border_color(theme::c(theme::BORDER))
@@ -293,8 +298,8 @@ impl Root {
                 .flex_col()
                 .items_start()
                 .justify_center()
-                .gap(px(4.0))
-                .px(px(18.0))
+                .gap(px(6.0))
+                .px(px(20.0))
                 .child(title_block(self.l10n.text("discover-title"), subtitle))
                 .child(controls)
                 .into_any_element()
@@ -384,13 +389,13 @@ impl Root {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(3.0))
-                            .p(px(9.0))
+                            .gap(px(4.0))
+                            .p(px(10.0))
                             .child(
                                 div()
                                     .w_full()
                                     .truncate()
-                                    .text_size(px(theme::FS_SMALL))
+                                    .text_size(px(theme::FS_SMALL + 0.5))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme::c(theme::TEXT))
                                     .child(title),
@@ -490,8 +495,8 @@ impl Root {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .h(px(theme::COMPACT_HEADER_HEIGHT))
-                    .px(px(10.0))
+                    .h(px(52.0))
+                    .px(px(12.0))
                     .border_b_1()
                     .border_color(theme::c(theme::BORDER))
                     .child(
@@ -525,13 +530,13 @@ impl Root {
                     )
                     .child(
                         div()
-                            .p(px(16.0))
+                            .p(px(18.0))
                             .flex()
                             .flex_col()
                             .gap(px(14.0))
                             .child(rtf_label(
                                 &item.title,
-                                RtfOptions::new(19.0, 25.0, theme::TEXT)
+                                RtfOptions::new(20.0, 26.0, theme::TEXT)
                                     .weight(gpui::FontWeight::SEMIBOLD),
                             ))
                             .child(
@@ -691,10 +696,10 @@ fn filter_row(
         .flex()
         .items_center()
         .gap(px(9.0))
-        .h(px(32.0))
+        .h(px(36.0))
         .mx(px(8.0))
-        .px(px(8.0))
-        .rounded(px(theme::RADIUS_SM))
+        .px(px(10.0))
+        .rounded_full()
         .cursor_pointer()
         .when(selected, |el| el.bg(theme::c(theme::accent_wash())))
         .when(!selected, |el| el.hover(|s| s.bg(theme::c(theme::HOVER))))
@@ -762,8 +767,8 @@ fn title_block(title: String, subtitle: String) -> AnyElement {
                 .w_full()
                 .min_w_0()
                 .whitespace_nowrap()
-                .text_size(px(21.0))
-                .line_height(px(26.0))
+                .text_size(px(theme::FS_PAGE_TITLE))
+                .line_height(px(theme::PAGE_TITLE_LINE))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(title),
         )
@@ -772,7 +777,7 @@ fn title_block(title: String, subtitle: String) -> AnyElement {
                 .w_full()
                 .min_w_0()
                 .whitespace_nowrap()
-                .text_size(px(theme::FS_MICRO + 0.5))
+                .text_size(px(theme::FS_PAGE_SUBTITLE))
                 .text_color(theme::c(theme::TEXT_MUTED))
                 .child(subtitle),
         )
