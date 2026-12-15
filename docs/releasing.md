@@ -67,8 +67,7 @@ The publish job downloads both artifacts, runs `sha256sum`, and calls
 `gh release create` with:
 
 - the tag as title
-- `--prerelease --latest=false` when the tag contains a hyphen (for example
-  `v0.2.0-rc.1`), otherwise `--latest`
+- `--latest`
 - a short plain-text description
 
 ## Verify a release
