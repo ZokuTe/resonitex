@@ -33,7 +33,7 @@ These are deliberate gaps rather than half-working features:
 - Chat attachments are capped at 25 MiB; recorded voice messages are capped at
   10 MiB.
 - Mod management does not yet support enable/disable toggles, drag-and-drop
-  installation, dependency resolution, or RML/Harmony version alerts.
+  installation, or dependency resolution.
 - One signed-in account at a time.
 - Wayland only. X11 support is disabled at build time.
 

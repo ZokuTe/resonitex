@@ -83,9 +83,11 @@ on-disk layout:
 - explicit `resonite-mod` tests for parsing, path containment, checksum/filename
   discovery, store persistence, merge repair, and transactional install.
 
-Not implemented (matching Resolute's own unimplemented list): enable/disable
-toggling, drag-and-drop installation, automatic dependency resolution, and
-RML/Harmony version alerts.
+RML/Harmony alerts are implemented as a Resonitex addition: missing,
+unknown-version, and outdated prerequisites are shown in the Mods page and rail
+badge, using the highest manifest semver including prereleases. Not implemented
+(matching Resolute's own unimplemented list): enable/disable toggling,
+drag-and-drop installation, and automatic dependency resolution.
 
 ## Recommendations for Resonitex
 

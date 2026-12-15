@@ -9,7 +9,7 @@ use resonite_mod::{Mod, ModArtifact, ModVersion, unknown_version};
 use semver::Version;
 
 use crate::format;
-use crate::mods::{ModAction, ModsEvent};
+use crate::mods::{HARMONY_MOD_ID, ModAction, ModsEvent, PrereqState, RML_MOD_ID, prereq_state};
 use crate::state::{Dialog, ModProgressView, ModsFilter, Page, Root, UiEvent};
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, rtf_label};
@@ -97,6 +97,7 @@ impl Root {
             .bg(theme::c(theme::BG))
             .child(header)
             .child(warning)
+            .child(self.render_mods_prereq_alert(cx))
             .child(content);
 
         if let Some(rmod) = selected {
@@ -347,6 +348,107 @@ impl Root {
             .into_any_element()
     }
 
+    pub(crate) fn mods_prereq_alert_count(&self) -> u32 {
+        self.mods_prereq_issues().len() as u32
+    }
+
+    fn mods_prereq_issues(&self) -> Vec<PrereqIssue> {
+        [(RML_MOD_ID, "mods-rlm"), (HARMONY_MOD_ID, "mods-harmony")]
+            .into_iter()
+            .filter_map(|(mod_id, label_key)| {
+                let rmod = self.mods_map.get(mod_id)?;
+                let latest = rmod.latest_semver()?.clone();
+                let state = prereq_state(rmod)?;
+                Some(PrereqIssue {
+                    mod_id,
+                    label_key,
+                    state,
+                    latest,
+                })
+            })
+            .collect()
+    }
+
+    fn render_mods_prereq_alert(&self, cx: &mut Context<Self>) -> AnyElement {
+        let issues = self.mods_prereq_issues();
+        if issues.is_empty() {
+            return div().into_any_element();
+        }
+        let mut rows = div().flex().flex_col().gap(px(6.0));
+        for issue in issues {
+            let name = self.l10n.text(issue.label_key);
+            let latest_text = issue.latest.to_string();
+            let (text, action_key) = match &issue.state {
+                PrereqState::Missing => (
+                    self.l10n.text_with(
+                        "mods-prereq-missing",
+                        &[("name", name.as_str()), ("latest", latest_text.as_str())],
+                    ),
+                    "mods-install",
+                ),
+                PrereqState::Unknown { .. } => (
+                    self.l10n.text_with(
+                        "mods-prereq-unknown",
+                        &[("name", name.as_str()), ("latest", latest_text.as_str())],
+                    ),
+                    "mods-update",
+                ),
+                PrereqState::Outdated {
+                    installed,
+                    latest: _,
+                } => (
+                    self.l10n.text_with(
+                        "mods-prereq-outdated",
+                        &[
+                            ("name", name.as_str()),
+                            ("installed", installed.to_string().as_str()),
+                            ("latest", latest_text.as_str()),
+                        ],
+                    ),
+                    "mods-update",
+                ),
+            };
+            let action_label = self.l10n.text(action_key);
+            let mod_id = issue.mod_id;
+            let target = issue.latest.clone();
+            rows = rows.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(icon("alert", 14.0, theme::c(theme::YELLOW)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(theme::FS_SMALL))
+                            .line_height(px(17.0))
+                            .text_color(theme::c(theme::TEXT_DIM))
+                            .child(text),
+                    )
+                    .child(mod_action_button(
+                        ElementId::Name(format!("mods-prereq-alert-{mod_id}").into()),
+                        action_label,
+                        true,
+                        cx.listener(move |this, _, _, cx| {
+                            this.mods_request_install(mod_id, Some(target.clone()), cx);
+                        }),
+                    )),
+            );
+        }
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .px(px(18.0))
+            .py(px(10.0))
+            .border_b_1()
+            .border_color(theme::c(theme::BORDER))
+            .bg(theme::c(theme::PANEL))
+            .child(rows)
+            .into_any_element()
+    }
+
     fn render_mods_filters(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let active_filter = self.mods_filter;
         let active_category = self.mods_category.clone();
@@ -422,14 +524,6 @@ impl Root {
                 .into_any_element(),
         );
 
-        let rlm_installed = self
-            .mods_map
-            .get("com.resonitemodloader.ResoniteModLoader")
-            .is_some_and(|rmod| rmod.is_installed());
-        let harmony_installed = self
-            .mods_map
-            .get("net.pardeike.harmony")
-            .is_some_and(|rmod| rmod.is_installed());
         let mut prereq = div()
             .px(px(14.0))
             .pt(px(12.0))
@@ -438,26 +532,32 @@ impl Root {
             .flex_col()
             .gap(px(6.0))
             .child(section_label(self.l10n.text("mods-prerequisites")));
-        prereq = prereq.child(prereq_row(
-            "mods-prereq-rlm",
-            self.l10n.text("mods-rlm"),
-            rlm_installed,
-            self.l10n.text("mods-installed"),
-            self.l10n.text("mods-install-rlm"),
-            cx.listener(|this, _, _, cx| {
-                this.mods_request_install("com.resonitemodloader.ResoniteModLoader", None, cx);
-            }),
-        ));
-        prereq = prereq.child(prereq_row(
-            "mods-prereq-harmony",
-            self.l10n.text("mods-harmony"),
-            harmony_installed,
-            self.l10n.text("mods-installed"),
-            self.l10n.text("mods-install-harmony"),
-            cx.listener(|this, _, _, cx| {
-                this.mods_request_install("net.pardeike.harmony", None, cx);
-            }),
-        ));
+        for (mod_id, label_key, row_id) in [
+            (RML_MOD_ID, "mods-rlm", "mods-prereq-rlm"),
+            (HARMONY_MOD_ID, "mods-harmony", "mods-prereq-harmony"),
+        ] {
+            let rmod = self.mods_map.get(mod_id);
+            let state = rmod.and_then(prereq_state);
+            let installed_latest = rmod.is_some_and(|rmod| rmod.is_installed()) && state.is_none();
+            let action_label = if installed_latest {
+                self.l10n.text("mods-installed")
+            } else if matches!(state, Some(PrereqState::Missing) | None) {
+                self.l10n.text("mods-install")
+            } else {
+                self.l10n.text("mods-update")
+            };
+            let target = rmod.and_then(|rmod| rmod.latest_semver().cloned());
+            prereq = prereq.child(prereq_row(
+                row_id,
+                self.l10n.text(label_key),
+                installed_latest,
+                self.l10n.text("mods-installed"),
+                action_label,
+                cx.listener(move |this, _, _, cx| {
+                    this.mods_request_install(mod_id, target.clone(), cx);
+                }),
+            ));
+        }
         rows.push(prereq.into_any_element());
 
         div()
@@ -1934,6 +2034,13 @@ impl Root {
         });
         mods
     }
+}
+
+struct PrereqIssue {
+    mod_id: &'static str,
+    label_key: &'static str,
+    state: PrereqState,
+    latest: Version,
 }
 
 // ---------------------------------------------------------------- helpers

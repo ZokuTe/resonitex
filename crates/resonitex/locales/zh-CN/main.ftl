@@ -779,3 +779,6 @@ mods-website = 官网
 mods-working = 处理中…
 nav-mods = 模组
 settings-mods-title = 模组
+mods-prereq-missing = 未安装 { $name }。最新版本是 v{ $latest }。
+mods-prereq-unknown = 已安装 { $name }，但无法识别其版本。最新版本是 v{ $latest }。
+mods-prereq-outdated = { $name } { $installed } 低于最新版本 { $latest }。

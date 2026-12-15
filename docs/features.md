@@ -178,8 +178,11 @@ Manifest, with the same on-disk layout Resolute uses (`rml_mods/`, `rml_libs/`,
   auto-detect, choose folder, open folders, custom manifest URL, and a one-click
   RML launch option.
 - **Prerequisites**: the filter panel shows RML and Harmony installation state
-  and can install `com.resonitemodloader.ResoniteModLoader` and
-  `net.pardeike.harmony` from the manifest.
+  and can install or update `com.resonitemodloader.ResoniteModLoader` and
+  `net.pardeike.harmony`. A warning strip and the Mods rail badge flag missing,
+  unknown-version, or outdated prerequisites, with a one-click action. Latest
+  means the highest manifest semver, including prereleases, because the loader
+  ecosystem tracks fast Resonite updates with prerelease builds.
 - **Storage**: installed state is machine-level in
   `$XDG_DATA_HOME/resonitex/mods.db`, separate from per-account chat databases;
   the manifest cache is in `$XDG_CACHE_HOME/resonitex/mod-manifest.json`.
@@ -187,7 +190,7 @@ Manifest, with the same on-disk layout Resolute uses (`rml_mods/`, `rml_libs/`,
   network, or mod store.
 
 Not yet implemented: enable/disable toggles, drag-and-drop Mod installation,
-automatic dependency resolution, and RML/Harmony version alerts.
+and automatic dependency resolution.
 
 The backend lives in the `resonite-mod` workspace crate; architecture and
 Resolute compatibility notes are in [mod-management/README.md](mod-management/README.md).

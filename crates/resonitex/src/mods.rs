@@ -20,6 +20,39 @@ use tokio::sync::Mutex;
 
 use crate::state::UiEvent;
 
+pub const RML_MOD_ID: &str = "com.resonitemodloader.ResoniteModLoader";
+pub const HARMONY_MOD_ID: &str = "net.pardeike.harmony";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrereqState {
+    Missing,
+    Unknown { latest: Version },
+    Outdated { installed: Version, latest: Version },
+}
+
+/// Evaluate whether RML/Harmony needs attention. Latest means the highest
+/// semver in the manifest, including prereleases: Resonite updates frequently
+/// and the loader ecosystem tracks those updates with prerelease builds.
+pub fn prereq_state(rmod: &Mod) -> Option<PrereqState> {
+    let latest = rmod.latest_semver()?;
+    if *latest == resonite_mod::unknown_version() {
+        return None;
+    }
+    match rmod.installed_version.as_ref() {
+        None => Some(PrereqState::Missing),
+        Some(installed) if *installed == resonite_mod::unknown_version() => {
+            Some(PrereqState::Unknown {
+                latest: latest.clone(),
+            })
+        }
+        Some(installed) if latest > installed => Some(PrereqState::Outdated {
+            installed: installed.clone(),
+            latest: latest.clone(),
+        }),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModAction {
     Install,
@@ -408,18 +441,31 @@ pub fn demo_mods() -> ModIndex {
         &["core", "library"],
         None,
         None,
-        Some(("2.3.3", "")),
-        vec![(
-            "2.3.3",
-            version(
-                "2.3.3",
-                vec![artifact("Harmony.dll", &hash_b)],
-                Some("https://harmony.pardeike.net/"),
-                None,
-                &[],
-                &[],
+        Some(("2.4.3", "")),
+        vec![
+            (
+                "3.0.0-rc.9",
+                version(
+                    "3.0.0-rc.9",
+                    vec![artifact("0Harmony.dll", &hash_c)],
+                    Some("https://harmony.pardeike.net/"),
+                    Some("Prerelease tuned for the latest Resonite update."),
+                    &[],
+                    &[],
+                ),
             ),
-        )],
+            (
+                "2.4.3",
+                version(
+                    "2.4.3",
+                    vec![artifact("Harmony.dll", &hash_b)],
+                    Some("https://harmony.pardeike.net/"),
+                    None,
+                    &[],
+                    &[],
+                ),
+            ),
+        ],
     );
     add(
         &mut index,
@@ -495,6 +541,47 @@ mod tests {
         let mods = demo_mods();
         assert!(mods.values().any(|rmod| rmod.has_update()));
         assert!(mods.values().any(|rmod| rmod.is_unrecognized()));
-        assert!(mods.contains_key("com.resonitemodloader.ResoniteModLoader"));
+        assert!(mods.contains_key(RML_MOD_ID));
+    }
+
+    fn prereq_mod(installed: Option<&str>, latest: &str) -> Mod {
+        let latest_version = Version::parse(latest).unwrap();
+        let mut versions = std::collections::BTreeMap::new();
+        versions.insert(
+            latest_version.clone(),
+            ModVersion {
+                semver: latest_version,
+                ..Default::default()
+            },
+        );
+        Mod {
+            id: RML_MOD_ID.into(),
+            name: "RML".into(),
+            versions,
+            installed_version: installed.map(|value| Version::parse(value).unwrap()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn prerequisites_use_the_latest_version_including_prereleases() {
+        let outdated = prereq_mod(Some("2.4.3"), "3.0.0-rc.9");
+        assert_eq!(
+            prereq_state(&outdated),
+            Some(PrereqState::Outdated {
+                installed: Version::parse("2.4.3").unwrap(),
+                latest: Version::parse("3.0.0-rc.9").unwrap(),
+            })
+        );
+        let current = prereq_mod(Some("3.0.0-rc.9"), "3.0.0-rc.9");
+        assert_eq!(prereq_state(&current), None);
+        assert_eq!(
+            prereq_state(&prereq_mod(None, "5.0.5")),
+            Some(PrereqState::Missing)
+        );
+        assert!(matches!(
+            prereq_state(&prereq_mod(Some("0.0.0-unknown"), "5.0.5")),
+            Some(PrereqState::Unknown { .. })
+        ));
     }
 }

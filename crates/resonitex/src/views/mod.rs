@@ -248,6 +248,8 @@ impl Root {
             let label = self.page_label(page);
             let badge = if page == Page::Chats {
                 self.unread_total()
+            } else if page == Page::Mods {
+                self.mods_prereq_alert_count()
             } else {
                 0
             };

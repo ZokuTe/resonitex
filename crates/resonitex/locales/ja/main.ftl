@@ -779,3 +779,6 @@ mods-website = ウェブサイト
 mods-working = 処理中…
 nav-mods = Mod
 settings-mods-title = Mod
+mods-prereq-missing = { $name } がインストールされていません。最新版は v{ $latest } です。
+mods-prereq-unknown = { $name } はインストールされていますが、バージョンを識別できません。最新版は v{ $latest } です。
+mods-prereq-outdated = { $name } { $installed } は最新版 { $latest } より古いです。
