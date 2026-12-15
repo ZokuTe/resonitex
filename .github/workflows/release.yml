@@ -123,11 +123,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          flags=(--latest)
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            flags=(--prerelease --latest=false)
+          fi
           gh release create "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" \
             dist/*.tar.gz dist/*.zip dist/SHA256SUMS \
             --title "$GITHUB_REF_NAME" \
-            --latest \
+            "${flags[@]}" \
             --notes "$GITHUB_REF_NAME release.
 
           Prebuilt binaries:

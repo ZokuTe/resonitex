@@ -12,15 +12,15 @@ Resonitex uses semantic versioning. The workspace version lives in the root
 
 ```toml
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0-rc.1"
 ```
 
 Both crates inherit it with `version.workspace = true`. Tags add a `v` prefix and
 must match the Cargo version:
 
 ```text
-Cargo: 0.1.0
-Tag:   v0.1.0
+Cargo: 0.2.0-rc.1
+Tag:   v0.2.0-rc.1
 ```
 
 Tags are immutable once published. If a build is wrong, cut the next version
@@ -44,8 +44,8 @@ instead of moving an existing release tag.
 6. Create and push an annotated tag:
 
    ```sh
-   git tag -a v0.1.0 -m "Resonitex v0.1.0"
-   git push origin v0.1.0
+   git tag -a v0.2.0-rc.1 -m "Resonitex v0.2.0-rc.1"
+   git push origin v0.2.0-rc.1
    ```
 
 The tag push starts the release workflow. The `main` push starts the normal CI
@@ -67,20 +67,21 @@ The publish job downloads both artifacts, runs `sha256sum`, and calls
 `gh release create` with:
 
 - the tag as title
-- `--latest`
+- `--prerelease --latest=false` when the tag contains a hyphen (for example
+  `v0.2.0-rc.1`), otherwise `--latest`
 - a short plain-text description
 
 ## Verify a release
 
 ```sh
-gh release view v0.1.0 --json name,tagName,isPrerelease,assets
+gh release view v0.2.0-rc.1 --json name,tagName,isPrerelease,assets
 ```
 
 Download and verify the checksums:
 
 ```sh
 mkdir -p /tmp/resonitex-release
-gh release download v0.1.0 \
+gh release download v0.2.0-rc.1 \
   --repo ZokuTe/resonitex \
   --dir /tmp/resonitex-release
 cd /tmp/resonitex-release
@@ -90,7 +91,7 @@ sha256sum -c SHA256SUMS
 A final smoke test on Linux:
 
 ```sh
-tar -xzf resonitex-v0.1.0-x86_64-linux.tar.gz
+tar -xzf resonitex-v0.2.0-rc.1-x86_64-linux.tar.gz
 ./resonitex --demo
 ```
 
@@ -100,8 +101,8 @@ If the build or packaging step fails before anything is published, fix the issue
 on `main`, then move the tag to the new commit and push it again:
 
 ```sh
-git tag -fa v0.1.0 -m "Resonitex v0.1.0"
-git push origin v0.1.0 --force
+git tag -fa v0.2.0-rc.1 -m "Resonitex v0.2.0-rc.1"
+git push origin v0.2.0-rc.1 --force
 ```
 
 Only move a tag if the release has **not** been published yet. Once a release is
@@ -118,7 +119,7 @@ If the release was created but some assets are missing, upload the missing files
 manually:
 
 ```sh
-gh release upload v0.1.0 \
+gh release upload v0.2.0-rc.1 \
   /tmp/resonitex-release/*.tar.gz \
   /tmp/resonitex-release/*.zip \
   /tmp/resonitex-release/SHA256SUMS \
@@ -136,12 +137,12 @@ gh run download <run-id> --repo ZokuTe/resonitex --dir dist
 cd dist
 sha256sum *.tar.gz *.zip > SHA256SUMS
 
-gh release create v0.1.0 \
+gh release create v0.2.0-rc.1 \
   --repo ZokuTe/resonitex \
   *.tar.gz *.zip SHA256SUMS \
-  --title v0.1.0 \
+  --title v0.2.0-rc.1 \
   --latest \
-  --notes "v0.1.0 release.
+  --notes "v0.2.0-rc.1 release.
 
 Prebuilt binaries:
 - Linux x86_64 (Wayland)
