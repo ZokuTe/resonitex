@@ -217,7 +217,7 @@ pub fn alpha(hex: u32, alpha: f32) -> Rgba {
 }
 
 pub const TITLEBAR_HEIGHT: f32 = 44.0;
-pub const WINDOW_RADIUS: f32 = 12.0;
+pub const WINDOW_RADIUS: f32 = 18.0;
 pub const HEADER_HEIGHT: f32 = 88.0;
 pub const CHAT_HEADER_HEIGHT: f32 = 72.0;
 pub const COMPACT_HEADER_HEIGHT: f32 = 56.0;

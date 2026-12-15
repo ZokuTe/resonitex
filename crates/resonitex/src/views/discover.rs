@@ -9,8 +9,8 @@ use crate::state::Root;
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
 use crate::ui::widgets::{
-    badge, card_grid, empty_state, icon, icon_button, pill_group, pill_group_divider,
-    primary_button, secondary_button, section_label,
+    badge, card_grid, empty_state, group_icon_button, icon, icon_button, pill_group,
+    pill_group_divider, primary_button, secondary_button, section_label,
 };
 
 const FILTER_WIDTH: f32 = 198.0;
@@ -159,9 +159,9 @@ impl Root {
         let active_category = self.discover_category;
         let mut rows = vec![
             div()
-                .px(px(14.0))
-                .pt(px(16.0))
-                .pb(px(4.0))
+                .px(px(16.0))
+                .pt(px(20.0))
+                .pb(px(6.0))
                 .child(section_label(self.l10n.text("discover-sources")))
                 .into_any_element(),
         ];
@@ -177,9 +177,9 @@ impl Root {
         }
         rows.push(
             div()
-                .px(px(14.0))
-                .pt(px(16.0))
-                .pb(px(4.0))
+                .px(px(16.0))
+                .pt(px(20.0))
+                .pb(px(6.0))
                 .child(section_label(self.l10n.text("discover-categories")))
                 .into_any_element(),
         );
@@ -268,23 +268,21 @@ impl Root {
                     .child(self.discover_search.clone()),
             )
             .child(pill_group(vec![
-                icon_button(
+                group_icon_button(
                     "discover-search",
                     "search",
-                    14.0,
                     theme::c(theme::TEXT_MUTED),
+                    false,
                     cx.listener(|this, _, _, cx| this.run_discover_search(cx)),
-                )
-                .into_any_element(),
+                ),
                 pill_group_divider(),
-                icon_button(
+                group_icon_button(
                     "discover-refresh",
                     "refresh",
-                    14.0,
                     theme::c(theme::TEXT_MUTED),
+                    false,
                     cx.listener(|this, _, _, cx| this.reload_discover(cx)),
-                )
-                .into_any_element(),
+                ),
             ]));
 
         if narrow {
@@ -698,7 +696,7 @@ fn filter_row(
         .gap(px(9.0))
         .h(px(36.0))
         .mx(px(8.0))
-        .px(px(10.0))
+        .px(px(8.0))
         .rounded_full()
         .cursor_pointer()
         .when(selected, |el| el.bg(theme::c(theme::accent_wash())))

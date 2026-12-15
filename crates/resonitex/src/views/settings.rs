@@ -1139,11 +1139,11 @@ impl Root {
                             .flex()
                             .items_center()
                             .h(px(36.0))
+                            .p(px(3.0))
                             .rounded_full()
                             .bg(theme::c(theme::PANEL_SOFT))
                             .border_1()
                             .border_color(theme::c(theme::BORDER))
-                            .overflow_hidden()
                             .child(settings_group_button(
                                 "settings-mods-detect",
                                 self.l10n.text("mods-path-detect"),
@@ -1161,11 +1161,11 @@ impl Root {
                             .flex()
                             .items_center()
                             .h(px(36.0))
+                            .p(px(3.0))
                             .rounded_full()
                             .bg(theme::c(theme::PANEL_SOFT))
                             .border_1()
                             .border_color(theme::c(theme::BORDER))
-                            .overflow_hidden()
                             .child(settings_group_button(
                                 "settings-mods-open",
                                 self.l10n.text("mods-open-folder"),
@@ -1621,14 +1621,15 @@ fn settings_group_button(
         .flex()
         .items_center()
         .justify_center()
-        .h(px(36.0))
+        .h(px(30.0))
         .px(px(12.0))
+        .rounded_full()
         .cursor_pointer()
         .text_size(px(11.2))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(theme::c(theme::TEXT_DIM))
         .hover(|s| {
-            s.bg(theme::c(theme::HOVER))
+            s.bg(theme::alpha(theme::TEXT, 0.07))
                 .text_color(theme::c(theme::TEXT))
         })
         .on_click(on_click)
@@ -1639,7 +1640,8 @@ fn settings_group_button(
 fn settings_group_divider() -> AnyElement {
     div()
         .w(px(1.0))
-        .h(px(18.0))
+        .h(px(16.0))
+        .flex_shrink_0()
         .bg(theme::c(theme::BORDER))
         .into_any_element()
 }

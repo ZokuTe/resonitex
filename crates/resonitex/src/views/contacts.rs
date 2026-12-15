@@ -84,7 +84,7 @@ impl Root {
                 current_group = group.clone();
                 rows.push(
                     div()
-                        .px(px(14.0))
+                        .px(px(16.0))
                         .pt(px(12.0))
                         .pb(px(4.0))
                         .child(section_label(group))
@@ -349,7 +349,7 @@ impl Root {
             .w_full()
             .flex()
             .flex_col()
-            .px(px(24.0))
+            .px(px(20.0))
             .py(px(22.0))
             .gap(px(14.0));
 

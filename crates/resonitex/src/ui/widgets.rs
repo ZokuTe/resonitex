@@ -418,6 +418,33 @@ pub fn initials_avatar(id: &str, name: &str, size: f32) -> impl IntoElement {
         .child(initial)
 }
 
+/// Icon action for a connected pill group. The hit area is inset from the
+/// group border so hover/selected backgrounds are complete rounded pills.
+pub fn group_icon_button(
+    id: impl Into<ElementId>,
+    name: &'static str,
+    color: Rgba,
+    active: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(34.0))
+        .flex_shrink_0()
+        .rounded_full()
+        .cursor_pointer()
+        .when(active, |el| el.bg(theme::alpha(theme::accent(), 0.14)))
+        .when(!active, |el| {
+            el.hover(|s| s.bg(theme::alpha(theme::TEXT, 0.07)))
+        })
+        .on_click(on_click)
+        .child(icon(name, 15.0, color))
+        .into_any_element()
+}
+
 /// A connected pill container for icon actions, matching M3 Expressive
 /// connected button groups.
 pub fn pill_group(children: Vec<gpui::AnyElement>) -> impl IntoElement {
@@ -427,8 +454,8 @@ pub fn pill_group(children: Vec<gpui::AnyElement>) -> impl IntoElement {
         .justify_center()
         .flex_shrink_0()
         .h(px(theme::CONTROL_HEIGHT))
+        .p(px(3.0))
         .rounded_full()
-        .overflow_hidden()
         .border_1()
         .border_color(theme::c(theme::BORDER))
         .bg(theme::c(theme::PANEL_SOFT))
@@ -438,7 +465,7 @@ pub fn pill_group(children: Vec<gpui::AnyElement>) -> impl IntoElement {
 pub fn pill_group_divider() -> gpui::AnyElement {
     div()
         .w(px(1.0))
-        .h(px(18.0))
+        .h(px(16.0))
         .flex_shrink_0()
         .bg(theme::c(theme::BORDER))
         .into_any_element()

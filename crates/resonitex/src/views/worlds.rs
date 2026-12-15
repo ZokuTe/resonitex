@@ -9,8 +9,8 @@ use crate::state::{Root, WorldCategory};
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
 use crate::ui::widgets::{
-    badge, card_grid, empty_state, filter_pill, icon, icon_button, pill_group, pill_group_divider,
-    primary_button, secondary_button, section_label, tag,
+    badge, card_grid, empty_state, filter_pill, group_icon_button, icon, icon_button, pill_group,
+    pill_group_divider, primary_button, secondary_button, section_label, tag,
 };
 
 const CATEGORY_WIDTH: f32 = 198.0;
@@ -247,9 +247,9 @@ impl Root {
         for (section, categories) in sections {
             rows.push(
                 div()
-                    .px(px(14.0))
-                    .pt(px(15.0))
-                    .pb(px(5.0))
+                    .px(px(16.0))
+                    .pt(px(20.0))
+                    .pb(px(6.0))
                     .child(section_label(self.l10n.text(section)))
                     .into_any_element(),
             );
@@ -267,7 +267,7 @@ impl Root {
                         .gap(px(9.0))
                         .h(px(36.0))
                         .mx(px(8.0))
-                        .px(px(10.0))
+                        .px(px(8.0))
                         .rounded_full()
                         .cursor_pointer()
                         .when(selected, |el| el.bg(theme::c(theme::accent_wash())))
@@ -319,7 +319,6 @@ impl Root {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .pt(px(18.0))
                     .pb(px(12.0))
                     .children(rows),
             )
@@ -412,57 +411,51 @@ impl Root {
                     self.session_filters.min_active_users > 0,
                     cx.listener(|this, _, _, cx| this.cycle_min_active_users(cx)),
                 ))
-                .child(pill_group(vec![
-                    icon_button(
-                        "worlds-refresh",
-                        "refresh",
-                        14.0,
-                        theme::c(theme::TEXT_MUTED),
-                        cx.listener(|this, _, _, cx| this.reload_worlds(cx)),
-                    )
-                    .into_any_element(),
-                ]));
-        } else {
-            controls = controls.child(pill_group(vec![
-                icon_button(
+                .child(pill_group(vec![group_icon_button(
                     "worlds-refresh",
                     "refresh",
-                    14.0,
                     theme::c(theme::TEXT_MUTED),
+                    false,
                     cx.listener(|this, _, _, cx| this.reload_worlds(cx)),
-                )
-                .into_any_element(),
+                )]));
+        } else {
+            controls = controls.child(pill_group(vec![
+                group_icon_button(
+                    "worlds-refresh",
+                    "refresh",
+                    theme::c(theme::TEXT_MUTED),
+                    false,
+                    cx.listener(|this, _, _, cx| this.reload_worlds(cx)),
+                ),
                 pill_group_divider(),
-                icon_button(
+                group_icon_button(
                     "worlds-prev",
                     "chevron-left",
-                    14.0,
                     if can_prev {
                         theme::c(theme::TEXT_DIM)
                     } else {
                         theme::c(theme::TEXT_FAINT)
                     },
+                    false,
                     cx.listener(|this, _, _, cx| this.previous_worlds_page(cx)),
-                )
-                .into_any_element(),
+                ),
                 div()
                     .px(px(4.0))
                     .text_size(px(theme::FS_MICRO + 0.4))
                     .text_color(theme::c(theme::TEXT_MUTED))
                     .child(range_pager.clone())
                     .into_any_element(),
-                icon_button(
+                group_icon_button(
                     "worlds-next",
                     "chevron-right",
-                    14.0,
                     if can_next {
                         theme::c(theme::TEXT_DIM)
                     } else {
                         theme::c(theme::TEXT_FAINT)
                     },
+                    false,
                     cx.listener(|this, _, _, cx| this.load_more_worlds(cx)),
-                )
-                .into_any_element(),
+                ),
             ]));
         }
 

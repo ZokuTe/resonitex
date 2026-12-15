@@ -198,11 +198,11 @@ impl Root {
             .flex()
             .items_center()
             .h(px(40.0))
+            .p(px(3.0))
             .rounded_full()
             .bg(theme::c(theme::PANEL_SOFT))
             .border_1()
             .border_color(theme::c(theme::BORDER))
-            .overflow_hidden()
             .child(group_icon_button(
                 "mods-refresh",
                 "refresh",
@@ -274,7 +274,7 @@ impl Root {
                 .flex()
                 .items_center()
                 .gap(px(14.0))
-                .px(px(22.0))
+                .px(px(20.0))
                 .child(
                     div()
                         .flex_1()
@@ -581,7 +581,7 @@ impl Root {
             .gap(px(6.0))
             .child(
                 div()
-                    .px(px(6.0))
+                    .px(px(8.0))
                     .child(section_label(self.l10n.text("mods-prerequisites"))),
             );
         for (mod_id, label_key, row_id) in [
@@ -621,7 +621,7 @@ impl Root {
             .gap(px(4.0))
             .child(
                 div()
-                    .px(px(9.0))
+                    .px(px(8.0))
                     .pb(px(3.0))
                     .child(section_label(self.l10n.text("mods-legend-title"))),
             );
@@ -637,7 +637,7 @@ impl Root {
                     .items_center()
                     .gap(px(8.0))
                     .h(px(26.0))
-                    .px(px(9.0))
+                    .px(px(8.0))
                     .child(icon(icon_name, 15.0, theme::c(color)))
                     .child(
                         div()
@@ -2225,11 +2225,14 @@ fn group_icon_button(
         .flex()
         .items_center()
         .justify_center()
-        .w(px(40.0))
-        .h(px(38.0))
+        .size(px(34.0))
+        .rounded_full()
+        .flex_shrink_0()
         .cursor_pointer()
-        .when(active, |el| el.bg(theme::alpha(theme::accent(), 0.12)))
-        .when(!active, |el| el.hover(|s| s.bg(theme::c(theme::HOVER))))
+        .when(active, |el| el.bg(theme::alpha(theme::accent(), 0.14)))
+        .when(!active, |el| {
+            el.hover(|s| s.bg(theme::alpha(theme::TEXT, 0.07)))
+        })
         .tooltip(move |_window, cx| {
             cx.new(|_| TextTooltip {
                 text: tooltip.clone(),
@@ -2241,7 +2244,11 @@ fn group_icon_button(
 }
 
 fn group_divider() -> impl IntoElement {
-    div().w(px(1.0)).h(px(18.0)).bg(theme::c(theme::BORDER))
+    div()
+        .w(px(1.0))
+        .h(px(16.0))
+        .flex_shrink_0()
+        .bg(theme::c(theme::BORDER))
 }
 
 fn mod_status_label(rmod: &Mod, l10n: &crate::i18n::Localizer) -> String {
@@ -2358,7 +2365,7 @@ fn version_chip(
 fn filter_section(title: String) -> AnyElement {
     div()
         .px(px(16.0))
-        .pt(px(18.0))
+        .pt(px(20.0))
         .pb(px(6.0))
         .child(section_label(title))
         .into_any_element()
@@ -2379,7 +2386,7 @@ fn filter_row(
         .gap(px(9.0))
         .h(px(36.0))
         .mx(px(8.0))
-        .px(px(11.0))
+        .px(px(8.0))
         .rounded_full()
         .cursor_pointer()
         .when(selected, |el| el.bg(theme::c(theme::accent_wash())))
@@ -2435,7 +2442,7 @@ fn toggle_row(
         .justify_between()
         .gap(px(8.0))
         .h(px(38.0))
-        .px(px(11.0))
+        .px(px(8.0))
         .rounded_full()
         .cursor_pointer()
         .hover(|s| s.bg(theme::c(theme::HOVER)))
@@ -2488,7 +2495,7 @@ fn prereq_row(
         .justify_between()
         .gap(px(6.0))
         .h(px(40.0))
-        .px(px(9.0))
+        .px(px(8.0))
         .rounded(px(12.0))
         .bg(theme::c(theme::PANEL_SOFT))
         .child(

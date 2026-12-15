@@ -87,7 +87,7 @@ impl Root {
                 .min_h_0()
                 .overflow_y_scroll()
                 .px(px(20.0))
-                .pt(px(28.0))
+                .pt(px(22.0))
                 .pb(px(20.0))
                 .flex()
                 .flex_col()
