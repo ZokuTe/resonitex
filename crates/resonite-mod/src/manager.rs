@@ -355,18 +355,76 @@ impl ModManager {
     }
 
     pub async fn discover(&self) -> Result<ModIndex> {
-        let base = self.require_base().await?.to_path_buf();
-        let loaded = self.load_all(false).await?;
-        let index = loaded.mods;
-        let base_for_task = base.clone();
-        let discovered = tokio::task::spawn_blocking(move || discover_mods(&base_for_task, &index))
-            .await
-            .map_err(|error| Error::Task(error.to_string()))??;
-        for rmod in discovered.values() {
-            self.store.save(rmod)?;
-        }
+        let (discovered, _) = self.sync_discovered().await?;
         info!(count = discovered.len(), "discovered installed mods");
         Ok(discovered)
+    }
+
+    /// Scan the Resonite folders, save any installed/unrecognized mods, and
+    /// remove records whose files disappeared. Used by the folder watcher so
+    /// external add/delete/rename operations are reflected without a manual
+    /// refresh.
+    pub async fn sync(&self) -> Result<LoadedMods> {
+        let (_, loaded) = self.sync_discovered().await?;
+        Ok(loaded)
+    }
+
+    async fn sync_discovered(&self) -> Result<(ModIndex, LoadedMods)> {
+        let base = self.require_base().await?.to_path_buf();
+        let LoadedMods {
+            mut mods,
+            mut removed,
+        } = self.load_all(false).await?;
+        let scan_index = mods.clone();
+        let base_for_task = base.clone();
+        let discovered =
+            tokio::task::spawn_blocking(move || discover_mods(&base_for_task, &scan_index))
+                .await
+                .map_err(|error| Error::Task(error.to_string()))??;
+        let stale_removed = self.reconcile_discovered(&mut mods, &discovered)?;
+        removed.extend(stale_removed);
+        Ok((discovered, LoadedMods { mods, removed }))
+    }
+
+    fn reconcile_discovered(&self, mods: &mut ModIndex, discovered: &ModIndex) -> Result<Vec<Mod>> {
+        for rmod in discovered.values() {
+            self.store.save(rmod)?;
+            mods.insert(rmod.id.clone(), rmod.clone());
+        }
+
+        let mut removed = Vec::new();
+        let stale_unrecognized: Vec<String> = mods
+            .values()
+            .filter(|rmod| rmod.is_unrecognized() && !discovered.contains_key(&rmod.id))
+            .map(|rmod| rmod.id.clone())
+            .collect();
+        for id in stale_unrecognized {
+            if let Some(rmod) = mods.remove(&id) {
+                self.store.remove(&id)?;
+                removed.push(rmod);
+            }
+        }
+
+        // A recognized mod whose files were deleted or no longer match any
+        // known artifact is no longer installed; keep the manifest entry but
+        // drop the stale installed state and database row.
+        let missing_installed: Vec<String> = mods
+            .values()
+            .filter(|rmod| {
+                !rmod.is_unrecognized()
+                    && rmod.installed_version.is_some()
+                    && !discovered.contains_key(&rmod.id)
+            })
+            .map(|rmod| rmod.id.clone())
+            .collect();
+        for id in missing_installed {
+            if let Some(rmod) = mods.get_mut(&id) {
+                rmod.installed_version = None;
+                rmod.active = false;
+            }
+            self.store.remove(&id)?;
+        }
+        Ok(removed)
     }
 
     pub async fn hash_file(path: impl AsRef<Path> + Send + 'static) -> Result<String> {
@@ -638,6 +696,40 @@ mod tests {
             authors: vec![ModAuthor::unknown()],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn reconcile_prunes_deleted_files_and_clears_missing_installed_state() {
+        let base = temp_base("reconcile");
+        let manager = ModManager::new(
+            &base,
+            ModStore::open_in_memory().unwrap(),
+            reqwest::Client::new(),
+            ManifestConfig::default(),
+        );
+        let unrecognized = Mod::new_unrecognized("Gone.dll", "rml_mods", &"a".repeat(64));
+        let mut known = one_artifact_mod("https://example.com/Example.dll", b"old");
+        let version = Version::parse("1.0.0").unwrap();
+        known.installed_version = Some(version);
+        known.active = true;
+        manager.store().save(&unrecognized).unwrap();
+        manager.store().save(&known).unwrap();
+        let mut mods = ModIndex::new();
+        mods.insert(unrecognized.id.clone(), unrecognized.clone());
+        mods.insert(known.id.clone(), known.clone());
+        let discovered = ModIndex::new();
+        let removed = manager
+            .reconcile_discovered(&mut mods, &discovered)
+            .unwrap();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].id, unrecognized.id);
+        assert!(!mods.contains_key(&unrecognized.id));
+        assert!(manager.store().get(&unrecognized.id).unwrap().is_none());
+        let kept = mods.get(&known.id).unwrap();
+        assert!(kept.installed_version.is_none());
+        assert!(!kept.active);
+        assert!(manager.store().get(&known.id).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[tokio::test]

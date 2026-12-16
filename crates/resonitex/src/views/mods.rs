@@ -1642,12 +1642,7 @@ impl Root {
                         self.mods_map = loaded.mods;
                         self.mods_error = None;
                         self.mods_loaded = true;
-                        if let Some(selected) = self.mods_selected.clone()
-                            && !self.mods_map.contains_key(&selected)
-                        {
-                            self.mods_selected = None;
-                            self.mods_selected_version = None;
-                        }
+                        self.drop_stale_mod_selection();
                         if !self.demo
                             && !self.prefs.mods_auto_discovered
                             && !self.mods_discovering
@@ -1686,6 +1681,29 @@ impl Root {
                             self.l10n
                                 .text_with("mods-discover-failed", &[("error", error.as_str())]),
                         );
+                    }
+                }
+                cx.notify();
+            }
+            ModsEvent::FolderChanged => {
+                self.sync_mods_folder(cx);
+            }
+            ModsEvent::Synced { seq, result } => {
+                if seq != self.mods_sync_seq {
+                    return;
+                }
+                self.mods_syncing = false;
+                match result {
+                    Ok(loaded) => {
+                        self.mods_map = loaded.mods;
+                        self.mods_loaded = true;
+                        self.mods_error = None;
+                        self.drop_stale_mod_selection();
+                        self.mods
+                            .watch_folder(self.mods_effective_path(), self.demo);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "mod folder sync failed");
                     }
                 }
                 cx.notify();
@@ -1772,6 +1790,7 @@ impl Root {
     }
 
     pub(crate) fn load_demo_mods(&mut self, cx: &mut Context<Self>) {
+        self.mods.watch_folder(None, true);
         self.mods_map = crate::mods::demo_mods();
         self.mods_loaded = true;
         self.mods_loading = false;
@@ -1789,8 +1808,51 @@ impl Root {
         self.mods_loading = true;
         self.mods_error = None;
         let base = self.mods_base_dest();
+        self.mods.watch_folder(base.clone(), self.demo);
         let manifest = self.mods_manifest_url();
         self.mods.load_all(base, manifest, bypass_cache, seq);
+        cx.notify();
+    }
+
+    fn drop_stale_mod_selection(&mut self) {
+        if let Some(selected) = self.mods_selected.clone()
+            && !self.mods_map.contains_key(&selected)
+        {
+            self.mods_selected = None;
+            self.mods_selected_version = None;
+            return;
+        }
+        if let (Some(selected), Some(version)) = (
+            self.mods_selected.as_deref(),
+            self.mods_selected_version.as_ref(),
+        ) {
+            let version_valid = self
+                .mods_map
+                .get(selected)
+                .is_some_and(|rmod| rmod.versions.contains_key(version));
+            if !version_valid {
+                self.mods_selected_version = None;
+            }
+        }
+    }
+
+    fn sync_mods_folder(&mut self, cx: &mut Context<Self>) {
+        if self.demo
+            || self.mods_syncing
+            || self.mods_loading
+            || self.mods_discovering
+            || !self.mods_operations.is_empty()
+        {
+            return;
+        }
+        let Some(base) = self.mods_effective_path().filter(|path| path.is_dir()) else {
+            return;
+        };
+        self.mods_syncing = true;
+        self.mods_sync_seq = self.mods_sync_seq.wrapping_add(1);
+        let seq = self.mods_sync_seq;
+        let manifest = self.mods_manifest_url();
+        self.mods.sync(Some(base), manifest, seq);
         cx.notify();
     }
 
@@ -2131,6 +2193,8 @@ impl Root {
         let path = child.map(|child| base.join(child)).unwrap_or(base);
         if child.is_some() {
             let _ = std::fs::create_dir_all(&path);
+            self.mods
+                .watch_folder(self.mods_effective_path(), self.demo);
         }
         let _ = open::that(path);
     }

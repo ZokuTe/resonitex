@@ -174,7 +174,10 @@ Manifest, with the same on-disk layout Resolute uses (`rml_mods/`, `rml_libs/`,
   `rml_libs/`. Unknown files are retained as Unrecognized mods rather than
   ignored; matching unrecognized records are repaired into known mods on the
   next load. Discovery runs once automatically after a valid path becomes
-  available and can be repeated from the header.
+  available and can be repeated from the header. The mod folders are watched
+  with `notify`; external adds/deletes/renames are debounced and reconciled
+  silently so deleted files disappear from the list and selected details close
+  safely.
 - **Resonite path**: uses Steam detection from `game.rs`; a detected path can
   be overridden with a folder picker. The page warns when the path is missing,
   and can open `rml_mods/` or `Libraries/`. Settings → Game exposes

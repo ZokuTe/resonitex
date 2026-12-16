@@ -163,6 +163,11 @@ pub fn mods_by_filename(
 
 fn find_known_mod<'a>(index: &'a ModIndex, filename: &OsString) -> Option<&'a Mod> {
     for rmod in index.values() {
+        // Stored unrecognized records are re-derived from the filesystem so a
+        // modified file gets a fresh checksum/id instead of keeping stale data.
+        if rmod.is_unrecognized() {
+            continue;
+        }
         for version in rmod.versions.values().rev() {
             for artifact in &version.artifacts {
                 if let Ok(name) = artifact.usable_filename()
@@ -266,6 +271,25 @@ mod tests {
     }
 
     use std::collections::BTreeMap;
+
+    #[test]
+    fn modified_unrecognized_file_uses_the_new_checksum() {
+        let base = temp_dir("modified-unrecognized");
+        let mods_dir = base.join("rml_mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+        let file = mods_dir.join("Unknown.dll");
+        fs::write(&file, b"new bytes").unwrap();
+        let new_hash = hash_file_sync(&file).unwrap();
+        let old = Mod::new_unrecognized("Unknown.dll", "rml_mods", &"a".repeat(64));
+        let mut index = ModIndex::new();
+        index.insert(old.id.clone(), old);
+        let found = discover_mods(&base, &index).unwrap();
+        let entry = found.values().next().unwrap();
+        assert_eq!(entry.id, index.values().next().unwrap().id);
+        let artifact = &entry.latest_version().unwrap().artifacts[0];
+        assert_eq!(artifact.sha256, new_hash);
+        let _ = fs::remove_dir_all(base);
+    }
 
     #[test]
     fn discovers_installed_mod_by_checksum() {

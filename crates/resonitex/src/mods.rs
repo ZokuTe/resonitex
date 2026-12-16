@@ -4,12 +4,13 @@
 //! `resonite-mod` crate. This module wires it to Resonitex's Tokio runtime and
 //! UI event channel so the render thread never performs mod I/O.
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_channel::Sender;
+use notify::{EventKind, RecursiveMode, Watcher};
 use resonite_mod::{
     InstallProgress, LoadedMods, ManifestConfig, Mod, ModArtifact, ModAuthor, ModIndex, ModManager,
     ModStore, ModVersion,
@@ -70,6 +71,11 @@ pub enum ModsEvent {
         seq: u64,
         result: Result<ModIndex, String>,
     },
+    FolderChanged,
+    Synced {
+        seq: u64,
+        result: Result<LoadedMods, String>,
+    },
     Progress {
         mod_id: String,
         name: String,
@@ -85,12 +91,19 @@ pub enum ModsEvent {
     },
 }
 
+struct FolderWatch {
+    base: PathBuf,
+    paths: Vec<PathBuf>,
+    _watcher: notify::RecommendedWatcher,
+}
+
 #[derive(Clone)]
 pub struct ModsHandle {
     manager: Arc<Mutex<ModManager>>,
     cancel: Arc<AtomicBool>,
     runtime: Handle,
     ui_tx: Sender<UiEvent>,
+    watch: Arc<StdMutex<Option<FolderWatch>>>,
 }
 
 impl ModsHandle {
@@ -113,6 +126,7 @@ impl ModsHandle {
             cancel: Arc::new(AtomicBool::new(false)),
             runtime,
             ui_tx,
+            watch: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -159,6 +173,112 @@ impl ModsHandle {
                 .send(UiEvent::Mods(ModsEvent::Discovered { seq, result }))
                 .await;
         });
+    }
+
+    pub fn sync(&self, base_dest: Option<PathBuf>, manifest_url: Option<String>, seq: u64) {
+        let manager = self.manager.clone();
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = async {
+                let mut manager = manager.lock().await;
+                configure(&mut manager, base_dest, manifest_url)?;
+                manager.sync().await.map_err(|error| error.to_string())
+            }
+            .await;
+            let _ = tx
+                .send(UiEvent::Mods(ModsEvent::Synced { seq, result }))
+                .await;
+        });
+    }
+
+    /// Watch the mod directories under the Resonite folder. External
+    /// create/delete/rename operations are debounced and reported as
+    /// `ModsEvent::FolderChanged`; installing through the app stays silent and
+    /// is already followed by an explicit reload.
+    pub fn watch_folder(&self, base: Option<PathBuf>, demo: bool) {
+        if demo {
+            self.clear_watcher();
+            return;
+        }
+        let Some(base) = base.filter(|path| path.is_dir()) else {
+            self.clear_watcher();
+            return;
+        };
+        let mut paths = vec![base.clone()];
+        for name in ["rml_mods", "rml_libs", "Libraries"] {
+            let path = base.join(name);
+            if path.is_dir() {
+                paths.push(path);
+            }
+        }
+        if let Ok(guard) = self.watch.lock() {
+            if let Some(existing) = guard.as_ref()
+                && existing.base == base
+                && existing.paths == paths
+            {
+                return;
+            }
+        }
+
+        let tx = self.ui_tx.clone();
+        let runtime = self.runtime.clone();
+        let pending = Arc::new(AtomicBool::new(false));
+        let pending_cb = pending.clone();
+        let base_cb = base.clone();
+        let handler = move |result: notify::Result<notify::Event>| {
+            let Ok(event) = result else {
+                return;
+            };
+            if matches!(event.kind, EventKind::Access(_)) {
+                return;
+            }
+            if !event
+                .paths
+                .iter()
+                .any(|path| is_mod_watch_path(path, &base_cb))
+            {
+                return;
+            }
+            if pending_cb.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let tx = tx.clone();
+            let pending = pending_cb.clone();
+            runtime.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                pending.store(false, Ordering::SeqCst);
+                let _ = tx.send(UiEvent::Mods(ModsEvent::FolderChanged)).await;
+            });
+        };
+        let mut watcher = match notify::recommended_watcher(handler) {
+            Ok(watcher) => watcher,
+            Err(error) => {
+                tracing::warn!(%error, "unable to create mod folder watcher");
+                return;
+            }
+        };
+        for path in &paths {
+            if let Err(error) = watcher.watch(path, RecursiveMode::NonRecursive) {
+                tracing::warn!(path = %path.display(), %error, "unable to watch mod folder");
+            }
+        }
+        let mut guard = self
+            .watch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(FolderWatch {
+            base,
+            paths,
+            _watcher: watcher,
+        });
+    }
+
+    fn clear_watcher(&self) {
+        let mut guard = self
+            .watch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
     }
 
     pub fn install(
@@ -267,6 +387,13 @@ impl ModsHandle {
                 .await;
         });
     }
+}
+
+fn is_mod_watch_path(path: &Path, base: &Path) -> bool {
+    ["rml_mods", "rml_libs", "Libraries"].iter().any(|name| {
+        let root = base.join(name);
+        path == root || path.starts_with(&root)
+    })
 }
 
 fn configure(

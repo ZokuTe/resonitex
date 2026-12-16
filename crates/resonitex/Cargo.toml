@@ -18,6 +18,7 @@ chrono.workspace = true
 hex.workspace = true
 gpui = { version = "0.3.0", default-features = false, features = ["wayland"] }
 gpui_platform = { version = "0.3.0", default-features = false, features = ["wayland"] }
+notify = "9.0.0"
 notify-rust = "4.19.0"
 tray-icon = { version = "0.28.0", default-features = false, features = ["ksni"] }
 open = "5"
