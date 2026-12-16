@@ -174,9 +174,21 @@ impl Root {
         } else {
             250.0
         };
-        let installed = self.mods_map.values().filter(|m| m.is_installed()).count();
-        let updates = self.mods_map.values().filter(|m| m.has_update()).count();
-        let total = self.mods_map.len();
+        let show_deprecated = self.prefs.mods_show_deprecated;
+        let visible = |rmod: &&Mod| show_deprecated || !rmod.is_deprecated() || rmod.is_installed();
+        let installed = self
+            .mods_map
+            .values()
+            .filter(visible)
+            .filter(|m| m.is_installed())
+            .count();
+        let updates = self
+            .mods_map
+            .values()
+            .filter(visible)
+            .filter(|m| m.has_update())
+            .count();
+        let total = self.mods_map.values().filter(visible).count();
         let subtitle = if self.demo {
             self.l10n.text("mods-subtitle-demo")
         } else if self.mods_loading {
@@ -489,24 +501,56 @@ impl Root {
     fn render_mods_filters(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let active_filter = self.mods_filter;
         let active_category = self.mods_category.clone();
-        let visible = |rmod: &&Mod| {
-            self.prefs.mods_show_deprecated || !rmod.is_deprecated() || rmod.is_installed()
+        let query = self.mods_query.trim().to_lowercase();
+        let show_deprecated = self.prefs.mods_show_deprecated;
+        let matches_visible = |rmod: &&Mod| {
+            (show_deprecated || !rmod.is_deprecated() || rmod.is_installed())
+                && mod_matches_query(rmod, &query)
         };
-        let total = self.mods_map.values().filter(visible).count();
+        let in_category = |rmod: &&Mod, category: Option<&str>| {
+            category.is_none_or(|category| rmod.category == category)
+        };
+        // Status counts keep the selected category and search; category counts
+        // keep the selected status and search. Every displayed count therefore
+        // equals the number of rows the user gets after clicking that row.
+        let total = self
+            .mods_map
+            .values()
+            .filter(|rmod| matches_visible(rmod) && in_category(rmod, active_category.as_deref()))
+            .count();
         let installed = self
             .mods_map
             .values()
-            .filter(visible)
-            .filter(|rmod| rmod.is_installed())
+            .filter(|rmod| {
+                matches_visible(rmod)
+                    && in_category(rmod, active_category.as_deref())
+                    && rmod.is_installed()
+            })
             .count();
         let updates = self
             .mods_map
             .values()
-            .filter(visible)
-            .filter(|rmod| rmod.has_update())
+            .filter(|rmod| {
+                matches_visible(rmod)
+                    && in_category(rmod, active_category.as_deref())
+                    && rmod.has_update()
+            })
+            .count();
+        let matches_status = |rmod: &&Mod| {
+            matches_visible(rmod)
+                && match active_filter {
+                    ModsFilter::All => true,
+                    ModsFilter::Installed => rmod.is_installed(),
+                    ModsFilter::Updates => rmod.has_update(),
+                }
+        };
+        let category_total = self
+            .mods_map
+            .values()
+            .filter(|rmod| matches_status(rmod))
             .count();
         let mut category_counts: BTreeMap<String, usize> = BTreeMap::new();
-        for rmod in self.mods_map.values().filter(visible) {
+        for rmod in self.mods_map.values().filter(|rmod| matches_status(rmod)) {
             if !rmod.category.trim().is_empty() {
                 *category_counts.entry(rmod.category.clone()).or_default() += 1;
             }
@@ -538,7 +582,7 @@ impl Root {
             ElementId::Name("mods-category-all".into()),
             "grid",
             self.l10n.text("mods-category-all"),
-            Some(total.to_string()),
+            Some(category_total.to_string()),
             active_category.is_none(),
             cx.listener(|this, _, _, cx| this.set_mods_category(None, cx)),
         ));
@@ -2112,26 +2156,7 @@ impl Root {
                     .as_deref()
                     .is_none_or(|category| rmod.category == category)
             })
-            .filter(|rmod| {
-                if query.is_empty() {
-                    return true;
-                }
-                [
-                    rmod.id.as_str(),
-                    rmod.name.as_str(),
-                    rmod.description.as_str(),
-                    rmod.category.as_str(),
-                ]
-                .iter()
-                .any(|value| value.to_lowercase().contains(&query))
-                    || rmod
-                        .authors
-                        .iter()
-                        .any(|author| author.name.to_lowercase().contains(&query))
-                    || rmod.tags.as_ref().is_some_and(|tags| {
-                        tags.iter().any(|tag| tag.to_lowercase().contains(&query))
-                    })
-            })
+            .filter(|rmod| mod_matches_query(rmod, &query))
             .cloned()
             .collect();
         mods.sort_by(|a, b| {
@@ -2150,6 +2175,28 @@ impl Root {
         });
         mods
     }
+}
+
+fn mod_matches_query(rmod: &Mod, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    [
+        rmod.id.as_str(),
+        rmod.name.as_str(),
+        rmod.description.as_str(),
+        rmod.category.as_str(),
+    ]
+    .iter()
+    .any(|value| value.to_lowercase().contains(query))
+        || rmod
+            .authors
+            .iter()
+            .any(|author| author.name.to_lowercase().contains(query))
+        || rmod
+            .tags
+            .as_ref()
+            .is_some_and(|tags| tags.iter().any(|tag| tag.to_lowercase().contains(query)))
 }
 
 struct PrereqIssue {
