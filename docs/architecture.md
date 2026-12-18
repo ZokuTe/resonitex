@@ -15,7 +15,7 @@ crates/resonitex/
   src/game.rs          Resonite/Steam directory discovery, logs, launch args
   src/store.rs         per-account SQLite cache
   src/update.rs        GitHub Releases update check
-  src/discover.rs      UniPocket and RedX read-only clients
+  src/discover.rs      UniPocket and ResDex read-only clients
   src/events.rs        public Resonite community calendar
   src/mods.rs          mod-manager handle, Tokio tasks, progress events, demo mods
   src/voice.rs         microphone capture and WAV encoding

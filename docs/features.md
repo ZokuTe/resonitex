@@ -119,12 +119,12 @@ sessions built from them.
 The Discover page mixes two public Resonite item indexes in one quiet card
 grid:
 
-- **Sources**: All, UniPocket and RedX. UniPocket contributes curated,
-  localized metadata and a recent-updates feed; RedX contributes raw object
-  records, with world records available through the Worlds category. Results
-  with the same record id are merged and marked as coming from both.
+- **Sources**: All, UniPocket and ResDex. UniPocket contributes curated,
+  localized metadata and a recent-updates feed; ResDex contributes raw record
+  and public-folder results. Results with the same record id are merged and
+  marked as coming from both.
 - **Categories**: everything, avatars, models, worlds, audio, visuals and other.
-  The category narrows the RedX query and filters UniPocket copies locally.
+  The category narrows the ResDex query and filters UniPocket copies locally.
 - **Search**: Enter or the search icon queries both services. The page keeps
   working when one source is down, and falls back to a clear error with a retry
   only when both are unavailable.
@@ -349,4 +349,4 @@ main navigation sidebar can be collapsed or expanded, stays out of the way at
   returning 403.
 - No telemetry and no analytics. Outside Resonite, the app only contacts the
   public status/Steam feeds, the GitHub Releases update check, and — when the
-  Discover page is used — the UniPocket and RedX community indexes.
+  Discover page is used — the UniPocket and ResDex community indexes.

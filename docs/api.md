@@ -104,8 +104,9 @@ Public, read-only indexes of Resonite inventory records:
 
 - [UniPocket](https://uni-pocket.com) — curated items, localized metadata,
   comments and a timeline; API at `https://api.uni-pocket.com`.
-- [RedX](https://github.com/AdamK2003/redx) — raw record and folder search;
-  public API at `https://redx.adamski2003.lol`.
+- [ResDex](https://codeberg.org/Orion_Moonclaw/resdex) — public folder and
+  record search; public API at `https://resdex.moonclaw.eu`. ResDex replaces
+  the retired RedX index; old RedX notes are in [archive/redx.md](archive/redx.md).
 
 See [community-indexers.md](community-indexers.md) for endpoints, response
 shapes, availability notes and integration guidance. Neither service is
