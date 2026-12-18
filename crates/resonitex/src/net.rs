@@ -12,8 +12,8 @@ use chrono::{DateTime, Utc};
 use resonite_api::http::OnlineStats;
 use resonite_api::models::PlatformInfo;
 use resonite_api::models::{
-    Contact, ContactStatus, Message, OnlineStatus, Record, Session, SessionQuery, Status,
-    StorageQuota, User, WorldSearch,
+    Contact, ContactStatus, Message, OnlineStatus, Record, RecordKind, Session, SessionQuery,
+    Status, StorageQuota, User, WorldSearch,
 };
 use resonite_api::status::{StatusFeed, SteamNewsItem};
 use resonite_api::{Auth, Client, Error as ApiError, Hub, HubEvent};
@@ -105,6 +105,9 @@ pub enum Command {
         seq: u64,
         search: WorldSearch,
         append: bool,
+    },
+    LoadMyWorlds {
+        seq: u64,
     },
     LoadGroupWorlds {
         seq: u64,
@@ -242,6 +245,10 @@ pub enum Event {
         records: Vec<Record>,
         has_more_results: bool,
         append: bool,
+    },
+    MyWorlds {
+        seq: u64,
+        records: Vec<Record>,
     },
     WorldsFailed {
         seq: u64,
@@ -891,6 +898,17 @@ impl Actor {
                     has_more_results: response.has_more_results,
                     append,
                 }),
+                Err(error) if is_auth_error(&error) => self.clear_session(),
+                Err(error) => self.emit(Event::WorldsFailed { seq, error }),
+            },
+            Command::LoadMyWorlds { seq } => match self.client.records(None).await {
+                Ok(records) => {
+                    let records = records
+                        .into_iter()
+                        .filter(|record| record.kind() == RecordKind::World && !record.is_deleted)
+                        .collect();
+                    self.emit(Event::MyWorlds { seq, records });
+                }
                 Err(error) if is_auth_error(&error) => self.clear_session(),
                 Err(error) => self.emit(Event::WorldsFailed { seq, error }),
             },

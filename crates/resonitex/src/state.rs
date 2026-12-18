@@ -307,6 +307,27 @@ impl WorldCategory {
     }
 }
 
+/// My worlds are the account's own uploaded world records. The public
+/// paged search only returns published/listed worlds, so these come from the
+/// account's records list instead and are filtered locally by name or tag.
+fn filter_and_sort_my_worlds(mut records: Vec<Record>, query: &str) -> Vec<Record> {
+    let query = query.trim().to_lowercase();
+    records.retain(|record| {
+        query.is_empty()
+            || record.name.to_lowercase().contains(&query)
+            || record
+                .tags
+                .iter()
+                .any(|tag| tag.to_lowercase().contains(&query))
+    });
+    records.sort_by(|a, b| {
+        b.last_modification_time
+            .cmp(&a.last_modification_time)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    records
+}
+
 /// Session list filtering is client-side for the local categories and is
 /// passed to the API for the common name/host/empty-headless switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2722,26 +2743,19 @@ impl Root {
                 } else {
                     self.worlds = records;
                 }
-                let thumbnails: Vec<String> = self
-                    .worlds
-                    .iter()
-                    .filter_map(|record| record.thumbnail_url())
-                    .collect();
-                for url in thumbnails {
-                    self.ensure_asset_image(&url);
+                self.finish_worlds_loaded(cx);
+            }
+            net::Event::MyWorlds { seq, records } => {
+                if seq != self.worlds_seq {
+                    return;
                 }
-                if self.selected_world.is_none()
-                    && self.selected_session.is_none()
-                    && !self.world_category.is_sessions()
-                {
-                    if let Some(record) = self.worlds.first().cloned() {
-                        self.open_world(record, cx);
-                        // Auto-selection fills the wide preview column, but it
-                        // should not open the compact master-detail page.
-                        self.world_preview_open = false;
-                    }
-                }
-                cx.notify();
+                self.worlds_loading = false;
+                self.worlds_error = None;
+                self.worlds_offset = 0;
+                self.worlds_has_more = false;
+                let query = self.world_search.read(cx).text().trim().to_string();
+                self.worlds = filter_and_sort_my_worlds(records, &query);
+                self.finish_worlds_loaded(cx);
             }
             net::Event::WorldsFailed { seq, error } => {
                 if seq != self.worlds_seq {
@@ -3866,6 +3880,13 @@ impl Root {
         if self.world_category.is_sessions() {
             self.worlds_loading = false;
             self.load_sessions(cx, true);
+        } else if self.world_category == WorldCategory::Mine {
+            self.worlds.clear();
+            self.load_sessions(cx, false);
+            self.worlds_seq += 1;
+            self.net.send(Command::LoadMyWorlds {
+                seq: self.worlds_seq,
+            });
         } else if self.world_category.is_group_worlds() {
             self.load_sessions(cx, false);
             self.worlds_seq += 1;
@@ -3899,10 +3920,32 @@ impl Root {
         if self.worlds_loading || self.world_category.is_sessions() {
             return;
         }
-        if self.world_category.is_group_worlds() {
+        if self.world_category.is_group_worlds() || self.world_category == WorldCategory::Mine {
             return;
         }
         self.request_worlds(self.worlds.len() as u32, true, cx);
+        cx.notify();
+    }
+
+    fn finish_worlds_loaded(&mut self, cx: &mut Context<Self>) {
+        let thumbnails: Vec<String> = self
+            .worlds
+            .iter()
+            .filter_map(|record| record.thumbnail_url())
+            .collect();
+        for url in thumbnails {
+            self.ensure_asset_image(&url);
+        }
+        if self.selected_world.is_none()
+            && self.selected_session.is_none()
+            && !self.world_category.is_sessions()
+            && let Some(record) = self.worlds.first().cloned()
+        {
+            self.open_world(record, cx);
+            // Auto-selection fills the wide preview column, but it should not
+            // open the compact master-detail page.
+            self.world_preview_open = false;
+        }
         cx.notify();
     }
 
@@ -3915,10 +3958,6 @@ impl Root {
         if !query.is_empty() {
             tags.push(query.to_lowercase());
         }
-        let owner_id = match self.world_category {
-            WorldCategory::Mine | WorldCategory::Published => Some(self.me_id.clone()),
-            _ => None,
-        };
         WorldSearch {
             required_tags: tags,
             sort_direction: "Descending".into(),
@@ -3926,7 +3965,7 @@ impl Root {
             count: WORLD_PAGE_SIZE,
             offset,
             record_type: "world".into(),
-            owner_id,
+            owner_id: None,
         }
     }
 
@@ -6221,4 +6260,77 @@ fn make_game_input(cx: &mut Context<Root>, placeholder: String, value: &str) -> 
         }
         input
     })
+}
+
+#[cfg(test)]
+mod worlds_tests {
+    use super::*;
+
+    fn world(
+        id: &str,
+        name: &str,
+        public: bool,
+        listed: bool,
+        modified: &str,
+        tags: &[&str],
+    ) -> Record {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "ownerId": "U-me",
+            "name": name,
+            "recordType": "world",
+            "tags": tags,
+            "isPublic": public,
+            "isListed": listed,
+            "lastModificationTime": modified,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn uploaded_worlds_include_unpublished_and_filter_by_name_or_tag() {
+        let records = vec![
+            world(
+                "R-private",
+                "Secret Build",
+                false,
+                false,
+                "2026-01-02T00:00:00Z",
+                &["wip"],
+            ),
+            world(
+                "R-published",
+                "Modern House",
+                true,
+                true,
+                "2026-01-03T00:00:00Z",
+                &["home"],
+            ),
+            world(
+                "R-home",
+                "My Home",
+                true,
+                false,
+                "2026-01-01T00:00:00Z",
+                &["cozy"],
+            ),
+        ];
+        let all = filter_and_sort_my_worlds(records.clone(), "");
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].id, "R-published");
+        assert_eq!(all[1].id, "R-private");
+        assert!(all.iter().any(|record| record.id == "R-home"));
+        assert!(
+            all.iter()
+                .any(|record| !record.is_public || !record.is_listed)
+        );
+
+        let by_name = filter_and_sort_my_worlds(records.clone(), "secret");
+        assert_eq!(by_name.len(), 1);
+        assert_eq!(by_name[0].id, "R-private");
+
+        let by_tag = filter_and_sort_my_worlds(records, "COZY");
+        assert_eq!(by_tag.len(), 1);
+        assert_eq!(by_tag[0].id, "R-home");
+    }
 }

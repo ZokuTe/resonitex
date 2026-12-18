@@ -110,7 +110,10 @@ links are resolved by path or record id.
 
 ## Worlds and panorama
 
-World categories use `POST /records/pagedSearch`; session categories use
+Published and browsable world categories use `POST /records/pagedSearch`.
+Uploaded worlds in **My worlds** come from `GET /users/{me}/records` and are
+filtered to `recordType: "world"` locally, because `pagedSearch` only returns
+public/listed worlds even when `byOwner` is set. Session categories use
 `GET /sessions`, and group worlds are collected from the account's memberships.
 Live session rows update from the hub's `ReceiveSessionUpdate` and
 `RemoveSession` events.

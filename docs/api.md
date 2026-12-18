@@ -17,7 +17,6 @@ is not required to use the app.
 - `GET /sessions`
 - `GET /sessions/{id}`
 - `GET /stats/onlineStats`
-- `POST /records/pagedSearch`
 - `GET /users/{id}/memberships`
 - `GET /platform`
 
@@ -41,9 +40,13 @@ not require a Steam Web API key.
 ## Records
 
 - `GET /users/{id}/records?path=`
+- `GET /users/{id}/records` (no `path` returns all owned records; used to list
+  uploaded `world` records, including unpublished/unlisted ones)
 - `GET /users/{id}/records/{recordId}`
 - `GET /users/{id}/storage`
 - `PUT` / `DELETE /users/{id}/records/{recordId}`
+- `POST /records/pagedSearch` (public/listed record search; `byOwner` returns
+  only published/listed worlds, not all uploaded worlds)
 
 ## Assets
 

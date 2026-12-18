@@ -93,12 +93,15 @@ shared folders all appear without a separate catalog.
 The Worlds page is a discovery browser for Resonite records and the live
 sessions built from them.
 
-- **Categories**: all worlds, featured, MMC26, published worlds, active
-  sessions, friends' sessions, headless sessions, social, avatars, games, art,
-  tutorials, education, random, my worlds, and group worlds.
-- **Search and pagination**: the search box accepts a world name or tag. Pages
-  hold 60 records; the range in the header is the current server window, and the
-  arrows move between pages without resetting the category.
+- **Categories**: all worlds, featured, MMC26, published worlds (all published
+  worlds across Resonite), active sessions, friends' sessions, headless
+  sessions, social, avatars, games, art, tutorials, education, random, my worlds
+  (your uploaded world records, including unpublished and unlisted ones), and
+  group worlds.
+- **Search and pagination**: the search box accepts a world name or tag. Server
+  categories page 60 records; the range in the header is the current server
+  window, and the arrows move between pages without resetting the category. My
+  worlds filters your uploaded world records locally by name or tag.
 - **World cards** show the 360° thumbnail, name, owner, active-session count,
   and visit count. Session cards show the host, current/max users, access
   level, and headless/public badges. The list refreshes live. A neutral
