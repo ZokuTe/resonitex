@@ -646,7 +646,7 @@ fn source_icon(source: DiscoverSource) -> &'static str {
     match source {
         DiscoverSource::All => "grid",
         DiscoverSource::UniPocket => "package",
-        DiscoverSource::RedX => "link",
+        DiscoverSource::ResDex => "link",
     }
 }
 
@@ -654,7 +654,7 @@ fn source_label(l10n: &Localizer, source: DiscoverSource) -> String {
     l10n.text(match source {
         DiscoverSource::All => "discover-source-all",
         DiscoverSource::UniPocket => "discover-source-unipocket",
-        DiscoverSource::RedX => "discover-source-redx",
+        DiscoverSource::ResDex => "discover-source-resdex",
     })
 }
 
@@ -728,7 +728,7 @@ fn filter_row(
 }
 
 fn source_badge(l10n: &Localizer, item: &DiscoverItem) -> AnyElement {
-    let (label, bg, fg) = match (item.source_unipocket, item.source_redx) {
+    let (label, bg, fg) = match (item.source_unipocket, item.source_resdex) {
         (true, true) => (
             l10n.text("discover-source-both"),
             theme::DARK_PURPLE,
@@ -740,7 +740,7 @@ fn source_badge(l10n: &Localizer, item: &DiscoverItem) -> AnyElement {
             theme::HERO_CYAN,
         ),
         (false, true) => (
-            l10n.text("discover-source-redx"),
+            l10n.text("discover-source-resdex"),
             theme::DARK_GREEN,
             theme::HERO_GREEN,
         ),

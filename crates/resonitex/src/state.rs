@@ -5475,7 +5475,7 @@ impl Root {
             items.retain(|item| match self.discover_source {
                 DiscoverSource::All => true,
                 DiscoverSource::UniPocket => item.source_unipocket,
-                DiscoverSource::RedX => item.source_redx,
+                DiscoverSource::ResDex => item.source_resdex,
             });
             if self.discover_category != DiscoverCategory::All {
                 items.retain(|item| item.category() == self.discover_category);

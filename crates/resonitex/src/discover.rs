@@ -11,25 +11,25 @@ use serde::Deserialize;
 use crate::i18n::Language;
 
 const UNIPOCKET_API: &str = "https://api.uni-pocket.com/api";
-const REDX_API: &str = "https://redx.adamski2003.lol";
+const RESDEX_API: &str = "https://resdex.moonclaw.eu";
 const USER_AGENT: &str = concat!("Resonitex/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiscoverSource {
     All,
     UniPocket,
-    RedX,
+    ResDex,
 }
 
 impl DiscoverSource {
-    pub const ALL: [Self; 3] = [Self::All, Self::UniPocket, Self::RedX];
+    pub const ALL: [Self; 3] = [Self::All, Self::UniPocket, Self::ResDex];
 
     fn includes_unipocket(self) -> bool {
         matches!(self, Self::All | Self::UniPocket)
     }
 
-    fn includes_redx(self) -> bool {
-        matches!(self, Self::All | Self::RedX)
+    fn includes_resdex(self) -> bool {
+        matches!(self, Self::All | Self::ResDex)
     }
 }
 
@@ -55,27 +55,20 @@ impl DiscoverCategory {
         Self::Other,
     ];
 
-    /// RedX accepts record types and object types in the same `type` filter.
-    fn redx_types(self) -> &'static [&'static str] {
+    /// ResDex accepts `category:` filters inside `q`. Categories without a
+    /// single ResDex equivalent use multiple queries or a negated filter.
+    fn resdex_filters(self) -> &'static [&'static str] {
         match self {
-            // Directories are useful for browsing but almost never carry a
-            // thumbnail; the discovery page is for items, so ask for objects.
-            Self::All => &["object"],
-            Self::Avatars => &["common_avatar"],
-            Self::Models => &["model"],
-            Self::Worlds => &["world"],
-            Self::Audio => &["audio"],
-            Self::Visuals => &["texture", "material", "video"],
-            Self::Other => &[
-                "common_tooltip",
-                "facet",
-                "virtual_keyboard",
-                "uix",
-                "world_orb",
-                "binary",
-                "text",
-                "other",
-            ],
+            // Directories are filtered out after parsing; the discovery page
+            // is for items, so an unfiltered query is enough here.
+            Self::All => &[""],
+            Self::Avatars => &["category:avatar"],
+            Self::Models => &["category:model"],
+            Self::Worlds => &["category:world"],
+            Self::Audio => &["category:audio"],
+            Self::Visuals => &["category:texture", "category:video", "category:photo"],
+            Self::Other => &["category:!avatar category:!model category:!world \
+                category:!audio category:!texture category:!video category:!photo"],
         }
     }
 }
@@ -93,11 +86,11 @@ pub struct DiscoverItem {
     pub tags: Vec<String>,
     pub thumbnail: Option<String>,
     pub asset_uri: Option<String>,
-    pub spawn_uri: Option<String>,
     pub path: Option<String>,
     pub updated: Option<String>,
+    pub category_hint: Option<DiscoverCategory>,
     pub source_unipocket: bool,
-    pub source_redx: bool,
+    pub source_resdex: bool,
 }
 
 impl DiscoverItem {
@@ -120,6 +113,9 @@ impl DiscoverItem {
     }
 
     pub fn category(&self) -> DiscoverCategory {
+        if let Some(category) = self.category_hint {
+            return category;
+        }
         detect_category(
             &self.record_type,
             self.object_type.as_deref(),
@@ -130,7 +126,7 @@ impl DiscoverItem {
 
     fn merge(&mut self, other: DiscoverItem) {
         self.source_unipocket |= other.source_unipocket;
-        self.source_redx |= other.source_redx;
+        self.source_resdex |= other.source_resdex;
         if self.description.is_empty() {
             self.description = other.description;
         }
@@ -140,8 +136,8 @@ impl DiscoverItem {
         if self.asset_uri.is_none() {
             self.asset_uri = other.asset_uri;
         }
-        if self.spawn_uri.is_none() {
-            self.spawn_uri = other.spawn_uri;
+        if self.category_hint.is_none() {
+            self.category_hint = other.category_hint;
         }
         if self.path.is_none() {
             self.path = other.path;
@@ -187,14 +183,14 @@ pub async fn load(
                 .collect::<Vec<_>>()
         })
     };
-    let redx = async {
-        if !source.includes_redx() {
+    let resdex = async {
+        if !source.includes_resdex() {
             return Ok(Vec::new());
         }
-        search_redx(&client, &query, category).await
+        search_resdex(&client, &query, category).await
     };
 
-    let (unipocket, redx) = tokio::join!(unipocket, redx);
+    let (unipocket, resdex) = tokio::join!(unipocket, resdex);
     let mut errors = Vec::new();
     let unipocket = match unipocket {
         Ok(items) => items,
@@ -204,16 +200,16 @@ pub async fn load(
             Vec::new()
         }
     };
-    let redx = match redx {
+    let resdex = match resdex {
         Ok(items) => items,
         Err(error) => {
-            tracing::warn!(%error, "RedX discover request failed");
-            errors.push(format!("RedX: {error}"));
+            tracing::warn!(%error, "ResDex discover request failed");
+            errors.push(format!("ResDex: {error}"));
             Vec::new()
         }
     };
 
-    let items = merge_sources(unipocket, redx);
+    let items = merge_sources(unipocket, resdex);
     if items.is_empty() && !errors.is_empty() {
         return Err(errors.join(" · "));
     }
@@ -272,40 +268,62 @@ async fn search_unipocket(
         .collect())
 }
 
-async fn search_redx(
+async fn search_resdex(
     client: &reqwest::Client,
     query: &str,
     category: DiscoverCategory,
 ) -> Result<Vec<DiscoverItem>, String> {
-    let size = if query.is_empty() { "30" } else { "40" };
-    let mut params: Vec<(&str, &str)> = vec![("q", query), ("size", size), ("from", "0")];
-    for kind in category.redx_types() {
-        params.push(("type", kind));
+    let limit = if query.is_empty() { 30 } else { 40 };
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    for filter in category.resdex_filters() {
+        let q = combine_resdex_query(query, filter);
+        let response = client
+            .get(format!("{RESDEX_API}/search"))
+            .query(&[("q", q.as_str()), ("page", "1"), ("safeish_search", "On")])
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        let response = response
+            .error_for_status()
+            .map_err(|error| error.to_string())?;
+        let search: ResdexSearch = response.json().await.map_err(|error| error.to_string())?;
+        for record in search.results {
+            let Some(item) = normalize_resdex(record) else {
+                continue;
+            };
+            if category != DiscoverCategory::All && item.category() != category {
+                continue;
+            }
+            if seen.insert(item.key()) {
+                items.push(item);
+                if items.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if items.len() >= limit {
+            break;
+        }
     }
-    let response = client
-        .get(format!("{REDX_API}/search.json"))
-        .query(&params)
-        .send()
-        .await
-        .map_err(|error| error.to_string())?;
-    let response = response
-        .error_for_status()
-        .map_err(|error| error.to_string())?;
-    let search: RedxSearch = response.json().await.map_err(|error| error.to_string())?;
-    Ok(search
-        .hits
-        .into_iter()
-        .filter_map(normalize_redx)
-        .filter(|item| category == DiscoverCategory::All || item.category() == category)
-        .collect())
+    Ok(items)
 }
 
-fn merge_sources(unipocket: Vec<DiscoverItem>, redx: Vec<DiscoverItem>) -> Vec<DiscoverItem> {
+fn combine_resdex_query(query: &str, filter: &str) -> String {
+    match (query.is_empty(), filter.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => filter.to_string(),
+        (false, true) => query.to_string(),
+        (false, false) => format!("{query} {filter}"),
+    }
+}
+
+fn merge_sources(unipocket: Vec<DiscoverItem>, resdex: Vec<DiscoverItem>) -> Vec<DiscoverItem> {
     let mut output = Vec::new();
     let mut positions = HashMap::new();
-    let max = unipocket.len().max(redx.len());
+    let max = unipocket.len().max(resdex.len());
     for index in 0..max {
-        for item in [unipocket.get(index).cloned(), redx.get(index).cloned()]
+        for item in [unipocket.get(index).cloned(), resdex.get(index).cloned()]
             .into_iter()
             .flatten()
         {
@@ -364,53 +382,76 @@ fn normalize_unipocket(item: UpItem, language: Language) -> Option<DiscoverItem>
         tags,
         thumbnail: object.thumbnail_uri.as_deref().and_then(asset_url),
         asset_uri: object.asset_uri,
-        spawn_uri: None,
         path: Some(object.path).filter(|path| !path.is_empty()),
         updated: Some(item.updated_at).filter(|value| !value.is_empty()),
+        category_hint: None,
         source_unipocket: true,
-        source_redx: false,
+        source_resdex: false,
     })
 }
 
-fn normalize_redx(record: RedxRecord) -> Option<DiscoverItem> {
+fn normalize_resdex(record: ResdexRecord) -> Option<DiscoverItem> {
     if record.id.is_empty() {
         return None;
     }
-    let owner_id = record.owner_id;
     let record_type = if record.record_type.is_empty() {
         "object".to_string()
     } else {
         record.record_type
     };
-    let object_type = record.object_type.filter(|value| !value.is_empty());
-    let tags = record
-        .tags
-        .into_iter()
-        .filter(|tag| !tag.starts_with("raw_file_asset:") && !tag.starts_with("clip_asset:"))
-        .collect::<Vec<_>>();
+    if matches!(
+        record_type.to_ascii_lowercase().as_str(),
+        "directory" | "link"
+    ) {
+        return None;
+    }
+    let category = record.category.trim().to_ascii_lowercase();
+    let category_hint = resdex_category_hint(&category);
+    let object_type = if category.is_empty() || category == "unknown" {
+        None
+    } else {
+        Some(category)
+    };
     let title = if record.name.is_empty() {
         record.id.clone()
     } else {
         record.name
     };
+    let path = if record.path.is_empty() {
+        None
+    } else {
+        Some(record.path.join("\\"))
+    };
     Some(DiscoverItem {
         item_id: None,
         title,
-        owner_id,
+        owner_id: record.owner_id,
         owner_name: record.owner_name,
         record_id: Some(record.id),
         record_type,
         object_type,
         description: String::new(),
-        tags,
+        tags: Vec::new(),
         thumbnail: record.thumbnail_uri.as_deref().and_then(asset_url),
         asset_uri: record.asset_uri,
-        spawn_uri: record.spawn_uri,
-        path: record.path.filter(|path| !path.is_empty()),
+        path,
         updated: None,
+        category_hint,
         source_unipocket: false,
-        source_redx: true,
+        source_resdex: true,
     })
+}
+
+fn resdex_category_hint(category: &str) -> Option<DiscoverCategory> {
+    match category {
+        "avatar" => Some(DiscoverCategory::Avatars),
+        "model" => Some(DiscoverCategory::Models),
+        "world" => Some(DiscoverCategory::Worlds),
+        "audio" => Some(DiscoverCategory::Audio),
+        "texture" | "video" | "photo" => Some(DiscoverCategory::Visuals),
+        "" | "unknown" => None,
+        _ => Some(DiscoverCategory::Other),
+    }
 }
 
 fn asset_url(uri: &str) -> Option<String> {
@@ -446,9 +487,11 @@ fn detect_category(
         || object_type.contains("material")
         || object_type.contains("video")
         || object_type.contains("image")
+        || object_type.contains("photo")
         || haystack.contains("texture")
         || haystack.contains("material")
         || haystack.contains("video")
+        || haystack.contains("photo")
     {
         return DiscoverCategory::Visuals;
     }
@@ -554,35 +597,31 @@ impl Localized {
 }
 
 #[derive(Debug, Deserialize)]
-struct RedxSearch {
+struct ResdexSearch {
     #[serde(default)]
-    hits: Vec<RedxRecord>,
+    results: Vec<ResdexRecord>,
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct RedxRecord {
-    #[serde(default, rename = "ownerId")]
-    owner_id: String,
-    #[serde(default, rename = "ownerName")]
-    owner_name: String,
+struct ResdexRecord {
     #[serde(default)]
     id: String,
     #[serde(default)]
     name: String,
     #[serde(default)]
-    tags: Vec<String>,
-    #[serde(default, rename = "recordType")]
-    record_type: String,
-    #[serde(default, rename = "objectType")]
-    object_type: Option<String>,
+    owner_id: String,
     #[serde(default)]
-    path: Option<String>,
-    #[serde(default, rename = "assetUri")]
+    owner_name: String,
+    #[serde(default)]
+    record_type: String,
+    #[serde(default)]
+    path: Vec<String>,
+    #[serde(default)]
     asset_uri: Option<String>,
-    #[serde(default, rename = "spawnUri")]
-    spawn_uri: Option<String>,
-    #[serde(default, rename = "thumbnailUri")]
+    #[serde(default)]
     thumbnail_uri: Option<String>,
+    #[serde(default)]
+    category: String,
 }
 
 /// Demo data for `--demo`; it deliberately uses the same shape as the live
@@ -593,7 +632,7 @@ pub fn demo_items(language: Language) -> Vec<DiscoverItem> {
         Language::Zh => zh.to_string(),
         Language::En => en.to_string(),
     };
-    let mut items = vec![
+    let items = vec![
         demo_item(
             Some("040f2df5-7465-4ff4-a9f9-40ac4ad7a2f4"),
             "Lens flare MK.III : MirPASEC",
@@ -755,9 +794,6 @@ pub fn demo_items(language: Language) -> Vec<DiscoverItem> {
             true,
         ),
     ];
-    for item in &mut items {
-        item.spawn_uri = item.record_uri();
-    }
     items
 }
 
@@ -776,7 +812,7 @@ fn demo_item(
     asset_uri: Option<&str>,
     path: &str,
     source_unipocket: bool,
-    source_redx: bool,
+    source_resdex: bool,
 ) -> DiscoverItem {
     DiscoverItem {
         item_id: item_id.map(str::to_string),
@@ -790,11 +826,11 @@ fn demo_item(
         tags: tags.iter().map(|tag| tag.to_string()).collect(),
         thumbnail: thumbnail.and_then(asset_url),
         asset_uri: asset_uri.map(str::to_string),
-        spawn_uri: None,
         path: Some(path.to_string()),
         updated: None,
+        category_hint: None,
         source_unipocket,
-        source_redx,
+        source_resdex,
     }
 }
 
@@ -824,25 +860,127 @@ mod tests {
             source_unipocket: true,
             ..Default::default()
         };
-        let redx = DiscoverItem {
+        let resdex = DiscoverItem {
             title: "Raw".into(),
             owner_id: "U-1".into(),
             record_id: Some("R-1".into()),
-            source_redx: true,
+            source_resdex: true,
             asset_uri: Some("resdb:///x.brson".into()),
             ..Default::default()
         };
-        let merged = merge_sources(vec![up], vec![redx]);
+        let merged = merge_sources(vec![up], vec![resdex]);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].title, "Curated");
         assert!(merged[0].source_unipocket);
-        assert!(merged[0].source_redx);
+        assert!(merged[0].source_resdex);
         assert_eq!(merged[0].asset_uri.as_deref(), Some("resdb:///x.brson"));
     }
 
     #[test]
-    fn redx_discovery_defaults_to_objects() {
-        assert_eq!(DiscoverCategory::All.redx_types(), &["object"]);
+    fn resdex_category_filters_cover_the_categories() {
+        assert_eq!(DiscoverCategory::All.resdex_filters(), &[""]);
+        assert_eq!(
+            DiscoverCategory::Avatars.resdex_filters(),
+            &["category:avatar"]
+        );
+        assert_eq!(
+            DiscoverCategory::Visuals.resdex_filters(),
+            &["category:texture", "category:video", "category:photo"]
+        );
+        assert_eq!(DiscoverCategory::Other.resdex_filters().len(), 1);
+        assert!(DiscoverCategory::Other.resdex_filters()[0].contains("category:!avatar"));
+        assert_eq!(
+            combine_resdex_query("lens flare", "category:avatar"),
+            "lens flare category:avatar"
+        );
+        assert_eq!(
+            combine_resdex_query("", "category:avatar"),
+            "category:avatar"
+        );
+        assert_eq!(combine_resdex_query("lens flare", ""), "lens flare");
+    }
+
+    #[test]
+    fn resdex_items_use_absolute_thumbnails_and_skip_folders() {
+        let search: ResdexSearch = serde_json::from_str(
+            r#"{
+                "total_results": 2,
+                "total_pages": 1,
+                "results": [
+                    {
+                        "id": "R-1",
+                        "name": "Thing",
+                        "owner_id": "U-1",
+                        "owner_name": "Owner",
+                        "record_type": "object",
+                        "path": ["Inventory", "Stuff"],
+                        "asset_uri": "resdb:///abc.brson",
+                        "thumbnail_uri": "https://assets.resonite.com/abc",
+                        "category": "avatar",
+                        "rank_score": 5,
+                        "created_at": 1,
+                        "modified_at": null
+                    },
+                    {
+                        "id": "R-2",
+                        "name": "Folder",
+                        "owner_id": "U-1",
+                        "owner_name": "Owner",
+                        "record_type": "directory",
+                        "path": ["Inventory"],
+                        "asset_uri": null,
+                        "thumbnail_uri": null,
+                        "category": "unknown",
+                        "rank_score": 1,
+                        "created_at": 1,
+                        "modified_at": null
+                    }
+                ],
+                "processing_time": 0.1
+            }"#,
+        )
+        .unwrap();
+        let items: Vec<DiscoverItem> = search
+            .results
+            .into_iter()
+            .filter_map(normalize_resdex)
+            .collect();
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert_eq!(
+            item.thumbnail.as_deref(),
+            Some("https://assets.resonite.com/abc")
+        );
+        assert_eq!(item.path.as_deref(), Some("Inventory\\Stuff"));
+        assert_eq!(item.category(), DiscoverCategory::Avatars);
+        assert_eq!(item.record_uri().as_deref(), Some("resrec:///U-1/R-1"));
+        assert!(item.source_resdex);
+    }
+
+    #[test]
+    fn resdex_categories_map_to_discovery_sections() {
+        assert_eq!(
+            resdex_category_hint("avatar"),
+            Some(DiscoverCategory::Avatars)
+        );
+        assert_eq!(
+            resdex_category_hint("model"),
+            Some(DiscoverCategory::Models)
+        );
+        assert_eq!(
+            resdex_category_hint("world"),
+            Some(DiscoverCategory::Worlds)
+        );
+        assert_eq!(
+            resdex_category_hint("texture"),
+            Some(DiscoverCategory::Visuals)
+        );
+        assert_eq!(
+            resdex_category_hint("photo"),
+            Some(DiscoverCategory::Visuals)
+        );
+        assert_eq!(resdex_category_hint("uix"), Some(DiscoverCategory::Other));
+        assert_eq!(resdex_category_hint("unknown"), None);
     }
 
     #[test]
