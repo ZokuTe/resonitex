@@ -108,6 +108,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Download binaries
         uses: actions/download-artifact@v8.0.2
         with:
@@ -119,6 +124,38 @@ jobs:
           cd dist
           sha256sum *.tar.gz *.zip > SHA256SUMS
 
+      - name: Prepare release notes
+        run: |
+          section_file="$(mktemp)"
+          awk -v tag="$GITHUB_REF_NAME" '
+            $0 == "## " tag || index($0, "## " tag " ") == 1 { found = 1; next }
+            found && /^## / { exit }
+            found && !printed && $0 == "" { next }
+            found { printed = 1; print }
+          ' CHANGELOG.md > "$section_file"
+          {
+            echo "Resonitex $GITHUB_REF_NAME"
+            echo
+            if [ -s "$section_file" ]; then
+              echo "### Highlights"
+              echo
+              cat "$section_file"
+            else
+              echo "Prebuilt binaries:"
+              echo "- Linux x86_64 (Wayland)"
+              echo "- Windows x86_64"
+              echo
+              echo "See the README for requirements and limitations."
+            fi
+            echo
+            echo "### Downloads"
+            echo
+            echo "- Linux x86_64 (Wayland)"
+            echo "- Windows x86_64"
+            echo "- SHA256SUMS"
+          } > release-notes.md
+          cat release-notes.md
+
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -128,10 +165,4 @@ jobs:
             dist/*.tar.gz dist/*.zip dist/SHA256SUMS \
             --title "$GITHUB_REF_NAME" \
             --latest \
-            --notes "$GITHUB_REF_NAME release.
-
-          Prebuilt binaries:
-          - Linux x86_64 (Wayland)
-          - Windows x86_64
-
-          See the README for requirements and limitations."
+            --notes-file release-notes.md

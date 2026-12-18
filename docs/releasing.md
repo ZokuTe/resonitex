@@ -12,15 +12,15 @@ Resonitex uses semantic versioning. The workspace version lives in the root
 
 ```toml
 [workspace.package]
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 ```
 
 Both crates inherit it with `version.workspace = true`. Tags add a `v` prefix and
 must match the Cargo version:
 
 ```text
-Cargo: 0.2.0-rc.1
-Tag:   v0.2.0-rc.1
+Cargo: 0.2.0-rc.2
+Tag:   v0.2.0-rc.2
 ```
 
 Tags are immutable once published. If a build is wrong, cut the next version
@@ -31,7 +31,10 @@ instead of moving an existing release tag.
 1. Run the CI workflow manually (or confirm the latest manual run is green) and
    make sure the worktree is clean.
 2. Bump `[workspace.package].version` in `Cargo.toml`.
-3. Refresh `Cargo.lock` and run the local checks:
+3. Add a `## vX.Y.Z` section with concise English highlights at the top of
+   [`CHANGELOG.md`](../CHANGELOG.md). The release workflow extracts this section
+   into the GitHub release notes.
+4. Refresh `Cargo.lock` and run the local checks:
 
    ```sh
    cargo check -p resonitex
@@ -39,13 +42,13 @@ instead of moving an existing release tag.
    cargo clippy --workspace --all-targets --locked
    ```
 
-4. Commit the version bump.
-5. Push `main`.
-6. Create and push an annotated tag:
+5. Commit the version bump and changelog.
+6. Push `main`.
+7. Create and push an annotated tag:
 
    ```sh
-   git tag -a v0.2.0-rc.1 -m "Resonitex v0.2.0-rc.1"
-   git push origin v0.2.0-rc.1
+   git tag -a v0.2.0-rc.2 -m "Resonitex v0.2.0-rc.2"
+   git push origin v0.2.0-rc.2
    ```
 
 The tag push starts the release workflow. The `main` push starts the normal CI
@@ -68,19 +71,23 @@ The publish job downloads both artifacts, runs `sha256sum`, and calls
 
 - the tag as title
 - `--latest`
-- a short plain-text description
+- notes read from the matching `## vX.Y.Z` section in `CHANGELOG.md`, followed
+  by the Linux/Windows download list and `SHA256SUMS`
+
+The release notes are written in English and should list the main user-visible
+changes since the previous tag.
 
 ## Verify a release
 
 ```sh
-gh release view v0.2.0-rc.1 --json name,tagName,isPrerelease,assets
+gh release view v0.2.0-rc.2 --json name,tagName,isPrerelease,assets
 ```
 
 Download and verify the checksums:
 
 ```sh
 mkdir -p /tmp/resonitex-release
-gh release download v0.2.0-rc.1 \
+gh release download v0.2.0-rc.2 \
   --repo ZokuTe/resonitex \
   --dir /tmp/resonitex-release
 cd /tmp/resonitex-release
@@ -90,7 +97,7 @@ sha256sum -c SHA256SUMS
 A final smoke test on Linux:
 
 ```sh
-tar -xzf resonitex-v0.2.0-rc.1-x86_64-linux.tar.gz
+tar -xzf resonitex-v0.2.0-rc.2-x86_64-linux.tar.gz
 ./resonitex --demo
 ```
 
@@ -100,8 +107,8 @@ If the build or packaging step fails before anything is published, fix the issue
 on `main`, then move the tag to the new commit and push it again:
 
 ```sh
-git tag -fa v0.2.0-rc.1 -m "Resonitex v0.2.0-rc.1"
-git push origin v0.2.0-rc.1 --force
+git tag -fa v0.2.0-rc.2 -m "Resonitex v0.2.0-rc.2"
+git push origin v0.2.0-rc.2 --force
 ```
 
 Only move a tag if the release has **not** been published yet. Once a release is
@@ -118,7 +125,7 @@ If the release was created but some assets are missing, upload the missing files
 manually:
 
 ```sh
-gh release upload v0.2.0-rc.1 \
+gh release upload v0.2.0-rc.2 \
   /tmp/resonitex-release/*.tar.gz \
   /tmp/resonitex-release/*.zip \
   /tmp/resonitex-release/SHA256SUMS \
@@ -136,16 +143,14 @@ gh run download <run-id> --repo ZokuTe/resonitex --dir dist
 cd dist
 sha256sum *.tar.gz *.zip > SHA256SUMS
 
-gh release create v0.2.0-rc.1 \
+gh release create v0.2.0-rc.2 \
   --repo ZokuTe/resonitex \
   *.tar.gz *.zip SHA256SUMS \
-  --title v0.2.0-rc.1 \
+  --title v0.2.0-rc.2 \
   --latest \
-  --notes "v0.2.0-rc.1 release.
+  --notes-file release-notes.md
 
-Prebuilt binaries:
-- Linux x86_64 (Wayland)
-- Windows x86_64
-
-See the README for requirements and limitations."
+`release-notes.md` is the file produced by the workflow's
+`Prepare release notes` step; create it from the matching `CHANGELOG.md`
+section and the download list if you are publishing by hand.
 ```
