@@ -1,11 +1,15 @@
-use cpui::{FontWeight, Style, Ui};
+use cpui::{FontWeight, Ui};
 use resonite_api::models::{Record, Session};
 
 use crate::format;
 use crate::state::{Root, WorldCategory};
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
-use crate::ui::widgets::{icon_button, section_label};
+use crate::ui::widgets::{
+    card_media, card_shell, icon_button, pane_frame_style, pane_style, section_label,
+};
+
+const PANORAMA_ASPECT: f32 = 640.0 / 345.0;
 
 impl Root {
     pub(crate) fn render_worlds(&mut self, ui: &mut Ui<'_>) {
@@ -36,89 +40,91 @@ impl Root {
         let show_compact_detail = compact && has_detail && self.world_preview_open;
         let t = ui.theme();
 
-        ui.row().fill().bg(t.background).children(|ui| {
+        ui.container(pane_frame_style(&t)).children(|ui| {
             if show_compact_detail {
-                ui.column().w_fill().h_fill().children(|ui| {
-                    if let Some(record) = selected_world.clone() {
-                        self.render_world_panel(ui, &record);
-                    } else if let Some(session) = selected_session.clone() {
-                        self.render_session_panel(ui, &session);
-                    }
-                });
+                ui.container(pane_style(&t).w_fill().min_w(0))
+                    .children(|ui| {
+                        if let Some(record) = selected_world.clone() {
+                            self.render_world_panel(ui, &record);
+                        } else if let Some(session) = selected_session.clone() {
+                            self.render_session_panel(ui, &session);
+                        }
+                    });
                 return;
             }
-            self.render_world_categories(ui);
-            ui.column().w_fill().h_fill().min_w(0).children(|ui| {
-                self.render_worlds_header(ui, sessions_mode);
-                let loading = self.worlds_loading || self.sessions_loading;
-                let error = self
-                    .worlds_error
-                    .clone()
-                    .or_else(|| self.sessions_error.clone());
-                if loading && worlds.is_empty() && sessions.is_empty() {
-                    ui.column()
-                        .fill()
-                        .justify_center()
-                        .items_center()
-                        .gap(6)
-                        .children(|ui| {
-                            ui.heading(self.l10n.text("worlds-loading"));
-                            ui.text(self.l10n.text("worlds-loading-body")).muted();
-                        });
-                } else if let Some(error) = error {
-                    ui.column()
-                        .fill()
-                        .justify_center()
-                        .items_center()
-                        .gap(8)
-                        .children(|ui| {
-                            ui.text(error).muted();
-                            if ui.button(self.l10n.text("common-retry")).clicked() {
-                                self.reload_worlds();
-                            }
-                        });
-                } else if sessions_mode && sessions.is_empty() {
-                    empty(
-                        ui,
-                        &self.l10n.text("worlds-no-sessions"),
-                        &self.l10n.text("worlds-no-sessions-body"),
-                    );
-                } else if !sessions_mode && worlds.is_empty() {
-                    empty(
-                        ui,
-                        &self.l10n.text("worlds-empty"),
-                        &self.l10n.text("worlds-empty-body"),
-                    );
-                } else {
-                    let selected_world_id = selected_world.as_ref().map(|w| w.id.clone());
-                    let selected_session_id =
-                        selected_session.as_ref().and_then(|s| s.session_id.clone());
-                    ui.scroll().fill().children(|ui| {
-                        ui.grid(212).w_fill().px(18).py(14).gap(12).children(|ui| {
-                            if sessions_mode {
-                                for session in sessions.clone() {
-                                    self.render_session_card(
-                                        ui,
-                                        &session,
-                                        selected_session_id.as_deref(),
-                                    );
+            ui.container(pane_style(&t).w(168))
+                .children(|ui| self.render_world_categories(ui));
+            ui.container(pane_style(&t).w_fill().min_w(0))
+                .children(|ui| {
+                    self.render_worlds_header(ui, sessions_mode);
+                    let loading = self.worlds_loading || self.sessions_loading;
+                    let error = self
+                        .worlds_error
+                        .clone()
+                        .or_else(|| self.sessions_error.clone());
+                    if loading && worlds.is_empty() && sessions.is_empty() {
+                        ui.column()
+                            .fill()
+                            .justify_center()
+                            .items_center()
+                            .gap(6)
+                            .children(|ui| {
+                                ui.heading(self.l10n.text("worlds-loading"));
+                                ui.text(self.l10n.text("worlds-loading-body")).muted();
+                            });
+                    } else if let Some(error) = error {
+                        ui.column()
+                            .fill()
+                            .justify_center()
+                            .items_center()
+                            .gap(8)
+                            .children(|ui| {
+                                ui.text(error).muted();
+                                if ui.button(self.l10n.text("common-retry")).clicked() {
+                                    self.reload_worlds();
                                 }
-                            } else {
-                                for record in worlds.clone() {
-                                    self.render_world_card(
-                                        ui,
-                                        &record,
-                                        selected_world_id.as_deref(),
-                                    );
+                            });
+                    } else if sessions_mode && sessions.is_empty() {
+                        empty(
+                            ui,
+                            &self.l10n.text("worlds-no-sessions"),
+                            &self.l10n.text("worlds-no-sessions-body"),
+                        );
+                    } else if !sessions_mode && worlds.is_empty() {
+                        empty(
+                            ui,
+                            &self.l10n.text("worlds-empty"),
+                            &self.l10n.text("worlds-empty-body"),
+                        );
+                    } else {
+                        let selected_world_id = selected_world.as_ref().map(|w| w.id.clone());
+                        let selected_session_id =
+                            selected_session.as_ref().and_then(|s| s.session_id.clone());
+                        ui.scroll().fill().children(|ui| {
+                            ui.grid(212).w_fill().px(18).py(14).gap(12).children(|ui| {
+                                if sessions_mode {
+                                    for session in sessions.clone() {
+                                        self.render_session_card(
+                                            ui,
+                                            &session,
+                                            selected_session_id.as_deref(),
+                                        );
+                                    }
+                                } else {
+                                    for record in worlds.clone() {
+                                        self.render_world_card(
+                                            ui,
+                                            &record,
+                                            selected_world_id.as_deref(),
+                                        );
+                                    }
                                 }
-                            }
+                            });
                         });
-                    });
-                }
-            });
+                    }
+                });
             if has_detail && !compact {
-                ui.container(Style::default().w(1).h_fill().bg(t.border));
-                ui.column().w(380).h_fill().bg(t.surface).children(|ui| {
+                ui.container(pane_style(&t).w(380)).children(|ui| {
                     if let Some(record) = selected_world.clone() {
                         self.render_world_panel(ui, &record);
                     } else if let Some(session) = selected_session.clone() {
@@ -169,52 +175,49 @@ impl Root {
                 ],
             ),
         ];
-        let t = ui.theme();
-        ui.column().w(168).h_fill().bg(t.surface).children(|ui| {
-            ui.scroll().fill().children(|ui| {
-                ui.column().w_fill().p(8).gap(2).children(|ui| {
-                    for (section_key, categories) in sections {
-                        section_label(ui, &self.l10n.text(section_key));
-                        for category in categories {
-                            let label = self.l10n.text(category.label_key());
-                            let selected = active == *category;
-                            let row_theme = ui.theme();
-                            let bg = if selected {
-                                row_theme.accent.alpha(0.16)
-                            } else {
-                                row_theme.surface
-                            };
-                            let hover_bg = row_theme.muted;
-                            let (_, row) = ui
-                                .row()
-                                .w_fill()
-                                .h(32)
-                                .px(8)
-                                .gap(8)
-                                .items_center()
-                                .rounded(6.0)
-                                .bg(bg)
-                                .hover(|s| s.bg(hover_bg))
-                                .children_with_response(|ui| {
-                                    let icon_color = if selected {
-                                        row_theme.accent
-                                    } else {
-                                        row_theme.muted_foreground
-                                    };
-                                    crate::ui::widgets::icon(
-                                        ui,
-                                        world_category_icon(*category),
-                                        14.0,
-                                        icon_color,
-                                    );
-                                    ui.text(label.clone()).text_sm();
-                                });
-                            if row.clicked() {
-                                self.set_world_category(*category);
-                            }
+        ui.scroll().fill().children(|ui| {
+            ui.column().w_fill().p(8).gap(2).children(|ui| {
+                for (section_key, categories) in sections {
+                    section_label(ui, &self.l10n.text(section_key));
+                    for category in categories {
+                        let label = self.l10n.text(category.label_key());
+                        let selected = active == *category;
+                        let row_theme = ui.theme();
+                        let bg = if selected {
+                            row_theme.accent.alpha(0.16)
+                        } else {
+                            row_theme.background
+                        };
+                        let hover_bg = row_theme.muted;
+                        let (_, row) = ui
+                            .row()
+                            .w_fill()
+                            .h(32)
+                            .px(8)
+                            .gap(8)
+                            .items_center()
+                            .rounded(6.0)
+                            .bg(bg)
+                            .hover(|s| s.bg(hover_bg))
+                            .children_with_response(|ui| {
+                                let icon_color = if selected {
+                                    row_theme.accent
+                                } else {
+                                    row_theme.muted_foreground
+                                };
+                                crate::ui::widgets::icon(
+                                    ui,
+                                    world_category_icon(*category),
+                                    14.0,
+                                    icon_color,
+                                );
+                                ui.text(label.clone()).text_sm();
+                            });
+                        if row.clicked() {
+                            self.set_world_category(*category);
                         }
                     }
-                });
+                }
             });
         });
     }
@@ -356,48 +359,30 @@ impl Root {
         let thumb_url = world.thumbnail_url();
         let image = thumb_url
             .as_ref()
-            .and_then(|url| self.asset_images.get(url))
+            .and_then(|url| self.asset_covers.get(url))
             .cloned();
         let failed = thumb_url
             .as_ref()
             .is_some_and(|url| self.asset_image_failed.contains(url));
         let name = short_label(&plain_text(&world.name), 26);
         let t = ui.theme();
-        let border = if active { t.accent } else { t.border };
         let record = world.clone();
-        let (_, card) = ui
-            .column()
-            .w_fill()
-            .rounded(12.0)
-            .bg(t.surface)
-            .border(1, border)
-            .hover(move |s| s.bg(t.muted))
-            .children_with_response(|ui| {
-                ui.container(Style::column().w_fill().h(132).bg(t.muted))
-                    .children(|ui| {
-                        if let Some(image) = &image {
-                            ui.image(image).size(cpui::Sizing::FILL, 132);
-                        } else {
-                            ui.row()
-                                .fill()
-                                .justify_center()
-                                .items_center()
-                                .children(|ui| {
-                                    let color = if failed {
-                                        theme::c(theme::RED)
-                                    } else {
-                                        t.muted_foreground
-                                    };
-                                    crate::ui::widgets::icon(
-                                        ui,
-                                        if failed { "alert" } else { "world" },
-                                        22.0,
-                                        color,
-                                    );
-                                });
-                        }
-                    });
-                ui.column().w_fill().p(11).gap(3).children(|ui| {
+        let card = card_shell(ui, active, |ui| {
+            card_media(ui, image.as_ref(), |ui| {
+                let color = if failed {
+                    theme::c(theme::RED)
+                } else {
+                    t.muted_foreground
+                };
+                crate::ui::widgets::icon(ui, if failed { "alert" } else { "world" }, 22.0, color);
+            });
+            ui.column()
+                .w_fill()
+                .px(6)
+                .pt(7)
+                .pb(6)
+                .gap(3)
+                .children(|ui| {
                     ui.text(name.clone())
                         .font_semibold()
                         .text_size(13.0)
@@ -411,7 +396,7 @@ impl Root {
                         ui.text(visits.clone()).text_size(10.5).muted();
                     });
                 });
-            });
+        });
         if card.clicked() {
             self.open_world(record);
         }
@@ -423,7 +408,7 @@ impl Root {
         let thumb_url = session.thumbnail();
         let image = thumb_url
             .as_ref()
-            .and_then(|url| self.asset_images.get(url))
+            .and_then(|url| self.asset_covers.get(url))
             .cloned();
         let users = session.user_count();
         let name = short_label(&plain_text(session.name()), 26);
@@ -431,37 +416,21 @@ impl Root {
         let headless = session.headless_host;
         let public = session.is_public();
         let t = ui.theme();
-        let border = if active { t.accent } else { t.border };
         let current = session.clone();
         let max_users = session.max_users;
-        let (_, card) = ui
-            .column()
-            .w_fill()
-            .rounded(12.0)
-            .bg(t.surface)
-            .border(1, border)
-            .hover(move |s| s.bg(t.muted))
-            .children_with_response(|ui| {
-                ui.container(Style::column().w_fill().h(100).bg(t.muted))
-                    .children(|ui| {
-                        if let Some(image) = &image {
-                            ui.image(image).size(cpui::Sizing::FILL, 132);
-                        } else {
-                            ui.row()
-                                .fill()
-                                .justify_center()
-                                .items_center()
-                                .children(|ui| {
-                                    crate::ui::widgets::icon(
-                                        ui,
-                                        "activity",
-                                        22.0,
-                                        t.muted_foreground,
-                                    );
-                                });
-                        }
-                    });
-                ui.column().w_fill().p(11).gap(3).children(|ui| {
+        let headless_label = self.l10n.text("worlds-headless");
+        let public_label = self.l10n.text("worlds-public");
+        let card = card_shell(ui, active, |ui| {
+            card_media(ui, image.as_ref(), |ui| {
+                crate::ui::widgets::icon(ui, "activity", 22.0, t.muted_foreground);
+            });
+            ui.column()
+                .w_fill()
+                .px(6)
+                .pt(7)
+                .pb(6)
+                .gap(3)
+                .children(|ui| {
                     ui.text(name.clone())
                         .font_semibold()
                         .text_size(13.0)
@@ -473,14 +442,14 @@ impl Root {
                             .muted();
                         ui.spacer();
                         if headless {
-                            ui.badge(self.l10n.text("worlds-headless"));
+                            ui.badge(headless_label.clone());
                         }
                         if public {
-                            ui.badge(self.l10n.text("worlds-public")).success();
+                            ui.badge(public_label.clone()).success();
                         }
                     });
                 });
-            });
+        });
         if card.clicked() {
             self.open_session(current);
         }
@@ -531,127 +500,134 @@ impl Root {
             compact_number(world.visits)
         );
         let t = ui.theme();
-        ui.column().w_fill().h_fill().bg(t.surface).children(|ui| {
-            ui.row()
-                .w_fill()
-                .h(42)
-                .px(10)
-                .gap(8)
-                .items_center()
-                .children(|ui| {
-                    ui.text("360°").text_size(10.5).muted();
-                    ui.spacer();
-                    if icon_button(ui, "refresh", self.l10n.text("common-refresh")) {
-                        self.reset_panorama();
-                    }
-                    if icon_button(ui, "x", self.l10n.text("common-cancel")) {
-                        self.close_world_preview();
-                    }
-                });
-            self.render_panorama(ui, url.as_deref(), 210.0);
-            ui.scroll().fill().children(|ui| {
-                ui.column().w_fill().p(14).gap(10).children(|ui| {
-                    rtf_label(
-                        ui,
-                        &world.name,
-                        RtfOptions::new(20.0, 26.0, theme::TEXT)
-                            .weight(FontWeight::SEMIBOLD)
-                            .message(),
-                    );
-                    ui.text(owner.clone()).text_sm().muted();
-                    ui.row().gap(4).flex_wrap().children(|ui| {
-                        ui.badge(public_label.clone());
-                        ui.badge(listed_label.clone());
-                        ui.badge(visits_label.clone());
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .bg(t.background)
+            .children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .h(42)
+                    .px(10)
+                    .gap(8)
+                    .items_center()
+                    .children(|ui| {
+                        ui.text("360°").text_size(10.5).muted();
+                        ui.spacer();
+                        if icon_button(ui, "refresh", self.l10n.text("common-refresh")) {
+                            self.reset_panorama();
+                        }
+                        if icon_button(ui, "x", self.l10n.text("common-cancel")) {
+                            self.close_world_preview();
+                        }
                     });
-                    if !description.is_empty() {
-                        section_label(ui, &self.l10n.text("worlds-description"));
-                        rtf_label(
-                            ui,
-                            &description,
-                            RtfOptions::new(theme::FS_SMALL, 18.0, theme::TEXT_DIM).message(),
-                        );
-                    }
-                    if !tags.is_empty() {
-                        section_label(ui, &self.l10n.text("worlds-tags"));
-                        ui.row().gap(4).flex_wrap().children(|ui| {
-                            for tag in &tags {
-                                ui.badge(tag.clone());
+                ui.scroll().fill().children(|ui| {
+                    ui.column().w_fill().children(|ui| {
+                        self.render_panorama(ui, url.as_deref());
+                        ui.column().w_fill().p(14).gap(10).children(|ui| {
+                            rtf_label(
+                                ui,
+                                &world.name,
+                                RtfOptions::new(20.0, 26.0, theme::TEXT)
+                                    .weight(FontWeight::SEMIBOLD)
+                                    .message(),
+                            );
+                            ui.text(owner.clone()).text_sm().muted();
+                            ui.row().gap(4).flex_wrap().children(|ui| {
+                                ui.badge(public_label.clone());
+                                ui.badge(listed_label.clone());
+                                ui.badge(visits_label.clone());
+                            });
+                            if !description.is_empty() {
+                                section_label(ui, &self.l10n.text("worlds-description"));
+                                rtf_label(
+                                    ui,
+                                    &description,
+                                    RtfOptions::new(theme::FS_SMALL, 18.0, theme::TEXT_DIM)
+                                        .message(),
+                                );
+                            }
+                            if !tags.is_empty() {
+                                section_label(ui, &self.l10n.text("worlds-tags"));
+                                ui.row().gap(4).flex_wrap().children(|ui| {
+                                    for tag in &tags {
+                                        ui.badge(tag.clone());
+                                    }
+                                });
+                            }
+                            section_label(ui, &self.l10n.text("worlds-details"));
+                            detail_row(ui, &self.l10n.text("worlds-created"), created);
+                            detail_row(ui, &self.l10n.text("worlds-modified"), modified);
+                            detail_row(ui, &self.l10n.text("worlds-record-id"), world.id.clone());
+                            section_label(ui, &self.l10n.text("worlds-sessions"));
+                            if sessions.is_empty() {
+                                ui.text(self.l10n.text("worlds-no-active-sessions"))
+                                    .text_sm()
+                                    .muted();
+                            } else {
+                                for session in sessions {
+                                    let current = session.clone();
+                                    let hover_bg = ui.theme().muted;
+                                    let (_, row) = ui
+                                        .row()
+                                        .w_fill()
+                                        .h(32)
+                                        .gap(6)
+                                        .items_center()
+                                        .hover(|s| s.bg(hover_bg))
+                                        .children_with_response(|ui| {
+                                            crate::ui::widgets::icon(
+                                                ui,
+                                                "activity",
+                                                12.0,
+                                                theme::c(theme::GREEN),
+                                            );
+                                            ui.text(session.name().to_string())
+                                                .text_sm()
+                                                .w_fill()
+                                                .truncate();
+                                            ui.text(format!(
+                                                "{} / {}",
+                                                session.user_count(),
+                                                session.max_users
+                                            ))
+                                            .text_size(10.5)
+                                            .muted();
+                                        });
+                                    if row.clicked() {
+                                        self.open_session(current);
+                                    }
+                                }
                             }
                         });
+                    });
+                });
+                ui.row().w_fill().p(10).gap(6).flex_wrap().children(|ui| {
+                    if ui
+                        .button(self.l10n.text("worlds-join"))
+                        .primary()
+                        .small()
+                        .disabled(!can_launch)
+                        .clicked()
+                    {
+                        self.launch_world(&world_join);
                     }
-                    section_label(ui, &self.l10n.text("worlds-details"));
-                    detail_row(ui, &self.l10n.text("worlds-created"), created);
-                    detail_row(ui, &self.l10n.text("worlds-modified"), modified);
-                    detail_row(ui, &self.l10n.text("worlds-record-id"), world.id.clone());
-                    section_label(ui, &self.l10n.text("worlds-sessions"));
-                    if sessions.is_empty() {
-                        ui.text(self.l10n.text("worlds-no-active-sessions"))
-                            .text_sm()
-                            .muted();
-                    } else {
-                        for session in sessions {
-                            let current = session.clone();
-                            let hover_bg = ui.theme().muted;
-                            let (_, row) = ui
-                                .row()
-                                .w_fill()
-                                .h(32)
-                                .gap(6)
-                                .items_center()
-                                .hover(|s| s.bg(hover_bg))
-                                .children_with_response(|ui| {
-                                    crate::ui::widgets::icon(
-                                        ui,
-                                        "activity",
-                                        12.0,
-                                        theme::c(theme::GREEN),
-                                    );
-                                    ui.text(session.name().to_string())
-                                        .text_sm()
-                                        .w_fill()
-                                        .truncate();
-                                    ui.text(format!(
-                                        "{} / {}",
-                                        session.user_count(),
-                                        session.max_users
-                                    ))
-                                    .text_size(10.5)
-                                    .muted();
-                                });
-                            if row.clicked() {
-                                self.open_session(current);
-                            }
-                        }
+                    if ui
+                        .button(self.l10n.text("worlds-copy-link"))
+                        .small()
+                        .clicked()
+                    {
+                        self.copy_world_link(&world_copy);
+                    }
+                    if ui
+                        .button(self.l10n.text("worlds-open-web"))
+                        .small()
+                        .clicked()
+                    {
+                        self.open_world_web(&world_web);
                     }
                 });
             });
-            ui.row().w_fill().p(10).gap(6).flex_wrap().children(|ui| {
-                if ui
-                    .button(self.l10n.text("worlds-join"))
-                    .primary()
-                    .small()
-                    .disabled(!can_launch)
-                    .clicked()
-                {
-                    self.launch_world(&world_join);
-                }
-                if ui
-                    .button(self.l10n.text("worlds-copy-link"))
-                    .small()
-                    .clicked()
-                {
-                    self.copy_world_link(&world_copy);
-                }
-                if ui
-                    .button(self.l10n.text("worlds-open-web"))
-                    .small()
-                    .clicked()
-                {
-                    self.open_world_web(&world_web);
-                }
-            });
-        });
     }
 
     fn render_session_panel(&mut self, ui: &mut Ui<'_>, session: &Session) {
@@ -662,135 +638,141 @@ impl Root {
         let web = session.clone();
         let tags: Vec<String> = session.tags.iter().take(10).cloned().collect();
         let t = ui.theme();
-        ui.column().w_fill().h_fill().bg(t.surface).children(|ui| {
-            ui.row()
-                .w_fill()
-                .h(42)
-                .px(10)
-                .gap(8)
-                .items_center()
-                .children(|ui| {
-                    ui.text("360°").text_size(10.5).muted();
-                    ui.spacer();
-                    if icon_button(ui, "refresh", self.l10n.text("common-refresh")) {
-                        self.reset_panorama();
-                    }
-                    if icon_button(ui, "x", self.l10n.text("common-cancel")) {
-                        self.close_world_preview();
-                    }
-                });
-            self.render_panorama(ui, url.as_deref(), 210.0);
-            ui.scroll().fill().children(|ui| {
-                ui.column().w_fill().p(14).gap(10).children(|ui| {
-                    rtf_label(
-                        ui,
-                        session.name(),
-                        RtfOptions::new(20.0, 26.0, theme::TEXT)
-                            .weight(FontWeight::SEMIBOLD)
-                            .message(),
-                    );
-                    ui.text(session.host().to_string()).text_sm().muted();
-                    ui.row().gap(4).flex_wrap().children(|ui| {
-                        ui.badge(session.access_label().to_string());
-                        if session.headless_host {
-                            ui.badge(self.l10n.text("worlds-headless"));
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .bg(t.background)
+            .children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .h(42)
+                    .px(10)
+                    .gap(8)
+                    .items_center()
+                    .children(|ui| {
+                        ui.text("360°").text_size(10.5).muted();
+                        ui.spacer();
+                        if icon_button(ui, "refresh", self.l10n.text("common-refresh")) {
+                            self.reset_panorama();
                         }
-                        ui.badge(format!(
-                            "{} {} / {}",
-                            self.l10n.text("worlds-users"),
-                            users,
-                            session.max_users
-                        ));
+                        if icon_button(ui, "x", self.l10n.text("common-cancel")) {
+                            self.close_world_preview();
+                        }
                     });
-                    section_label(ui, &self.l10n.text("worlds-users"));
-                    for user in &session.session_users {
-                        let name = user
-                            .username
-                            .clone()
-                            .unwrap_or_else(|| user.user_id.clone().unwrap_or_default());
-                        let color = if user.is_present {
-                            theme::GREEN
-                        } else {
-                            theme::TEXT_FAINT
-                        };
-                        ui.row().gap(6).h(24).items_center().children(|ui| {
-                            crate::ui::widgets::icon(ui, "users", 12.0, theme::c(color));
-                            ui.text(name).text_sm().muted();
-                        });
-                    }
-                    section_label(ui, &self.l10n.text("worlds-details"));
-                    detail_row(
-                        ui,
-                        &self.l10n.text("worlds-begin"),
-                        session
-                            .session_begin_time
-                            .map(|time| format::full_date(time, &self.l10n))
-                            .unwrap_or_default(),
-                    );
-                    detail_row(
-                        ui,
-                        &self.l10n.text("worlds-updated"),
-                        session
-                            .last_update
-                            .map(|time| format::full_date(time, &self.l10n))
-                            .unwrap_or_default(),
-                    );
-                    detail_row(
-                        ui,
-                        &self.l10n.text("worlds-session-id"),
-                        session.session_id.clone().unwrap_or_default(),
-                    );
-                    if !tags.is_empty() {
-                        section_label(ui, &self.l10n.text("worlds-tags"));
-                        ui.row().gap(4).flex_wrap().children(|ui| {
-                            for tag in &tags {
-                                ui.badge(tag.clone());
+                ui.scroll().fill().children(|ui| {
+                    ui.column().w_fill().children(|ui| {
+                        self.render_panorama(ui, url.as_deref());
+                        ui.column().w_fill().p(14).gap(10).children(|ui| {
+                            rtf_label(
+                                ui,
+                                session.name(),
+                                RtfOptions::new(20.0, 26.0, theme::TEXT)
+                                    .weight(FontWeight::SEMIBOLD)
+                                    .message(),
+                            );
+                            ui.text(session.host().to_string()).text_sm().muted();
+                            ui.row().gap(4).flex_wrap().children(|ui| {
+                                ui.badge(session.access_label().to_string());
+                                if session.headless_host {
+                                    ui.badge(self.l10n.text("worlds-headless"));
+                                }
+                                ui.badge(format!(
+                                    "{} {} / {}",
+                                    self.l10n.text("worlds-users"),
+                                    users,
+                                    session.max_users
+                                ));
+                            });
+                            section_label(ui, &self.l10n.text("worlds-users"));
+                            for user in &session.session_users {
+                                let name = user
+                                    .username
+                                    .clone()
+                                    .unwrap_or_else(|| user.user_id.clone().unwrap_or_default());
+                                let color = if user.is_present {
+                                    theme::GREEN
+                                } else {
+                                    theme::TEXT_FAINT
+                                };
+                                ui.row().gap(6).h(24).items_center().children(|ui| {
+                                    crate::ui::widgets::icon(ui, "users", 12.0, theme::c(color));
+                                    ui.text(name).text_sm().muted();
+                                });
+                            }
+                            section_label(ui, &self.l10n.text("worlds-details"));
+                            detail_row(
+                                ui,
+                                &self.l10n.text("worlds-begin"),
+                                session
+                                    .session_begin_time
+                                    .map(|time| format::full_date(time, &self.l10n))
+                                    .unwrap_or_default(),
+                            );
+                            detail_row(
+                                ui,
+                                &self.l10n.text("worlds-updated"),
+                                session
+                                    .last_update
+                                    .map(|time| format::full_date(time, &self.l10n))
+                                    .unwrap_or_default(),
+                            );
+                            detail_row(
+                                ui,
+                                &self.l10n.text("worlds-session-id"),
+                                session.session_id.clone().unwrap_or_default(),
+                            );
+                            if !tags.is_empty() {
+                                section_label(ui, &self.l10n.text("worlds-tags"));
+                                ui.row().gap(4).flex_wrap().children(|ui| {
+                                    for tag in &tags {
+                                        ui.badge(tag.clone());
+                                    }
+                                });
                             }
                         });
+                    });
+                });
+                ui.row().w_fill().p(10).gap(6).flex_wrap().children(|ui| {
+                    if ui
+                        .button(self.l10n.text("worlds-join"))
+                        .primary()
+                        .small()
+                        .clicked()
+                    {
+                        self.launch_session(&current);
+                    }
+                    if ui
+                        .button(self.l10n.text("worlds-copy-link"))
+                        .small()
+                        .clicked()
+                    {
+                        self.copy_session_link(&copy);
+                    }
+                    if ui
+                        .button(self.l10n.text("worlds-open-web"))
+                        .small()
+                        .clicked()
+                    {
+                        self.open_session_web(&web);
                     }
                 });
             });
-            ui.row().w_fill().p(10).gap(6).flex_wrap().children(|ui| {
-                if ui
-                    .button(self.l10n.text("worlds-join"))
-                    .primary()
-                    .small()
-                    .clicked()
-                {
-                    self.launch_session(&current);
-                }
-                if ui
-                    .button(self.l10n.text("worlds-copy-link"))
-                    .small()
-                    .clicked()
-                {
-                    self.copy_session_link(&copy);
-                }
-                if ui
-                    .button(self.l10n.text("worlds-open-web"))
-                    .small()
-                    .clicked()
-                {
-                    self.open_session_web(&web);
-                }
-            });
-        });
     }
 
-    fn render_panorama(&mut self, ui: &mut Ui<'_>, _url: Option<&str>, height: f32) {
+    fn render_panorama(&mut self, ui: &mut Ui<'_>, _url: Option<&str>) {
         self.prepare_panorama();
         let frame = self.panorama_frame.clone();
         let t = ui.theme();
         let (_, response) = ui
             .column()
             .w_fill()
-            .h(height)
+            .aspect_ratio(PANORAMA_ASPECT)
             .bg(t.muted)
             .overflow_hidden()
             .children_with_response(|ui| {
                 if let Some(bitmap) = &frame {
                     ui.image(bitmap)
-                        .size(cpui::Sizing::FILL, cpui::Sizing::FILL);
+                        .size(cpui::Sizing::Percent(1.0), cpui::Sizing::Percent(1.0));
                 } else {
                     ui.row()
                         .fill()

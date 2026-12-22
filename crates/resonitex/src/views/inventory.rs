@@ -6,7 +6,9 @@ use crate::i18n::Localizer;
 use crate::state::{InventoryView, Root};
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
-use crate::ui::widgets::{icon_button, section_label};
+use crate::ui::widgets::{
+    card_media, card_shell, icon_button, pane_frame_style, pane_style, section_label,
+};
 
 pub(crate) fn record_type_label(l10n: &Localizer, kind: RecordKind) -> String {
     let key = match kind {
@@ -72,63 +74,64 @@ impl Root {
         let error = self.inventory_error.clone();
         let t = ui.theme();
 
-        ui.row().fill().bg(t.background).children(|ui| {
+        ui.container(pane_frame_style(&t)).children(|ui| {
             if compact && self.inventory_selected.is_some() {
-                ui.column().w_fill().h_fill().min_w(0).children(|ui| {
-                    ui.scroll().fill().children(|ui| {
-                        if let Some(record) = selected.clone() {
-                            self.render_record_panel(ui, &record);
-                        }
-                    });
-                });
-                return;
-            }
-            ui.column().w_fill().h_fill().min_w(0).children(|ui| {
-                self.render_inventory_header(ui, &records);
-                self.render_storage_bar(ui);
-                self.render_upload_progress(ui);
-                if loading && self.inventory_records.is_empty() {
-                    ui.column()
-                        .fill()
-                        .justify_center()
-                        .items_center()
-                        .gap(6)
-                        .children(|ui| {
-                            ui.heading(self.l10n.text("inventory-loading"));
-                            ui.text(self.l10n.text("inventory-loading-body")).muted();
-                        });
-                } else if let Some(error) = error {
-                    ui.column()
-                        .fill()
-                        .justify_center()
-                        .items_center()
-                        .gap(8)
-                        .children(|ui| {
-                            ui.text(error).muted();
-                            if ui.button(self.l10n.text("common-retry")).clicked() {
-                                self.refresh_inventory();
+                ui.container(pane_style(&t).w_fill().min_w(0))
+                    .children(|ui| {
+                        ui.scroll().fill().children(|ui| {
+                            if let Some(record) = selected.clone() {
+                                self.render_record_panel(ui, &record);
                             }
                         });
-                } else if records.is_empty() {
-                    ui.column()
-                        .fill()
-                        .justify_center()
-                        .items_center()
-                        .gap(6)
-                        .children(|ui| {
-                            ui.heading(self.l10n.text("inventory-empty"));
-                            ui.text(self.l10n.text("inventory-empty-body")).muted();
-                        });
-                } else {
-                    match view {
-                        InventoryView::Icons => self.render_icons(ui, &records),
-                        InventoryView::Details => self.render_details_list(ui, &records),
+                    });
+                return;
+            }
+            ui.container(pane_style(&t).w_fill().min_w(0))
+                .children(|ui| {
+                    self.render_inventory_header(ui, &records);
+                    self.render_storage_bar(ui);
+                    self.render_upload_progress(ui);
+                    if loading && self.inventory_records.is_empty() {
+                        ui.column()
+                            .fill()
+                            .justify_center()
+                            .items_center()
+                            .gap(6)
+                            .children(|ui| {
+                                ui.heading(self.l10n.text("inventory-loading"));
+                                ui.text(self.l10n.text("inventory-loading-body")).muted();
+                            });
+                    } else if let Some(error) = error {
+                        ui.column()
+                            .fill()
+                            .justify_center()
+                            .items_center()
+                            .gap(8)
+                            .children(|ui| {
+                                ui.text(error).muted();
+                                if ui.button(self.l10n.text("common-retry")).clicked() {
+                                    self.refresh_inventory();
+                                }
+                            });
+                    } else if records.is_empty() {
+                        ui.column()
+                            .fill()
+                            .justify_center()
+                            .items_center()
+                            .gap(6)
+                            .children(|ui| {
+                                ui.heading(self.l10n.text("inventory-empty"));
+                                ui.text(self.l10n.text("inventory-empty-body")).muted();
+                            });
+                    } else {
+                        match view {
+                            InventoryView::Icons => self.render_icons(ui, &records),
+                            InventoryView::Details => self.render_details_list(ui, &records),
+                        }
                     }
-                }
-            });
+                });
             if detail_open {
-                ui.container(Style::default().w(1).h_fill().bg(t.border));
-                ui.column().w(300).h_fill().bg(t.surface).children(|ui| {
+                ui.container(pane_style(&t).w(300)).children(|ui| {
                     ui.scroll().fill().children(|ui| match selected.clone() {
                         Some(record) => self.render_record_panel(ui, &record),
                         None => {
@@ -571,65 +574,27 @@ impl Root {
                             let thumb_url = record.thumbnail_url();
                             let image = thumb_url
                                 .as_ref()
-                                .and_then(|url| self.asset_images.get(url))
+                                .and_then(|url| self.asset_contains.get(url))
                                 .cloned();
-                            let rt = ui.theme();
-                            let bg = rt.surface;
-                            let border = if is_selected { rt.accent } else { rt.border };
-                            let border_width = if is_selected { 2 } else { 1 };
-                            let hover_bg = rt.muted;
-                            let preview_bg = if is_selected {
-                                rt.accent.alpha(0.10)
-                            } else {
-                                rt.muted
-                            };
                             let name = plain_text(&record.name).replace(['\n', '\r'], " ");
                             let id_click = id.clone();
                             let id_activate = id.clone();
                             let kind = record.kind();
-                            let (_, card) = ui
-                                .column()
-                                .w_fill()
-                                .h(136)
-                                .rounded(10.0)
-                                .bg(bg)
-                                .border(border_width, border)
-                                .hover(move |s| s.bg(hover_bg))
-                                .children_with_response(|ui| {
-                                    ui.container(
-                                        Style::column()
-                                            .w_fill()
-                                            .h(94)
-                                            .bg(preview_bg)
-                                            .justify_center()
-                                            .items_center(),
-                                    )
-                                    .children(|ui| {
-                                        if let Some(image) = &image {
-                                            ui.image(image).size(72, 72);
-                                        } else {
-                                            let theme = ui.theme();
-                                            crate::ui::widgets::icon(
-                                                ui,
-                                                record_icon(kind),
-                                                30.0,
-                                                record_icon_color(&theme, kind),
-                                            );
-                                        }
-                                    });
-                                    ui.container(Style::default().w_fill().h(1).bg(border));
-                                    ui.container(
-                                        Style::row()
-                                            .w_fill()
-                                            .h(41)
-                                            .px(8)
-                                            .items_center()
-                                            .justify_center(),
-                                    )
-                                    .children(|ui| {
-                                        ui.text(name.clone()).text_sm().font_medium().line_clamp(2);
-                                    });
+                            let card = card_shell(ui, is_selected, |ui| {
+                                card_media(ui, image.as_ref(), |ui| {
+                                    let theme = ui.theme();
+                                    crate::ui::widgets::icon(
+                                        ui,
+                                        record_icon(kind),
+                                        30.0,
+                                        record_icon_color(&theme, kind),
+                                    );
                                 });
+                                ui.container(Style::column().w_fill().h(40).px(4).pt(6))
+                                    .children(|ui| {
+                                        ui.text(name).text_sm().font_medium().line_clamp(2);
+                                    });
+                            });
                             if card.clicked() {
                                 self.select_inventory(id_click);
                                 if card.double_clicked() {
@@ -746,7 +711,18 @@ impl Root {
             if let Some(image) = &preview_image {
                 let (width, height) = detail_image_size(preview_dims);
                 ui.row().w_fill().justify_center().children(|ui| {
-                    ui.image(image).size(width, height);
+                    ui.container(
+                        Style::column()
+                            .w(width)
+                            .h(height)
+                            .rounded(10.0)
+                            .bg(ui.theme().muted)
+                            .overflow_hidden(),
+                    )
+                    .children(|ui| {
+                        ui.image(image)
+                            .size(cpui::Sizing::Percent(1.0), cpui::Sizing::Percent(1.0));
+                    });
                 });
             } else {
                 ui.row().w_fill().justify_center().py(4).children(|ui| {

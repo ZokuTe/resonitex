@@ -1,9 +1,159 @@
 use std::collections::HashMap;
 
-use cpui::{Color, FontWeight, IconName, Response, Ui};
+use cpui::{Bitmap, Color, FontWeight, IconName, Response, Ui};
 
 use crate::state::Person;
 use crate::theme;
+
+/// Aspect ratio used for the preview area at the top of every media card.
+pub const CARD_MEDIA_ASPECT: f32 = 16.0 / 9.0;
+
+const CARD_INSET: f32 = 4.0;
+const CARD_RADIUS: f32 = 12.0;
+const CARD_INNER_RADIUS: f32 = 8.0;
+const CARD_CONTAIN_PADDING: f32 = 0.84;
+const CARD_CONTAIN_MAX_SIDE: f32 = 512.0;
+
+const PANE_INSET: f32 = 6.0;
+const PANE_GAP: f32 = 6.0;
+const PANE_RADIUS: f32 = 10.0;
+
+/// The frame-colored backdrop for a multi-pane page, matching the shell:
+/// bordered cards sit inside it with a 6px gap and inset.
+pub fn pane_frame_style(t: &cpui::Theme) -> cpui::Style {
+    cpui::Style::row()
+        .fill()
+        .p(PANE_INSET)
+        .gap(PANE_GAP)
+        .bg(theme::frame_color(t))
+}
+
+/// A column card inside [`pane_frame_style`]. Every pane shares the same
+/// background layer and border instead of being separated by background color.
+pub fn pane_style(t: &cpui::Theme) -> cpui::Style {
+    cpui::Style::column()
+        .h_fill()
+        .rounded(PANE_RADIUS)
+        .bg(t.background)
+        .border(1, t.border)
+        .overflow_hidden()
+}
+
+/// Center-crops `bitmap` to `aspect` (width / height) so it can fill a card
+/// preview without being stretched.
+pub fn cover_bitmap(bitmap: &Bitmap, aspect: f32) -> Bitmap {
+    let (width, height) = bitmap.size();
+    if width == 0 || height == 0 || aspect <= 0.0 {
+        return bitmap.clone();
+    }
+    let source_aspect = width as f32 / height as f32;
+    let (crop_w, crop_h) = if source_aspect > aspect {
+        let crop_w = ((height as f32 * aspect).round() as u32).clamp(1, width);
+        (crop_w, height)
+    } else {
+        let crop_h = ((width as f32 / aspect).round() as u32).clamp(1, height);
+        (width, crop_h)
+    };
+    if crop_w == width && crop_h == height {
+        return bitmap.clone();
+    }
+    let x0 = (width - crop_w) / 2;
+    let y0 = (height - crop_h) / 2;
+    let rgba = bitmap.rgba();
+    let row_len = crop_w as usize * 4;
+    let mut out = Vec::with_capacity(row_len * crop_h as usize);
+    for y in y0..y0 + crop_h {
+        let start = ((y * width + x0) as usize) * 4;
+        out.extend_from_slice(&rgba[start..start + row_len]);
+    }
+    Bitmap::from_rgba(crop_w, crop_h, out).unwrap_or_else(|| bitmap.clone())
+}
+
+/// Scales `bitmap` to fit inside an `aspect` (width / height) canvas with
+/// transparent margins and centers it, for icons on transparent backgrounds.
+pub fn contain_bitmap(bitmap: &Bitmap, aspect: f32) -> Bitmap {
+    let (width, height) = bitmap.size();
+    if width == 0 || height == 0 || aspect <= 0.0 {
+        return bitmap.clone();
+    }
+    let padding = CARD_CONTAIN_PADDING;
+    // Size the canvas to fit the padded source at native resolution, without
+    // growing past the cache's 512px bound.
+    let base_height = (height as f32 / padding).max(width as f32 / (padding * aspect));
+    let base_width = base_height * aspect;
+    let fit = (CARD_CONTAIN_MAX_SIDE / base_width.max(base_height)).min(1.0);
+    let canvas_w = ((base_width * fit).round() as u32).max(1);
+    let canvas_h = ((base_height * fit).round() as u32).max(1);
+    let inner_w = (canvas_w as f32 * padding).max(1.0);
+    let inner_h = (canvas_h as f32 * padding).max(1.0);
+    let scale = (inner_w / width as f32).min(inner_h / height as f32);
+    let draw_w = ((width as f32 * scale).round() as u32).clamp(1, canvas_w);
+    let draw_h = ((height as f32 * scale).round() as u32).clamp(1, canvas_h);
+    let Some(source) = image::RgbaImage::from_raw(width, height, bitmap.rgba().to_vec()) else {
+        return bitmap.clone();
+    };
+    let resized = image::imageops::resize(
+        &source,
+        draw_w,
+        draw_h,
+        image::imageops::FilterType::CatmullRom,
+    );
+    let mut canvas = image::RgbaImage::new(canvas_w, canvas_h);
+    image::imageops::overlay(
+        &mut canvas,
+        &resized,
+        i64::from((canvas_w - draw_w) / 2),
+        i64::from((canvas_h - draw_h) / 2),
+    );
+    Bitmap::from_rgba(canvas_w, canvas_h, canvas.into_raw()).unwrap_or_else(|| bitmap.clone())
+}
+
+/// The outer card for a media tile. It carries the card's base surface (the
+/// third background level) and the text; the image sits in its own inner card
+/// drawn by [`card_media`].
+pub fn card_shell(ui: &mut Ui<'_>, selected: bool, content: impl FnOnce(&mut Ui<'_>)) -> Response {
+    let t = ui.theme();
+    let border = if selected { t.accent } else { t.border };
+    let border_width = if selected { 2 } else { 1 };
+    let hover_bg = t.muted;
+    let (_, response) = ui
+        .column()
+        .w_fill()
+        .rounded(CARD_RADIUS)
+        .bg(t.surface)
+        .border(border_width, border)
+        .p(CARD_INSET)
+        .hover(move |s| s.bg(hover_bg))
+        .children_with_response(content);
+    response
+}
+
+/// The image card nested inside a media tile. The preview keeps a fixed
+/// aspect ratio, has its own rounded frame, and clips the cover-cropped bitmap.
+pub fn card_media(ui: &mut Ui<'_>, image: Option<&Bitmap>, fallback: impl FnOnce(&mut Ui<'_>)) {
+    let t = ui.theme();
+    ui.container(
+        cpui::Style::column()
+            .w_fill()
+            .aspect_ratio(CARD_MEDIA_ASPECT)
+            .rounded(CARD_INNER_RADIUS)
+            .bg(t.background)
+            .border(1, t.border)
+            .overflow_hidden(),
+    )
+    .children(|ui| {
+        if let Some(image) = image {
+            ui.image(image)
+                .size(cpui::Sizing::Percent(1.0), cpui::Sizing::Percent(1.0));
+        } else {
+            ui.row()
+                .fill()
+                .justify_center()
+                .items_center()
+                .children(fallback);
+        }
+    });
+}
 
 pub fn map_icon(name: &str) -> IconName {
     match name {

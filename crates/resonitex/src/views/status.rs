@@ -283,7 +283,11 @@ impl Root {
                                     .children(|ui| {
                                         for bar in &bars {
                                             ui.container(
-                                                Style::default().w(3).h(8).rounded(1.0).bg(*bar),
+                                                Style::default()
+                                                    .w(cpui::Sizing::FILL)
+                                                    .h(8)
+                                                    .rounded(1.0)
+                                                    .bg(*bar),
                                             );
                                         }
                                     });

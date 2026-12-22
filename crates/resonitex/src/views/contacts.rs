@@ -2,22 +2,21 @@ use cpui::{FontWeight, Style, Ui};
 use resonite_api::models::{ContactStatus, SessionType};
 
 use crate::format;
-use crate::state::{ContactFilter, Dialog, Page, Person, Root};
+use crate::state::{Dialog, Page, Person, Root};
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
-use crate::ui::widgets::{avatar, divider_h, icon_button, section_label};
+use crate::ui::widgets::{avatar, divider_h, icon_button, pane_style, section_label};
 
 impl Root {
     pub(crate) fn render_contact_list(&mut self, ui: &mut Ui<'_>) {
         let query = self.contact_search.trim().to_lowercase();
-        let filter = self.contact_filter;
         let active = self.page_contact.clone();
         let unread: std::collections::HashMap<String, u32> = self
             .threads
             .iter()
             .map(|t| (t.peer_id.clone(), t.unread))
             .collect();
-        let people: Vec<Person> = self
+        let mut people: Vec<Person> = self
             .people
             .values()
             .filter(|p| {
@@ -33,15 +32,8 @@ impl Root {
                     || plain_text(&p.display_name).to_lowercase().contains(&query)
                     || p.username.to_lowercase().contains(&query)
             })
-            .filter(|p| match filter {
-                ContactFilter::All => true,
-                ContactFilter::Online => p.online() && !p.is_incoming() && !p.is_outgoing(),
-                ContactFilter::Requests => p.is_incoming() || p.is_outgoing(),
-                ContactFilter::Blocked => p.is_blocked(),
-            })
             .cloned()
             .collect();
-        let mut people = people;
         people.sort_by(|a, b| {
             section_of(a)
                 .cmp(&section_of(b))
@@ -53,25 +45,32 @@ impl Root {
                         .cmp(&plain_text(&b.display_name).to_lowercase())
                 })
         });
-        let online_count = self.online_contacts();
-        let requests = self
-            .people
-            .values()
-            .filter(|p| p.is_incoming() || p.is_outgoing())
-            .count();
-        let contacts_count = self
-            .people
-            .values()
-            .filter(|p| {
-                p.contact.as_ref().is_some_and(|c| {
-                    c.is_friend() || c.is_incoming_request() || c.is_outgoing_request()
-                })
-            })
-            .count();
         let title = self.l10n.text("contacts-list-title");
-        let _ = contacts_count;
         let empty = self.l10n.text("contacts-empty");
         let add_label = self.l10n.text("common-add-contact");
+
+        let mut rows: Vec<ContactListRow> = Vec::new();
+        if people.is_empty() {
+            rows.push(ContactListRow::Empty);
+        } else {
+            let groups = [
+                (0u8, "contacts-group-requests"),
+                (1, "contacts-group-online"),
+                (2, "contacts-group-offline"),
+                (3, "contacts-group-blocked"),
+            ];
+            for (group, label_key) in groups {
+                let members: Vec<&Person> =
+                    people.iter().filter(|p| section_of(p) == group).collect();
+                if members.is_empty() {
+                    continue;
+                }
+                rows.push(ContactListRow::Header(label_key));
+                for person in members {
+                    rows.push(ContactListRow::Person(person.clone()));
+                }
+            }
+        }
 
         ui.column().fill().children(|ui| {
             ui.row()
@@ -98,117 +97,104 @@ impl Root {
                     .placeholder(self.l10n.text("placeholder-contact-search"))
                     .w_fill();
             });
-            ui.row()
+            let len = rows.len();
+            ui.column()
                 .w_fill()
-                .flex_wrap()
-                .gap(6)
-                .px(16)
-                .pb(10)
+                .h_fill()
+                .min_h(0)
+                .px(8)
+                .pb(8)
                 .children(|ui| {
-                    for (value, label) in [
-                        (ContactFilter::All, self.l10n.text("contacts-filter-all")),
-                        (
-                            ContactFilter::Online,
-                            self.l10n.text_with(
-                                "contacts-filter-online",
-                                &[("count", online_count.to_string().as_str())],
-                            ),
-                        ),
-                        (
-                            ContactFilter::Requests,
-                            self.l10n.text_with(
-                                "contacts-filter-requests",
-                                &[("count", requests.to_string().as_str())],
-                            ),
-                        ),
-                        (
-                            ContactFilter::Blocked,
-                            self.l10n.text("contacts-filter-blocked"),
-                        ),
-                    ] {
-                        if crate::ui::widgets::choice_button(ui, label, filter == value) {
-                            self.contact_filter = value;
-                        }
-                    }
-                });
-            if people.is_empty() {
-                ui.column().p(16).children(|ui| {
-                    ui.text(empty).text_sm().muted();
-                });
-            } else {
-                let len = people.len();
-                ui.column()
-                    .w_fill()
-                    .h_fill()
-                    .min_h(0)
-                    .px(8)
-                    .pb(8)
-                    .children(|ui| {
-                        ui.list(len).row_height(60).fill().show(|ui, index| {
-                            let person = people[index].clone();
-                            let is_active = active.as_deref() == Some(person.id.as_str());
-                            let count = unread.get(&person.id).copied().unwrap_or(0);
-                            let t = ui.theme();
-                            let bg = if is_active {
-                                t.accent.alpha(0.13)
-                            } else {
-                                t.background
-                            };
-                            let hover_bg = t.muted;
-                            let (_, row) = ui
-                                .row()
-                                .w_fill()
-                                .h(62)
-                                .px(8)
-                                .gap(10)
-                                .items_center()
-                                .rounded(10.0)
-                                .bg(bg)
-                                .hover(move |s| s.bg(hover_bg))
-                                .children_with_response(|ui| {
-                                    avatar(ui, &self.avatars, &person, 36.0, true);
-                                    ui.column().w_fill().gap(1).children(|ui| {
-                                        ui.row().w_fill().gap(4).items_center().children(|ui| {
-                                            rtf_label(
-                                                ui,
-                                                &person.display_name,
-                                                RtfOptions::new(theme::FS_BODY, 18.0, theme::TEXT)
-                                                    .weight(FontWeight::MEDIUM)
-                                                    .truncate(true),
-                                            );
-                                            if person.meta.pinned {
-                                                crate::ui::widgets::icon(
-                                                    ui,
-                                                    "pin",
-                                                    11.0,
-                                                    ui.theme().accent,
-                                                );
-                                            }
-                                            ui.spacer();
-                                            if count > 0 {
-                                                ui.badge(count.min(99)).warning();
-                                            }
-                                        });
-                                        rtf_label(
-                                            ui,
-                                            &person.status_line(&self.l10n),
-                                            RtfOptions::new(
-                                                theme::FS_SMALL,
-                                                16.0,
-                                                theme::TEXT_MUTED,
-                                            )
-                                            .truncate(true),
-                                        );
-                                    });
+                    ui.list(len)
+                        .estimated_row_height(64)
+                        .fill()
+                        .show(|ui, index| match &rows[index] {
+                            ContactListRow::Empty => {
+                                ui.column().p(8).children(|ui| {
+                                    ui.text(empty.clone()).text_sm().muted();
                                 });
-                            if row.clicked() {
-                                self.page_contact = Some(person.id.clone());
-                                self.note_editing = false;
-                                self.set_page(Page::Contacts);
+                            }
+                            ContactListRow::Header(label_key) => {
+                                ui.container(Style::default().w_fill().px(8).pt(8).pb(4))
+                                    .children(|ui| {
+                                        section_label(ui, &self.l10n.text(*label_key));
+                                    });
+                            }
+                            ContactListRow::Person(person) => {
+                                let is_active = active.as_deref() == Some(person.id.as_str());
+                                let count = unread.get(&person.id).copied().unwrap_or(0);
+                                let t = ui.theme();
+                                let bg = if is_active {
+                                    t.accent.alpha(0.13)
+                                } else {
+                                    t.background
+                                };
+                                let hover_bg = t.muted;
+                                ui.container(Style::default().w_fill().pb(4))
+                                    .children(|ui| {
+                                        let (_, row) = ui
+                                            .row()
+                                            .w_fill()
+                                            .h(60)
+                                            .px(8)
+                                            .gap(10)
+                                            .items_center()
+                                            .rounded(10.0)
+                                            .bg(bg)
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .children_with_response(|ui| {
+                                                avatar(ui, &self.avatars, person, 36.0, true);
+                                                ui.column().w_fill().gap(1).children(|ui| {
+                                                    ui.row()
+                                                        .w_fill()
+                                                        .gap(4)
+                                                        .items_center()
+                                                        .children(|ui| {
+                                                            rtf_label(
+                                                                ui,
+                                                                &person.display_name,
+                                                                RtfOptions::new(
+                                                                    theme::FS_BODY,
+                                                                    18.0,
+                                                                    theme::TEXT,
+                                                                )
+                                                                .weight(FontWeight::MEDIUM)
+                                                                .truncate(true),
+                                                            );
+                                                            if person.meta.pinned {
+                                                                crate::ui::widgets::icon(
+                                                                    ui,
+                                                                    "pin",
+                                                                    11.0,
+                                                                    ui.theme().accent,
+                                                                );
+                                                            }
+                                                            ui.spacer();
+                                                            if count > 0 {
+                                                                ui.badge(count.min(99)).warning();
+                                                            }
+                                                        });
+                                                    rtf_label(
+                                                        ui,
+                                                        &person.status_line(&self.l10n),
+                                                        RtfOptions::new(
+                                                            theme::FS_SMALL,
+                                                            16.0,
+                                                            theme::TEXT_MUTED,
+                                                        )
+                                                        .truncate(true),
+                                                    );
+                                                });
+                                            });
+                                        if row.clicked() {
+                                            self.page_contact = Some(person.id.clone());
+                                            self.note_editing = false;
+                                            self.set_page(Page::Contacts);
+                                        }
+                                    });
                             }
                         });
-                    });
-            }
+                });
         });
     }
 
@@ -220,35 +206,28 @@ impl Root {
             .cloned()
         else {
             let t = ui.theme();
-            ui.column()
-                .fill()
-                .bg(t.background)
-                .justify_center()
-                .items_center()
-                .gap(6)
-                .children(|ui| {
-                    ui.heading(self.l10n.text("contacts-none-selected"));
-                    ui.text(self.l10n.text("contacts-none-selected-body"))
-                        .muted();
-                });
+            ui.container(pane_style(&t).w_fill()).children(|ui| {
+                ui.column()
+                    .fill()
+                    .justify_center()
+                    .items_center()
+                    .gap(6)
+                    .children(|ui| {
+                        ui.heading(self.l10n.text("contacts-none-selected"));
+                        ui.text(self.l10n.text("contacts-none-selected-body"))
+                            .muted();
+                    });
+            });
             return;
         };
         self.maybe_fetch_profile(&person.id);
         let t = ui.theme();
-        ui.column().fill().bg(t.background).children(|ui| {
+        ui.container(pane_style(&t).w_fill()).children(|ui| {
             ui.scroll().fill().children(|ui| {
-                ui.column().w_fill().items_center().children(|ui| {
-                    let card = ui.theme();
-                    ui.column()
-                        .w_fill()
-                        .max_w(720)
-                        .p(4)
-                        .rounded(10.0)
-                        .bg(card.surface)
-                        .border(1, card.border)
-                        .children(|ui| {
-                            self.render_person_panel(ui, &person, true);
-                        });
+                ui.row().w_fill().justify_center().children(|ui| {
+                    ui.column().w_fill().max_w(720).children(|ui| {
+                        self.render_person_panel(ui, &person, true);
+                    });
                 });
             });
         });
@@ -654,13 +633,19 @@ fn request_rank(person: &Person) -> u8 {
     }
 }
 
+enum ContactListRow {
+    Header(&'static str),
+    Person(Person),
+    Empty,
+}
+
 fn section_of(person: &Person) -> u8 {
     if person.is_incoming() || person.is_outgoing() {
         0
-    } else if person.online() {
-        1
     } else if person.is_blocked() {
         3
+    } else if person.online() {
+        1
     } else {
         2
     }

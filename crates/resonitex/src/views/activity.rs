@@ -6,7 +6,7 @@ use crate::format;
 use crate::state::{ActivityFilter, ActivityTab, Page, Root};
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
-use crate::ui::widgets::{avatar, icon_button, section_label};
+use crate::ui::widgets::{avatar, card_media, card_shell, icon_button, section_label};
 
 impl Root {
     pub(crate) fn render_activity(&mut self, ui: &mut Ui<'_>) {
@@ -313,33 +313,21 @@ impl Root {
             .map(str::to_string);
         let image = event
             .image_url()
-            .and_then(|url| self.asset_images.get(&url))
+            .and_then(|url| self.asset_covers.get(&url))
             .cloned();
         let t = ui.theme();
         let favorite_id = id.clone();
-        let (_, card) = ui
-            .column()
-            .w_fill()
-            .rounded(12.0)
-            .bg(t.surface)
-            .border(1, t.border)
-            .hover(|s| s.bg(t.muted))
-            .children_with_response(|ui| {
-                ui.container(Style::column().w_fill().h(150).bg(t.muted))
-                    .children(|ui| {
-                        if let Some(image) = &image {
-                            ui.image(image).size(cpui::Sizing::FILL, 150);
-                        } else {
-                            ui.row()
-                                .fill()
-                                .justify_center()
-                                .items_center()
-                                .children(|ui| {
-                                    crate::ui::widgets::icon(ui, "world", 28.0, t.accent);
-                                });
-                        }
-                    });
-                ui.column().w_fill().p(12).gap(4).children(|ui| {
+        let card = card_shell(ui, false, |ui| {
+            card_media(ui, image.as_ref(), |ui| {
+                crate::ui::widgets::icon(ui, "world", 28.0, t.accent);
+            });
+            ui.column()
+                .w_fill()
+                .px(6)
+                .pt(8)
+                .pb(6)
+                .gap(4)
+                .children(|ui| {
                     ui.row().w_fill().items_center().children(|ui| {
                         ui.text(when.clone()).text_size(10.5).text_color(t.accent);
                         ui.spacer();
@@ -388,7 +376,7 @@ impl Root {
                         });
                     }
                 });
-            });
+        });
         if card.clicked() {
             if let Some(url) = open_url {
                 let _ = open::that(url);

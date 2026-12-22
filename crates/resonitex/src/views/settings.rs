@@ -6,7 +6,8 @@ use crate::prefs::{CloseAction, NotificationSetting};
 use crate::state::{Dialog, Root, SettingsTab};
 use crate::theme::{self, Accent};
 use crate::ui::widgets::{
-    avatar, choice_button, choice_button_with_dot, divider_h, icon_button, section_label,
+    avatar, choice_button, choice_button_with_dot, divider_h, icon_button, pane_frame_style,
+    pane_style, section_label,
 };
 
 impl Root {
@@ -16,73 +17,81 @@ impl Root {
         let description = self.l10n.text(tab.description_key());
         let t = ui.theme();
         let nav_title = self.l10n.text("settings-title");
-        ui.row().fill().children(|ui| {
-            ui.column().w(188).h_fill().p(14).gap(3).children(|ui| {
-                ui.container(Style::default().px(8).pb(8)).children(|ui| {
-                    ui.text(nav_title).text_size(18.0).font_semibold();
-                });
-                for item in SettingsTab::ALL {
-                    let label = self.l10n.text(item.label_key());
-                    let active = self.settings_tab == item;
-                    let btn_bg = if active { t.muted } else { t.background };
-                    let hover_bg = t.muted;
-                    let (_, row) = ui
-                        .row()
-                        .w_fill()
-                        .h(34)
-                        .px(9)
-                        .gap(8)
-                        .items_center()
-                        .rounded(6.0)
-                        .bg(btn_bg)
-                        .hover(move |s| s.bg(hover_bg))
-                        .children_with_response(|ui| {
-                            if active {
-                                ui.container(Style::default().w(3).h(14).rounded(2.0).bg(t.accent));
-                            }
-                            crate::ui::widgets::icon(
-                                ui,
-                                item.icon(),
-                                15.0,
-                                if active { t.accent } else { t.muted_foreground },
-                            );
-                            ui.text(label.clone()).text_sm().text_color(if active {
-                                t.foreground
-                            } else {
-                                t.muted_foreground
+        ui.container(pane_frame_style(&t)).children(|ui| {
+            ui.container(pane_style(&t).w(188)).children(|ui| {
+                ui.column().w_fill().p(14).gap(3).children(|ui| {
+                    ui.container(Style::default().px(8).pb(8)).children(|ui| {
+                        ui.text(nav_title).text_size(18.0).font_semibold();
+                    });
+                    for item in SettingsTab::ALL {
+                        let label = self.l10n.text(item.label_key());
+                        let active = self.settings_tab == item;
+                        let btn_bg = if active { t.muted } else { t.background };
+                        let hover_bg = t.muted;
+                        let (_, row) = ui
+                            .row()
+                            .w_fill()
+                            .h(34)
+                            .px(9)
+                            .gap(8)
+                            .items_center()
+                            .rounded(6.0)
+                            .bg(btn_bg)
+                            .hover(move |s| s.bg(hover_bg))
+                            .children_with_response(|ui| {
+                                if active {
+                                    ui.container(
+                                        Style::default().w(3).h(14).rounded(2.0).bg(t.accent),
+                                    );
+                                }
+                                crate::ui::widgets::icon(
+                                    ui,
+                                    item.icon(),
+                                    15.0,
+                                    if active { t.accent } else { t.muted_foreground },
+                                );
+                                ui.text(label.clone()).text_sm().text_color(if active {
+                                    t.foreground
+                                } else {
+                                    t.muted_foreground
+                                });
                             });
-                        });
-                    if row.clicked() {
-                        self.set_settings_tab(item);
+                        if row.clicked() {
+                            self.set_settings_tab(item);
+                        }
                     }
-                }
-            });
-            ui.container(Style::default().w(1).h_fill().bg(t.border));
-            ui.scroll().fill().children(|ui| {
-                ui.row().w_fill().justify_center().children(|ui| {
-                    ui.column()
-                        .w_fill()
-                        .max_w(880)
-                        .px(30)
-                        .pt(24)
-                        .pb(40)
-                        .gap(16)
-                        .children(|ui| {
-                            ui.column().gap(4).children(|ui| {
-                                ui.text(title.clone()).text_size(23.0).font_semibold();
-                                ui.text(description.clone()).text_size(12.5).muted();
-                            });
-                            match tab {
-                                SettingsTab::Account => self.settings_account(ui),
-                                SettingsTab::Appearance => self.settings_appearance(ui),
-                                SettingsTab::Notifications => self.settings_notifications(ui),
-                                SettingsTab::Game => self.settings_game(ui),
-                                SettingsTab::Data => self.settings_data(ui),
-                                SettingsTab::About => self.settings_about(ui),
-                            }
-                        });
                 });
             });
+            ui.container(pane_style(&t).w_fill().min_w(0))
+                .children(|ui| {
+                    ui.scroll().fill().children(|ui| {
+                        ui.row().w_fill().justify_center().children(|ui| {
+                            ui.column()
+                                .w_fill()
+                                .max_w(880)
+                                .px(30)
+                                .pt(24)
+                                .pb(40)
+                                .gap(16)
+                                .children(|ui| {
+                                    ui.column().gap(4).children(|ui| {
+                                        ui.text(title.clone()).text_size(23.0).font_semibold();
+                                        ui.text(description.clone()).text_size(12.5).muted();
+                                    });
+                                    match tab {
+                                        SettingsTab::Account => self.settings_account(ui),
+                                        SettingsTab::Appearance => self.settings_appearance(ui),
+                                        SettingsTab::Notifications => {
+                                            self.settings_notifications(ui)
+                                        }
+                                        SettingsTab::Game => self.settings_game(ui),
+                                        SettingsTab::Data => self.settings_data(ui),
+                                        SettingsTab::About => self.settings_about(ui),
+                                    }
+                                });
+                        });
+                    });
+                });
         });
     }
 

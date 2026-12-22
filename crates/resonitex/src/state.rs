@@ -344,14 +344,6 @@ impl Default for SessionFilters {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ContactFilter {
-    All,
-    Online,
-    Requests,
-    Blocked,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivityTab {
     Feed,
     Events,
@@ -817,6 +809,12 @@ pub struct Root {
     pub(crate) folder_input: String,
     pub(crate) delete_confirm: String,
     pub(crate) asset_images: HashMap<String, Bitmap>,
+    /// Cover-cropped to [`crate::ui::widgets::CARD_MEDIA_ASPECT`] for card
+    /// previews, so rendering a grid does not allocate bitmaps every frame.
+    pub(crate) asset_covers: HashMap<String, Bitmap>,
+    /// Fit-and-centered in a transparent thumbnail canvas for icons and
+    /// transparent-background item images.
+    pub(crate) asset_contains: HashMap<String, Bitmap>,
     pub(crate) asset_image_dims: HashMap<String, (u32, u32)>,
     pub(crate) asset_image_pending: HashSet<String>,
     pub(crate) asset_image_failed: HashSet<String>,
@@ -912,7 +910,6 @@ pub struct Root {
     pub(crate) community_events: Vec<CommunityEvent>,
     pub(crate) community_events_loading: bool,
     pub(crate) community_events_error: Option<String>,
-    pub(crate) contact_filter: ContactFilter,
     pub(crate) activity_filter: ActivityFilter,
     pub(crate) user_menu_open: bool,
     pub(crate) note_editing: bool,
@@ -1105,6 +1102,8 @@ impl Root {
             folder_input: String::new(),
             delete_confirm: String::new(),
             asset_images: HashMap::new(),
+            asset_covers: HashMap::new(),
+            asset_contains: HashMap::new(),
             asset_image_dims: HashMap::new(),
             asset_image_pending: HashSet::new(),
             asset_image_failed: HashSet::new(),
@@ -1194,7 +1193,6 @@ impl Root {
             community_events: Vec::new(),
             community_events_loading: false,
             community_events_error: None,
-            contact_filter: ContactFilter::All,
             activity_filter: ActivityFilter::All,
             user_menu_open: false,
             note_editing: false,
@@ -1499,7 +1497,7 @@ impl Root {
                     if let Some(dims) = crate::inventory::image_dimensions(&bytes) {
                         self.asset_image_dims.insert(url.clone(), dims);
                     }
-                    self.asset_images.insert(url.clone(), image);
+                    self.remember_asset_image(url.clone(), image);
                     self.asset_image_retries.remove(&url);
                     self.asset_image_retry_at.remove(&url);
                     if self.panorama_url.as_deref() == Some(url.as_str()) {
@@ -2378,6 +2376,8 @@ impl Root {
         self.avatars.clear();
         self.avatar_pending.clear();
         self.asset_images.clear();
+        self.asset_covers.clear();
+        self.asset_contains.clear();
         self.asset_image_dims.clear();
         self.asset_image_pending.clear();
         self.asset_image_failed.clear();
@@ -3089,7 +3089,7 @@ impl Root {
             if let Some(dims) = crate::inventory::image_dimensions(&asset.data) {
                 self.asset_image_dims.insert(url.clone(), dims);
             }
-            self.asset_images.insert(url.clone(), image);
+            self.remember_asset_image(url.clone(), image);
             self.asset_image_failed.remove(&url);
             self.asset_image_retries.remove(&url);
             self.asset_image_retry_at.remove(&url);
@@ -4014,6 +4014,15 @@ impl Root {
         self.spawn_event(delay, move || UiEvent::RetryAsset(url));
     }
 
+    fn remember_asset_image(&mut self, url: String, image: Bitmap) {
+        let aspect = crate::ui::widgets::CARD_MEDIA_ASPECT;
+        let cover = crate::ui::widgets::cover_bitmap(&image, aspect);
+        let contain = crate::ui::widgets::contain_bitmap(&image, aspect);
+        self.asset_images.insert(url.clone(), image);
+        self.asset_covers.insert(url.clone(), cover);
+        self.asset_contains.insert(url, contain);
+    }
+
     pub(crate) fn ensure_asset_image(&mut self, url: &str) {
         if self.asset_images.contains_key(url)
             || self.asset_image_failed.contains(url)
@@ -4027,7 +4036,7 @@ impl Root {
                     if let Some(dims) = crate::inventory::image_dimensions(&bytes) {
                         self.asset_image_dims.insert(url.to_string(), dims);
                     }
-                    self.asset_images.insert(url.to_string(), image);
+                    self.remember_asset_image(url.to_string(), image);
                     self.asset_image_retries.remove(url);
                     return;
                 }

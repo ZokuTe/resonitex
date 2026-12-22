@@ -4,7 +4,9 @@ use crate::discover::{DiscoverCategory, DiscoverItem, DiscoverSource};
 use crate::state::Root;
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
-use crate::ui::widgets::{icon_button, section_label};
+use crate::ui::widgets::{
+    card_media, card_shell, icon_button, pane_frame_style, pane_style, section_label,
+};
 
 impl Root {
     pub(crate) fn render_discover(&mut self, ui: &mut Ui<'_>) {
@@ -24,72 +26,78 @@ impl Root {
         });
         let compact = ui.available_width() < 1080.0;
         let t = ui.theme();
-        ui.row().fill().bg(t.background).children(|ui| {
+        ui.container(pane_frame_style(&t)).children(|ui| {
             if compact && selected.is_some() {
-                ui.column().w_fill().h_fill().children(|ui| {
-                    self.render_discover_detail(ui, selected.as_ref().unwrap());
-                });
+                ui.container(pane_style(&t).w_fill().min_w(0))
+                    .children(|ui| {
+                        self.render_discover_detail(ui, selected.as_ref().unwrap());
+                    });
                 return;
             }
-            self.render_discover_filters(ui);
-            ui.column().w_fill().h_fill().min_w(0).children(|ui| {
-                self.render_discover_header(ui);
-                let loading = self.discover_loading;
-                let error = self.discover_error.is_some();
-                if loading && self.discover_items.is_empty() {
-                    ui.column()
-                        .fill()
-                        .justify_center()
-                        .items_center()
-                        .gap(6)
-                        .children(|ui| {
-                            ui.heading(self.l10n.text("discover-loading"));
-                            ui.text(self.l10n.text("discover-loading-body")).muted();
-                        });
-                } else if error && self.discover_items.is_empty() {
-                    ui.column()
-                        .fill()
-                        .justify_center()
-                        .items_center()
-                        .gap(8)
-                        .children(|ui| {
-                            ui.text(self.l10n.text("discover-error")).muted();
-                            if ui.button(self.l10n.text("common-retry")).clicked() {
-                                self.reload_discover();
-                            }
-                        });
-                } else if self.discover_items.is_empty() {
-                    ui.column()
-                        .fill()
-                        .justify_center()
-                        .items_center()
-                        .gap(6)
-                        .children(|ui| {
-                            ui.heading(self.l10n.text("discover-empty"));
-                            ui.text(self.l10n.text("discover-empty-body")).muted();
-                        });
-                } else {
-                    let selected_key = self.discover_selected.clone();
-                    let items = self.discover_items.clone();
-                    let inner = (ui.available_width() - 36.0).max(220.0);
-                    let columns = (((inner + 12.0) / (220.0 + 12.0)).floor() as u32).max(1);
-                    ui.scroll().fill().children(|ui| {
-                        ui.grid_cols(columns)
-                            .w_fill()
-                            .px(18)
-                            .py(14)
-                            .gap(12)
+            ui.container(pane_style(&t).w(168))
+                .children(|ui| self.render_discover_filters(ui));
+            ui.container(pane_style(&t).w_fill().min_w(0))
+                .children(|ui| {
+                    self.render_discover_header(ui);
+                    let loading = self.discover_loading;
+                    let error = self.discover_error.is_some();
+                    if loading && self.discover_items.is_empty() {
+                        ui.column()
+                            .fill()
+                            .justify_center()
+                            .items_center()
+                            .gap(6)
                             .children(|ui| {
-                                for item in items {
-                                    self.render_discover_card(ui, &item, selected_key.as_deref());
+                                ui.heading(self.l10n.text("discover-loading"));
+                                ui.text(self.l10n.text("discover-loading-body")).muted();
+                            });
+                    } else if error && self.discover_items.is_empty() {
+                        ui.column()
+                            .fill()
+                            .justify_center()
+                            .items_center()
+                            .gap(8)
+                            .children(|ui| {
+                                ui.text(self.l10n.text("discover-error")).muted();
+                                if ui.button(self.l10n.text("common-retry")).clicked() {
+                                    self.reload_discover();
                                 }
                             });
-                    });
-                }
-            });
+                    } else if self.discover_items.is_empty() {
+                        ui.column()
+                            .fill()
+                            .justify_center()
+                            .items_center()
+                            .gap(6)
+                            .children(|ui| {
+                                ui.heading(self.l10n.text("discover-empty"));
+                                ui.text(self.l10n.text("discover-empty-body")).muted();
+                            });
+                    } else {
+                        let selected_key = self.discover_selected.clone();
+                        let items = self.discover_items.clone();
+                        let inner = (ui.available_width() - 36.0).max(220.0);
+                        let columns = (((inner + 12.0) / (220.0 + 12.0)).floor() as u32).max(1);
+                        ui.scroll().fill().children(|ui| {
+                            ui.grid_cols(columns)
+                                .w_fill()
+                                .px(18)
+                                .py(14)
+                                .gap(12)
+                                .children(|ui| {
+                                    for item in items {
+                                        self.render_discover_card(
+                                            ui,
+                                            &item,
+                                            selected_key.as_deref(),
+                                        );
+                                    }
+                                });
+                        });
+                    }
+                });
             if selected.is_some() && !compact {
-                ui.container(Style::default().w(1).h_fill().bg(t.border));
-                ui.column().w(360).h_fill().bg(t.surface).children(|ui| {
+                ui.container(pane_style(&t).w(360)).children(|ui| {
                     self.render_discover_detail(ui, selected.as_ref().unwrap());
                 });
             }
@@ -99,8 +107,7 @@ impl Root {
     fn render_discover_filters(&mut self, ui: &mut Ui<'_>) {
         let active_source = self.discover_source;
         let active_category = self.discover_category;
-        let t = ui.theme();
-        ui.column().w(168).h_fill().bg(t.background).children(|ui| {
+        {
             ui.scroll().fill().children(|ui| {
                 ui.column().w_fill().p(8).gap(2).children(|ui| {
                     section_label(ui, &self.l10n.text("discover-sources"));
@@ -165,7 +172,7 @@ impl Root {
                     }
                 });
             });
-        });
+        }
     }
 
     fn render_discover_header(&mut self, ui: &mut Ui<'_>) {
@@ -235,7 +242,7 @@ impl Root {
         let image = item
             .thumbnail
             .as_ref()
-            .and_then(|url| self.asset_images.get(url))
+            .and_then(|url| self.asset_contains.get(url))
             .cloned();
         let failed = item
             .thumbnail
@@ -248,40 +255,22 @@ impl Root {
         let click_key = key.clone();
         let current = item.clone();
         let t = ui.theme();
-        let border = if active { t.accent } else { t.border };
-        let (_, card) = ui
-            .column()
-            .w_fill()
-            .rounded(12.0)
-            .bg(t.surface)
-            .border(1, border)
-            .hover(move |s| s.bg(t.muted))
-            .children_with_response(|ui| {
-                ui.container(Style::column().w_fill().h(132).bg(t.muted))
-                    .children(|ui| {
-                        if let Some(image) = &image {
-                            ui.image(image).size(cpui::Sizing::FILL, 112);
-                        } else {
-                            ui.row()
-                                .fill()
-                                .justify_center()
-                                .items_center()
-                                .children(|ui| {
-                                    let color = if failed {
-                                        theme::c(theme::RED)
-                                    } else {
-                                        t.muted_foreground
-                                    };
-                                    crate::ui::widgets::icon(
-                                        ui,
-                                        if failed { "alert" } else { "image" },
-                                        22.0,
-                                        color,
-                                    );
-                                });
-                        }
-                    });
-                ui.column().w_fill().p(10).gap(3).children(|ui| {
+        let card = card_shell(ui, active, |ui| {
+            card_media(ui, image.as_ref(), |ui| {
+                let color = if failed {
+                    theme::c(theme::RED)
+                } else {
+                    t.muted_foreground
+                };
+                crate::ui::widgets::icon(ui, if failed { "alert" } else { "image" }, 22.0, color);
+            });
+            ui.column()
+                .w_fill()
+                .px(6)
+                .pt(7)
+                .pb(5)
+                .gap(3)
+                .children(|ui| {
                     ui.row().w_fill().gap(4).items_center().children(|ui| {
                         ui.badge(source.clone());
                         ui.spacer();
@@ -296,7 +285,7 @@ impl Root {
                         });
                     ui.text(owner.clone()).text_size(10.5).muted().truncate();
                 });
-            });
+        });
         if card.clicked() {
             self.select_discover(click_key);
             let _ = current;
@@ -307,86 +296,87 @@ impl Root {
         let image = item
             .thumbnail
             .as_ref()
-            .and_then(|url| self.asset_images.get(url))
+            .and_then(|url| self.asset_contains.get(url))
             .cloned();
         let t = ui.theme();
-        ui.column().w_fill().h_fill().bg(t.surface).children(|ui| {
-            ui.row().w_fill().p(8).items_center().children(|ui| {
-                ui.text(self.l10n.text("discover-details")).font_medium();
-                ui.spacer();
-                if icon_button(ui, "x", self.l10n.text("common-cancel")) {
-                    self.close_discover();
-                }
-            });
-            ui.scroll().fill().children(|ui| {
-                ui.column().w_fill().p(14).gap(10).children(|ui| {
-                    if let Some(image) = &image {
-                        ui.container(Style::column().w_fill().rounded(8.0).bg(t.muted))
-                            .children(|ui| {
-                                ui.image(image).size(cpui::Sizing::FILL, 190);
-                            });
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .bg(t.background)
+            .children(|ui| {
+                ui.row().w_fill().p(8).items_center().children(|ui| {
+                    ui.text(self.l10n.text("discover-details")).font_medium();
+                    ui.spacer();
+                    if icon_button(ui, "x", self.l10n.text("common-cancel")) {
+                        self.close_discover();
                     }
-                    rtf_label(
-                        ui,
-                        &item.title,
-                        RtfOptions::new(20.0, 26.0, theme::TEXT).weight(FontWeight::SEMIBOLD),
-                    );
-                    ui.text(format!("@{}", item.owner_name)).text_sm().muted();
-                    ui.row().gap(4).flex_wrap().children(|ui| {
-                        ui.badge(item_source_label(&self.l10n, item));
-                        ui.badge(category_label(&self.l10n, item.category()));
-                    });
-                    if !item.description.trim().is_empty() {
-                        section_label(ui, &self.l10n.text("discover-description"));
+                });
+                ui.scroll().fill().children(|ui| {
+                    ui.column().w_fill().p(14).gap(10).children(|ui| {
+                        if let Some(image) = &image {
+                            card_media(ui, Some(image), |_| {});
+                        }
                         rtf_label(
                             ui,
-                            &item.description,
-                            RtfOptions::new(theme::FS_SMALL, 18.0, theme::TEXT_DIM).emphasis(),
+                            &item.title,
+                            RtfOptions::new(20.0, 26.0, theme::TEXT).weight(FontWeight::SEMIBOLD),
                         );
-                    }
-                    if let Some(path) = &item.path {
-                        section_label(ui, &self.l10n.text("discover-path"));
-                        ui.text(path.clone()).text_sm();
-                    }
-                    if let Some(uri) = item.record_uri() {
-                        section_label(ui, &self.l10n.text("discover-record"));
-                        ui.text(uri).text_sm();
-                    }
-                    if item.updated.is_some() {
-                        section_label(ui, &self.l10n.text("discover-updated"));
-                        ui.text(item.updated.clone().unwrap_or_default()).text_sm();
-                    }
-                    if !item.tags.is_empty() {
-                        section_label(ui, &self.l10n.text("discover-tags"));
+                        ui.text(format!("@{}", item.owner_name)).text_sm().muted();
                         ui.row().gap(4).flex_wrap().children(|ui| {
-                            for tag in item.tags.iter().take(12) {
-                                ui.badge(tag.clone());
+                            ui.badge(item_source_label(&self.l10n, item));
+                            ui.badge(category_label(&self.l10n, item.category()));
+                        });
+                        if !item.description.trim().is_empty() {
+                            section_label(ui, &self.l10n.text("discover-description"));
+                            rtf_label(
+                                ui,
+                                &item.description,
+                                RtfOptions::new(theme::FS_SMALL, 18.0, theme::TEXT_DIM).emphasis(),
+                            );
+                        }
+                        if let Some(path) = &item.path {
+                            section_label(ui, &self.l10n.text("discover-path"));
+                            ui.text(path.clone()).text_sm();
+                        }
+                        if let Some(uri) = item.record_uri() {
+                            section_label(ui, &self.l10n.text("discover-record"));
+                            ui.text(uri).text_sm();
+                        }
+                        if item.updated.is_some() {
+                            section_label(ui, &self.l10n.text("discover-updated"));
+                            ui.text(item.updated.clone().unwrap_or_default()).text_sm();
+                        }
+                        if !item.tags.is_empty() {
+                            section_label(ui, &self.l10n.text("discover-tags"));
+                            ui.row().gap(4).flex_wrap().children(|ui| {
+                                for tag in item.tags.iter().take(12) {
+                                    ui.badge(tag.clone());
+                                }
+                            });
+                        }
+                        section_label(ui, &self.l10n.text("discover-record"));
+                        ui.row().w_fill().gap(6).flex_wrap().children(|ui| {
+                            if ui
+                                .button(self.l10n.text("discover-copy-record"))
+                                .small()
+                                .primary()
+                                .disabled(item.record_uri().is_none())
+                                .clicked()
+                            {
+                                self.copy_discover_record();
+                            }
+                            if ui
+                                .button(self.l10n.text("discover-open-page"))
+                                .small()
+                                .disabled(item.item_id.is_none())
+                                .clicked()
+                            {
+                                self.open_discover_page();
                             }
                         });
-                    }
-                    section_label(ui, &self.l10n.text("discover-record"));
-                    ui.row().w_fill().gap(6).flex_wrap().children(|ui| {
-                        if ui
-                            .button(self.l10n.text("discover-copy-record"))
-                            .small()
-                            .primary()
-                            .disabled(item.record_uri().is_none())
-                            .clicked()
-                        {
-                            self.copy_discover_record();
-                        }
-                        if ui
-                            .button(self.l10n.text("discover-open-page"))
-                            .small()
-                            .disabled(item.item_id.is_none())
-                            .clicked()
-                        {
-                            self.open_discover_page();
-                        }
                     });
                 });
             });
-        });
     }
 }
 

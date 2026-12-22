@@ -6,7 +6,7 @@ use crate::state::{Person, Root, parse_record};
 use crate::store::{Delivery, MessageKind, StoredMessage};
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
-use crate::ui::widgets::{avatar, icon_button};
+use crate::ui::widgets::{avatar, icon_button, pane_style};
 
 impl Root {
     pub(crate) fn render_thread_list(&mut self, ui: &mut Ui<'_>) {
@@ -137,30 +137,31 @@ impl Root {
     pub(crate) fn render_chats(&mut self, ui: &mut Ui<'_>) {
         let Some(person) = self.selected_person().cloned() else {
             let t = ui.theme();
-            ui.column()
-                .fill()
-                .bg(t.background)
-                .justify_center()
-                .items_center()
-                .gap(6)
-                .children(|ui| {
-                    ui.heading(self.l10n.text("chats-none-selected"));
-                    ui.text(self.l10n.text("chats-none-selected-body")).muted();
-                });
+            ui.container(pane_style(&t).w_fill()).children(|ui| {
+                ui.column()
+                    .fill()
+                    .justify_center()
+                    .items_center()
+                    .gap(6)
+                    .children(|ui| {
+                        ui.heading(self.l10n.text("chats-none-selected"));
+                        ui.text(self.l10n.text("chats-none-selected-body")).muted();
+                    });
+            });
             return;
         };
         let show_detail = self.detail_open && ui.available_width() >= 720.0;
         let t = ui.theme();
-        ui.row().fill().bg(t.background).children(|ui| {
-            ui.column().w_fill().h_fill().min_h(0).children(|ui| {
-                self.render_chat_header(ui, &person);
-                ui.container(Style::default().w_fill().h(1).bg(t.border));
-                self.render_messages(ui, &person);
-                self.render_composer(ui);
-            });
+        ui.row().fill().gap(6).children(|ui| {
+            ui.container(pane_style(&t).w_fill().min_w(0))
+                .children(|ui| {
+                    self.render_chat_header(ui, &person);
+                    ui.container(Style::default().w_fill().h(1).bg(t.border));
+                    self.render_messages(ui, &person);
+                    self.render_composer(ui);
+                });
             if show_detail {
-                ui.container(Style::default().w(1).h_fill().bg(t.border));
-                ui.column().w(300).h_fill().bg(t.surface).children(|ui| {
+                ui.container(pane_style(&t).w(300)).children(|ui| {
                     ui.scroll().fill().children(|ui| {
                         self.render_person_panel(ui, &person, false);
                     });
@@ -673,7 +674,9 @@ impl Root {
                 .w(display_w)
                 .rounded(12.0)
                 .bg(bg)
-                .border(1, border),
+                .border(1, border)
+                .max_h(1024.0)
+                .overflow_hidden(),
         )
         .children(|ui| {
             if let Some(image) = image {

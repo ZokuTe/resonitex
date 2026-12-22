@@ -6,7 +6,7 @@ use resonite_api::models::OnlineStatus;
 use crate::prefs::CloseAction;
 use crate::state::{ConnState, Dialog, Page, Root};
 use crate::theme;
-use crate::ui::widgets::{avatar, icon_button, map_icon};
+use crate::ui::widgets::{avatar, icon_button, map_icon, pane_style};
 
 mod activity;
 mod chats;
@@ -260,22 +260,6 @@ impl Root {
                                 .overflow_hidden(),
                         )
                         .children(|ui| {
-                            ui.row()
-                                .w_fill()
-                                .h(40)
-                                .px(8)
-                                .gap(7)
-                                .items_center()
-                                .drag_window()
-                                .children(|ui| {
-                                    Self::app_mark(ui);
-                                    if expansion > 0.55 {
-                                        ui.text("Resonitex")
-                                            .text_size(12.5)
-                                            .font_semibold()
-                                            .truncate();
-                                    }
-                                });
                             self.render_rail(ui, expansion);
                         });
 
@@ -311,12 +295,18 @@ impl Root {
                                     self.render_window_controls(ui);
                                 });
 
-                            ui.row().w_fill().h_fill().min_h(0).children(|ui| {
-                                if matches!(page, Page::Chats | Page::Contacts) {
-                                    ui.column().w(304).h_fill().children(|ui| {
+                            let split_list = matches!(page, Page::Chats | Page::Contacts);
+                            let content_row = ui.row().w_fill().h_fill().min_h(0);
+                            let content_row = if split_list {
+                                content_row.p(6).gap(6).bg(theme::frame_color(&t))
+                            } else {
+                                content_row
+                            };
+                            content_row.children(|ui| {
+                                if split_list {
+                                    ui.container(pane_style(&t).w(304)).children(|ui| {
                                         self.render_list(ui);
                                     });
-                                    ui.container(Style::default().w(1).h_fill().bg(t.border));
                                 }
                                 let elapsed = self.page_started.elapsed().as_secs_f32();
                                 let progress = (elapsed / 0.16).clamp(0.0, 1.0);
@@ -361,7 +351,8 @@ impl Root {
             Page::Status,
         ];
         let t = ui.theme();
-        ui.column().fill().p(8).pt(2).gap(2).children(|ui| {
+        ui.column().fill().p(8).pt(6).gap(2).children(|ui| {
+            self.render_account_footer(ui, show_text, text_opacity);
             ui.column().w_fill().gap(2).children(|ui| {
                 for page in pages {
                     let label = self.page_label(page);
@@ -395,7 +386,6 @@ impl Root {
             ) {
                 selected = Page::Settings;
             }
-            self.render_account_footer(ui, show_text, text_opacity);
         });
         if selected != self.page {
             self.set_page(selected);

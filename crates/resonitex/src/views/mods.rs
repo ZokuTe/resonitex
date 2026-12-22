@@ -617,7 +617,7 @@ use cpui::{FontWeight, Style, Ui};
 
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, rtf_label};
-use crate::ui::widgets::{icon_button, section_label};
+use crate::ui::widgets::{icon_button, pane_frame_style, pane_style, section_label};
 
 impl Root {
     fn mods_prereq_issues(&self) -> Vec<PrereqIssue> {
@@ -650,95 +650,105 @@ impl Root {
             .and_then(|id| self.mods_map.get(id))
             .cloned();
         let compact = ui.available_width() < 1150.0;
-        ui.row().fill().bg(t.background).children(|ui| {
+        ui.container(pane_frame_style(&t)).children(|ui| {
             if compact && selected.is_some() {
-                ui.column().w_fill().h_fill().children(|ui| {
-                    self.render_mod_detail(ui, selected.as_ref().unwrap());
-                });
+                ui.container(pane_style(&t).w_fill().min_w(0))
+                    .children(|ui| {
+                        self.render_mod_detail(ui, selected.as_ref().unwrap());
+                    });
                 return;
             }
-            self.render_mods_filters(ui);
-            ui.row()
-                .w_fill()
-                .h_fill()
-                .min_h(0)
-                .justify_center()
+            ui.container(pane_style(&t).w(190))
+                .children(|ui| self.render_mods_filters(ui));
+            ui.container(pane_style(&t).w_fill().min_w(0))
                 .children(|ui| {
-                    ui.column()
+                    ui.row()
                         .w_fill()
-                        .max_w(1000)
                         .h_fill()
                         .min_h(0)
+                        .justify_center()
                         .children(|ui| {
-                            self.render_mods_header(ui, &filtered);
-                            self.render_mods_path_warning(ui);
-                            self.render_mods_prereq(ui);
-                            self.render_mods_progress(ui);
-                            if self.mods_loading && self.mods_map.is_empty() {
-                                ui.column()
-                                    .fill()
-                                    .justify_center()
-                                    .items_center()
-                                    .gap(6)
-                                    .children(|ui| {
-                                        ui.heading(self.l10n.text("mods-loading"));
-                                        ui.text(self.l10n.text("mods-loading-body")).muted();
-                                    });
-                            } else if self.mods_error.is_some() && self.mods_map.is_empty() {
-                                ui.column()
-                                    .fill()
-                                    .justify_center()
-                                    .items_center()
-                                    .gap(8)
-                                    .children(|ui| {
-                                        ui.text(self.l10n.text("mods-error-body")).muted();
-                                        if ui.button(self.l10n.text("common-retry")).clicked() {
-                                            self.reload_mods(false);
-                                        }
-                                    });
-                            } else if filtered.is_empty() {
-                                ui.column()
-                                    .fill()
-                                    .justify_center()
-                                    .items_center()
-                                    .gap(6)
-                                    .children(|ui| {
-                                        ui.heading(self.l10n.text("mods-empty"));
-                                        ui.text(self.l10n.text("mods-empty-body")).muted();
-                                    });
-                            } else {
-                                let items = filtered.clone();
-                                let selected_id = self.mods_selected.clone();
-                                ui.row()
-                                    .w_fill()
-                                    .h_fill()
-                                    .min_h(0)
-                                    .justify_center()
-                                    .children(|ui| {
+                            ui.column()
+                                .w_fill()
+                                .max_w(1000)
+                                .h_fill()
+                                .min_h(0)
+                                .children(|ui| {
+                                    self.render_mods_header(ui, &filtered);
+                                    self.render_mods_path_warning(ui);
+                                    self.render_mods_prereq(ui);
+                                    self.render_mods_progress(ui);
+                                    if self.mods_loading && self.mods_map.is_empty() {
                                         ui.column()
+                                            .fill()
+                                            .justify_center()
+                                            .items_center()
+                                            .gap(6)
+                                            .children(|ui| {
+                                                ui.heading(self.l10n.text("mods-loading"));
+                                                ui.text(self.l10n.text("mods-loading-body"))
+                                                    .muted();
+                                            });
+                                    } else if self.mods_error.is_some() && self.mods_map.is_empty()
+                                    {
+                                        ui.column()
+                                            .fill()
+                                            .justify_center()
+                                            .items_center()
+                                            .gap(8)
+                                            .children(|ui| {
+                                                ui.text(self.l10n.text("mods-error-body")).muted();
+                                                if ui
+                                                    .button(self.l10n.text("common-retry"))
+                                                    .clicked()
+                                                {
+                                                    self.reload_mods(false);
+                                                }
+                                            });
+                                    } else if filtered.is_empty() {
+                                        ui.column()
+                                            .fill()
+                                            .justify_center()
+                                            .items_center()
+                                            .gap(6)
+                                            .children(|ui| {
+                                                ui.heading(self.l10n.text("mods-empty"));
+                                                ui.text(self.l10n.text("mods-empty-body")).muted();
+                                            });
+                                    } else {
+                                        let items = filtered.clone();
+                                        let selected_id = self.mods_selected.clone();
+                                        ui.row()
                                             .w_fill()
                                             .h_fill()
                                             .min_h(0)
-                                            .px(8)
-                                            .pb(8)
+                                            .justify_center()
                                             .children(|ui| {
-                                                ui.list(items.len()).row_height(78).fill().show(
-                                                    |ui, index| {
-                                                        self.render_mod_row(
-                                                            ui,
-                                                            &items[index],
-                                                            selected_id.as_deref(),
-                                                        );
-                                                    },
-                                                );
+                                                ui.column()
+                                                    .w_fill()
+                                                    .h_fill()
+                                                    .min_h(0)
+                                                    .px(8)
+                                                    .pb(8)
+                                                    .children(|ui| {
+                                                        ui.list(items.len())
+                                                            .row_height(78)
+                                                            .fill()
+                                                            .show(|ui, index| {
+                                                                self.render_mod_row(
+                                                                    ui,
+                                                                    &items[index],
+                                                                    selected_id.as_deref(),
+                                                                );
+                                                            });
+                                                    });
                                             });
-                                    });
-                            }
+                                    }
+                                });
                         });
                 });
             if selected.is_some() && !compact {
-                ui.container(Style::default().w(1).h_fill().bg(t.border));
-                ui.column().w(390).h_fill().bg(t.surface).children(|ui| {
+                ui.container(pane_style(&t).w(390)).children(|ui| {
                     self.render_mod_detail(ui, selected.as_ref().unwrap());
                 });
             }
@@ -753,47 +763,44 @@ impl Root {
             self.mods_map.values().map(|m| m.category.clone()).collect();
         categories.sort();
         categories.dedup();
-        let t = ui.theme();
-        ui.column().w(190).h_fill().bg(t.background).children(|ui| {
-            ui.scroll().fill().children(|ui| {
-                ui.column().w_fill().p(8).gap(3).children(|ui| {
-                    section_label(ui, &self.l10n.text("mods-filters"));
-                    for (value, key) in [
-                        (ModsFilter::All, "mods-filter-all"),
-                        (ModsFilter::Installed, "mods-filter-installed"),
-                        (ModsFilter::Updates, "mods-filter-updates"),
-                    ] {
-                        let label = self.l10n.text(key);
-                        if crate::ui::widgets::menu_choice(ui, label, filter == value) {
-                            self.set_mods_filter(value);
-                        }
+        ui.scroll().fill().children(|ui| {
+            ui.column().w_fill().p(8).gap(3).children(|ui| {
+                section_label(ui, &self.l10n.text("mods-filters"));
+                for (value, key) in [
+                    (ModsFilter::All, "mods-filter-all"),
+                    (ModsFilter::Installed, "mods-filter-installed"),
+                    (ModsFilter::Updates, "mods-filter-updates"),
+                ] {
+                    let label = self.l10n.text(key);
+                    if crate::ui::widgets::menu_choice(ui, label, filter == value) {
+                        self.set_mods_filter(value);
                     }
-                    section_label(ui, &self.l10n.text("mods-categories"));
+                }
+                section_label(ui, &self.l10n.text("mods-categories"));
+                if crate::ui::widgets::menu_choice(
+                    ui,
+                    self.l10n.text("mods-category-all"),
+                    category.is_none(),
+                ) {
+                    self.set_mods_category(None);
+                }
+                for item in &categories {
                     if crate::ui::widgets::menu_choice(
                         ui,
-                        self.l10n.text("mods-category-all"),
-                        category.is_none(),
+                        item.clone(),
+                        category.as_deref() == Some(item.as_str()),
                     ) {
-                        self.set_mods_category(None);
+                        self.set_mods_category(Some(item.clone()));
                     }
-                    for item in &categories {
-                        if crate::ui::widgets::menu_choice(
-                            ui,
-                            item.clone(),
-                            category.as_deref() == Some(item.as_str()),
-                        ) {
-                            self.set_mods_category(Some(item.clone()));
-                        }
-                    }
-                    let mut deprecated = show_deprecated;
-                    if crate::ui::widgets::switch_row(
-                        ui,
-                        self.l10n.text("mods-show-deprecated"),
-                        &mut deprecated,
-                    ) {
-                        self.toggle_mods_deprecated();
-                    }
-                });
+                }
+                let mut deprecated = show_deprecated;
+                if crate::ui::widgets::switch_row(
+                    ui,
+                    self.l10n.text("mods-show-deprecated"),
+                    &mut deprecated,
+                ) {
+                    self.toggle_mods_deprecated();
+                }
             });
         });
     }
