@@ -291,7 +291,7 @@ pub enum Event {
 
 /// Everything the status page needs, fetched as one refresh. Individual
 /// upstreams are allowed to fail without taking the whole page down.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ServerStatusData {
     pub platform: Option<PlatformInfo>,
     pub stats: Option<OnlineStats>,

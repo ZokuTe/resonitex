@@ -231,5 +231,5 @@ For Resonitex, add tests around:
 | Download | Tokio task with progress events (`downloaded`, `total`), cancel token, SHA-256, temp `.new`, backup `.old`, rollback all failure points |
 | Manager | Actor-owned state; serial file mutations; read-only manifest refresh decoupled from install |
 | Discovery | Checksum first; filename fallback only with path + hash recorded; stable unknown ID (path hash); expose source path |
-| UI (later) | GPUI mod page reads actor projections; explicit errors for unsupported dependences/conflicts/platform changes |
+| UI (later) | CPUI mod page reads actor projections; explicit errors for unsupported dependences/conflicts/platform changes |
 | RML/Harmony | Detect and guide, or at minimum install via manifest IDs; reuse `LaunchOptions.load_assembly` |

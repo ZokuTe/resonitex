@@ -236,7 +236,7 @@ Implications for Resonitex:
 - Keep manifest loading and read-only queries separate from the chat network
   actor so mod downloads never block chat.
 - Add progress events and cancellation (Resolute does not do this well).
-- Only one owner writes the DB; the GPUI thread receives projections/events.
+- Only one owner writes the DB; the CPUI thread receives projections/events.
 
 ## Application-layer features excluded here
 

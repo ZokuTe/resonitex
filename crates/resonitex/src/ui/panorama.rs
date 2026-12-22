@@ -1,17 +1,13 @@
 //! Monoscopic equirectangular panorama projection.
 //!
-//! GPUI 0.2.2 does not expose its GPU device on Linux (the window renderer is
-//! Blade and private), so a custom wgpu pass cannot be inserted into the
-//! existing surface. This module performs the same perspective projection the
-//! shader would, into a small `RenderImage`; the preview is a few hundred
-//! pixels, and only updates while the pointer is actually dragging.
+//! World and session thumbnails are monoscopic 360° photographs. CPUI has no
+//! GPU layer, so the rectilinear projection runs in Rust and produces a small
+//! RGBA [`Bitmap`] that is only recomputed while the pointer is dragging or
+//! the selection changes.
 
 use std::f32::consts::PI;
-use std::sync::Arc;
 
-use gpui::{Image, RenderImage};
-use image::{Frame, ImageBuffer, Rgba};
-use smallvec::smallvec;
+use cpui::Bitmap;
 
 /// Decoded RGBA image, kept around for repeated drag frames.
 pub struct Equirect {
@@ -21,22 +17,20 @@ pub struct Equirect {
 }
 
 impl Equirect {
-    pub fn from_image(image: &Image) -> Option<Self> {
-        let decoded = image::load_from_memory(&image.bytes).ok()?.into_rgba8();
-        let (width, height) = decoded.dimensions();
+    pub fn from_bitmap(bitmap: &Bitmap) -> Option<Self> {
+        let (width, height) = bitmap.size();
         if width < 2 || height < 2 {
             return None;
         }
         Some(Self {
             width,
             height,
-            pixels: decoded.into_raw(),
+            pixels: bitmap.rgba().to_vec(),
         })
     }
 }
 
-/// Render a rectilinear view into the source. Output is BGRA, as expected by
-/// GPUI's `RenderImage`.
+/// Render a rectilinear view into the source as an RGBA bitmap.
 pub fn render(
     source: &Equirect,
     yaw_degrees: f32,
@@ -44,7 +38,7 @@ pub fn render(
     fov_degrees: f32,
     width: u32,
     height: u32,
-) -> Arc<RenderImage> {
+) -> Bitmap {
     let width = width.max(2);
     let height = height.max(2);
     let mut output = vec![0u8; width as usize * height as usize * 4];
@@ -92,17 +86,11 @@ pub fn render(
 
             let sample = bilinear(source, u, v);
             let index = ((y * width + x) * 4) as usize;
-            // GPUI's RenderImage is BGRA.
-            output[index] = sample[2];
-            output[index + 1] = sample[1];
-            output[index + 2] = sample[0];
-            output[index + 3] = sample[3];
+            output[index..index + 4].copy_from_slice(&sample);
         }
     }
 
-    let buffer: ImageBuffer<Rgba<u8>, Vec<u8>> =
-        ImageBuffer::from_raw(width, height, output).expect("panorama buffer");
-    Arc::new(RenderImage::new(smallvec![Frame::new(buffer)]))
+    Bitmap::from_rgba(width, height, output).expect("panorama buffer")
 }
 
 fn bilinear(source: &Equirect, x: f32, y: f32) -> [u8; 4] {
@@ -152,9 +140,8 @@ mod tests {
         };
         for (yaw, pitch) in [(0.0, 0.0), (90.0, 20.0), (355.0, -20.0)] {
             let frame = render(&source, yaw, pitch, 82.0, 64, 34);
-            assert_eq!(frame.size(0).width.0, 64);
-            assert_eq!(frame.size(0).height.0, 34);
-            assert_eq!(frame.as_bytes(0).map(<[u8]>::len), Some(64 * 34 * 4));
+            assert_eq!(frame.size(), (64, 34));
+            assert_eq!(frame.rgba().len(), 64 * 34 * 4);
         }
     }
 }

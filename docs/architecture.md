@@ -1,6 +1,6 @@
 # Architecture and design
 
-Resonitex is a Rust + GPUI desktop app. The UI is intentionally plain: a rail, a
+Resonitex is a Rust + CPUI desktop app. CPUI is an immediate-mode UI framework rendered on the CPU. The UI is intentionally plain: a rail, a
 list, and either a conversation or a profile. This document covers how the
 pieces fit together, not how to use the app. For user-facing behaviour see
 [features.md](features.md); for endpoints see [api.md](api.md).
@@ -30,12 +30,12 @@ The `resonite-api` crate has no UI dependency. It owns models, HTTP calls, the
 SignalR hub client, and the public server-status fetch. The `resonite-mod` crate
 is also UI-independent and owns the Resonite mod manifest, mod models, machine
 level SQLite store, transactional downloader/deleter, and installed-mod
-discovery. The `resonitex` crate owns GPUI, application state, local storage,
+discovery. The `resonitex` crate owns CPUI, application state, local storage,
 and the feature views.
 
 ## Threading and data flow
 
-Network work runs on a small Tokio runtime; GPUI owns the render thread. The
+Network work runs on a small Tokio runtime; CPUI renders on the UI thread. The
 network actor receives commands over a channel and emits plain events back, so
 the UI never awaits I/O. The GitHub release check, community index requests and
 the community events request are separate one-shot requests on the same
@@ -120,8 +120,8 @@ Live session rows update from the hub's `ReceiveSessionUpdate` and
 
 World and session thumbnails are monoscopic 360° equirectangular photographs.
 The preview projects them into a rectilinear view and pans with the pointer.
-GPUI does not expose a stable custom render-pass hook, so the projection runs in
-Rust and produces a `RenderImage`; no second surface or readback loop is needed.
+CPUI has no GPU layer, so the projection runs in Rust and produces a small RGBA
+`Bitmap`; only drags and selection changes recompute it.
 
 ## Server status
 
@@ -159,15 +159,13 @@ already focused.
 
 ## Window lifecycle and tray
 
-Closing to the tray does not just hide the window. The window is destroyed and
-the `Root` entity is moved into a `HiddenRoot` global, which keeps the network
-actor, SQLite store, and event loop alive without a mapped surface. The tray
-reopens the stored entity and attaches a new window to it, so state is preserved
-and no reconnect is needed. The tray poll loop lives at app level, not inside a
-window, so it survives window destruction.
+Closing to the tray closes the window while the CPUI `App` state keeps the
+network actor, SQLite store, and background event pipeline alive without a
+mapped surface. The tray opens the main window again and the same app state is
+rendered into it, so no reconnect is needed. The tray lives on the CPUI app
+lifecycle, not inside a window, so it survives window destruction.
 
-The tray uses `tray-icon`'s KSNI backend, which needs only a StatusNotifierItem
-host and no GTK or AppIndicator system libraries. The icon is drawn
+The tray uses CPUI's `cpui-desktop` integration (StatusNotifierItem on Linux), which needs only a StatusNotifierItem host and no GTK or AppIndicator system libraries. The icon is drawn
 programmatically in RGBA and follows the selected accent colour.
 
 ## Mod management

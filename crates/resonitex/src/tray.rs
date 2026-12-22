@@ -1,55 +1,9 @@
-//! System tray icon and its tiny menu.
-//!
-//! The KSNI backend runs its own D-Bus worker, so the GPUI thread only polls
-//! the process-wide menu/icon receivers. Keeping the backend out of the main
-//! loop also means the tray survives while the main window is minimized.
+//! System tray icon and its tiny menu, using CPUI's desktop integration.
 
-use tray_icon::{
-    Icon, TrayIcon, TrayIconBuilder, TrayIconEvent,
-    menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem},
-};
+use cpui::Bitmap;
+use cpui_desktop::{Tray, TrayEvent, TrayItem, TrayMenu};
 
 use crate::theme;
-
-/// App-level owner for the tray icon. It must outlive a closed window so the
-/// tray can open the window again; the KSNI backend itself runs on a worker.
-pub(crate) struct TrayState {
-    tray: Option<Tray>,
-}
-
-impl gpui::Global for TrayState {}
-
-impl TrayState {
-    pub(crate) fn new(show: String, quit: String) -> Self {
-        match Tray::new(show, quit) {
-            Ok(tray) => Self { tray: Some(tray) },
-            Err(error) => {
-                tracing::warn!(%error, "could not create the system tray icon");
-                Self { tray: None }
-            }
-        }
-    }
-
-    pub(crate) fn available(&self) -> bool {
-        self.tray.is_some()
-    }
-
-    pub(crate) fn poll(&self) -> Option<TrayCommand> {
-        self.tray.as_ref().and_then(Tray::poll)
-    }
-
-    pub(crate) fn set_labels(&self, show: String, quit: String) {
-        if let Some(tray) = &self.tray {
-            tray.set_labels(show, quit);
-        }
-    }
-
-    pub(crate) fn set_accent(&self) {
-        if let Some(tray) = &self.tray {
-            tray.set_accent();
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TrayCommand {
@@ -57,83 +11,46 @@ pub(crate) enum TrayCommand {
     Quit,
 }
 
-pub(crate) struct Tray {
-    _icon: TrayIcon,
-    icon_id: tray_icon::TrayIconId,
-    show_id: MenuId,
-    quit_id: MenuId,
-    show_item: MenuItem,
-    quit_item: MenuItem,
+pub(crate) fn new_tray(show: String, quit: String) -> Result<Tray, cpui_desktop::Error> {
+    let tray = Tray::new("com.resonitex.Resonitex", &app_icon())?;
+    tray.set_tooltip("Resonitex");
+    tray.set_menu(&menu(show, quit));
+    Ok(tray)
 }
 
-impl Tray {
-    pub(crate) fn new(
-        show_label: impl Into<String>,
-        quit_label: impl Into<String>,
-    ) -> anyhow::Result<Self> {
-        let show_item = MenuItem::with_id("resonitex-show", show_label.into(), true, None);
-        let quit_item = MenuItem::with_id("resonitex-quit", quit_label.into(), true, None);
-        let separator = PredefinedMenuItem::separator();
-        let menu = Menu::new();
-        menu.append_items(&[&show_item, &separator, &quit_item])?;
+fn menu(show: String, quit: String) -> TrayMenu {
+    TrayMenu::new()
+        .item(TrayItem::new("resonitex-show", show))
+        .separator()
+        .item(TrayItem::new("resonitex-quit", quit))
+}
 
-        let icon = TrayIconBuilder::new()
-            .with_id("resonitex-tray")
-            .with_menu(Box::new(menu))
-            .with_tooltip("Resonitex")
-            .with_title("Resonitex")
-            .with_icon(app_icon())
-            .build()?;
-
-        Ok(Self {
-            icon_id: icon.id().clone(),
-            show_id: show_item.id().clone(),
-            quit_id: quit_item.id().clone(),
-            show_item,
-            quit_item,
-            _icon: icon,
-        })
-    }
-
-    pub(crate) fn set_labels(&self, show: impl Into<String>, quit: impl Into<String>) {
-        self.show_item.set_text(show.into());
-        self.quit_item.set_text(quit.into());
-    }
-
-    pub(crate) fn set_accent(&self) {
-        let _ = self._icon.set_icon(Some(app_icon()));
-    }
-
-    pub(crate) fn poll(&self) -> Option<TrayCommand> {
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if event.id == self.show_id {
-                return Some(TrayCommand::Show);
-            }
-            if event.id == self.quit_id {
-                return Some(TrayCommand::Quit);
-            }
+pub(crate) fn poll(tray: &Tray) -> Option<TrayCommand> {
+    for event in tray.events() {
+        match event {
+            TrayEvent::Clicked => return Some(TrayCommand::Show),
+            TrayEvent::Menu(id) if id == "resonitex-show" => return Some(TrayCommand::Show),
+            TrayEvent::Menu(id) if id == "resonitex-quit" => return Some(TrayCommand::Quit),
+            _ => {}
         }
+    }
+    None
+}
 
-        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click {
-                id,
-                button: tray_icon::MouseButton::Left,
-                button_state: tray_icon::MouseButtonState::Up,
-                ..
-            } = event
-            {
-                if id == self.icon_id {
-                    return Some(TrayCommand::Show);
-                }
-            }
-        }
-        None
+pub(crate) fn set_accent(tray: Option<&Tray>) {
+    if let Some(tray) = tray {
+        tray.set_icon(&app_icon());
     }
 }
 
-/// A small speech bubble on an accent rounded square. Drawing it here keeps
-/// the app a single binary and lets the tray follow the selected accent.
-fn app_icon() -> Icon {
+pub(crate) fn set_labels(tray: Option<&Tray>, show: &str, quit: &str) {
+    if let Some(tray) = tray {
+        tray.set_menu(&menu(show.to_string(), quit.to_string()));
+    }
+}
+
+/// A small speech bubble on an accent rounded square.
+pub(crate) fn app_icon() -> Bitmap {
     const SIZE: usize = 32;
     const SAMPLES: usize = 4;
     let accent = unpack(theme::accent());
@@ -174,7 +91,7 @@ fn app_icon() -> Icon {
         }
     }
 
-    Icon::from_rgba(rgba, SIZE as u32, SIZE as u32).expect("tray icon dimensions")
+    Bitmap::from_rgba(SIZE as u32, SIZE as u32, rgba).expect("tray icon dimensions")
 }
 
 fn unpack(hex: u32) -> (f32, f32, f32) {

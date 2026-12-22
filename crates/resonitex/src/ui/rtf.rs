@@ -2,22 +2,12 @@
 //!
 //! Resonite text (messages, names, session titles) uses an HTML-like markup
 //! described at <https://wiki.resonite.com/Text_formatting>. This module turns
-//! it into GPUI text runs. Unknown/unsupported tags are ignored; `noparse`
-//! keeps its contents literal.
+//! it into CPUI rich text runs. Unknown/unsupported tags are ignored;
+//! `noparse` keeps its contents literal.
 
-use gpui::{
-    AnyElement, Font, FontStyle, FontWeight, Hsla, IntoElement, SharedString, StrikethroughStyle,
-    StyledText, TextAlign, TextRun, UnderlineStyle, div, prelude::*, px, rgb, rgba,
-};
-
-use crate::theme;
+use cpui::{Color, FontWeight, Response, Ui};
 
 /// How much of the markup a label should honour.
-///
-/// Message bodies are the one place where user styling is the point. Names,
-/// titles, previews, status lines and activity entries should stay inside the
-/// app's type hierarchy; profile and invite descriptions can still use
-/// emphasis without injecting colours or sizes into the layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RtfMode {
     Plain,
@@ -69,7 +59,17 @@ impl RtfOptions {
     }
 }
 
-pub fn rtf_label(text: &str, options: RtfOptions) -> AnyElement {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RtfAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// Renders a rich text label. Returns the widget response so callers can place
+/// it inside a container or read `clicked` when needed.
+pub fn rtf_label(ui: &mut Ui, text: &str, options: RtfOptions) -> Response {
+    let base_color = crate::theme::rtf_color(ui, options.color);
     let mut document = parse_rtf(text);
 
     if options.mode == RtfMode::Plain {
@@ -78,11 +78,17 @@ pub fn rtf_label(text: &str, options: RtfOptions) -> AnyElement {
             text = text.replace('\n', " ");
         }
         if text.is_empty() {
-            return div().into_any_element();
+            return ui.text("").text_size(options.size).response();
         }
-        return label_root(options, options.size, options.line_height, None)
-            .child(text)
-            .into_any_element();
+        let mut element = ui
+            .text(text)
+            .text_size(options.size.clamp(4.0, 96.0))
+            .text_color(base_color)
+            .font_weight(options.weight);
+        if options.truncate {
+            element = element.truncate();
+        }
+        return element.response();
     }
 
     if options.mode == RtfMode::Emphasis {
@@ -92,8 +98,6 @@ pub fn rtf_label(text: &str, options: RtfOptions) -> AnyElement {
     }
 
     if options.truncate {
-        // Truncated labels are single-line; a <br> in a name should not make
-        // the row two lines tall.
         for span in &mut document.spans {
             span.text = span.text.replace('\n', " ");
         }
@@ -104,7 +108,7 @@ pub fn rtf_label(text: &str, options: RtfOptions) -> AnyElement {
             .collect();
     }
     if document.spans.is_empty() {
-        return div().into_any_element();
+        return ui.text("").text_size(options.size).response();
     }
 
     let mut size = options.size;
@@ -126,36 +130,55 @@ pub fn rtf_label(text: &str, options: RtfOptions) -> AnyElement {
         }
     }
 
-    let runs = document
-        .spans
-        .iter()
-        .map(|span| text_run(span, options))
-        .collect::<Vec<_>>();
-
-    label_root(options, size, line_height, document.align)
-        .child(StyledText::new(document.text).with_runs(runs))
-        .into_any_element()
+    let base = base_color;
+    let spans = &document.spans;
+    let mut paragraph = ui.rich_text::<()>(|t| {
+        for span in spans {
+            let color = style_color(span, base);
+            let mut run = t.text(&span.text).text_color(color);
+            if span.style.bold {
+                run = run.font_bold();
+            } else {
+                run = run.font_weight(options.weight);
+            }
+            if span.style.italic {
+                run = run.italic();
+            }
+            if span.style.underline {
+                run = run.underline();
+            }
+            if span.style.strike {
+                run = run.line_through();
+            }
+            if let Some(bg) = span.style.background {
+                let mut background = Color::hex((bg >> 8) & 0x00ff_ffff);
+                let alpha = ((bg & 0xff) as f32 / 255.0) * f32::from(span.style.alpha) / 255.0;
+                background = background.alpha(alpha);
+                run = run.bg(background);
+            }
+            if span.style.font.is_some() {
+                // CPUI rich text runs do not switch font family inside a paragraph.
+            }
+        }
+    });
+    paragraph = paragraph
+        .text_size(size.clamp(4.0, 96.0))
+        .line_height(line_height.clamp(6.0, 240.0));
+    if options.truncate {
+        paragraph = paragraph.truncate();
+    }
+    paragraph.response()
 }
 
-fn label_root(
-    options: RtfOptions,
-    size: f32,
-    line_height: f32,
-    align: Option<TextAlign>,
-) -> gpui::Div {
-    let mut root = div()
-        .font_family(theme::FONT)
-        .font_weight(options.weight)
-        .text_size(px(size.clamp(4.0, 96.0)))
-        .line_height(px(line_height.clamp(6.0, 240.0)))
-        .text_color(theme::c(options.color));
-    if options.truncate {
-        root = root.w_full().truncate().min_w_0();
-    }
-    if let Some(align) = align {
-        root = root.text_align(align);
-    }
-    root
+fn style_color(span: &RtfSpan, base: Color) -> Color {
+    let mut color = span
+        .style
+        .color
+        .map(|value| Color::hex((value >> 8) & 0x00ff_ffff))
+        .unwrap_or(base);
+    let alpha = f32::from(span.style.alpha) / 255.0;
+    color = color.alpha(alpha);
+    color
 }
 
 fn sanitize_emphasis(document: &mut RtfDocument) {
@@ -182,62 +205,9 @@ fn sanitize_message(document: &mut RtfDocument) {
     document.align = None;
     document.line_height = None;
 }
-/// The text with formatting tags removed, used for search, sorting, and
-/// fallback initials.
+
 pub fn plain_text(text: &str) -> String {
     parse_rtf(text).text
-}
-
-fn text_run(span: &RtfSpan, options: RtfOptions) -> TextRun {
-    let mut color = span
-        .style
-        .color
-        .map(rgba)
-        .unwrap_or_else(|| rgb(options.color));
-    color.a *= f32::from(span.style.alpha) / 255.0;
-
-    let background = span.style.background.map(|value| {
-        let mut background = rgba(value);
-        background.a *= f32::from(span.style.alpha) / 255.0;
-        Hsla::from(background)
-    });
-
-    let family: SharedString = span
-        .style
-        .font
-        .clone()
-        .unwrap_or_else(|| theme::FONT.to_string())
-        .into();
-
-    TextRun {
-        len: span.text.len(),
-        font: Font {
-            family,
-            features: Default::default(),
-            fallbacks: None,
-            weight: if span.style.bold {
-                FontWeight::BOLD
-            } else {
-                options.weight
-            },
-            style: if span.style.italic {
-                FontStyle::Italic
-            } else {
-                FontStyle::Normal
-            },
-        },
-        color: color.into(),
-        background_color: background,
-        underline: span.style.underline.then(|| UnderlineStyle {
-            thickness: px(1.0),
-            color: Some(color.into()),
-            wavy: false,
-        }),
-        strikethrough: span.style.strike.then(|| StrikethroughStyle {
-            thickness: px(1.0),
-            color: Some(color.into()),
-        }),
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -264,7 +234,7 @@ struct Style {
     font: Option<String>,
     size: Option<RtfSize>,
     line_height: Option<f32>,
-    align: Option<TextAlign>,
+    align: Option<RtfAlign>,
     case: Option<Case>,
 }
 
@@ -297,7 +267,7 @@ struct RtfSpan {
 struct RtfDocument {
     text: String,
     spans: Vec<RtfSpan>,
-    align: Option<TextAlign>,
+    align: Option<RtfAlign>,
     size: Option<RtfSize>,
     line_height: Option<f32>,
 }
@@ -314,7 +284,7 @@ enum Tag {
     Font(String),
     Size(RtfSize),
     LineHeight(f32),
-    Align(TextAlign),
+    Align(RtfAlign),
     Upper,
     Lower,
     Block,
@@ -666,11 +636,11 @@ fn parse_percent(value: &str) -> Option<f32> {
         .filter(|value| value.is_finite() && *value > 0.0)
 }
 
-fn parse_align(value: &str) -> Option<TextAlign> {
+fn parse_align(value: &str) -> Option<RtfAlign> {
     match value.trim().to_ascii_lowercase().as_str() {
-        "center" => Some(TextAlign::Center),
-        "right" => Some(TextAlign::Right),
-        "justify" | "left" => Some(TextAlign::Left),
+        "center" => Some(RtfAlign::Center),
+        "right" => Some(RtfAlign::Right),
+        "justify" | "left" => Some(RtfAlign::Left),
         _ => None,
     }
 }
@@ -887,7 +857,7 @@ mod tests {
     fn size_align_and_line_height_are_document_wide_when_uniform() {
         let parsed = doc("<size=150%><align=center>hello</align></size>");
         assert_eq!(parsed.size, Some(RtfSize::Percent(150.0)));
-        assert_eq!(parsed.align, Some(TextAlign::Center));
+        assert_eq!(parsed.align, Some(RtfAlign::Center));
         assert_eq!(parsed.text, "hello");
 
         let parsed = doc("<line-height=200%>hello</line-height>");

@@ -10,7 +10,7 @@
 
 ## 実行
 
-必要環境: Rust 1.92+、Wayland コンポジタ、Vulkan、fontconfig、ALSA ヘッダー、通知デーモン、`xdg-desktop-portal` バックエンド。詳細は [開発とローカルデータ](docs/development.md) を参照してください。
+必要環境: Rust 1.92+、Wayland コンポジタまたは X11 デスクトップ、fontconfig、ALSA ヘッダー、通知デーモン、`xdg-desktop-portal` バックエンド。CPUI は CPU で描画するため、GPU や Vulkan ドライバーは不要です。詳細は [開発とローカルデータ](docs/development.md) を参照してください。
 
 ```sh
 cargo run -p resonitex
@@ -27,7 +27,6 @@ cargo run -p resonitex -- --demo  # 架空のローカルデータを使用し�
 - チャットの添付ファイルは 25 MiB まで、録音したボイスメッセージは 10 MiB までです。
 - Mod 管理では有効化/無効化、ドラッグ&ドロップでのインストール、依存関係の解決はまだ未対応です。
 - 同時にサインインできるアカウントは 1 つだけです。
-- Wayland 専用です。X11 サポートはビルド時に無効化されています。
 
 ## ライセンス
 

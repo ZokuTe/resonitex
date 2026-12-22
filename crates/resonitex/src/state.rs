@@ -1,14 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use chrono::{DateTime, Utc};
-use gpui::{
-    App, AppContext, BorrowAppContext, ClipboardItem, Context, Entity, Focusable, Image,
-    ImageFormat, Pixels, Point, RenderImage, ScrollHandle, Subscription, Window,
-};
+use cpui::{Bitmap, Color, Ui, Waker};
 use resonite_api::Error as ApiError;
 use resonite_api::models::{
     Contact, ContactStatus, Message, MessageType, OnlineStatus, Record, RecordKind, Session,
@@ -27,7 +24,6 @@ use crate::store::{
     ContactMeta, Delivery, MessageKind, Store, StoredMessage, ThreadRow, invite_name, user_db_path,
 };
 use crate::theme;
-use crate::ui::input::{Input, InputEvent, InputStyle, focus};
 
 const MESSAGE_LIMIT: u32 = 600;
 const WORLD_PAGE_SIZE: u32 = 60;
@@ -430,7 +426,7 @@ impl ConnState {
         }
     }
 
-    pub fn color(&self) -> gpui::Rgba {
+    pub fn color(&self) -> Color {
         match self {
             Self::Connected => theme::c(theme::GREEN),
             Self::Connecting | Self::Reconnecting(_) => theme::c(theme::YELLOW),
@@ -680,6 +676,13 @@ pub enum UiEvent {
     },
     Mods(ModsEvent),
     ModsPathPicked(Option<PathBuf>),
+    RetryAsset(String),
+    MediaTimeout(String),
+    SendTimeout(String),
+    AddSearch {
+        seq: u64,
+        query: String,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -699,6 +702,7 @@ pub struct Backend {
     pub rx: Option<Receiver<UiEvent>>,
     pub prefs: Prefs,
     pub demo: bool,
+    pub wake: Arc<Mutex<Option<Waker>>>,
 }
 
 #[derive(Clone)]
@@ -741,16 +745,15 @@ pub struct AudioState {
     output: Option<AudioOutput>,
 }
 
-/// Keeps the closed window's view alive while Resonitex sits in the tray.
-pub struct HiddenRoot(pub Option<Entity<Root>>);
-
-impl gpui::Global for HiddenRoot {}
-
 pub struct Root {
     pub(crate) screen: Screen,
-    window_active: bool,
+    pub(crate) window_active: bool,
     started: bool,
-    subscriptions: Vec<Subscription>,
+    pub(crate) pending_clipboard: Option<String>,
+    pub(crate) focus_window_requested: bool,
+    pub(crate) tray: Option<cpui_desktop::Tray>,
+    pub(crate) tray_tried: bool,
+    pub(crate) waker_set: Arc<Mutex<Option<Waker>>>,
     pub(crate) page: Page,
     pub(crate) conn: ConnState,
     pub(crate) demo: bool,
@@ -763,13 +766,13 @@ pub struct Root {
     pub(crate) settings_tab: SettingsTab,
     pub(crate) game: crate::game::GameInfo,
     pub(crate) game_launch: crate::game::LaunchOptions,
-    pub(crate) game_data_path: Entity<Input>,
-    pub(crate) game_cache_path: Entity<Input>,
-    pub(crate) game_logs_path: Entity<Input>,
-    pub(crate) game_device: Entity<Input>,
-    pub(crate) game_join: Entity<Input>,
-    pub(crate) game_open: Entity<Input>,
-    pub(crate) game_cloud_profile: Entity<Input>,
+    pub(crate) game_data_path: String,
+    pub(crate) game_cache_path: String,
+    pub(crate) game_logs_path: String,
+    pub(crate) game_device: String,
+    pub(crate) game_join: String,
+    pub(crate) game_open: String,
+    pub(crate) game_cloud_profile: String,
     pub(crate) game_migration: GameMigration,
     pub(crate) game_migration_confirm: bool,
     pub(crate) store: Option<Store>,
@@ -783,7 +786,7 @@ pub struct Root {
     pub(crate) telemetry: Option<(u64, u64)>,
     pub(crate) banner: Option<Banner>,
     banner_deadline: Option<std::time::Instant>,
-    banner_seq: u64,
+    pub(crate) banner_seq: u64,
 
     pub(crate) contacts: Vec<Contact>,
     pub(crate) people: HashMap<String, Person>,
@@ -809,11 +812,11 @@ pub struct Root {
     pub(crate) inventory_detail_open: bool,
     pub(crate) inventory_storage: Option<StorageQuota>,
     pub(crate) inventory_upload: Option<UploadView>,
-    pub(crate) inventory_search: Entity<Input>,
-    pub(crate) world_search: Entity<Input>,
-    pub(crate) folder_input: Entity<Input>,
-    pub(crate) delete_confirm: Entity<Input>,
-    pub(crate) asset_images: HashMap<String, Arc<Image>>,
+    pub(crate) inventory_search: String,
+    pub(crate) world_search: String,
+    pub(crate) folder_input: String,
+    pub(crate) delete_confirm: String,
+    pub(crate) asset_images: HashMap<String, Bitmap>,
     pub(crate) asset_image_dims: HashMap<String, (u32, u32)>,
     pub(crate) asset_image_pending: HashSet<String>,
     pub(crate) asset_image_failed: HashSet<String>,
@@ -831,7 +834,6 @@ pub struct Root {
     pub(crate) mods_seq: u64,
     pub(crate) mods_filter: ModsFilter,
     pub(crate) mods_category: Option<String>,
-    pub(crate) mods_search: Entity<Input>,
     pub(crate) mods_query: String,
     pub(crate) mods_selected: Option<String>,
     pub(crate) mods_selected_version: Option<semver::Version>,
@@ -845,7 +847,7 @@ pub struct Root {
     pub(crate) mods_batch_total: usize,
     pub(crate) mods_batch_done: usize,
     pub(crate) mods_cancelling: bool,
-    pub(crate) mods_manifest_input: Entity<Input>,
+    pub(crate) mods_manifest_input: String,
 
     pub(crate) update: crate::update::UpdateState,
     pub(crate) status_data: Option<net::ServerStatusData>,
@@ -875,13 +877,13 @@ pub struct Root {
     session_detail_seq: u64,
     pub(crate) panorama_yaw: f32,
     pub(crate) panorama_pitch: f32,
-    panorama_drag: Option<Point<Pixels>>,
+    pub(crate) panorama_drag: Option<(f32, f32, f32, f32)>,
     pub(crate) panorama_url: Option<String>,
     pub(crate) panorama_source: Option<Arc<crate::ui::panorama::Equirect>>,
-    pub(crate) panorama_frame: Option<Arc<RenderImage>>,
+    pub(crate) panorama_frame: Option<Bitmap>,
     panorama_frame_at: Option<std::time::Instant>,
 
-    pub(crate) discover_search: Entity<Input>,
+    pub(crate) discover_search: String,
     pub(crate) discover_source: DiscoverSource,
     pub(crate) discover_category: DiscoverCategory,
     pub(crate) discover_items: Vec<DiscoverItem>,
@@ -915,37 +917,54 @@ pub struct Root {
     pub(crate) user_menu_open: bool,
     pub(crate) note_editing: bool,
 
-    pub(crate) chat_search: Entity<Input>,
-    pub(crate) contact_search: Entity<Input>,
-    pub(crate) composer: Entity<Input>,
-    pub(crate) username_input: Entity<Input>,
-    pub(crate) password_input: Entity<Input>,
-    pub(crate) totp_input: Entity<Input>,
-    pub(crate) add_search: Entity<Input>,
-    pub(crate) note_input: Entity<Input>,
-    pub(crate) tag_input: Entity<Input>,
-    pub(crate) profile_tagline: Entity<Input>,
-    pub(crate) profile_bio: Entity<Input>,
+    pub(crate) chat_search: String,
+    pub(crate) contact_search: String,
+    pub(crate) composer: String,
+    pub(crate) username_input: String,
+    pub(crate) password_input: String,
+    pub(crate) totp_input: String,
+    pub(crate) add_search: String,
+    pub(crate) note_input: String,
+    pub(crate) tag_input: String,
+    pub(crate) profile_tagline: String,
+    pub(crate) profile_bio: String,
     pub(crate) profile_saving: bool,
-    pub(crate) game_extra_args: Entity<Input>,
-    pub(crate) game_migration_phrase: Entity<Input>,
+    pub(crate) game_extra_args: String,
+    pub(crate) game_migration_phrase: String,
 
     pub(crate) login_busy: bool,
     pub(crate) login_error: Option<String>,
     pub(crate) show_totp: bool,
+    pub(crate) show_password: bool,
     pub(crate) dialog: Dialog,
+    pub(crate) dialog_shown: Option<&'static str>,
+    pub(crate) update_calls: u32,
+    pub(crate) page_started: std::time::Instant,
+    pub(crate) toast_seq: u64,
     pub(crate) add_results: Vec<User>,
     pub(crate) add_busy: bool,
     add_seq: u64,
     pub(crate) profile_requested: HashSet<String>,
 
-    pub(crate) chat_scroll: ScrollHandle,
-    pub(crate) avatars: HashMap<String, Arc<Image>>,
+    pub(crate) avatars: HashMap<String, Bitmap>,
     pub(crate) avatar_pending: HashSet<String>,
 }
 
 impl Root {
-    pub fn new(cx: &mut Context<Self>, backend: Backend) -> Self {
+    pub(crate) fn copy_to_clipboard(&mut self, text: impl Into<String>) {
+        self.pending_clipboard = Some(text.into());
+    }
+
+    fn spawn_event(&self, delay: Duration, make: impl FnOnce() -> UiEvent + Send + 'static) {
+        let runtime = self.runtime.clone();
+        let tx = self.ui_tx.clone();
+        runtime.spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = tx.send(make()).await;
+        });
+    }
+
+    pub fn new(backend: Backend) -> Self {
         let prefs = backend.prefs.clone();
         let me_id = prefs
             .auth
@@ -961,7 +980,7 @@ impl Root {
         } else {
             Screen::Login
         };
-        let mut root = Self::with_backend(cx, backend, store, me_id, screen);
+        let mut root = Self::with_backend(backend, store, me_id, screen);
         if let Some(auth) = prefs.auth.clone() {
             root.conn = ConnState::Connecting;
             root.net.send(Command::Resume { auth });
@@ -969,13 +988,7 @@ impl Root {
         root
     }
 
-    fn with_backend(
-        cx: &mut Context<Self>,
-        backend: Backend,
-        store: Option<Store>,
-        me_id: String,
-        screen: Screen,
-    ) -> Self {
+    fn with_backend(backend: Backend, store: Option<Store>, me_id: String, screen: Screen) -> Self {
         let debug = std::env::var("RESONITEX_DEBUG").is_ok();
         let prefs = backend.prefs.clone();
         if let Some(accent) = prefs.accent.as_deref() {
@@ -987,318 +1000,19 @@ impl Root {
             .and_then(Language::from_code)
             .unwrap_or_else(Language::detect);
         let l10n = Localizer::new(language);
-        let placeholder_chat_search = l10n.text("placeholder-chat-search");
-        let placeholder_contact_search = l10n.text("placeholder-contact-search");
-        let placeholder_composer = l10n.text("placeholder-composer");
-        let placeholder_username = l10n.text("placeholder-username");
-        let placeholder_password = l10n.text("placeholder-password");
-        let placeholder_totp = l10n.text("placeholder-totp");
-        let placeholder_add_search = l10n.text("placeholder-add-search");
-        let placeholder_note = l10n.text("placeholder-note");
-        let placeholder_tag = l10n.text("placeholder-tag");
-        let chat_search = cx.new(|cx| {
-            Input::new(
-                cx,
-                placeholder_chat_search,
-                InputStyle {
-                    height: theme::CONTROL_HEIGHT,
-                    font_size: 13.0,
-                    padding_x: 15.0,
-                    radius: 20.0,
-                    bg: theme::PANEL_SOFT,
-                    border: theme::BORDER,
-                    ..Default::default()
-                },
-            )
-        });
-        let contact_search = cx.new(|cx| {
-            Input::new(
-                cx,
-                placeholder_contact_search,
-                InputStyle {
-                    height: theme::CONTROL_HEIGHT,
-                    font_size: 13.0,
-                    padding_x: 15.0,
-                    radius: 20.0,
-                    bg: theme::PANEL_SOFT,
-                    border: theme::BORDER,
-                    ..Default::default()
-                },
-            )
-        });
-        let composer = cx.new(|cx| {
-            Input::new(
-                cx,
-                placeholder_composer,
-                InputStyle {
-                    height: 42.0,
-                    font_size: 13.5,
-                    padding_x: 14.0,
-                    radius: 21.0,
-                    ..Default::default()
-                },
-            )
-        });
-        let username_input = cx.new(|cx| {
-            let mut input = Input::new(
-                cx,
-                placeholder_username,
-                InputStyle {
-                    height: 40.0,
-                    font_size: 13.5,
-                    padding_x: 12.0,
-                    ..Default::default()
-                },
-            );
-            input.set_text(backend.prefs.last_username.clone(), cx);
-            input
-        });
-        let password_input = cx.new(|cx| {
-            Input::new(
-                cx,
-                placeholder_password,
-                InputStyle {
-                    height: 40.0,
-                    font_size: 13.5,
-                    padding_x: 12.0,
-                    masked: true,
-                    ..Default::default()
-                },
-            )
-        });
-        let totp_input = cx.new(|cx| {
-            Input::new(
-                cx,
-                placeholder_totp,
-                InputStyle {
-                    height: 40.0,
-                    font_size: 13.5,
-                    padding_x: 12.0,
-                    ..Default::default()
-                },
-            )
-        });
-        let add_search = cx.new(|cx| {
-            Input::new(
-                cx,
-                placeholder_add_search,
-                InputStyle {
-                    height: 40.0,
-                    font_size: 13.0,
-                    padding_x: 14.0,
-                    radius: 20.0,
-                    ..Default::default()
-                },
-            )
-        });
-        let note_input = cx.new(|cx| {
-            Input::new(
-                cx,
-                placeholder_note,
-                InputStyle {
-                    height: 36.0,
-                    font_size: 12.5,
-                    padding_x: 10.0,
-                    ..Default::default()
-                },
-            )
-        });
-        let tag_input = cx.new(|cx| {
-            Input::new(
-                cx,
-                placeholder_tag,
-                InputStyle {
-                    height: 36.0,
-                    font_size: 12.0,
-                    padding_x: 12.0,
-                    radius: 18.0,
-                    ..Default::default()
-                },
-            )
-        });
-        let profile_tagline = cx.new(|cx| {
-            Input::new(
-                cx,
-                l10n.text("profile-tagline-placeholder"),
-                InputStyle {
-                    height: 36.0,
-                    font_size: 12.5,
-                    padding_x: 10.0,
-                    ..Default::default()
-                },
-            )
-        });
-        let profile_bio = cx.new(|cx| {
-            Input::new(
-                cx,
-                l10n.text("profile-bio-placeholder"),
-                InputStyle {
-                    height: 36.0,
-                    font_size: 12.5,
-                    padding_x: 10.0,
-                    ..Default::default()
-                },
-            )
-        });
-        let inventory_search = cx.new(|cx| {
-            Input::new(
-                cx,
-                l10n.text("placeholder-inventory-search"),
-                InputStyle {
-                    height: theme::CONTROL_HEIGHT,
-                    font_size: 13.0,
-                    padding_x: 15.0,
-                    radius: 20.0,
-                    bg: theme::PANEL_SOFT,
-                    border: theme::BORDER,
-                    ..Default::default()
-                },
-            )
-        });
-        let world_search = cx.new(|cx| {
-            Input::new(
-                cx,
-                l10n.text("placeholder-world-search"),
-                InputStyle {
-                    height: theme::CONTROL_HEIGHT,
-                    font_size: 13.0,
-                    padding_x: 15.0,
-                    radius: 20.0,
-                    bg: theme::PANEL_SOFT,
-                    border: theme::BORDER,
-                    ..Default::default()
-                },
-            )
-        });
-        let discover_search = cx.new(|cx| {
-            Input::new(
-                cx,
-                l10n.text("discover-search-placeholder"),
-                InputStyle {
-                    height: theme::CONTROL_HEIGHT,
-                    font_size: 13.0,
-                    padding_x: 15.0,
-                    radius: 20.0,
-                    bg: theme::PANEL_SOFT,
-                    border: theme::BORDER,
-                    ..Default::default()
-                },
-            )
-        });
-        let mods_search = cx.new(|cx| {
-            Input::new(
-                cx,
-                l10n.text("mods-search-placeholder"),
-                InputStyle {
-                    height: 40.0,
-                    font_size: 13.0,
-                    padding_x: 15.0,
-                    radius: 20.0,
-                    bg: theme::PANEL_SOFT,
-                    border: theme::BORDER,
-                    ..Default::default()
-                },
-            )
-        });
-        let manifest_value = prefs.mods_manifest_url.clone().unwrap_or_default();
-        let mods_manifest_input = cx.new(|cx| {
-            let mut input = Input::new(
-                cx,
-                l10n.text("mods-manifest-placeholder"),
-                InputStyle {
-                    height: 38.0,
-                    font_size: 12.0,
-                    padding_x: 12.0,
-                    radius: 12.0,
-                    bg: theme::PANEL_SOFT,
-                    border: theme::BORDER,
-                    ..Default::default()
-                },
-            );
-            if !manifest_value.is_empty() {
-                input.set_text(manifest_value, cx);
-            }
-            input
-        });
-        let folder_input = cx.new(|cx| {
-            Input::new(
-                cx,
-                l10n.text("placeholder-folder-name"),
-                InputStyle {
-                    height: 38.0,
-                    font_size: 13.0,
-                    padding_x: 11.0,
-                    ..Default::default()
-                },
-            )
-        });
-        let delete_confirm = cx.new(|cx| {
-            Input::new(
-                cx,
-                l10n.text("placeholder-delete-confirm"),
-                InputStyle {
-                    height: 36.0,
-                    font_size: 12.5,
-                    padding_x: 10.0,
-                    ..Default::default()
-                },
-            )
-        });
         let game = crate::game::GameInfo::detect();
         let game_launch = prefs.game_launch.clone();
-        let game_data_placeholder = game
-            .data_dir
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| l10n.text("game-path-placeholder"));
-        let game_cache_placeholder = game
-            .cache_dir
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| l10n.text("game-path-placeholder"));
-        let game_logs_placeholder = game
-            .logs_dir
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| l10n.text("game-path-placeholder"));
-        let game_data_path = make_game_input(cx, game_data_placeholder, &game_launch.data_path);
-        let game_cache_path = make_game_input(cx, game_cache_placeholder, &game_launch.cache_path);
-        let game_logs_path = make_game_input(cx, game_logs_placeholder, &game_launch.logs_path);
-        let game_device = make_game_input(
-            cx,
-            l10n.text("game-device-placeholder"),
-            &game_launch.device,
-        );
-        let game_join = make_game_input(cx, l10n.text("game-join-placeholder"), &game_launch.join);
-        let game_open = make_game_input(cx, l10n.text("game-open-placeholder"), &game_launch.open);
-        let game_cloud_profile = make_game_input(
-            cx,
-            l10n.text("game-cloud-placeholder"),
-            &game_launch.cloud_profile,
-        );
+        let manifest_value = prefs.mods_manifest_url.clone().unwrap_or_default();
         let extra_value = game_launch.extra.clone();
-        let game_extra_args = cx.new(|cx| {
-            let mut input = Input::new(
-                cx,
-                l10n.text("placeholder-game-args"),
-                InputStyle {
-                    height: 36.0,
-                    font_size: 12.5,
-                    padding_x: 10.0,
-                    ..Default::default()
-                },
-            );
-            input.set_text(extra_value, cx);
-            input
-        });
-        let game_migration_phrase =
-            make_game_input(cx, l10n.text("game-migration-confirm-phrase"), "");
-
         let mut root = Self {
             screen,
             window_active: false,
             started: false,
-            subscriptions: Vec::new(),
+            pending_clipboard: None,
+            focus_window_requested: false,
+            tray: None,
+            tray_tried: false,
+            waker_set: backend.wake.clone(),
             page: prefs
                 .last_page
                 .as_deref()
@@ -1319,7 +1033,7 @@ impl Root {
             prefs: backend.prefs.clone(),
             l10n,
             notifier: crate::notify::Notifier::new(backend.tx.clone()),
-            sidebar_expanded: prefs.sidebar_expanded,
+            sidebar_expanded: prefs.sidebar_expanded.unwrap_or(true),
             online_status: prefs
                 .online_status
                 .as_deref()
@@ -1331,14 +1045,14 @@ impl Root {
                 .map(SettingsTab::from_code)
                 .unwrap_or(SettingsTab::Account),
             game,
-            game_launch,
-            game_data_path,
-            game_cache_path,
-            game_logs_path,
-            game_device,
-            game_join,
-            game_open,
-            game_cloud_profile,
+            game_launch: game_launch.clone(),
+            game_data_path: game_launch.data_path.clone(),
+            game_cache_path: game_launch.cache_path.clone(),
+            game_logs_path: game_launch.logs_path.clone(),
+            game_device: game_launch.device.clone(),
+            game_join: game_launch.join.clone(),
+            game_open: game_launch.open.clone(),
+            game_cloud_profile: game_launch.cloud_profile.clone(),
             game_migration: GameMigration::default(),
             game_migration_confirm: false,
             store,
@@ -1386,10 +1100,10 @@ impl Root {
             inventory_detail_open: true,
             inventory_storage: None,
             inventory_upload: None,
-            inventory_search,
-            world_search,
-            folder_input,
-            delete_confirm,
+            inventory_search: String::new(),
+            world_search: String::new(),
+            folder_input: String::new(),
+            delete_confirm: String::new(),
             asset_images: HashMap::new(),
             asset_image_dims: HashMap::new(),
             asset_image_pending: HashSet::new(),
@@ -1435,7 +1149,7 @@ impl Root {
             panorama_source: None,
             panorama_frame: None,
             panorama_frame_at: None,
-            discover_search,
+            discover_search: String::new(),
             discover_source: DiscoverSource::All,
             discover_category: DiscoverCategory::All,
             discover_items: Vec::new(),
@@ -1452,7 +1166,6 @@ impl Root {
             mods_seq: 0,
             mods_filter: ModsFilter::All,
             mods_category: None,
-            mods_search,
             mods_query: String::new(),
             mods_selected: None,
             mods_selected_version: None,
@@ -1466,7 +1179,7 @@ impl Root {
             mods_batch_total: 0,
             mods_batch_done: 0,
             mods_cancelling: false,
-            mods_manifest_input,
+            mods_manifest_input: manifest_value,
             profile_worlds: Vec::new(),
             profile_worlds_for: None,
             profile_worlds_loading: false,
@@ -1485,29 +1198,33 @@ impl Root {
             activity_filter: ActivityFilter::All,
             user_menu_open: false,
             note_editing: false,
-            chat_search,
-            contact_search,
-            composer,
-            username_input,
-            password_input,
-            totp_input,
-            add_search,
-            note_input,
-            tag_input,
-            profile_tagline,
-            profile_bio,
+            chat_search: String::new(),
+            contact_search: String::new(),
+            composer: String::new(),
+            username_input: prefs.last_username.clone(),
+            password_input: String::new(),
+            totp_input: String::new(),
+            add_search: String::new(),
+            note_input: String::new(),
+            tag_input: String::new(),
+            profile_tagline: String::new(),
+            profile_bio: String::new(),
             profile_saving: false,
-            game_extra_args,
-            game_migration_phrase,
+            game_extra_args: extra_value,
+            game_migration_phrase: String::new(),
             login_busy: false,
             login_error: None,
             show_totp: false,
+            show_password: false,
             dialog: Dialog::None,
+            dialog_shown: None,
+            update_calls: 0,
+            page_started: std::time::Instant::now(),
+            toast_seq: 0,
             add_results: Vec::new(),
             add_busy: false,
             add_seq: 0,
             profile_requested: HashSet::new(),
-            chat_scroll: ScrollHandle::new(),
             avatars: HashMap::new(),
             avatar_pending: HashSet::new(),
         };
@@ -1519,144 +1236,20 @@ impl Root {
         }
         root.net.send(Command::SetOnlineStatus(root.online_status));
 
-        cx.subscribe(&root.composer, |this, _, event, cx| match event {
-            InputEvent::Submitted => this.send_current(cx),
-            InputEvent::Changed => this.sync_composer_draft(cx),
-        })
-        .detach();
-        cx.subscribe(&root.chat_search, |this, _, event, cx| {
-            if matches!(event, InputEvent::Changed) {
-                cx.notify();
-            }
-            let _ = this;
-        })
-        .detach();
-        cx.subscribe(&root.contact_search, |this, _, event, cx| {
-            if matches!(event, InputEvent::Changed) {
-                cx.notify();
-            }
-            let _ = this;
-        })
-        .detach();
-        cx.subscribe(&root.add_search, |this, _, event, cx| {
-            if matches!(event, InputEvent::Changed) {
-                this.queue_add_search(cx);
-            }
-        })
-        .detach();
-        cx.subscribe(&root.note_input, |this, _, event, cx| {
-            if matches!(event, InputEvent::Submitted) {
-                this.save_note(cx);
-            }
-            let _ = this;
-        })
-        .detach();
-        cx.subscribe(&root.tag_input, |this, _, event, cx| {
-            if matches!(event, InputEvent::Submitted) {
-                this.add_tag(cx);
-            }
-            let _ = this;
-        })
-        .detach();
-        cx.subscribe(&root.inventory_search, |this, _, event, cx| {
-            if matches!(event, InputEvent::Changed) {
-                cx.notify();
-            }
-            let _ = this;
-        })
-        .detach();
-        cx.subscribe(&root.world_search, |this, _, event, cx| {
-            if matches!(event, InputEvent::Submitted) {
-                this.reload_worlds(cx);
-            }
-        })
-        .detach();
-        cx.subscribe(&root.discover_search, |this, _, event, cx| {
-            if matches!(event, InputEvent::Submitted) {
-                this.run_discover_search(cx);
-            } else if matches!(event, InputEvent::Changed) {
-                cx.notify();
-            }
-        })
-        .detach();
-        cx.subscribe(&root.mods_search, |this, _, event, cx| {
-            if matches!(event, InputEvent::Changed) {
-                this.mods_query = this.mods_search.read(cx).text().to_string();
-                cx.notify();
-            }
-        })
-        .detach();
-        cx.subscribe(&root.mods_manifest_input, |this, _, event, cx| {
-            if matches!(event, InputEvent::Submitted) {
-                this.save_mods_manifest(cx);
-            }
-        })
-        .detach();
-        cx.subscribe(&root.folder_input, |this, _, event, cx| {
-            if matches!(event, InputEvent::Submitted) {
-                this.create_folder(cx);
-            }
-            let _ = this;
-        })
-        .detach();
-        cx.subscribe(&root.game_extra_args, |this, _, event, cx| {
-            if matches!(event, InputEvent::Changed) {
-                this.save_game_options(cx);
-                cx.notify();
-            }
-        })
-        .detach();
-        cx.subscribe(&root.game_migration_phrase, |this, _, event, cx| {
-            if matches!(event, InputEvent::Changed) {
-                cx.notify();
-            } else if matches!(event, InputEvent::Submitted) {
-                this.confirm_game_migration(cx);
-            }
-        })
-        .detach();
-        for input in [
-            root.game_data_path.clone(),
-            root.game_cache_path.clone(),
-            root.game_logs_path.clone(),
-            root.game_device.clone(),
-            root.game_join.clone(),
-            root.game_open.clone(),
-            root.game_cloud_profile.clone(),
-        ] {
-            cx.subscribe(&input, |this, _, event, cx| {
-                if matches!(event, InputEvent::Changed) {
-                    this.save_game_options(cx);
-                    cx.notify();
-                }
-            })
-            .detach();
-        }
-        cx.subscribe(&root.delete_confirm, |this, _, event, cx| {
-            if matches!(event, InputEvent::Changed) {
-                cx.notify();
-            } else if matches!(event, InputEvent::Submitted) {
-                if let Dialog::DeleteRecord { id } = this.dialog.clone() {
-                    this.delete_inventory_record(id, cx);
-                }
-            }
-        })
-        .detach();
-
         root
     }
 
-    pub fn demo(cx: &mut Context<Self>, backend: Backend) -> Self {
+    pub fn demo(backend: Backend) -> Self {
         let store = Store::in_memory().ok();
         let me_id = "U-Demo".to_string();
-        let mut root = Self::with_backend(cx, backend, store, me_id, Screen::Main);
+        let mut root = Self::with_backend(backend, store, me_id, Screen::Main);
         root.conn = ConnState::Demo;
         root.demo = true;
         root
     }
 
-    pub fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn start(&mut self) {
         if self.started {
-            self.attach_window(window, cx);
             return;
         }
         self.started = true;
@@ -1668,8 +1261,8 @@ impl Root {
             if let Some(first) = self.threads.first() {
                 let peer = first.peer_id.clone();
                 self.selected_peer = Some(peer);
-                self.reload_thread(cx);
-                self.mark_selected_read(cx);
+                self.reload_thread();
+                self.mark_selected_read();
             }
             self.events = self
                 .store
@@ -1678,219 +1271,95 @@ impl Root {
                 .unwrap_or_default();
             self.ensure_contact_selection();
             if self.page == Page::Worlds {
-                self.reload_worlds(cx);
+                self.reload_worlds();
             }
             if self.page == Page::Discover {
-                self.reload_discover(cx);
+                self.reload_discover();
             }
             if self.page == Page::Status {
-                self.load_server_status(cx);
+                self.load_server_status();
             }
             if self.page == Page::Mods {
-                self.load_demo_mods(cx);
+                self.load_demo_mods();
             }
             if self.page == Page::Activity && self.activity_tab == ActivityTab::Events {
-                self.load_community_events(cx);
+                self.load_community_events();
             }
-        }
-
-        // These tickers follow the entity, not the window: while Resonitex is
-        // in the tray the network and notifications must keep running.
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(400))
-                    .await;
-                let alive = this.update(cx, |root, cx| {
-                    let mut changed = false;
-                    if let Some(deadline) = root.banner_deadline {
-                        if std::time::Instant::now() >= deadline {
-                            root.banner = None;
-                            root.banner_deadline = None;
-                            changed = true;
-                        }
-                    }
-                    // Rodio has no completion callback; its queue is empty once
-                    // the decoded source has been fully consumed.
-                    if root.audio.playing.is_some()
-                        && root
-                            .audio
-                            .output
-                            .as_ref()
-                            .is_some_and(|output| output.player.empty())
-                    {
-                        root.audio.playing = None;
-                        root.audio.paused = false;
-                        root.audio.duration = None;
-                        changed = true;
-                    }
-                    if root.voice_recorder.is_some() {
-                        changed = true;
-                    }
-                    if changed {
-                        cx.notify();
-                    }
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-
-        if let Some(rx) = self.ui_rx.take() {
-            cx.spawn(async move |this, cx| {
-                while let Ok(event) = rx.recv().await {
-                    let alive = this.update(cx, |root, cx| {
-                        root.on_ui_event(event, cx);
-                    });
-                    if alive.is_err() {
-                        break;
-                    }
-                }
-            })
-            .detach();
         }
 
         if !self.demo && self.prefs.auto_check_updates() {
-            self.check_updates(cx);
+            self.check_updates();
         }
 
         if self.demo {
-            self.load_cached(cx);
+            self.load_cached();
         } else if self.screen == Screen::Main {
-            self.load_cached(cx);
+            self.load_cached();
             if self.page == Page::Inventory {
-                self.load_inventory(cx);
+                self.load_inventory();
             }
             if self.page == Page::Worlds {
-                self.reload_worlds(cx);
+                self.reload_worlds();
             }
             if self.page == Page::Status {
-                self.load_server_status(cx);
+                self.load_server_status();
             }
             if self.page == Page::Mods {
-                self.reload_mods(cx, false);
+                self.reload_mods(false);
             }
             if self.page == Page::Activity && self.activity_tab == ActivityTab::Events {
-                self.load_community_events(cx);
+                self.load_community_events();
             }
         }
-
-        self.attach_window(window, cx);
     }
 
-    /// (Re)attach the persistent view to a window. Called once on startup and
-    /// again when the tray opens a new window after a close-to-tray.
-    pub(crate) fn attach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.set_window_title("Resonitex");
-        window.set_client_corner_radii(gpui::Corners::all(gpui::px(theme::WINDOW_RADIUS)));
-        if let Some(tray) = cx.try_global::<crate::tray::TrayState>() {
-            tray.set_accent();
+    pub(crate) fn drain_ui_events(&mut self) {
+        loop {
+            let event = match self.ui_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                Some(event) => event,
+                None => break,
+            };
+            self.on_ui_event(event);
         }
-        self.window_active = window.is_window_active();
+    }
 
-        let entity = cx.entity();
-        window.on_window_should_close(cx, move |_window, cx| {
-            let action = entity.read_with(cx, |root, _| root.prefs.close_action);
-            let tray_available = cx
-                .try_global::<crate::tray::TrayState>()
-                .is_some_and(|tray| tray.available());
-            tracing::debug!(?action, tray_available, "window close requested");
-            if action == CloseAction::Tray && tray_available {
-                let _ = entity.update(cx, |root, cx| {
-                    root.window_active = false;
-                    root.subscriptions.clear();
-                    cx.notify();
-                });
-                cx.update_global::<HiddenRoot, _>(|hidden, _| hidden.0 = Some(entity.clone()));
-                true
+    /// Runs periodic UI work (banner expiry, audio completion, recording clock)
+    /// and asks CPUI to wake again when it still has something to do.
+    pub(crate) fn tick(&mut self, ui: &mut Ui<'_>) {
+        let mut active = false;
+        if let Some(deadline) = self.banner_deadline {
+            if std::time::Instant::now() >= deadline {
+                self.banner = None;
+                self.banner_deadline = None;
             } else {
-                cx.quit();
-                true
+                active = true;
             }
-        });
-
-        let mut subscriptions = Vec::new();
-
-        // Submissions that need the window for focus changes.
-        let username = self.username_input.clone();
-        let password = self.password_input.clone();
-        subscriptions.push(cx.subscribe_in(
-            &self.username_input,
-            window,
-            move |this, _, event, window, cx| {
-                if matches!(event, InputEvent::Submitted) {
-                    let _ = &username;
-                    focus(&password, window, cx);
-                    this.login_error = None;
-                }
-            },
-        ));
-
-        let password = self.password_input.clone();
-        subscriptions.push(cx.subscribe_in(
-            &self.password_input,
-            window,
-            move |this, _, event, window, cx| {
-                if matches!(event, InputEvent::Submitted) {
-                    let _ = &password;
-                    if this.username_input.read(cx).text().trim().is_empty() {
-                        focus(&this.username_input, window, cx);
-                        this.login_error = Some(this.l10n.text("login-error-username-first"));
-                        cx.notify();
-                        return;
-                    }
-                    this.submit_login(window, cx);
-                }
-            },
-        ));
-
-        subscriptions.push(
-            cx.subscribe_in(&self.totp_input, window, |this, _, event, _, cx| {
-                if matches!(event, InputEvent::Submitted) {
-                    this.submit_login_direct(cx);
-                }
-            }),
-        );
-
-        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
-            this.window_active = window.is_window_active();
-            if this.window_active {
-                this.mark_selected_read(cx);
+        }
+        if self.audio.playing.is_some() {
+            if self
+                .audio
+                .output
+                .as_ref()
+                .is_some_and(|output| output.player.empty())
+            {
+                self.audio.playing = None;
+                self.audio.paused = false;
+                self.audio.duration = None;
+            } else {
+                active = true;
             }
-        }));
-
-        subscriptions.push(cx.observe_keystrokes(|this, event, window, cx| {
-            if this.page != Page::Inventory || this.screen != Screen::Main {
-                return;
-            }
-            if !matches!(this.dialog, Dialog::None) || this.inventory_input_focused(window, cx) {
-                return;
-            }
-            let keystroke = &event.keystroke;
-            if !keystroke.modifiers.control || keystroke.modifiers.alt {
-                return;
-            }
-            if keystroke.key.eq_ignore_ascii_case("c") {
-                this.copy_inventory_selection(cx);
-            } else if keystroke.key.eq_ignore_ascii_case("v") {
-                this.paste_inventory_link(cx);
-            }
-        }));
-
-        self.subscriptions = subscriptions;
-
-        if self.screen == Screen::Login {
-            focus(&self.username_input, window, cx);
-        } else if self.page == Page::Chats {
-            self.focus_composer(window, cx);
+        }
+        if self.voice_recorder.is_some() {
+            active = true;
+        }
+        if active {
+            ui.request_repaint_after(Duration::from_millis(250));
         }
     }
 
-    fn on_ui_event(&mut self, event: UiEvent, cx: &mut Context<Self>) {
+    fn on_ui_event(&mut self, event: UiEvent) {
         match event {
-            UiEvent::Net(event) => self.on_net(event, cx),
+            UiEvent::Net(event) => self.on_net(event),
             UiEvent::UpdateCheck(result) => {
                 self.update.checking = false;
                 self.update.checked = true;
@@ -1905,17 +1374,13 @@ impl Root {
                         self.update.error = Some(error);
                     }
                 }
-                cx.notify();
             }
             UiEvent::NotificationClicked { peer_id } => {
                 self.selected_peer = Some(peer_id.clone());
                 self.fetched_threads.remove(&peer_id);
-                self.set_page(Page::Chats, cx);
-                self.reload_thread(cx);
-                if let Some(handle) = cx.windows().into_iter().next() {
-                    let _ = handle.update(cx, |_, window, _| window.activate_window());
-                }
-                cx.notify();
+                self.set_page(Page::Chats);
+                self.reload_thread();
+                self.focus_window_requested = true;
             }
             UiEvent::Events(result) => {
                 self.community_events_loading = false;
@@ -1929,7 +1394,6 @@ impl Root {
                         self.community_events_error = Some(error);
                     }
                 }
-                cx.notify();
             }
             UiEvent::Discover { seq, result } => {
                 if seq != self.discover_seq {
@@ -1963,18 +1427,16 @@ impl Root {
                 for url in thumbnails {
                     self.ensure_asset_image(&url);
                 }
-                cx.notify();
             }
-            UiEvent::Mods(event) => self.on_mods_event(event, cx),
+            UiEvent::Mods(event) => self.on_mods_event(event),
             UiEvent::ModsPathPicked(path) => {
                 if let Some(path) = path {
                     self.prefs.mods_path = Some(path.display().to_string());
                     self.prefs.mods_auto_discovered = false;
                     self.prefs.save();
                     self.mods_loaded = false;
-                    self.reload_mods(cx, false);
+                    self.reload_mods(false);
                 }
-                cx.notify();
             }
             UiEvent::MediaPicked { peer_id, path } => {
                 let tx = self.ui_tx.clone();
@@ -2008,7 +1470,7 @@ impl Root {
                 data,
                 duration_ms,
             } => {
-                self.send_media_data(peer_id, filename, mime, data, duration_ms, cx);
+                self.send_media_data(peer_id, filename, mime, data, duration_ms);
             }
             UiEvent::Avatar {
                 user_id,
@@ -2017,38 +1479,35 @@ impl Root {
                 bytes,
             } => {
                 self.avatar_pending.remove(&user_id);
-                let image = decode_image(&format, &bytes);
-                if let Some(image) = image {
+                if let Some(image) = decode_avatar(&format, &bytes) {
                     if let Some(store) = &self.store {
                         store.save_avatar(&user_id, &url, &format, &bytes);
                     }
-                    self.avatars.insert(user_id, Arc::new(image));
-                    cx.notify();
+                    self.avatars.insert(user_id, image);
                 }
             }
             UiEvent::AssetImageFailed { url } => {
                 self.asset_image_pending.remove(&url);
-                self.retry_asset_image(url, cx);
+                self.retry_asset_image(url);
             }
             UiEvent::AssetImage { url, format, bytes } => {
                 self.asset_image_pending.remove(&url);
-                if let Some(image) = decode_image(&format, &bytes) {
+                if let Some(image) = decode_asset(&format, &bytes) {
                     if let Some(store) = &self.store {
                         store.save_image(&url, &format, &bytes);
                     }
                     if let Some(dims) = crate::inventory::image_dimensions(&bytes) {
                         self.asset_image_dims.insert(url.clone(), dims);
                     }
-                    self.asset_images.insert(url.clone(), Arc::new(image));
+                    self.asset_images.insert(url.clone(), image);
                     self.asset_image_retries.remove(&url);
                     self.asset_image_retry_at.remove(&url);
                     if self.panorama_url.as_deref() == Some(url.as_str()) {
-                        self.prepare_panorama(cx);
+                        self.prepare_panorama();
                     }
-                    cx.notify();
                 } else {
                     tracing::debug!(%url, format, "asset image could not be decoded");
-                    self.retry_asset_image(url, cx);
+                    self.retry_asset_image(url);
                 }
             }
             UiEvent::UploadPicked(path) => {
@@ -2067,7 +1526,6 @@ impl Root {
                     path: self.inventory_path.clone(),
                     local: path,
                 });
-                cx.notify();
             }
             UiEvent::DownloadPicked { url, name, path } => {
                 let runtime = self.runtime.clone();
@@ -2107,13 +1565,11 @@ impl Root {
                         self.window_active,
                     );
                 }
-                cx.notify();
             }
             UiEvent::AudioReady { id, url, bytes } => {
                 self.audio.loading = None;
                 self.audio.error = None;
                 self.play_audio_bytes(&id, &url, bytes);
-                cx.notify();
             }
             UiEvent::AudioFailed { id, error } => {
                 if self.audio.loading.as_deref() == Some(id.as_str()) {
@@ -2121,23 +1577,15 @@ impl Root {
                 }
                 self.audio.error = Some(error.clone());
                 self.notify_error(error);
-                cx.notify();
             }
             UiEvent::GamePathPicked { field, path } => {
                 let text = path.display().to_string();
                 match field {
-                    crate::game::GamePathField::Data => self
-                        .game_data_path
-                        .update(cx, |input, cx| input.set_text(text, cx)),
-                    crate::game::GamePathField::Cache => self
-                        .game_cache_path
-                        .update(cx, |input, cx| input.set_text(text, cx)),
-                    crate::game::GamePathField::Logs => self
-                        .game_logs_path
-                        .update(cx, |input, cx| input.set_text(text, cx)),
+                    crate::game::GamePathField::Data => self.game_data_path = text,
+                    crate::game::GamePathField::Cache => self.game_cache_path = text,
+                    crate::game::GamePathField::Logs => self.game_logs_path = text,
                 }
-                self.save_game_options(cx);
-                cx.notify();
+                self.save_game_options();
             }
             UiEvent::GameMigrationProgress {
                 label,
@@ -2148,7 +1596,6 @@ impl Root {
                 self.game_migration.label = label;
                 self.game_migration.copied = copied;
                 self.game_migration.total = total;
-                cx.notify();
             }
             UiEvent::GameMigrationDone {
                 result,
@@ -2163,14 +1610,12 @@ impl Root {
                         self.game_migration.error = None;
                         let data_text = data_to.display().to_string();
                         let cache_text = cache_to.display().to_string();
-                        self.game_data_path
-                            .update(cx, |input, cx| input.set_text(data_text, cx));
-                        self.game_cache_path
-                            .update(cx, |input, cx| input.set_text(cache_text, cx));
+                        self.game_data_path = data_text;
+                        self.game_cache_path = cache_text;
                         self.game.data_dir = Some(data_to);
                         self.game.cache_dir = Some(cache_to);
                         self.game_migration_confirm = false;
-                        self.save_game_options(cx);
+                        self.save_game_options();
                         let files = report.files.to_string();
                         let bytes = format::bytes(report.bytes);
                         self.notify_info(self.l10n.text_with(
@@ -2186,12 +1631,42 @@ impl Root {
                         );
                     }
                 }
-                cx.notify();
+            }
+            UiEvent::RetryAsset(url) => {
+                self.asset_image_retry_at.remove(&url);
+            }
+            UiEvent::MediaTimeout(id) => {
+                let failed = self
+                    .store
+                    .as_ref()
+                    .map(|store| store.mark_failed_if_pending(&id))
+                    .unwrap_or(false);
+                if failed {
+                    self.media_progress = None;
+                    self.reload_thread();
+                    self.refresh_threads();
+                }
+            }
+            UiEvent::SendTimeout(id) => {
+                let failed = self
+                    .store
+                    .as_ref()
+                    .map(|store| store.mark_failed_if_pending(&id))
+                    .unwrap_or(false);
+                if failed {
+                    self.reload_thread();
+                    self.refresh_threads();
+                }
+            }
+            UiEvent::AddSearch { seq, query } => {
+                if self.add_seq == seq {
+                    self.net.send(Command::SearchUsers { query });
+                }
             }
         }
     }
 
-    fn on_net(&mut self, event: net::Event, cx: &mut Context<Self>) {
+    fn on_net(&mut self, event: net::Event) {
         match event {
             net::Event::LoginOk {
                 user_id,
@@ -2200,8 +1675,8 @@ impl Root {
             } => {
                 self.login_busy = false;
                 self.login_error = None;
-                self.password_input.update(cx, |input, cx| input.clear(cx));
-                self.totp_input.update(cx, |input, cx| input.clear(cx));
+                self.password_input.clear();
+                self.totp_input.clear();
                 self.show_totp = false;
                 self.prefs.set_auth(&user_id, &token, &username);
                 self.store = Store::open(user_db_path(&user_id)).ok();
@@ -2209,21 +1684,21 @@ impl Root {
                 self.reset_data();
                 self.screen = Screen::Main;
                 self.conn = ConnState::Connecting;
-                self.load_cached(cx);
+                self.load_cached();
                 if self.page == Page::Inventory {
-                    self.load_inventory(cx);
+                    self.load_inventory();
                 }
                 if self.page == Page::Worlds {
-                    self.reload_worlds(cx);
+                    self.reload_worlds();
                 }
                 if self.page == Page::Discover {
-                    self.reload_discover(cx);
+                    self.reload_discover();
                 }
                 if self.page == Page::Status {
-                    self.load_server_status(cx);
+                    self.load_server_status();
                 }
                 if self.page == Page::Mods && !self.mods_loaded {
-                    self.reload_mods(cx, false);
+                    self.reload_mods(false);
                 }
                 self.notify_info(self.l10n.text("notice-signed-in"));
             }
@@ -2233,7 +1708,6 @@ impl Root {
                 self.show_totp =
                     raw.contains("totp") || raw.contains("2fa") || raw.contains("two-factor");
                 self.login_error = Some(self.login_error_text(&error));
-                cx.notify();
             }
             net::Event::LoggedOut => {
                 self.prefs.clear_auth();
@@ -2265,24 +1739,18 @@ impl Root {
                     },
                 );
                 if let Some(profile) = user.profile.as_ref() {
-                    self.profile_tagline.update(cx, |input, cx| {
-                        input.set_text(profile.tagline.clone().unwrap_or_default(), cx)
-                    });
-                    self.profile_bio.update(cx, |input, cx| {
-                        input.set_text(profile.description.clone().unwrap_or_default(), cx)
-                    });
+                    self.profile_tagline = profile.tagline.clone().unwrap_or_default();
+                    self.profile_bio = profile.description.clone().unwrap_or_default();
                 }
                 self.me = Some(user);
                 self.screen = Screen::Main;
-                cx.notify();
             }
             net::Event::Contacts(contacts) => {
                 let first_load = !self.loaded_once;
                 if let Some(store) = &self.store {
                     store.upsert_contacts(&contacts);
                 }
-                self.apply_contacts(contacts, first_load, self.window_active, cx);
-                cx.notify();
+                self.apply_contacts(contacts, first_load, self.window_active);
             }
             net::Event::ContactUpdated(contact) => {
                 if let Some(store) = &self.store {
@@ -2294,18 +1762,16 @@ impl Root {
                 } else {
                     contacts.push(contact);
                 }
-                self.apply_contacts(contacts, false, self.window_active, cx);
+                self.apply_contacts(contacts, false, self.window_active);
             }
             net::Event::ContactsDone => {
                 self.loaded_once = true;
                 if matches!(self.conn, ConnState::Connecting) {
                     self.conn = ConnState::Connected;
                 }
-                cx.notify();
             }
             net::Event::Telemetry { users, sessions } => {
                 self.telemetry = Some((users, sessions));
-                cx.notify();
             }
             net::Event::Incoming(message) => {
                 let peer = message.counter_party(&self.me_id).to_string();
@@ -2320,9 +1786,9 @@ impl Root {
                 let active_thread =
                     self.window_active && self.selected_peer.as_deref() == Some(peer.as_str());
                 if self.selected_peer.as_deref() == Some(peer.as_str()) {
-                    self.reload_thread(cx);
+                    self.reload_thread();
                     if self.window_active {
-                        self.mark_selected_read(cx);
+                        self.mark_selected_read();
                     }
                 }
                 if !active_thread {
@@ -2341,29 +1807,26 @@ impl Root {
                     self.desktop_notify_message(kind, summary, body, &peer, self.window_active);
                 }
                 self.refresh_threads();
-                cx.notify();
             }
             net::Event::Sent(message) => {
                 if let Some(store) = &self.store {
                     store.upsert_messages(&self.me_id, std::slice::from_ref(&message));
                 }
                 if self.selected_peer.as_deref() == Some(message.counter_party(&self.me_id)) {
-                    self.reload_thread(cx);
+                    self.reload_thread();
                 }
                 self.refresh_threads();
-                cx.notify();
             }
             net::Event::Read { ids, recipient } => {
                 if let Some(store) = &self.store {
                     store.mark_read(&ids);
                 }
                 if self.selected_peer.as_deref() == Some(recipient.as_str()) {
-                    self.reload_thread(cx);
+                    self.reload_thread();
                 }
-                cx.notify();
             }
             net::Event::Status(status) => {
-                self.apply_status(status, self.window_active, cx);
+                self.apply_status(status, self.window_active);
             }
             net::Event::Session(session) => {
                 if let Some(id) = session.session_id.clone() {
@@ -2384,8 +1847,7 @@ impl Root {
                         self.log_session_event("event-session-opened", &session);
                     }
                     self.sessions.insert(id, session);
-                    self.recompute_presence(cx);
-                    cx.notify();
+                    self.recompute_presence();
                 }
             }
             net::Event::SessionRemoved(id) => {
@@ -2407,8 +1869,7 @@ impl Root {
                     self.selected_session = None;
                 }
                 self.sessions.remove(&id);
-                self.recompute_presence(cx);
-                cx.notify();
+                self.recompute_presence();
             }
             net::Event::Thread { peer_id, messages } => {
                 if let Some(store) = &self.store {
@@ -2427,7 +1888,7 @@ impl Root {
                 if peer_id.is_empty() {
                     self.refresh_threads();
                     if self.selected_peer.is_some() {
-                        self.reload_thread(cx);
+                        self.reload_thread();
                     }
                     for message in &messages {
                         let peer = message.counter_party(&self.me_id).to_string();
@@ -2438,36 +1899,34 @@ impl Root {
                 } else {
                     self.thread_loading = false;
                     if self.selected_peer.as_deref() == Some(peer_id.as_str()) {
-                        self.reload_thread(cx);
-                        self.mark_selected_read(cx);
+                        self.reload_thread();
+                        self.mark_selected_read();
                     }
                     self.refresh_threads();
                 }
-                cx.notify();
             }
             net::Event::ThreadFailed { peer_id, error } => {
                 self.fetched_threads.remove(&peer_id);
                 self.thread_loading = false;
                 if net::is_auth_error(&error) {
-                    self.on_net(net::Event::LoggedOut, cx);
+                    self.on_net(net::Event::LoggedOut);
                     return;
                 }
                 if self.selected_peer.as_deref() == Some(peer_id.as_str()) {
-                    self.reload_thread(cx);
+                    self.reload_thread();
                 }
                 let text = self.error_text(&error);
                 self.notify_error(text);
             }
             net::Event::SearchResults { query, users } => {
-                if query == self.add_search.read(cx).text().trim() {
+                if query == self.add_search.trim() {
                     self.add_busy = false;
                     self.add_results = users;
                 } else if query.starts_with("U-") {
                     if let Some(user) = users.first() {
-                        self.apply_user_profile(user, cx);
+                        self.apply_user_profile(user);
                     }
                 }
-                cx.notify();
             }
             net::Event::HubConnected => {
                 let recovered =
@@ -2485,7 +1944,7 @@ impl Root {
             }
             net::Event::HubDisconnected(reason) => {
                 if reason.contains("401") || reason.contains("403") {
-                    self.on_net(net::Event::LoggedOut, cx);
+                    self.on_net(net::Event::LoggedOut);
                     return;
                 }
                 self.conn = ConnState::Offline;
@@ -2500,13 +1959,12 @@ impl Root {
             }
             net::Event::Reconnecting(secs) => {
                 self.conn = ConnState::Reconnecting(secs);
-                cx.notify();
             }
             net::Event::SendFailed { id } => {
                 if let Some(store) = &self.store {
                     store.mark_delivery(&id, Delivery::Failed);
                 }
-                self.reload_thread(cx);
+                self.reload_thread();
                 self.refresh_threads();
                 self.notify_error(self.l10n.text("notice-message-failed"));
                 self.desktop_notify(
@@ -2518,7 +1976,6 @@ impl Root {
             }
             net::Event::MediaProgress { stage, done, total } => {
                 self.media_progress = Some(MediaProgressView { stage, done, total });
-                cx.notify();
             }
             net::Event::MediaFailed { id, error } => {
                 tracing::warn!(%error, %id, "media message failed");
@@ -2526,9 +1983,8 @@ impl Root {
                     store.mark_delivery(&id, Delivery::Failed);
                 }
                 self.media_progress = None;
-                self.reload_thread(cx);
+                self.reload_thread();
                 self.notify_error(self.l10n.text("media-failed"));
-                cx.notify();
             }
             net::Event::MediaSent { id, thumbnail } => {
                 self.media_progress = None;
@@ -2542,9 +1998,8 @@ impl Root {
                     self.ensure_asset_image(&url);
                 }
                 if self.selected_peer.is_some() {
-                    self.reload_thread(cx);
+                    self.reload_thread();
                 }
-                cx.notify();
             }
             net::Event::ProfileUpdated {
                 tagline,
@@ -2557,13 +2012,11 @@ impl Root {
                     profile.description = description;
                 }
                 self.notify_info(self.l10n.text("profile-saved"));
-                cx.notify();
             }
             net::Event::ProfileFailed(error) => {
                 self.profile_saving = false;
                 tracing::warn!(%error, "profile update failed");
                 self.notify_error(self.l10n.text("profile-save-failed"));
-                cx.notify();
             }
             net::Event::UserWorlds {
                 seq,
@@ -2584,7 +2037,6 @@ impl Root {
                     for url in thumbnails {
                         self.ensure_asset_image(&url);
                     }
-                    cx.notify();
                 }
             }
             net::Event::UserWorldsFailed {
@@ -2597,7 +2049,6 @@ impl Root {
                 {
                     self.profile_worlds_loading = false;
                     self.profile_worlds_error = Some(error.to_string());
-                    cx.notify();
                 }
             }
             net::Event::Inventory {
@@ -2626,7 +2077,6 @@ impl Root {
                         }
                     }
                 }
-                cx.notify();
             }
             net::Event::InventoryLink {
                 owner,
@@ -2644,12 +2094,11 @@ impl Root {
                 self.inventory_selected = None;
                 self.inventory_storage = None;
                 self.inventory_upload = None;
-                self.load_inventory(cx);
-                cx.notify();
+                self.load_inventory();
             }
             net::Event::InventoryFailed { path, error } => {
                 if net::is_auth_error(&error) {
-                    self.on_net(net::Event::LoggedOut, cx);
+                    self.on_net(net::Event::LoggedOut);
                     return;
                 }
                 let upload_failed = self.inventory_upload.is_some();
@@ -2668,11 +2117,9 @@ impl Root {
                     self.inventory_error = Some(text.clone());
                     self.notify_error(text);
                 }
-                cx.notify();
             }
             net::Event::InventoryStorage(storage) => {
                 self.inventory_storage = Some(storage);
-                cx.notify();
             }
             net::Event::InventoryProgress {
                 path,
@@ -2683,14 +2130,13 @@ impl Root {
                 if path == self.inventory_path {
                     self.inventory_upload = Some(UploadView { stage, done, total });
                 }
-                cx.notify();
             }
             net::Event::InventoryUploaded { path, record } => {
                 self.inventory_upload = None;
                 if path == self.inventory_path {
                     let kind = record.kind();
                     self.inventory_selected = Some(record.id.clone());
-                    self.load_inventory(cx);
+                    self.load_inventory();
                     let text = if kind == RecordKind::Directory {
                         self.l10n.text("inventory-folder-created")
                     } else if kind == RecordKind::Link {
@@ -2708,16 +2154,14 @@ impl Root {
                         self.window_active,
                     );
                 }
-                cx.notify();
             }
             net::Event::InventoryDeleted { path } => {
                 self.inventory_upload = None;
                 if path == self.inventory_path {
                     self.inventory_selected = None;
-                    self.load_inventory(cx);
+                    self.load_inventory();
                     self.notify_info(self.l10n.text("inventory-deleted"));
                 }
-                cx.notify();
             }
             net::Event::Worlds {
                 seq,
@@ -2743,7 +2187,7 @@ impl Root {
                 } else {
                     self.worlds = records;
                 }
-                self.finish_worlds_loaded(cx);
+                self.finish_worlds_loaded();
             }
             net::Event::MyWorlds { seq, records } => {
                 if seq != self.worlds_seq {
@@ -2753,16 +2197,16 @@ impl Root {
                 self.worlds_error = None;
                 self.worlds_offset = 0;
                 self.worlds_has_more = false;
-                let query = self.world_search.read(cx).text().trim().to_string();
+                let query = self.world_search.trim().to_string();
                 self.worlds = filter_and_sort_my_worlds(records, &query);
-                self.finish_worlds_loaded(cx);
+                self.finish_worlds_loaded();
             }
             net::Event::WorldsFailed { seq, error } => {
                 if seq != self.worlds_seq {
                     return;
                 }
                 if net::is_auth_error(&error) {
-                    self.on_net(net::Event::LoggedOut, cx);
+                    self.on_net(net::Event::LoggedOut);
                     return;
                 }
                 self.worlds_loading = false;
@@ -2770,7 +2214,6 @@ impl Root {
                 let text = self.error_text(&error);
                 self.worlds_error = Some(text.clone());
                 self.notify_error(text);
-                cx.notify();
             }
             net::Event::WorldDetail { seq, record } => {
                 if seq != self.world_detail_seq {
@@ -2781,20 +2224,18 @@ impl Root {
                 }
                 self.world_detail_loading = false;
                 self.selected_world = Some(record);
-                cx.notify();
             }
             net::Event::WorldDetailFailed { seq, error } => {
                 if seq != self.world_detail_seq {
                     return;
                 }
                 if net::is_auth_error(&error) {
-                    self.on_net(net::Event::LoggedOut, cx);
+                    self.on_net(net::Event::LoggedOut);
                     return;
                 }
                 self.world_detail_loading = false;
                 let text = self.error_text(&error);
                 self.notify_error(text);
-                cx.notify();
             }
             net::Event::Sessions { seq, sessions } => {
                 if seq != self.sessions_seq {
@@ -2815,26 +2256,24 @@ impl Root {
                     && self.selected_world.is_none()
                     && self.selected_session.is_none()
                 {
-                    if let Some(session) = self.visible_sessions(cx).first().cloned() {
-                        self.open_session(session, cx);
+                    if let Some(session) = self.visible_sessions().first().cloned() {
+                        self.open_session(session);
                         self.world_preview_open = false;
                     }
                 }
-                cx.notify();
             }
             net::Event::SessionsFailed { seq, error } => {
                 if seq != self.sessions_seq {
                     return;
                 }
                 if net::is_auth_error(&error) {
-                    self.on_net(net::Event::LoggedOut, cx);
+                    self.on_net(net::Event::LoggedOut);
                     return;
                 }
                 self.sessions_loading = false;
                 let text = self.error_text(&error);
                 self.sessions_error = Some(text.clone());
                 self.notify_error(text);
-                cx.notify();
             }
             net::Event::SessionDetail { seq, session } => {
                 if seq != self.session_detail_seq {
@@ -2845,20 +2284,18 @@ impl Root {
                 }
                 self.session_detail_loading = false;
                 self.selected_session = Some(session);
-                cx.notify();
             }
             net::Event::SessionDetailFailed { seq, error } => {
                 if seq != self.session_detail_seq {
                     return;
                 }
                 if net::is_auth_error(&error) {
-                    self.on_net(net::Event::LoggedOut, cx);
+                    self.on_net(net::Event::LoggedOut);
                     return;
                 }
                 self.session_detail_loading = false;
                 let text = self.error_text(&error);
                 self.notify_error(text);
-                cx.notify();
             }
             net::Event::ServerStatus { seq, status } => {
                 if seq != self.status_seq {
@@ -2903,7 +2340,6 @@ impl Root {
                     }
                 }
                 self.status_data = Some(status);
-                cx.notify();
             }
             net::Event::ServerStatusFailed { seq, error } => {
                 if seq != self.status_seq {
@@ -2913,11 +2349,10 @@ impl Root {
                 let text = self.error_text(&error);
                 self.status_error = Some(text.clone());
                 self.notify_error(text);
-                cx.notify();
             }
             net::Event::Error(error) => {
                 if net::is_auth_error(&error) {
-                    self.on_net(net::Event::LoggedOut, cx);
+                    self.on_net(net::Event::LoggedOut);
                     return;
                 }
                 let text = self.error_text(&error);
@@ -2989,7 +2424,7 @@ impl Root {
         self.profile_requested.clear();
     }
 
-    fn load_cached(&mut self, cx: &mut Context<Self>) {
+    fn load_cached(&mut self) {
         let Some(store) = &self.store else {
             return;
         };
@@ -3003,16 +2438,9 @@ impl Root {
         }
         self.refresh_threads();
         self.ensure_contact_selection();
-        cx.notify();
     }
 
-    fn apply_contacts(
-        &mut self,
-        contacts: Vec<Contact>,
-        first_load: bool,
-        window_active: bool,
-        cx: &mut Context<Self>,
-    ) {
+    fn apply_contacts(&mut self, contacts: Vec<Contact>, first_load: bool, window_active: bool) {
         let previous = self.contact_state.clone();
         self.contacts = contacts;
         self.rebuild_people();
@@ -3027,7 +2455,6 @@ impl Root {
         }
         self.loaded_once = true;
         self.ensure_contact_selection();
-        cx.notify();
     }
 
     pub(crate) fn rebuild_people(&mut self) {
@@ -3155,7 +2582,7 @@ impl Root {
         }
     }
 
-    fn apply_user_profile(&mut self, user: &User, cx: &mut Context<Self>) {
+    fn apply_user_profile(&mut self, user: &User) {
         self.ensure_person(&user.id);
         if let Some(person) = self.people.get_mut(&user.id) {
             person.registered_at = user.registration_date;
@@ -3168,10 +2595,9 @@ impl Root {
         if let Some(url) = user.profile.as_ref().and_then(|p| p.icon_asset_url()) {
             self.ensure_avatar(&user.id, &url);
         }
-        cx.notify();
     }
 
-    fn apply_status(&mut self, status: Status, window_active: bool, cx: &mut Context<Self>) {
+    fn apply_status(&mut self, status: Status, window_active: bool) {
         let id = status.user_id.clone();
         let previous_online = self.statuses.get(&id).map(|s| s.online_status.is_online());
         let previous_session = self
@@ -3270,12 +2696,10 @@ impl Root {
                 }
             }
         }
-        cx.notify();
     }
 
-    fn recompute_presence(&mut self, cx: &mut Context<Self>) {
+    fn recompute_presence(&mut self) {
         self.recompute_presence_inner();
-        cx.notify();
     }
 
     fn recompute_presence_inner(&mut self) {
@@ -3384,26 +2808,23 @@ impl Root {
         self.threads = threads;
     }
 
-    pub(crate) fn select_peer(
-        &mut self,
-        peer: String,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn select_peer(&mut self, peer: String) {
         let changed = self.selected_peer.as_deref() != Some(peer.as_str());
         if changed {
-            self.stash_composer_draft(cx);
+            self.stash_composer_draft();
             let draft = self.composer_drafts.get(&peer).cloned().unwrap_or_default();
-            self.composer
-                .update(cx, |input, cx| input.set_text(draft, cx));
+            self.composer = draft;
         }
         self.selected_peer = Some(peer.clone());
+        if self.page != Page::Chats || changed {
+            self.page_started = std::time::Instant::now();
+        }
         self.page = Page::Chats;
         self.detail_open = true;
         self.note_editing = false;
         self.ensure_person(&peer);
-        self.reload_thread(cx);
-        self.mark_selected_read(cx);
+        self.reload_thread();
+        self.mark_selected_read();
         self.thread_loading = !self.fetched_threads.contains(&peer);
         if !self.fetched_threads.contains(&peer) {
             self.fetched_threads.insert(peer.clone());
@@ -3416,25 +2837,13 @@ impl Root {
                 self.request_profile(&peer);
             }
         }
-        self.chat_scroll.scroll_to_bottom();
-        if changed {
-            if let Some(window) = window {
-                self.focus_composer(window, cx);
-            }
-        }
-        cx.notify();
     }
 
-    pub(crate) fn open_thread(
-        &mut self,
-        peer: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.select_peer(peer, Some(window), cx);
+    pub(crate) fn open_thread(&mut self, peer: String) {
+        self.select_peer(peer);
     }
 
-    pub(crate) fn reload_thread(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reload_thread(&mut self) {
         let Some(peer) = self.selected_peer.clone() else {
             self.thread_messages.clear();
             return;
@@ -3444,11 +2853,9 @@ impl Root {
             return;
         };
         self.thread_messages = store.messages_between(&peer, MESSAGE_LIMIT);
-        self.chat_scroll.scroll_to_bottom();
-        cx.notify();
     }
 
-    pub(crate) fn mark_selected_read(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn mark_selected_read(&mut self) {
         if self.page != Page::Chats {
             return;
         }
@@ -3462,14 +2869,13 @@ impl Root {
         store.mark_read(&ids);
         self.net.send(Command::MarkRead { peer_id: peer, ids });
         self.refresh_threads();
-        cx.notify();
     }
 
-    fn stash_composer_draft(&mut self, cx: &mut Context<Self>) {
+    fn stash_composer_draft(&mut self) {
         let Some(peer) = self.selected_peer.clone() else {
             return;
         };
-        let text = self.composer.read(cx).text().to_string();
+        let text = self.composer.to_string();
         if text.is_empty() {
             self.composer_drafts.remove(&peer);
         } else {
@@ -3477,11 +2883,11 @@ impl Root {
         }
     }
 
-    fn sync_composer_draft(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_composer_draft(&mut self) {
         let Some(peer) = self.selected_peer.clone() else {
             return;
         };
-        let text = self.composer.read(cx).text().to_string();
+        let text = self.composer.to_string();
         if text.is_empty() {
             self.composer_drafts.remove(&peer);
         } else {
@@ -3489,21 +2895,21 @@ impl Root {
         }
     }
 
-    pub(crate) fn send_current(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn send_current(&mut self) {
         let Some(peer) = self.selected_peer.clone() else {
             return;
         };
-        let text = self.composer.read(cx).text().trim().to_string();
+        let text = self.composer.trim().to_string();
         if text.is_empty() {
             return;
         }
-        if self.send_to(&peer, &text, cx) {
+        if self.send_to(&peer, &text) {
             self.composer_drafts.remove(&peer);
-            self.composer.update(cx, |input, cx| input.clear(cx));
+            self.composer.clear();
         }
     }
 
-    pub(crate) fn send_to(&mut self, peer: &str, text: &str, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn send_to(&mut self, peer: &str, text: &str) -> bool {
         if self.me_id.is_empty() || text.trim().is_empty() {
             return false;
         }
@@ -3525,21 +2931,19 @@ impl Root {
                 id: id.clone(),
                 at,
             });
-            self.spawn_send_timeout(id, cx);
+            self.spawn_send_timeout(id);
         }
-        self.reload_thread(cx);
+        self.reload_thread();
         self.refresh_threads();
-        self.chat_scroll.scroll_to_bottom();
-        cx.notify();
         true
     }
 
-    pub(crate) fn save_profile(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn save_profile(&mut self) {
         if self.profile_saving {
             return;
         }
-        let tagline = self.profile_tagline.read(cx).text().trim().to_string();
-        let description = self.profile_bio.read(cx).text().trim().to_string();
+        let tagline = self.profile_tagline.trim().to_string();
+        let description = self.profile_bio.trim().to_string();
         if self.demo {
             if let Some(me) = self.me.as_mut() {
                 let profile = me.profile.get_or_insert_with(Default::default);
@@ -3547,7 +2951,6 @@ impl Root {
                 profile.description = Some(description.clone()).filter(|value| !value.is_empty());
             }
             self.notify_info(self.l10n.text("profile-saved"));
-            cx.notify();
             return;
         }
         self.profile_saving = true;
@@ -3555,10 +2958,9 @@ impl Root {
             tagline: Some(tagline),
             description: Some(description),
         });
-        cx.notify();
     }
 
-    pub(crate) fn ensure_profile_worlds(&mut self, user_id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn ensure_profile_worlds(&mut self, user_id: &str) {
         if self.profile_worlds_for.as_deref() == Some(user_id) {
             return;
         }
@@ -3567,7 +2969,6 @@ impl Root {
         self.profile_worlds_error = None;
         if self.demo {
             self.profile_worlds_loading = false;
-            cx.notify();
             return;
         }
         self.profile_worlds_loading = true;
@@ -3576,10 +2977,9 @@ impl Root {
             seq: self.profile_worlds_seq,
             user_id: user_id.to_string(),
         });
-        cx.notify();
     }
 
-    pub(crate) fn start_media_picker(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn start_media_picker(&mut self) {
         let Some(peer) = self.selected_peer.clone() else {
             return;
         };
@@ -3597,10 +2997,9 @@ impl Root {
                 });
             }
         });
-        cx.notify();
     }
 
-    pub(crate) fn toggle_voice(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_voice(&mut self) {
         if let Some(recorder) = self.voice_recorder.take() {
             match recorder.stop() {
                 Ok((data, duration_ms)) => {
@@ -3610,7 +3009,6 @@ impl Root {
                         "audio/wav".into(),
                         data,
                         Some(duration_ms),
-                        cx,
                     );
                 }
                 Err(error) => {
@@ -3630,13 +3028,11 @@ impl Root {
                 }
             }
         }
-        cx.notify();
     }
 
-    pub(crate) fn cancel_voice(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_voice(&mut self) {
         if let Some(recorder) = self.voice_recorder.take() {
             recorder.cancel();
-            cx.notify();
         }
     }
 
@@ -3647,7 +3043,6 @@ impl Root {
         mime: String,
         data: Vec<u8>,
         duration_ms: Option<u64>,
-        cx: &mut Context<Self>,
     ) {
         if peer_id.is_empty() || self.me_id.is_empty() {
             return;
@@ -3689,12 +3084,12 @@ impl Root {
             .or_else(|| upload.record.thumbnail_url())
             && let Some(asset) = upload.assets.first()
             && let Some(format) = detect_format(&asset.data, &url)
-            && let Some(image) = decode_image(format, &asset.data)
+            && let Some(image) = decode_asset(format, &asset.data)
         {
             if let Some(dims) = crate::inventory::image_dimensions(&asset.data) {
                 self.asset_image_dims.insert(url.clone(), dims);
             }
-            self.asset_images.insert(url.clone(), Arc::new(image));
+            self.asset_images.insert(url.clone(), image);
             self.asset_image_failed.remove(&url);
             self.asset_image_retries.remove(&url);
             self.asset_image_retry_at.remove(&url);
@@ -3728,10 +3123,8 @@ impl Root {
                 store.mark_delivery(&id, Delivery::Sent);
             }
             self.media_progress = None;
-            self.reload_thread(cx);
+            self.reload_thread();
             self.refresh_threads();
-            self.chat_scroll.scroll_to_bottom();
-            cx.notify();
             return;
         }
         self.media_progress = Some(MediaProgressView {
@@ -3746,55 +3139,20 @@ impl Root {
             upload,
             kind,
         });
-        self.spawn_media_timeout(id, cx);
-        self.reload_thread(cx);
+        self.spawn_media_timeout(id);
+        self.reload_thread();
         self.refresh_threads();
-        self.chat_scroll.scroll_to_bottom();
-        cx.notify();
     }
 
-    fn spawn_media_timeout(&self, id: String, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_secs(120))
-                .await;
-            let _ = this.update(cx, |root, cx| {
-                let failed = root
-                    .store
-                    .as_ref()
-                    .map(|store| store.mark_failed_if_pending(&id))
-                    .unwrap_or(false);
-                if failed {
-                    root.media_progress = None;
-                    root.reload_thread(cx);
-                    root.refresh_threads();
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+    fn spawn_media_timeout(&self, id: String) {
+        self.spawn_event(Duration::from_secs(120), move || UiEvent::MediaTimeout(id));
     }
 
-    fn spawn_send_timeout(&self, id: String, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(8)).await;
-            let _ = this.update(cx, |root, cx| {
-                let failed = root
-                    .store
-                    .as_ref()
-                    .map(|store| store.mark_failed_if_pending(&id))
-                    .unwrap_or(false);
-                if failed {
-                    root.reload_thread(cx);
-                    root.refresh_threads();
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+    fn spawn_send_timeout(&self, id: String) {
+        self.spawn_event(Duration::from_secs(8), move || UiEvent::SendTimeout(id));
     }
 
-    pub(crate) fn retry_message(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn retry_message(&mut self, id: &str) {
         let Some((peer, body, at)) = self
             .store
             .as_ref()
@@ -3809,14 +3167,13 @@ impl Root {
                 id: id.to_string(),
                 at,
             });
-            self.spawn_send_timeout(id.to_string(), cx);
+            self.spawn_send_timeout(id.to_string());
         }
-        self.reload_thread(cx);
+        self.reload_thread();
         self.refresh_threads();
-        cx.notify();
     }
 
-    pub(crate) fn load_server_status(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn load_server_status(&mut self) {
         self.status_seq += 1;
         let seq = self.status_seq;
         self.status_loading = true;
@@ -3827,7 +3184,6 @@ impl Root {
         } else {
             self.net.send(Command::LoadServerStatus { seq });
         }
-        cx.notify();
     }
 
     pub(crate) fn sessions_for_world(&self, world: &Record) -> Vec<Session> {
@@ -3845,7 +3201,7 @@ impl Root {
             .collect()
     }
 
-    pub(crate) fn set_world_category(&mut self, category: WorldCategory, cx: &mut Context<Self>) {
+    pub(crate) fn set_world_category(&mut self, category: WorldCategory) {
         if self.world_category == category {
             return;
         }
@@ -3857,10 +3213,10 @@ impl Root {
         self.world_preview_open = false;
         self.panorama_yaw = 0.0;
         self.panorama_pitch = 0.0;
-        self.reload_worlds(cx);
+        self.reload_worlds();
     }
 
-    pub(crate) fn reload_worlds(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reload_worlds(&mut self) {
         self.asset_image_failed.clear();
         self.asset_image_retries.clear();
         self.asset_image_retry_at.clear();
@@ -3873,34 +3229,33 @@ impl Root {
         self.world_preview_open = false;
 
         if self.demo {
-            self.load_demo_worlds(cx);
+            self.load_demo_worlds();
             return;
         }
 
         if self.world_category.is_sessions() {
             self.worlds_loading = false;
-            self.load_sessions(cx, true);
+            self.load_sessions(true);
         } else if self.world_category == WorldCategory::Mine {
             self.worlds.clear();
-            self.load_sessions(cx, false);
+            self.load_sessions(false);
             self.worlds_seq += 1;
             self.net.send(Command::LoadMyWorlds {
                 seq: self.worlds_seq,
             });
         } else if self.world_category.is_group_worlds() {
-            self.load_sessions(cx, false);
+            self.load_sessions(false);
             self.worlds_seq += 1;
             self.net.send(Command::LoadGroupWorlds {
                 seq: self.worlds_seq,
             });
         } else {
-            self.load_sessions(cx, false);
-            self.request_worlds(0, false, cx);
+            self.load_sessions(false);
+            self.request_worlds(0, false);
         }
-        cx.notify();
     }
 
-    fn request_worlds(&mut self, offset: u32, append: bool, cx: &mut Context<Self>) {
+    fn request_worlds(&mut self, offset: u32, append: bool) {
         self.worlds_seq += 1;
         self.worlds_offset = offset;
         if !append {
@@ -3908,7 +3263,7 @@ impl Root {
         }
         self.worlds_loading = true;
         self.worlds_error = None;
-        let search = self.world_search_request(cx, offset);
+        let search = self.world_search_request(offset);
         self.net.send(Command::LoadWorlds {
             seq: self.worlds_seq,
             search,
@@ -3916,18 +3271,24 @@ impl Root {
         });
     }
 
-    pub(crate) fn load_more_worlds(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn previous_worlds_page(&mut self) {
+        if self.worlds_loading || self.worlds_offset == 0 {
+            return;
+        }
+        self.request_worlds(self.worlds_offset.saturating_sub(WORLD_PAGE_SIZE), false);
+    }
+
+    pub(crate) fn load_more_worlds(&mut self) {
         if self.worlds_loading || self.world_category.is_sessions() {
             return;
         }
         if self.world_category.is_group_worlds() || self.world_category == WorldCategory::Mine {
             return;
         }
-        self.request_worlds(self.worlds.len() as u32, true, cx);
-        cx.notify();
+        self.request_worlds(self.worlds.len() as u32, true);
     }
 
-    fn finish_worlds_loaded(&mut self, cx: &mut Context<Self>) {
+    fn finish_worlds_loaded(&mut self) {
         let thumbnails: Vec<String> = self
             .worlds
             .iter()
@@ -3941,16 +3302,15 @@ impl Root {
             && !self.world_category.is_sessions()
             && let Some(record) = self.worlds.first().cloned()
         {
-            self.open_world(record, cx);
+            self.open_world(record);
             // Auto-selection fills the wide preview column, but it should not
             // open the compact master-detail page.
             self.world_preview_open = false;
         }
-        cx.notify();
     }
 
-    fn world_search_request(&self, cx: &mut Context<Self>, offset: u32) -> WorldSearch {
-        let query = self.world_search.read(cx).text().trim().to_string();
+    fn world_search_request(&self, offset: u32) -> WorldSearch {
+        let query = self.world_search.trim().to_string();
         let mut tags = Vec::new();
         if let Some(tag) = self.world_category.tag() {
             tags.push(tag.to_string());
@@ -3969,7 +3329,7 @@ impl Root {
         }
     }
 
-    fn load_sessions(&mut self, cx: &mut Context<Self>, clear: bool) {
+    fn load_sessions(&mut self, clear: bool) {
         if clear {
             self.sessions_list.clear();
         }
@@ -3985,11 +3345,10 @@ impl Root {
             ..SessionQuery::default()
         };
         self.net.send(Command::LoadSessions { seq, query });
-        cx.notify();
     }
 
-    pub(crate) fn visible_sessions(&self, cx: &App) -> Vec<Session> {
-        let query = self.world_search.read(cx).text().trim().to_lowercase();
+    pub(crate) fn visible_sessions(&self) -> Vec<Session> {
+        let query = self.world_search.trim().to_lowercase();
         let friends: HashSet<String> = self
             .contacts
             .iter()
@@ -4041,16 +3400,15 @@ impl Root {
         sessions
     }
 
-    pub(crate) fn toggle_include_ended(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_include_ended(&mut self) {
         self.session_filters.include_ended = !self.session_filters.include_ended;
         if self.world_category.is_sessions() {
-            self.reload_worlds(cx);
+            self.reload_worlds();
         } else {
-            cx.notify();
         }
     }
 
-    pub(crate) fn cycle_min_active_users(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn cycle_min_active_users(&mut self) {
         self.session_filters.min_active_users = match self.session_filters.min_active_users {
             0 => 1,
             1 => 2,
@@ -4062,22 +3420,21 @@ impl Root {
             self.session_filters.include_empty_headless = false;
         }
         if self.world_category.is_sessions() {
-            self.reload_worlds(cx);
+            self.reload_worlds();
         } else {
-            cx.notify();
         }
     }
 
-    pub(crate) fn toggle_empty_headless(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_empty_headless(&mut self) {
         self.session_filters.include_empty_headless = !self.session_filters.include_empty_headless;
         if self.world_category.is_sessions() {
-            self.reload_worlds(cx);
+            self.reload_worlds();
         } else {
-            cx.notify();
         }
     }
 
-    pub(crate) fn open_world(&mut self, record: Record, cx: &mut Context<Self>) {
+    pub(crate) fn open_world(&mut self, record: Record) {
+        self.page_started = std::time::Instant::now();
         self.selected_session = None;
         self.panorama_yaw = 0.0;
         self.panorama_pitch = 0.0;
@@ -4103,10 +3460,10 @@ impl Root {
                 id: record.id,
             });
         }
-        cx.notify();
     }
 
-    pub(crate) fn open_session(&mut self, session: Session, cx: &mut Context<Self>) {
+    pub(crate) fn open_session(&mut self, session: Session) {
+        self.page_started = std::time::Instant::now();
         self.selected_world = None;
         self.panorama_yaw = 0.0;
         self.panorama_pitch = 0.0;
@@ -4129,10 +3486,10 @@ impl Root {
         if !self.demo {
             self.net.send(Command::LoadSession { seq, id });
         }
-        cx.notify();
     }
 
-    pub(crate) fn close_world_preview(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_world_preview(&mut self) {
+        self.page_started = std::time::Instant::now();
         self.selected_world = None;
         self.selected_session = None;
         self.world_preview_open = false;
@@ -4142,48 +3499,36 @@ impl Root {
         self.panorama_source = None;
         self.panorama_frame = None;
         self.panorama_frame_at = None;
-        cx.notify();
     }
 
-    pub(crate) fn panorama_drag_start(&mut self, at: Point<Pixels>) {
-        self.panorama_drag = Some(at);
+    pub(crate) fn panorama_drag_start(&mut self, x: f32, y: f32) {
+        self.panorama_drag = Some((x, y, self.panorama_yaw, self.panorama_pitch));
     }
 
-    pub(crate) fn panorama_drag_move(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some(previous) = self.panorama_drag else {
+    pub(crate) fn panorama_drag_move(&mut self, x: f32, y: f32) {
+        let Some((start_x, start_y, start_yaw, start_pitch)) = self.panorama_drag else {
             return;
         };
-        let dx: f32 = (at.x - previous.x).into();
-        let dy: f32 = (at.y - previous.y).into();
-        // Drag the photograph, not the camera: moving the pointer right shows
-        // what is to the left, which is the natural scroll direction.
-        self.panorama_yaw = (self.panorama_yaw - dx * 0.34).rem_euclid(360.0);
-        self.panorama_pitch = (self.panorama_pitch + dy * 0.24).clamp(-55.0, 55.0);
-        self.panorama_drag = Some(at);
+        let dx = x - start_x;
+        let dy = y - start_y;
+        self.panorama_yaw = (start_yaw - dx * 0.34).rem_euclid(360.0);
+        self.panorama_pitch = (start_pitch + dy * 0.24).clamp(-55.0, 55.0);
 
-        // A pointer can emit far more than 60 moves per second. Re-project at
-        // most ~30 times while dragging; the release always renders the sharp
-        // frame, so skipping intermediate frames is invisible.
         let due = self
             .panorama_frame_at
             .is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(24));
         if due {
-            self.render_panorama_frame(cx, true);
-            // Do not repaint the whole explorer for pointer events that did
-            // not produce a new panorama frame. At 120–240 Hz that alone was
-            // the largest source of drag stutter.
-            cx.notify();
+            self.render_panorama_frame(true);
         }
     }
 
-    pub(crate) fn reset_panorama(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reset_panorama(&mut self) {
         self.panorama_yaw = 0.0;
         self.panorama_pitch = 0.0;
-        self.render_panorama_frame(cx, false);
-        cx.notify();
+        self.render_panorama_frame(false);
     }
 
-    pub(crate) fn prepare_panorama(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn prepare_panorama(&mut self) {
         let Some(url) = self.preview_image_url() else {
             self.panorama_url = None;
             self.panorama_source = None;
@@ -4203,11 +3548,11 @@ impl Root {
         let Some(image) = self.asset_images.get(&url).cloned() else {
             return;
         };
-        let Some(source) = crate::ui::panorama::Equirect::from_image(&image) else {
+        let Some(source) = crate::ui::panorama::Equirect::from_bitmap(&image) else {
             return;
         };
         self.panorama_source = Some(Arc::new(source));
-        self.render_panorama_frame(cx, false);
+        self.render_panorama_frame(false);
     }
 
     fn preview_image_url(&self) -> Option<String> {
@@ -4221,13 +3566,10 @@ impl Root {
             })
     }
 
-    fn render_panorama_frame(&mut self, _cx: &mut Context<Self>, dragging: bool) {
+    fn render_panorama_frame(&mut self, dragging: bool) {
         let Some(source) = self.panorama_source.clone() else {
             return;
         };
-        // While dragging, a small frame is upscaled behind the pointer; the
-        // release always renders the sharp one. 256 wide keeps the CPU
-        // projection near ~3 ms even on a low-power laptop.
         let (width, height) = if dragging { (256, 138) } else { (640, 345) };
         self.panorama_frame = Some(crate::ui::panorama::render(
             &source,
@@ -4240,57 +3582,54 @@ impl Root {
         self.panorama_frame_at = Some(std::time::Instant::now());
     }
 
-    pub(crate) fn finish_panorama_drag(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn finish_panorama_drag(&mut self) {
         self.panorama_drag = None;
-        self.render_panorama_frame(cx, false);
-        cx.notify();
+        self.render_panorama_frame(false);
     }
 
-    pub(crate) fn copy_world_link(&mut self, world: &Record, cx: &mut Context<Self>) {
+    pub(crate) fn copy_world_link(&mut self, world: &Record) {
         if let Some(url) = world.resrec_url() {
-            cx.write_to_clipboard(ClipboardItem::new_string(url));
+            self.copy_to_clipboard(url);
             self.notify_info(self.l10n.text("worlds-link-copied"));
-            cx.notify();
         }
     }
 
-    pub(crate) fn copy_session_link(&mut self, session: &Session, cx: &mut Context<Self>) {
+    pub(crate) fn copy_session_link(&mut self, session: &Session) {
         if let Some(url) = session.session_url() {
-            cx.write_to_clipboard(ClipboardItem::new_string(url));
+            self.copy_to_clipboard(url);
             self.notify_info(self.l10n.text("worlds-link-copied"));
-            cx.notify();
         }
     }
 
-    pub(crate) fn launch_world(&mut self, world: &Record, cx: &mut Context<Self>) {
+    pub(crate) fn launch_world(&mut self, world: &Record) {
         if let Some(url) = world.resrec_url() {
-            cx.open_url(&url);
+            let _ = open::that(&url);
         }
     }
 
-    pub(crate) fn launch_session(&mut self, session: &Session, cx: &mut Context<Self>) {
+    pub(crate) fn launch_session(&mut self, session: &Session) {
         if let Some(url) = session.session_url() {
-            cx.open_url(&url);
+            let _ = open::that(&url);
         }
     }
 
-    pub(crate) fn open_world_web(&mut self, world: &Record, cx: &mut Context<Self>) {
+    pub(crate) fn open_world_web(&mut self, world: &Record) {
         let Some(owner) = world.owner_id.as_deref() else {
             return;
         };
-        cx.open_url(&format!(
+        let _ = open::that(format!(
             "https://go.resonite.com/world/{owner}/{}",
             world.id
         ));
     }
 
-    pub(crate) fn open_session_web(&mut self, session: &Session, cx: &mut Context<Self>) {
+    pub(crate) fn open_session_web(&mut self, session: &Session) {
         if let Some(id) = session.session_id.as_deref().filter(|id| !id.is_empty()) {
-            cx.open_url(&format!("https://go.resonite.com/session/{id}"));
+            let _ = open::that(format!("https://go.resonite.com/session/{id}"));
         }
     }
 
-    fn load_demo_worlds(&mut self, cx: &mut Context<Self>) {
+    fn load_demo_worlds(&mut self) {
         self.worlds = crate::demo::worlds();
         self.worlds_loading = false;
         self.worlds_has_more = false;
@@ -4316,16 +3655,15 @@ impl Root {
             self.ensure_asset_image(&url);
         }
         if self.world_category.is_sessions() {
-            if let Some(session) = self.visible_sessions(cx).first().cloned() {
-                self.open_session(session, cx);
+            if let Some(session) = self.visible_sessions().first().cloned() {
+                self.open_session(session);
             }
         } else if let Some(record) = self.worlds.first().cloned() {
-            self.open_world(record, cx);
+            self.open_world(record);
         }
-        cx.notify();
     }
 
-    pub(crate) fn open_personal_inventory(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn open_personal_inventory(&mut self) {
         if self.demo {
             return;
         }
@@ -4339,18 +3677,10 @@ impl Root {
         self.inventory_selected = None;
         self.inventory_records.clear();
         self.inventory_upload = None;
-        self.load_inventory(cx);
+        self.load_inventory();
     }
 
-    fn inventory_input_focused(&self, window: &Window, cx: &App) -> bool {
-        let Some(focused) = window.focused(cx) else {
-            return false;
-        };
-        self.inventory_search.read(cx).focus_handle(cx).eq(&focused)
-            || self.folder_input.read(cx).focus_handle(cx).eq(&focused)
-    }
-
-    pub(crate) fn copy_inventory_selection(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn copy_inventory_selection(&mut self) {
         let Some(record) = self.inventory_selected.as_ref().and_then(|id| {
             self.inventory_records
                 .iter()
@@ -4359,21 +3689,16 @@ impl Root {
             return;
         };
         if let Some(url) = record.resrec_url() {
-            cx.write_to_clipboard(ClipboardItem::new_string(url));
+            self.copy_to_clipboard(url);
             self.notify_info(self.l10n.text("inventory-url-copied"));
-            cx.notify();
         }
     }
 
-    pub(crate) fn paste_inventory_link(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn paste_inventory_link(&mut self, clipboard: Option<String>) {
         if self.inventory_read_only || self.demo {
             return;
         }
-        let Some(text) = cx
-            .read_from_clipboard()
-            .and_then(|item| item.text())
-            .map(|text| text.trim().to_string())
-        else {
+        let Some(text) = clipboard.map(|text| text.trim().to_string()) else {
             return;
         };
         if !text.starts_with("resrec:///") {
@@ -4383,10 +3708,9 @@ impl Root {
             path: self.inventory_path.clone(),
             uri: text,
         });
-        cx.notify();
     }
 
-    pub(crate) fn load_inventory(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn load_inventory(&mut self) {
         self.inventory_loading = true;
         self.inventory_error = None;
         let path = self.inventory_path.clone();
@@ -4395,14 +3719,13 @@ impl Root {
         if !self.inventory_read_only {
             self.net.send(Command::RefreshStorage);
         }
-        cx.notify();
     }
 
-    pub(crate) fn refresh_inventory(&mut self, cx: &mut Context<Self>) {
-        self.load_inventory(cx);
+    pub(crate) fn refresh_inventory(&mut self) {
+        self.load_inventory();
     }
 
-    pub(crate) fn open_inventory_path(&mut self, path: String, cx: &mut Context<Self>) {
+    pub(crate) fn open_inventory_path(&mut self, path: String) {
         let path = if path.trim().is_empty() {
             "Inventory".to_string()
         } else {
@@ -4419,7 +3742,6 @@ impl Root {
         if !self.inventory_read_only {
             self.net.send(Command::RefreshStorage);
         }
-        cx.notify();
     }
 
     fn current_inventory_locations(&self) -> Vec<InventoryLocation> {
@@ -4453,7 +3775,7 @@ impl Root {
         locations
     }
 
-    pub(crate) fn open_inventory_location(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(crate) fn open_inventory_location(&mut self, index: usize) {
         let Some(location) = self.inventory_parents.get(index).cloned() else {
             return;
         };
@@ -4467,10 +3789,10 @@ impl Root {
         self.inventory_records.clear();
         self.inventory_selected = None;
         self.inventory_upload = None;
-        self.load_inventory(cx);
+        self.load_inventory();
     }
 
-    fn open_inventory_link(&mut self, record: &Record, cx: &mut Context<Self>) {
+    fn open_inventory_link(&mut self, record: &Record) {
         if self.demo {
             self.notify_info(self.l10n.text("inventory-demo-link"));
             return;
@@ -4488,10 +3810,9 @@ impl Root {
         self.net.send(Command::OpenInventoryLink { owner, target });
         self.inventory_loading = true;
         self.inventory_error = None;
-        cx.notify();
     }
 
-    pub(crate) fn inventory_up(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn inventory_up(&mut self) {
         if self.inventory_path == self.inventory_root_path {
             return;
         }
@@ -4502,11 +3823,12 @@ impl Root {
             } else {
                 parent
             };
-            self.open_inventory_path(parent, cx);
+            self.open_inventory_path(parent);
         }
     }
 
-    pub(crate) fn select_inventory(&mut self, id: String, cx: &mut Context<Self>) {
+    pub(crate) fn select_inventory(&mut self, id: String) {
+        self.page_started = std::time::Instant::now();
         self.inventory_selected = Some(id.clone());
         if let Some(record) = self
             .inventory_records
@@ -4518,10 +3840,9 @@ impl Root {
                 self.ensure_asset_image(&url);
             }
         }
-        cx.notify();
     }
 
-    pub(crate) fn activate_inventory(&mut self, id: String, cx: &mut Context<Self>) {
+    pub(crate) fn activate_inventory(&mut self, id: String) {
         let Some(record) = self
             .inventory_records
             .iter()
@@ -4540,36 +3861,33 @@ impl Root {
             } else {
                 format!("{parent}\\{}", record.name)
             };
-            self.open_inventory_path(path, cx);
+            self.open_inventory_path(path);
         } else if record.is_link() {
-            self.open_inventory_link(&record, cx);
+            self.open_inventory_link(&record);
         } else {
-            self.select_inventory(id, cx);
+            self.select_inventory(id);
         }
     }
 
-    pub(crate) fn set_inventory_view(&mut self, view: InventoryView, cx: &mut Context<Self>) {
+    pub(crate) fn set_inventory_view(&mut self, view: InventoryView) {
         self.inventory_view = view;
         self.prefs.inventory_view = Some(view.code().to_string());
         self.prefs.save();
-        cx.notify();
     }
 
-    pub(crate) fn start_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_new_folder(&mut self) {
         if self.inventory_read_only {
             return;
         }
         self.dialog = Dialog::NewFolder;
-        self.folder_input.update(cx, |input, cx| input.clear(cx));
-        focus(&self.folder_input, window, cx);
-        cx.notify();
+        self.folder_input.clear();
     }
 
-    pub(crate) fn create_folder(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn create_folder(&mut self) {
         if self.inventory_read_only {
             return;
         }
-        let name = self.folder_input.read(cx).text().trim().to_string();
+        let name = self.folder_input.trim().to_string();
         if name.is_empty() {
             return;
         }
@@ -4583,15 +3901,13 @@ impl Root {
                 }
                 Err(error) => self.notify_error(error),
             }
-            cx.notify();
             return;
         }
         self.dialog = Dialog::None;
         self.net.send(Command::CreateFolder { path, name });
-        cx.notify();
     }
 
-    pub(crate) fn start_delete(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_delete(&mut self, id: String) {
         if self.inventory_read_only {
             return;
         }
@@ -4601,16 +3917,11 @@ impl Root {
             .find(|record| record.id == id)
             .is_some_and(Record::is_directory);
         self.dialog = Dialog::DeleteRecord { id };
-        self.delete_confirm.update(cx, |input, cx| input.clear(cx));
-        if is_folder {
-            focus(&self.delete_confirm, window, cx);
-        } else {
-            window.blur(cx);
-        }
-        cx.notify();
+        self.delete_confirm.clear();
+        let _ = is_folder;
     }
 
-    pub(crate) fn delete_inventory_record(&mut self, id: String, cx: &mut Context<Self>) {
+    pub(crate) fn delete_inventory_record(&mut self, id: String) {
         if self.inventory_read_only {
             return;
         }
@@ -4621,7 +3932,7 @@ impl Root {
             .cloned()
         {
             if record.is_directory() {
-                let typed = self.delete_confirm.read(cx).text().trim().to_string();
+                let typed = self.delete_confirm.trim().to_string();
                 if !typed.eq_ignore_ascii_case(crate::inventory::DELETE_CONFIRMATION) {
                     return;
                 }
@@ -4634,17 +3945,15 @@ impl Root {
                 self.inventory_selected = None;
             }
             self.notify_info(self.l10n.text("inventory-deleted"));
-            cx.notify();
             return;
         }
         self.net.send(Command::DeleteRecord {
             path: self.inventory_path.clone(),
             id,
         });
-        cx.notify();
     }
 
-    pub(crate) fn pick_inventory_upload(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn pick_inventory_upload(&mut self) {
         if self.inventory_read_only {
             return;
         }
@@ -4657,10 +3966,9 @@ impl Root {
             let path = rfd::FileDialog::new().pick_file();
             let _ = tx.send_blocking(UiEvent::UploadPicked(path));
         });
-        cx.notify();
     }
 
-    pub(crate) fn download_inventory_record(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn download_inventory_record(&mut self, id: &str) {
         let Some(record) = self
             .inventory_records
             .iter()
@@ -4687,17 +3995,15 @@ impl Root {
                 let _ = tx.send_blocking(UiEvent::DownloadPicked { url, name, path });
             }
         });
-        cx.notify();
     }
 
-    fn retry_asset_image(&mut self, url: String, cx: &mut Context<Self>) {
+    fn retry_asset_image(&mut self, url: String) {
         let attempts = self.asset_image_retries.entry(url.clone()).or_default();
         *attempts = attempts.saturating_add(1);
         if *attempts > 3 {
             tracing::debug!(%url, "asset image unavailable after retries");
             self.asset_image_retry_at.remove(&url);
             self.asset_image_failed.insert(url);
-            cx.notify();
             return;
         }
         // 400 ms, 800 ms, 1600 ms. The retry gate is checked in
@@ -4705,15 +4011,7 @@ impl Root {
         let delay = Duration::from_millis(400 * (1u64 << (*attempts - 1)));
         self.asset_image_retry_at
             .insert(url.clone(), std::time::Instant::now() + delay);
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(delay).await;
-            let _ = this.update(cx, |root, cx| {
-                root.asset_image_retry_at.remove(&url);
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+        self.spawn_event(delay, move || UiEvent::RetryAsset(url));
     }
 
     pub(crate) fn ensure_asset_image(&mut self, url: &str) {
@@ -4725,11 +4023,11 @@ impl Root {
         }
         if let Some(store) = &self.store {
             if let Some((format, bytes)) = store.cached_image(url) {
-                if let Some(image) = decode_image(&format, &bytes) {
+                if let Some(image) = decode_asset(&format, &bytes) {
                     if let Some(dims) = crate::inventory::image_dimensions(&bytes) {
                         self.asset_image_dims.insert(url.to_string(), dims);
                     }
-                    self.asset_images.insert(url.to_string(), Arc::new(image));
+                    self.asset_images.insert(url.to_string(), image);
                     self.asset_image_retries.remove(url);
                     return;
                 }
@@ -4786,7 +4084,7 @@ impl Root {
         });
     }
 
-    pub(crate) fn toggle_audio_message(&mut self, id: &str, body: &str, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_audio_message(&mut self, id: &str, body: &str) {
         if self.audio.playing.as_deref() == Some(id) && self.audio.output.is_some() {
             if let Some(output) = &self.audio.output {
                 if self.audio.paused {
@@ -4797,7 +4095,6 @@ impl Root {
                     self.audio.paused = true;
                 }
             }
-            cx.notify();
             return;
         }
         let Some(record) = parse_record(body) else {
@@ -4818,7 +4115,6 @@ impl Root {
         self.audio.error = None;
         if let Some(bytes) = self.audio.cache.get(&url).cloned() {
             self.play_audio_bytes(id, &url, bytes);
-            cx.notify();
             return;
         }
         self.audio.loading = Some(id.to_string());
@@ -4855,7 +4151,6 @@ impl Root {
                 }
             }
         });
-        cx.notify();
     }
 
     fn play_audio_bytes(&mut self, id: &str, url: &str, bytes: Vec<u8>) {
@@ -4894,22 +4189,16 @@ impl Root {
         self.audio.error = None;
     }
 
-    pub(crate) fn submit_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let username = self.username_input.read(cx).text().trim().to_string();
-        let password = self.password_input.read(cx).text().to_string();
-        let totp = self
-            .show_totp
-            .then(|| self.totp_input.read(cx).text().trim().to_string());
+    pub(crate) fn submit_login(&mut self) {
+        let username = self.username_input.trim().to_string();
+        let password = self.password_input.to_string();
+        let totp = self.show_totp.then(|| self.totp_input.trim().to_string());
         if username.is_empty() {
             self.login_error = Some(self.l10n.text("login-error-username"));
-            focus(&self.username_input, window, cx);
-            cx.notify();
             return;
         }
         if password.is_empty() {
             self.login_error = Some(self.l10n.text("login-error-password"));
-            focus(&self.password_input, window, cx);
-            cx.notify();
             return;
         }
         self.login_busy = true;
@@ -4920,13 +4209,12 @@ impl Root {
             totp: totp.filter(|t| !t.is_empty()),
             machine_id: self.prefs.machine_id.clone(),
         });
-        cx.notify();
     }
 
-    fn submit_login_direct(&mut self, cx: &mut Context<Self>) {
-        let username = self.username_input.read(cx).text().trim().to_string();
-        let password = self.password_input.read(cx).text().to_string();
-        let totp = self.totp_input.read(cx).text().trim().to_string();
+    pub(crate) fn submit_login_direct(&mut self) {
+        let username = self.username_input.trim().to_string();
+        let password = self.password_input.to_string();
+        let totp = self.totp_input.trim().to_string();
         if username.is_empty() || password.is_empty() {
             return;
         }
@@ -4938,14 +4226,13 @@ impl Root {
             totp: (!totp.is_empty()).then_some(totp),
             machine_id: self.prefs.machine_id.clone(),
         });
-        cx.notify();
     }
 
-    pub(crate) fn save_note(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn save_note(&mut self) {
         let Some(peer) = self.active_person_id() else {
             return;
         };
-        let text = self.note_input.read(cx).text().trim().to_string();
+        let text = self.note_input.trim().to_string();
         if let Some(store) = &self.store {
             store.set_meta_fields(&peer, Some(&text), None, None);
         }
@@ -4954,10 +4241,9 @@ impl Root {
         }
         self.note_editing = false;
         self.notify_info(self.l10n.text("notice-note-saved"));
-        cx.notify();
     }
 
-    pub(crate) fn start_note_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_note_edit(&mut self) {
         let Some(peer) = self.active_person_id() else {
             return;
         };
@@ -4966,18 +4252,15 @@ impl Root {
             .get(&peer)
             .map(|p| p.meta.note.clone())
             .unwrap_or_default();
-        self.note_input
-            .update(cx, |input, cx| input.set_text(note, cx));
+        self.note_input = note;
         self.note_editing = true;
-        focus(&self.note_input, window, cx);
-        cx.notify();
     }
 
-    pub(crate) fn add_tag(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn add_tag(&mut self) {
         let Some(peer) = self.active_person_id() else {
             return;
         };
-        let tag = self.tag_input.read(cx).text().trim().to_string();
+        let tag = self.tag_input.trim().to_string();
         if tag.is_empty() {
             return;
         }
@@ -4995,11 +4278,10 @@ impl Root {
                 }
             }
         }
-        self.tag_input.update(cx, |input, cx| input.clear(cx));
-        cx.notify();
+        self.tag_input.clear();
     }
 
-    pub(crate) fn remove_tag(&mut self, peer: &str, tag: &str, cx: &mut Context<Self>) {
+    pub(crate) fn remove_tag(&mut self, peer: &str, tag: &str) {
         if let Some(person) = self.people.get_mut(peer) {
             person.meta.tags.retain(|t| t != tag);
             let tags = person.meta.tags.clone();
@@ -5007,10 +4289,9 @@ impl Root {
                 store.set_meta_fields(peer, None, Some(&tags), None);
             }
         }
-        cx.notify();
     }
 
-    pub(crate) fn toggle_pin(&mut self, peer: &str, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_pin(&mut self, peer: &str) {
         if let Some(person) = self.people.get_mut(peer) {
             person.meta.pinned = !person.meta.pinned;
             let pinned = person.meta.pinned;
@@ -5019,15 +4300,9 @@ impl Root {
             }
         }
         self.refresh_threads();
-        cx.notify();
     }
 
-    pub(crate) fn contact_action(
-        &mut self,
-        peer: &str,
-        action: ContactAction,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn contact_action(&mut self, peer: &str, action: ContactAction) {
         let username = self
             .people
             .get(peer)
@@ -5046,7 +4321,6 @@ impl Root {
                     self.l10n
                         .text_with("notice-blocked", &[("name", username.as_str())]),
                 );
-                cx.notify();
                 return;
             }
         }
@@ -5072,40 +4346,28 @@ impl Root {
         };
         self.notify_info(text);
         self.dialog = Dialog::None;
-        cx.notify();
     }
 
-    pub(crate) fn open_add_contact(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_add_contact(&mut self) {
         self.dialog = Dialog::AddContact;
         self.add_results.clear();
         self.add_busy = false;
-        self.add_search.update(cx, |input, cx| input.clear(cx));
-        focus(&self.add_search, window, cx);
-        cx.notify();
+        self.add_search.clear();
     }
 
-    fn queue_add_search(&mut self, cx: &mut Context<Self>) {
-        let query = self.add_search.read(cx).text().trim().to_string();
+    pub(crate) fn queue_add_search(&mut self) {
+        let query = self.add_search.trim().to_string();
         if query.is_empty() {
             self.add_results.clear();
-            cx.notify();
             return;
         }
         self.add_busy = true;
         self.add_seq += 1;
         let seq = self.add_seq;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(320))
-                .await;
-            let _ = this.update(cx, |root, _cx| {
-                if root.add_seq == seq {
-                    root.net.send(Command::SearchUsers { query });
-                }
-            });
-        })
-        .detach();
-        cx.notify();
+        self.spawn_event(Duration::from_millis(320), move || UiEvent::AddSearch {
+            seq,
+            query,
+        });
     }
 
     fn request_profile(&mut self, user_id: &str) {
@@ -5122,8 +4384,8 @@ impl Root {
         }
         if let Some(store) = &self.store {
             if let Some((format, bytes)) = store.cached_avatar(user_id, url) {
-                if let Some(image) = decode_image(&format, &bytes) {
-                    self.avatars.insert(user_id.to_string(), Arc::new(image));
+                if let Some(image) = decode_avatar(&format, &bytes) {
+                    self.avatars.insert(user_id.to_string(), image);
                     self.avatar_pending.remove(user_id);
                     return;
                 }
@@ -5177,10 +4439,9 @@ impl Root {
         }
     }
 
-    pub(crate) fn refresh_contacts(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_contacts(&mut self) {
         self.net.send(Command::RefreshContacts);
         self.notify_info(self.l10n.text("notice-refreshing"));
-        cx.notify();
     }
 
     pub(crate) fn active_person_id(&self) -> Option<String> {
@@ -5194,18 +4455,23 @@ impl Root {
         }
     }
 
+    pub(crate) fn me_person(&self) -> Option<Person> {
+        self.me.as_ref().map(|user| Person {
+            id: user.id.clone(),
+            username: user.username.clone(),
+            display_name: user.display_name().to_string(),
+            icon_url: user.profile.as_ref().and_then(|p| p.icon_asset_url()),
+            registered_at: user.registration_date,
+            contact: None,
+            meta: ContactMeta::default(),
+            presence: None,
+        })
+    }
+
     pub(crate) fn selected_person(&self) -> Option<&Person> {
         self.selected_peer
             .as_ref()
             .and_then(|id| self.people.get(id))
-    }
-
-    pub(crate) fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.page != Page::Chats {
-            return;
-        }
-        let input = self.composer.clone();
-        focus(&input, window, cx);
     }
 
     pub(crate) fn unread_total(&self) -> u32 {
@@ -5256,17 +4522,16 @@ impl Root {
         }
     }
 
-    pub(crate) fn set_activity_tab(&mut self, tab: ActivityTab, cx: &mut Context<Self>) {
+    pub(crate) fn set_activity_tab(&mut self, tab: ActivityTab) {
         self.activity_tab = tab;
         self.prefs.activity_tab = Some(tab.code().to_string());
         self.prefs.save();
         if tab == ActivityTab::Events && self.community_events.is_empty() {
-            self.load_community_events(cx);
+            self.load_community_events();
         }
-        cx.notify();
     }
 
-    pub(crate) fn load_community_events(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn load_community_events(&mut self) {
         if self.community_events_loading {
             return;
         }
@@ -5277,10 +4542,9 @@ impl Root {
             let result = crate::events::fetch().await;
             let _ = tx.send(UiEvent::Events(result)).await;
         });
-        cx.notify();
     }
 
-    pub(crate) fn toggle_event_favorite(&mut self, id: String, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_event_favorite(&mut self, id: String) {
         if let Some(index) = self
             .prefs
             .event_favorites
@@ -5292,7 +4556,6 @@ impl Root {
             self.prefs.event_favorites.push(id);
         }
         self.prefs.save();
-        cx.notify();
     }
 
     pub(crate) fn refresh_events(&mut self) {
@@ -5325,46 +4588,47 @@ impl Root {
         self.page_contact = people.first().map(|p| p.id.clone());
     }
 
-    pub(crate) fn refresh_current_page(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_current_page(&mut self) {
         match self.page {
             Page::Chats => {
-                self.refresh_contacts(cx);
+                self.refresh_contacts();
                 if self.selected_peer.is_some() {
                     if let Some(peer) = self.selected_peer.clone() {
                         self.fetched_threads.remove(&peer);
                     }
-                    self.reload_thread(cx);
+                    self.reload_thread();
                 }
             }
-            Page::Worlds => self.reload_worlds(cx),
-            Page::Discover => self.reload_discover(cx),
-            Page::Mods => self.reload_mods(cx, true),
-            Page::Status => self.load_server_status(cx),
-            Page::Inventory => self.refresh_inventory(cx),
-            Page::Contacts => self.refresh_contacts(cx),
+            Page::Worlds => self.reload_worlds(),
+            Page::Discover => self.reload_discover(),
+            Page::Mods => self.reload_mods(true),
+            Page::Status => self.load_server_status(),
+            Page::Inventory => self.refresh_inventory(),
+            Page::Contacts => self.refresh_contacts(),
             Page::Activity => {
                 self.refresh_events();
                 if self.activity_tab == ActivityTab::Events {
-                    self.load_community_events(cx);
+                    self.load_community_events();
                 }
-                cx.notify();
             }
             Page::Settings => {
                 if self.settings_tab == SettingsTab::Game {
-                    self.refresh_game_info(cx);
+                    self.refresh_game_info();
                 } else {
-                    cx.notify();
                 }
             }
         }
     }
 
-    pub(crate) fn set_page(&mut self, page: Page, cx: &mut Context<Self>) {
+    pub(crate) fn set_page(&mut self, page: Page) {
+        if self.page != page {
+            self.page_started = std::time::Instant::now();
+        }
         self.page = page;
         if page == Page::Contacts {
             self.ensure_contact_selection();
         } else if page == Page::Chats {
-            self.mark_selected_read(cx);
+            self.mark_selected_read();
         }
         self.user_menu_open = false;
         self.prefs.last_page = Some(
@@ -5385,82 +4649,74 @@ impl Root {
         if page == Page::Activity {
             self.refresh_events();
             if self.activity_tab == ActivityTab::Events && self.community_events.is_empty() {
-                self.load_community_events(cx);
+                self.load_community_events();
             }
         }
-        if page == Page::Inventory {
-            self.load_inventory(cx);
+        if page == Page::Inventory && !self.demo {
+            self.load_inventory();
         }
         if page == Page::Worlds && self.worlds.is_empty() && !self.worlds_loading {
-            self.reload_worlds(cx);
+            self.reload_worlds();
         }
         if page == Page::Discover && self.discover_items.is_empty() && !self.discover_loading {
-            self.reload_discover(cx);
+            self.reload_discover();
         }
         if page == Page::Status && self.status_data.is_none() && !self.status_loading {
-            self.load_server_status(cx);
+            self.load_server_status();
         }
         if page == Page::Mods && !self.mods_loaded && !self.mods_loading && !self.mods_discovering {
             if self.demo {
-                self.load_demo_mods(cx);
+                self.load_demo_mods();
             } else {
-                self.reload_mods(cx, false);
+                self.reload_mods(false);
             }
         }
-        cx.notify();
     }
 
-    pub(crate) fn set_close_action(&mut self, action: CloseAction, cx: &mut Context<Self>) {
-        let tray_available = cx
-            .try_global::<crate::tray::TrayState>()
-            .is_some_and(|tray| tray.available());
+    pub(crate) fn set_close_action(&mut self, action: CloseAction) {
+        let tray_available = self.tray.is_some();
         if action == CloseAction::Tray && !tray_available {
             self.notify_error(self.l10n.text("tray-unavailable"));
-            cx.notify();
             return;
         }
         self.prefs.close_action = action;
         self.prefs.save();
-        cx.notify();
     }
 
-    pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_sidebar(&mut self) {
         self.sidebar_expanded = !self.sidebar_expanded;
-        self.prefs.sidebar_expanded = self.sidebar_expanded;
+        self.prefs.sidebar_expanded = Some(self.sidebar_expanded);
         self.prefs.save();
-        cx.notify();
     }
 
     pub(crate) fn sidebar_width(&self) -> f32 {
         if self.sidebar_expanded { 212.0 } else { 56.0 }
     }
 
-    pub(crate) fn set_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+    pub(crate) fn set_settings_tab(&mut self, tab: SettingsTab) {
+        self.page_started = std::time::Instant::now();
         self.settings_tab = tab;
         self.prefs.settings_tab = Some(tab.code().to_string());
         self.prefs.save();
         if tab == SettingsTab::Game {
-            self.refresh_game_info(cx);
+            self.refresh_game_info();
         }
-        cx.notify();
     }
 
-    pub(crate) fn set_online_status(&mut self, status: OnlineStatus, cx: &mut Context<Self>) {
+    pub(crate) fn set_online_status(&mut self, status: OnlineStatus) {
         self.online_status = status;
         self.prefs.online_status = Some(status.code().to_string());
         self.prefs.save();
         self.net.send(Command::SetOnlineStatus(status));
         self.user_menu_open = false;
-        cx.notify();
     }
 
-    pub(crate) fn check_updates(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn check_updates(&mut self) {
         if self.update.checking {
             return;
         }
         self.update.checking = true;
         self.update.error = None;
-        cx.notify();
 
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
@@ -5469,41 +4725,36 @@ impl Root {
         });
     }
 
-    pub(crate) fn set_auto_check_updates(&mut self, enabled: bool, cx: &mut Context<Self>) {
+    pub(crate) fn set_auto_check_updates(&mut self, enabled: bool) {
         self.prefs.check_updates_on_startup = Some(enabled);
         self.prefs.save();
-        cx.notify();
     }
 
-    pub(crate) fn set_discover_source(&mut self, source: DiscoverSource, cx: &mut Context<Self>) {
+    pub(crate) fn set_discover_source(&mut self, source: DiscoverSource) {
         if self.discover_source == source {
             return;
         }
         self.discover_source = source;
-        self.reload_discover(cx);
+        self.reload_discover();
     }
 
-    pub(crate) fn set_discover_category(
-        &mut self,
-        category: DiscoverCategory,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn set_discover_category(&mut self, category: DiscoverCategory) {
         if self.discover_category == category {
             return;
         }
         self.discover_category = category;
-        self.reload_discover(cx);
+        self.reload_discover();
     }
 
-    pub(crate) fn run_discover_search(&mut self, cx: &mut Context<Self>) {
-        self.reload_discover(cx);
+    pub(crate) fn run_discover_search(&mut self) {
+        self.reload_discover();
     }
 
-    pub(crate) fn reload_discover(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reload_discover(&mut self) {
         self.asset_image_failed.clear();
         self.asset_image_retries.clear();
         self.asset_image_retry_at.clear();
-        let query = self.discover_search.read(cx).text().trim().to_string();
+        let query = self.discover_search.trim().to_string();
         self.discover_query = query.clone();
         self.discover_selected = None;
         self.discover_error = None;
@@ -5529,7 +4780,6 @@ impl Root {
             for url in thumbnails {
                 self.ensure_asset_image(&url);
             }
-            cx.notify();
             return;
         }
 
@@ -5544,10 +4794,10 @@ impl Root {
             let result = crate::discover::load(query, source, category, language).await;
             let _ = tx.send(UiEvent::Discover { seq, result }).await;
         });
-        cx.notify();
     }
 
-    pub(crate) fn select_discover(&mut self, key: String, cx: &mut Context<Self>) {
+    pub(crate) fn select_discover(&mut self, key: String) {
+        self.page_started = std::time::Instant::now();
         let Some(item) = self
             .discover_items
             .iter()
@@ -5560,15 +4810,14 @@ impl Root {
             self.ensure_asset_image(url);
         }
         self.discover_selected = Some(key);
-        cx.notify();
     }
 
-    pub(crate) fn close_discover(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_discover(&mut self) {
+        self.page_started = std::time::Instant::now();
         self.discover_selected = None;
-        cx.notify();
     }
 
-    pub(crate) fn copy_discover_record(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn copy_discover_record(&mut self) {
         let Some(uri) = self
             .discover_selected
             .as_ref()
@@ -5577,12 +4826,11 @@ impl Root {
         else {
             return;
         };
-        cx.write_to_clipboard(ClipboardItem::new_string(uri));
+        self.copy_to_clipboard(uri);
         self.notify_info(self.l10n.text("discover-copied-record"));
-        cx.notify();
     }
 
-    pub(crate) fn open_discover_page(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn open_discover_page(&mut self) {
         let Some(item) = self
             .discover_selected
             .as_ref()
@@ -5597,20 +4845,22 @@ impl Root {
             Language::Ja => "ja",
             Language::En | Language::Zh => "en",
         };
-        cx.open_url(&format!("https://uni-pocket.com/{locale}/items/{item_id}"));
+        let _ = open::that(format!("https://uni-pocket.com/{locale}/items/{item_id}"));
     }
 
-    pub(crate) fn set_accent(&mut self, accent: theme::Accent, cx: &mut Context<Self>) {
+    pub(crate) fn set_appearance(&mut self, appearance: Option<&str>) {
+        self.prefs.appearance = appearance.map(str::to_string);
+        self.prefs.save();
+    }
+
+    pub(crate) fn set_accent(&mut self, accent: theme::Accent) {
         theme::set_accent(accent);
         self.prefs.accent = Some(accent.code().to_string());
         self.prefs.save();
-        if let Some(tray) = cx.try_global::<crate::tray::TrayState>() {
-            tray.set_accent();
-        }
-        cx.notify();
+        crate::tray::set_accent(self.tray.as_ref());
     }
 
-    pub(crate) fn refresh_game_info(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_game_info(&mut self) {
         self.game.refresh();
         let fallback = self.l10n.text("game-path-placeholder");
         let data = self
@@ -5631,55 +4881,44 @@ impl Root {
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or(fallback);
-        self.game_data_path
-            .update(cx, |input, cx| input.set_placeholder(data, cx));
-        self.game_cache_path
-            .update(cx, |input, cx| input.set_placeholder(cache, cx));
-        self.game_logs_path
-            .update(cx, |input, cx| input.set_placeholder(logs, cx));
-        cx.notify();
+        let _ = (data, cache, logs);
     }
 
-    pub(crate) fn game_options(&self, cx: &App) -> crate::game::LaunchOptions {
+    pub(crate) fn game_options(&self) -> crate::game::LaunchOptions {
         let mut options = self.game_launch.clone();
-        options.data_path = self.game_data_path.read(cx).text().trim().to_string();
-        options.cache_path = self.game_cache_path.read(cx).text().trim().to_string();
-        options.logs_path = self.game_logs_path.read(cx).text().trim().to_string();
-        options.device = self.game_device.read(cx).text().trim().to_string();
-        options.join = self.game_join.read(cx).text().trim().to_string();
-        options.open = self.game_open.read(cx).text().trim().to_string();
-        options.cloud_profile = self.game_cloud_profile.read(cx).text().trim().to_string();
+        options.data_path = self.game_data_path.trim().to_string();
+        options.cache_path = self.game_cache_path.trim().to_string();
+        options.logs_path = self.game_logs_path.trim().to_string();
+        options.device = self.game_device.trim().to_string();
+        options.join = self.game_join.trim().to_string();
+        options.open = self.game_open.trim().to_string();
+        options.cloud_profile = self.game_cloud_profile.trim().to_string();
         options.load_assembly = if self.rml_launch_enabled() {
             crate::mods::RML_LAUNCH_ASSEMBLY.to_string()
         } else {
             String::new()
         };
-        options.extra = self.game_extra_args.read(cx).text().trim().to_string();
+        options.extra = self.game_extra_args.trim().to_string();
         options
     }
 
-    pub(crate) fn save_game_options(&mut self, cx: &App) {
-        self.game_launch = self.game_options(cx);
+    pub(crate) fn save_game_options(&mut self) {
+        self.game_launch = self.game_options();
         self.prefs.game_launch = self.game_launch.clone();
         self.prefs.save();
     }
 
-    pub(crate) fn set_rml_launch(&mut self, enabled: bool, cx: &mut Context<Self>) {
+    pub(crate) fn set_rml_launch(&mut self, enabled: bool) {
         self.prefs.mods_rml_launch = Some(enabled);
         self.prefs.save();
-        self.save_game_options(cx);
-        cx.notify();
+        self.save_game_options();
     }
 
-    pub(crate) fn game_command(&self, cx: &App) -> String {
-        self.game.launch_command(&self.game_options(cx))
+    pub(crate) fn game_command(&self) -> String {
+        self.game.launch_command(&self.game_options())
     }
 
-    pub(crate) fn pick_game_folder(
-        &mut self,
-        field: crate::game::GamePathField,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn pick_game_folder(&mut self, field: crate::game::GamePathField) {
         let tx = self.ui_tx.clone();
         std::thread::spawn(move || {
             let path = rfd::FileDialog::new().pick_folder();
@@ -5687,85 +4926,62 @@ impl Root {
                 let _ = tx.send_blocking(UiEvent::GamePathPicked { field, path });
             }
         });
-        cx.notify();
     }
 
-    pub(crate) fn open_game_migration_dialog(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn open_game_migration_dialog(&mut self) {
         if self.game_migration.running {
             return;
         }
         if !self.game_migration_confirm {
             self.notify_error(self.l10n.text("game-migration-not-confirmed"));
-            cx.notify();
             return;
         }
         if self.game.data_dir.is_none() || self.game.cache_dir.is_none() {
             self.notify_error(self.l10n.text("game-migration-needs-source"));
-            cx.notify();
             return;
         }
-        let options = self.game_options(cx);
+        let options = self.game_options();
         if options.data_path.trim().is_empty() || options.cache_path.trim().is_empty() {
             self.notify_error(self.l10n.text("game-migration-needs-paths"));
-            cx.notify();
             return;
         }
-        self.game_migration_phrase
-            .update(cx, |input, cx| input.set_text("", cx));
+        self.game_migration_phrase.clear();
         self.dialog = Dialog::GameMigration;
-        let input = self.game_migration_phrase.clone();
-        focus(&input, window, cx);
-        cx.notify();
     }
 
-    pub(crate) fn confirm_game_migration(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn confirm_game_migration(&mut self) {
         let phrase = self.l10n.text("game-migration-confirm-phrase");
-        let typed = self
-            .game_migration_phrase
-            .read(cx)
-            .text()
-            .trim()
-            .to_string();
+        let typed = self.game_migration_phrase.trim().to_string();
         if typed != phrase {
             self.notify_error(self.l10n.text("game-migration-phrase-mismatch"));
-            cx.notify();
             return;
         }
-        self.game_migration_phrase
-            .update(cx, |input, cx| input.set_text("", cx));
+        self.game_migration_phrase.clear();
         self.dialog = Dialog::None;
-        self.start_game_migration(cx);
+        self.start_game_migration();
     }
 
-    pub(crate) fn start_game_migration(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn start_game_migration(&mut self) {
         if self.game_migration.running {
             return;
         }
         if !self.game_migration_confirm {
             self.notify_error(self.l10n.text("game-migration-not-confirmed"));
-            cx.notify();
             return;
         }
         let Some(data_from) = self.game.data_dir.clone() else {
             self.notify_error(self.l10n.text("game-migration-needs-source"));
-            cx.notify();
             return;
         };
         let Some(cache_from) = self.game.cache_dir.clone() else {
             self.notify_error(self.l10n.text("game-migration-needs-source"));
-            cx.notify();
             return;
         };
-        let options = self.game_options(cx);
+        let options = self.game_options();
         let data_to = PathBuf::from(options.data_path.trim());
         let cache_to = PathBuf::from(options.cache_path.trim());
         if data_to.as_os_str().is_empty() || cache_to.as_os_str().is_empty() {
             self.notify_error(self.l10n.text("game-migration-needs-paths"));
-            cx.notify();
             return;
         }
         if let Err(error) =
@@ -5775,7 +4991,6 @@ impl Root {
                 self.l10n
                     .text_with("game-migration-failed", &[("error", error.as_str())]),
             );
-            cx.notify();
             return;
         }
 
@@ -5809,83 +5024,22 @@ impl Root {
                 cache_to: cache_to_for_task,
             });
         });
-        cx.notify();
     }
 
-    pub(crate) fn set_language(&mut self, choice: Option<Language>, cx: &mut Context<Self>) {
+    pub(crate) fn set_language(&mut self, choice: Option<Language>) {
         self.prefs.language = choice.map(|language| language.code().to_string());
         self.prefs.save();
         let language = choice.unwrap_or_else(Language::detect);
         self.l10n = Localizer::new(language);
-        if let Some(tray) = cx.try_global::<crate::tray::TrayState>() {
-            tray.set_labels(self.l10n.text("tray-show"), self.l10n.text("tray-quit"));
-        }
-        self.apply_placeholders(cx);
+        crate::tray::set_labels(
+            self.tray.as_ref(),
+            &self.l10n.text("tray-show"),
+            &self.l10n.text("tray-quit"),
+        );
         self.refresh_threads();
         if self.page == Page::Discover {
-            self.reload_discover(cx);
+            self.reload_discover();
         }
-        cx.notify();
-    }
-
-    fn apply_placeholders(&mut self, cx: &mut Context<Self>) {
-        let chat = self.l10n.text("placeholder-chat-search");
-        let contacts = self.l10n.text("placeholder-contact-search");
-        let composer = self.l10n.text("placeholder-composer");
-        let username = self.l10n.text("placeholder-username");
-        let password = self.l10n.text("placeholder-password");
-        let totp = self.l10n.text("placeholder-totp");
-        let add = self.l10n.text("placeholder-add-search");
-        let note = self.l10n.text("placeholder-note");
-        let tag = self.l10n.text("placeholder-tag");
-        let profile_tagline = self.l10n.text("profile-tagline-placeholder");
-        let profile_bio = self.l10n.text("profile-bio-placeholder");
-        let inventory_search = self.l10n.text("placeholder-inventory-search");
-        let world_search = self.l10n.text("placeholder-world-search");
-        let discover_search = self.l10n.text("discover-search-placeholder");
-        let folder_name = self.l10n.text("placeholder-folder-name");
-        let delete_confirm = self.l10n.text("placeholder-delete-confirm");
-        let game_args = self.l10n.text("placeholder-game-args");
-        self.chat_search
-            .update(cx, |input, cx| input.set_placeholder(chat, cx));
-        self.contact_search
-            .update(cx, |input, cx| input.set_placeholder(contacts, cx));
-        self.composer
-            .update(cx, |input, cx| input.set_placeholder(composer, cx));
-        self.username_input
-            .update(cx, |input, cx| input.set_placeholder(username, cx));
-        self.password_input
-            .update(cx, |input, cx| input.set_placeholder(password, cx));
-        self.totp_input
-            .update(cx, |input, cx| input.set_placeholder(totp, cx));
-        self.add_search
-            .update(cx, |input, cx| input.set_placeholder(add, cx));
-        self.note_input
-            .update(cx, |input, cx| input.set_placeholder(note, cx));
-        self.tag_input
-            .update(cx, |input, cx| input.set_placeholder(tag, cx));
-        self.profile_tagline
-            .update(cx, |input, cx| input.set_placeholder(profile_tagline, cx));
-        self.profile_bio
-            .update(cx, |input, cx| input.set_placeholder(profile_bio, cx));
-        self.inventory_search
-            .update(cx, |input, cx| input.set_placeholder(inventory_search, cx));
-        self.world_search
-            .update(cx, |input, cx| input.set_placeholder(world_search, cx));
-        self.discover_search
-            .update(cx, |input, cx| input.set_placeholder(discover_search, cx));
-        let mods_search = self.l10n.text("mods-search-placeholder");
-        self.mods_search
-            .update(cx, |input, cx| input.set_placeholder(mods_search, cx));
-        let mods_manifest = self.l10n.text("mods-manifest-placeholder");
-        self.mods_manifest_input
-            .update(cx, |input, cx| input.set_placeholder(mods_manifest, cx));
-        self.folder_input
-            .update(cx, |input, cx| input.set_placeholder(folder_name, cx));
-        self.delete_confirm
-            .update(cx, |input, cx| input.set_placeholder(delete_confirm, cx));
-        self.game_extra_args
-            .update(cx, |input, cx| input.set_placeholder(game_args, cx));
     }
 
     pub(crate) fn notify_info(&mut self, text: impl Into<String>) {
@@ -5896,22 +5050,16 @@ impl Root {
         self.set_banner(text.into(), BannerTone::Error);
     }
 
-    pub(crate) fn toggle_notification(
-        &mut self,
-        setting: NotificationSetting,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn toggle_notification(&mut self, setting: NotificationSetting) {
         let current = setting.get(&self.prefs.notifications);
         setting.set(&mut self.prefs.notifications, !current);
         self.prefs.save();
-        cx.notify();
     }
 
-    pub(crate) fn test_notification(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn test_notification(&mut self) {
         let summary = self.l10n.text("notifications-test-summary");
         let body = self.l10n.text("notifications-test-body");
         self.notifier.send_normal(summary, body);
-        cx.notify();
     }
 
     /// Deliver a desktop notification when the category and focus policy allow
@@ -6012,11 +5160,10 @@ impl Root {
         self.banner_deadline = Some(std::time::Instant::now() + Duration::from_secs(4));
     }
 
-    pub(crate) fn dismiss_banner(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn dismiss_banner(&mut self) {
         self.banner = None;
         self.banner_deadline = None;
         self.banner_seq += 1;
-        cx.notify();
     }
 
     pub(crate) fn store_path_label(&self) -> String {
@@ -6026,7 +5173,7 @@ impl Root {
         user_db_path(&self.me_id).display().to_string()
     }
 
-    pub(crate) fn clear_history(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn clear_history(&mut self) {
         if let Some(store) = &self.store {
             store.clear_history();
         }
@@ -6034,10 +5181,9 @@ impl Root {
         self.events.clear();
         self.refresh_threads();
         self.notify_info(self.l10n.text("notice-history-cleared"));
-        cx.notify();
     }
 
-    pub(crate) fn logout_stored(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn logout_stored(&mut self) {
         self.prefs.clear_auth();
         self.net.send(Command::Logout);
         self.reset_data();
@@ -6047,7 +5193,6 @@ impl Root {
         self.login_busy = false;
         self.login_error = None;
         self.page = Page::Chats;
-        cx.notify();
     }
 }
 
@@ -6152,15 +5297,27 @@ async fn download_asset(url: &str, path: &std::path::Path) -> std::result::Resul
     std::fs::write(path, bytes).map_err(|error| error.to_string())
 }
 
-fn decode_image(format: &str, bytes: &[u8]) -> Option<Image> {
-    let format = match format {
-        "png" => ImageFormat::Png,
-        "jpeg" => ImageFormat::Jpeg,
-        "webp" => ImageFormat::Webp,
-        "gif" => ImageFormat::Gif,
-        _ => return None,
+fn decode_bitmap(format: &str, bytes: &[u8], max_side: u32) -> Option<Bitmap> {
+    if !matches!(format, "png" | "jpeg" | "webp" | "gif") {
+        return None;
+    }
+    let image = image::load_from_memory(bytes).ok()?;
+    let image = if image.width().max(image.height()) > max_side {
+        image.resize(max_side, max_side, image::imageops::FilterType::CatmullRom)
+    } else {
+        image
     };
-    Some(Image::from_bytes(format, bytes.to_vec()))
+    let rgba = image.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    Bitmap::from_rgba(width, height, rgba.into_raw())
+}
+
+fn decode_avatar(format: &str, bytes: &[u8]) -> Option<Bitmap> {
+    decode_bitmap(format, bytes, 192)
+}
+
+fn decode_asset(format: &str, bytes: &[u8]) -> Option<Bitmap> {
+    decode_bitmap(format, bytes, 512)
 }
 
 fn detect_format(bytes: &[u8], url: &str) -> Option<&'static str> {
@@ -6240,26 +5397,6 @@ impl Root {
             ApiError::NotSignedIn => self.l10n.text("error-not-signed-in"),
         }
     }
-}
-
-fn make_game_input(cx: &mut Context<Root>, placeholder: String, value: &str) -> Entity<Input> {
-    cx.new(|cx| {
-        let mut input = Input::new(
-            cx,
-            placeholder,
-            InputStyle {
-                height: 32.0,
-                font_size: 11.5,
-                padding_x: 9.0,
-                radius: 8.0,
-                ..Default::default()
-            },
-        );
-        if !value.is_empty() {
-            input.set_text(value.to_string(), cx);
-        }
-        input
-    })
 }
 
 #[cfg(test)]

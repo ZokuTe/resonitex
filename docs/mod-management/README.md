@@ -91,7 +91,7 @@ drag-and-drop installation, and automatic dependency resolution.
 
 ## Recommendations for Resonitex
 
-Resonitex is currently a Rust + GPUI desktop client. Mod management should be a
+Resonitex is currently a Rust + CPUI desktop client. Mod management should be a
 **machine-level subsystem**, not part of a Resonite account, chat state, or the
 per-account chat database.
 
@@ -135,7 +135,7 @@ crates/resonite-mod/                 (suggested new pure library crate, testable
   manager.rs      Compose load/install/update/uninstall/discover
 crates/resonitex/src/
   mods.rs         Background actor / commands / events (like net.rs)
-  views/mods.rs   GPUI page and interactions
+  views/mods.rs   CPUI page and interactions
   state.rs        UI state only, projected from the mod actor
 ```
 
@@ -145,7 +145,7 @@ Rationale:
   Do not put them in `U-<id>.db` (chat/contact cache for one account). Use a
   separate database (for example `~/.local/share/resonitex/mods.db`) or another
   machine-level store; put the manifest cache in the cache directory.
-- Keep filesystem and hashing work off the GPUI render thread; run downloads and
+- Keep filesystem and hashing work off the CPUI render thread; run downloads and
   checks on the Tokio runtime and send `Progress`/`Finished`/`Failed` events
   through a channel.
 - A pure library crate can have unit tests without launching the GUI.
@@ -251,7 +251,7 @@ Key manifest mod IDs:
   transactional download/replace, checksum/filename discovery, and unrecognized
   mod handling are direct references for Resonitex mod management.
 - Do not copy its app-layer structure, global mutex, unfinished enable/disable
-  logic, or frontend models. Resonitex should use its own actor, GPUI, and
+  logic, or frontend models. Resonitex should use its own actor, CPUI, and
   machine-level storage.
 - Install/update must be "download temp → verify → transactional replace → clean
   old files", with progress, cancellation, and atomic rollback added beyond what

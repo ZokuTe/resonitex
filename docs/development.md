@@ -3,8 +3,7 @@
 ## Requirements
 
 - Rust 1.92+
-- A Wayland compositor
-- Vulkan
+- A Wayland compositor or X11 desktop
 - fontconfig
 - ALSA headers (`libasound2-dev` / `alsa-lib-devel`) for audio playback
 - A desktop notification daemon for notifications
@@ -44,16 +43,12 @@ gh workflow run ci.yml
 It is intentionally not started by every push. See
 [releasing.md](releasing.md) for the tag-driven release process.
 
-## Dependency patches
+## Rendering
 
-GPUI 0.3 documents two optional Linux patches that are not in any upstream
-release yet. This workspace applies both in `Cargo.toml`:
-
-- `calloop` from `zed-industries/calloop`, which limits idle callbacks per
-  event-loop dispatch so input and display events are not starved.
-- `khronos-egl` from `zed-industries/khronos-egl`, which returns an error
-  instead of panicking when a driver reports `EGL_SUCCESS` after a failed EGL
-  call.
+The interface is built with [CPUI](https://cpui.io), an immediate-mode CPU
+renderer. No GPU context or Vulkan driver is needed; on Wayland CPUI presents
+through `wl_shm`, and on X11 through `softbuffer`. The UI is described in
+`crates/resonitex/src/views/` and `crates/resonitex/src/ui/`.
 
 ## Sign-in and local data
 

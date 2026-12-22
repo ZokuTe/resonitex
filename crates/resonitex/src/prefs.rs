@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CloseAction {
-    /// Close the window and let GPUI quit with the last window.
+    /// Close the window and let CPUI quit with the last window.
     #[default]
     Quit,
     /// Keep the app alive and minimize the window to the tray.
@@ -274,11 +274,14 @@ pub struct Prefs {
     #[serde(default)]
     pub notifications: NotificationPrefs,
     #[serde(default)]
-    pub sidebar_expanded: bool,
+    pub sidebar_expanded: Option<bool>,
     #[serde(default)]
     pub settings_tab: Option<String>,
     #[serde(default)]
     pub accent: Option<String>,
+    /// `None` follows the system; otherwise `"light"` or `"dark"`.
+    #[serde(default)]
+    pub appearance: Option<String>,
     #[serde(default)]
     pub online_status: Option<String>,
     #[serde(default)]

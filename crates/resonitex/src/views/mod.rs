@@ -1,10 +1,12 @@
-use gpui::{AnyElement, ClipboardItem, Context, MouseButton, Rgba, Window, div, prelude::*, px};
+use std::time::Duration;
+
+use cpui::{App, AppControl, Motion, Style, Ui, Window, Window as CpuiWindow};
 use resonite_api::models::OnlineStatus;
 
-use crate::state::{BannerTone, ConnState, Dialog, Page, Person, Root};
+use crate::prefs::CloseAction;
+use crate::state::{ConnState, Dialog, Page, Root};
 use crate::theme;
-use crate::ui::rtf::{RtfOptions, rtf_label};
-use crate::ui::widgets::{avatar, icon, icon_button, section_label};
+use crate::ui::widgets::{avatar, icon_button, map_icon};
 
 mod activity;
 mod chats;
@@ -17,314 +19,593 @@ mod settings;
 mod status;
 mod worlds;
 
+impl App for Root {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        *self.waker_set.lock().unwrap() = Some(ui.waker());
+        let (light, dark) = theme::cpui_themes();
+        ui.set_appearance(theme::appearance_from_code(
+            self.prefs.appearance.as_deref(),
+        ));
+        ui.set_themes(light, dark);
+        self.drain_ui_events();
+
+        let focused = ui.window_focused();
+        if focused && !self.window_active {
+            self.mark_selected_read();
+        }
+        self.window_active = focused;
+
+        self.tick(ui);
+        self.render_root(ui);
+
+        if self.banner_seq != self.toast_seq {
+            self.toast_seq = self.banner_seq;
+            if let Some(banner) = &self.banner {
+                ui.toast(banner.text.clone());
+            }
+        }
+        if let Some(text) = self.pending_clipboard.take() {
+            ui.copy_text(text);
+        }
+    }
+
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        *self.waker_set.lock().unwrap() = Some(app.waker());
+        self.update_calls = self.update_calls.saturating_add(1);
+
+        if !self.tray_tried {
+            self.tray_tried = true;
+            let show = self.l10n.text("tray-show");
+            let quit = self.l10n.text("tray-quit");
+            match crate::tray::new_tray(show, quit) {
+                Ok(tray) => {
+                    tray.wake_with(app.waker());
+                    self.tray = Some(tray);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not create the system tray icon");
+                }
+            }
+        }
+
+        let mut commands = Vec::new();
+        if let Some(tray) = &self.tray {
+            while let Some(command) = crate::tray::poll(tray) {
+                commands.push(command);
+            }
+        }
+
+        self.drain_ui_events();
+
+        for command in commands {
+            match command {
+                crate::tray::TrayCommand::Show => {
+                    self.focus_window_requested = true;
+                }
+                crate::tray::TrayCommand::Quit => {
+                    app.quit();
+                    return;
+                }
+            }
+        }
+
+        if self.focus_window_requested {
+            self.focus_window_requested = false;
+            if app.windows().contains(&CpuiWindow::MAIN) {
+                app.focus_window(CpuiWindow::MAIN);
+            } else {
+                self.dialog_shown = None;
+                app.open_window(CpuiWindow::MAIN, crate::main_window_options());
+            }
+        }
+
+        if app.windows().is_empty() {
+            self.window_active = false;
+            if self.update_calls == 1 {
+                // Defensive: make sure the initial window exists even if the
+                // framework has not registered it yet.
+                app.open_window(CpuiWindow::MAIN, crate::main_window_options());
+            } else if self.prefs.close_action != CloseAction::Tray || self.tray.is_none() {
+                app.quit();
+            }
+        }
+    }
+
+    fn close_requested(&mut self, _window: Window) -> bool {
+        true
+    }
+}
+
 impl Root {
-    pub(crate) fn render_root(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if self.screen == crate::state::Screen::Login {
-            return self.render_login(window, cx);
-        }
-        self.render_shell(window, cx)
+    fn app_mark(ui: &mut Ui<'_>) {
+        Self::app_mark_size(ui, 22.0);
     }
 
-    fn render_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let page = self.page;
-        let rail = self.render_rail(window, cx);
-        let list = match page {
-            Page::Chats | Page::Contacts => Some(self.render_list(window, cx)),
-            _ => None,
-        };
-        let content = match page {
-            Page::Chats => self.render_chats(window, cx),
-            Page::Worlds => self.render_worlds(window, cx),
-            Page::Discover => self.render_discover(window, cx),
-            Page::Mods => self.render_mods(window, cx),
-            Page::Status => self.render_status(window, cx),
-            Page::Inventory => self.render_inventory(window, cx),
-            Page::Contacts => self.render_contacts_page(window, cx),
-            Page::Activity => self.render_activity(window, cx),
-            Page::Settings => self.render_settings(window, cx),
-        };
-
-        let titlebar = self.render_titlebar(cx);
-        let mut sheet = div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .flex()
-            .rounded_tl(px(theme::WINDOW_RADIUS))
-            .overflow_hidden()
-            .bg(theme::c(theme::RAIL));
-        if let Some(list) = list {
-            sheet = sheet.child(
-                div()
-                    .h_full()
-                    .flex_shrink_0()
-                    .rounded_tl(px(theme::WINDOW_RADIUS))
-                    .overflow_hidden()
-                    .child(list),
-            );
-            sheet = sheet.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .overflow_hidden()
-                    .child(content),
-            );
-        } else {
-            sheet = sheet.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .rounded_tl(px(theme::WINDOW_RADIUS))
-                    .overflow_hidden()
-                    .child(content),
-            );
-        }
-        let body = div().flex_1().min_h_0().flex().child(rail).child(sheet);
-
-        let mut root = div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .rounded(px(theme::WINDOW_RADIUS))
-            .overflow_hidden()
-            .bg(theme::c(theme::RAIL))
-            .font_family(theme::FONT)
-            .text_size(px(theme::FS_BODY))
-            .text_color(theme::c(theme::TEXT))
-            .child(titlebar)
-            .child(body);
-
-        let overlays = self.render_overlays(window, cx);
-        root = root.child(overlays);
-        root.into_any_element()
+    fn app_mark_size(ui: &mut Ui<'_>, size: f32) {
+        let t = ui.theme();
+        ui.container(
+            Style::row()
+                .w(size)
+                .h(size)
+                .rounded(if size > 26.0 { 7.0 } else { 6.0 })
+                .bg(t.accent)
+                .justify_center()
+                .items_center(),
+        )
+        .children(|ui| {
+            ui.text("R")
+                .text_size(size * 0.52)
+                .font_bold()
+                .text_color(t.accent_foreground);
+        });
     }
 
-    fn render_titlebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let me = self.me_person();
-        let settings_active = self.page == Page::Settings;
-        let conn = self.conn.clone();
-        let status_dot = if matches!(conn, ConnState::Connected | ConnState::Demo) {
-            online_status_color(self.online_status)
+    fn render_window_controls(&self, ui: &mut Ui<'_>) {
+        let maximized = ui.window_maximized();
+        if icon_button(ui, "minus", self.l10n.text("window-minimize")) {
+            ui.minimize_window();
+        }
+        let (max_icon, max_tip) = if maximized {
+            ("window-restore", self.l10n.text("window-restore"))
         } else {
-            conn.color()
+            ("window-maximize", self.l10n.text("window-maximize"))
         };
-        let menu_open = self.user_menu_open;
-        let avatar = me
-            .as_ref()
-            .map(|person| avatar(&self.avatars, person, 26.0).into_any_element())
-            .unwrap_or_else(|| {
-                div()
-                    .size(px(26.0))
-                    .rounded_full()
-                    .bg(theme::c(theme::CARD))
-                    .into_any_element()
-            });
+        if icon_button(ui, max_icon, max_tip) {
+            ui.set_window_maximized(!maximized);
+        }
+        if icon_button(ui, "x", self.l10n.text("window-close")) {
+            ui.request_close();
+        }
+    }
 
-        div()
-            .h(px(theme::TITLEBAR_HEIGHT))
-            .flex_shrink_0()
-            .flex()
+    fn render_status_bar(&self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        let conn_text = self.conn.label(&self.l10n);
+        let online = self.online_status_text(self.online_status);
+        let dot = self.status_dot_color();
+        let muted = t.muted_foreground;
+        let version = format!("Resonitex {}", env!("CARGO_PKG_VERSION"));
+        ui.row()
+            .w_fill()
+            .h(26)
+            .px(14)
+            .gap(7)
             .items_center()
-            .justify_between()
-            .px(px(10.0))
-            .bg(theme::c(theme::RAIL))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(icon_button(
-                        "titlebar-sidebar",
-                        "panel",
-                        15.0,
-                        theme::c(theme::TEXT_MUTED),
-                        cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)),
-                    ))
-                    .child(icon_button(
-                        "titlebar-refresh",
-                        "refresh",
-                        15.0,
-                        theme::c(theme::TEXT_MUTED),
-                        cx.listener(|this, _, _, cx| this.refresh_current_page(cx)),
-                    ))
-                    .child(div().w(px(10.0)))
-                    .child(
-                        div()
-                            .max_w(px(220.0))
-                            .truncate()
-                            .text_size(px(theme::FS_SMALL))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme::c(theme::TEXT_DIM))
-                            .child(self.page_label(self.page)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .id("titlebar-me")
-                            .relative()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(32.0))
-                            .rounded_full()
-                            .cursor_pointer()
-                            .when(menu_open, |el| el.bg(theme::c(theme::HOVER)))
-                            .hover(|s| s.bg(theme::c(theme::HOVER)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.user_menu_open = !this.user_menu_open;
-                                cx.notify();
-                            }))
-                            .child(avatar)
-                            .child(
-                                div()
-                                    .absolute()
-                                    .right(px(2.0))
-                                    .bottom(px(2.0))
-                                    .size(px(7.0))
-                                    .rounded_full()
-                                    .bg(status_dot)
-                                    .border_1()
-                                    .border_color(theme::c(theme::RAIL)),
-                            ),
-                    )
-                    .child(icon_button(
-                        "titlebar-settings",
-                        "settings",
-                        16.0,
-                        if settings_active {
-                            theme::c(theme::accent())
-                        } else {
-                            theme::c(theme::TEXT_MUTED)
-                        },
-                        cx.listener(|this, _, _, cx| this.set_page(Page::Settings, cx)),
-                    )),
-            )
-            .into_any_element()
+            .children(|ui| {
+                ui.container(Style::default().w(6).h(6).rounded(999.0).bg(dot));
+                ui.text(conn_text).text_size(11.0).text_color(muted);
+                ui.text("·").text_size(11.0).text_color(muted);
+                ui.text(online).text_size(11.0).text_color(muted);
+                ui.spacer();
+                ui.text(version).text_size(11.0).text_color(muted);
+            });
     }
 
-    fn render_rail(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let expanded = self.sidebar_expanded;
-        let width = self.sidebar_width();
-        let mut items = Vec::new();
-        for page in [
+    fn render_root(&mut self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        let frame_bg = theme::frame_color(&t);
+        if self.screen == crate::state::Screen::Login {
+            ui.column()
+                .fill()
+                .bg(frame_bg)
+                .border(1, t.border)
+                .children(|ui| {
+                    ui.container(
+                        Style::column()
+                            .fill()
+                            .m(6)
+                            .mb(0)
+                            .rounded(10.0)
+                            .bg(t.background)
+                            .border(1, t.border)
+                            .overflow_hidden(),
+                    )
+                    .children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .h(40)
+                            .px(10)
+                            .gap(8)
+                            .items_center()
+                            .drag_window()
+                            .children(|ui| {
+                                Self::app_mark(ui);
+                                ui.text("Resonitex").text_size(12.5).font_semibold();
+                                ui.spacer();
+                                self.render_window_controls(ui);
+                            });
+                        self.render_login(ui);
+                    });
+                    self.render_status_bar(ui);
+                });
+        } else {
+            self.render_shell(ui, frame_bg);
+        }
+        self.render_overlays(ui);
+    }
+
+    fn render_shell(&mut self, ui: &mut Ui<'_>, frame_bg: cpui::Color) {
+        let page = self.page;
+        let expansion = ui.animate_with(
+            "sidebar-expansion",
+            if self.sidebar_expanded { 1.0 } else { 0.0 },
+            Motion::new(0.18),
+        );
+        let sidebar_width = 52.0 + (220.0 - 52.0) * expansion;
+        let t = ui.theme();
+        let page_title = self.page_label(page);
+
+        ui.column()
+            .fill()
+            .bg(frame_bg)
+            .border(1, t.border)
+            .children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .h(cpui::Sizing::Grow(1.0))
+                    .min_h(0)
+                    .px(6)
+                    .pt(6)
+                    .gap(6)
+                    .children(|ui| {
+                        // Winc-style sidebar card: full height from the top margin
+                        // to the status bar, with its own 40px drag strip.
+                        ui.container(
+                            Style::column()
+                                .w(sidebar_width)
+                                .h_fill()
+                                .rounded(10.0)
+                                .bg(t.background)
+                                .border(1, t.border)
+                                .overflow_hidden(),
+                        )
+                        .children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .h(40)
+                                .px(8)
+                                .gap(7)
+                                .items_center()
+                                .drag_window()
+                                .children(|ui| {
+                                    Self::app_mark(ui);
+                                    if expansion > 0.55 {
+                                        ui.text("Resonitex")
+                                            .text_size(12.5)
+                                            .font_semibold()
+                                            .truncate();
+                                    }
+                                });
+                            self.render_rail(ui, expansion);
+                        });
+
+                        // Main card: 40px top bar + list/content split.
+                        ui.container(
+                            Style::column()
+                                .w_fill()
+                                .h_fill()
+                                .min_w(0)
+                                .rounded(10.0)
+                                .bg(t.background)
+                                .border(1, t.border)
+                                .overflow_hidden(),
+                        )
+                        .children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .h(40)
+                                .px(8)
+                                .gap(4)
+                                .items_center()
+                                .drag_window()
+                                .children(|ui| {
+                                    if icon_button(ui, "panel", self.l10n.text("rail-collapse")) {
+                                        self.toggle_sidebar();
+                                    }
+                                    ui.text(page_title.clone())
+                                        .text_size(12.5)
+                                        .font_medium()
+                                        .muted()
+                                        .truncate();
+                                    ui.spacer();
+                                    self.render_window_controls(ui);
+                                });
+
+                            ui.row().w_fill().h_fill().min_h(0).children(|ui| {
+                                if matches!(page, Page::Chats | Page::Contacts) {
+                                    ui.column().w(304).h_fill().children(|ui| {
+                                        self.render_list(ui);
+                                    });
+                                    ui.container(Style::default().w(1).h_fill().bg(t.border));
+                                }
+                                let elapsed = self.page_started.elapsed().as_secs_f32();
+                                let progress = (elapsed / 0.16).clamp(0.0, 1.0);
+                                if progress < 1.0 {
+                                    ui.request_repaint_after(Duration::from_millis(16));
+                                }
+                                let eased = 1.0 - (1.0 - progress).powi(3);
+                                let opacity = 0.55 + 0.45 * eased;
+                                ui.column().w_fill().h_fill().min_w(0).children(|ui| {
+                                    ui.container(Style::column().fill().opacity(opacity))
+                                        .children(|ui| match page {
+                                            Page::Chats => self.render_chats(ui),
+                                            Page::Worlds => self.render_worlds(ui),
+                                            Page::Discover => self.render_discover(ui),
+                                            Page::Mods => self.render_mods(ui),
+                                            Page::Status => self.render_status(ui),
+                                            Page::Inventory => self.render_inventory(ui),
+                                            Page::Contacts => self.render_contacts_page(ui),
+                                            Page::Activity => self.render_activity(ui),
+                                            Page::Settings => self.render_settings(ui),
+                                        });
+                                });
+                            });
+                        });
+                    });
+                self.render_status_bar(ui);
+            });
+    }
+
+    fn render_rail(&mut self, ui: &mut Ui<'_>, expansion: f32) {
+        let mut selected = self.page;
+        let show_text = expansion > 0.55;
+        let text_opacity = ((expansion - 0.45) / 0.45).clamp(0.0, 1.0);
+        let pages = [
             Page::Chats,
+            Page::Contacts,
             Page::Worlds,
             Page::Discover,
-            Page::Mods,
-            Page::Status,
             Page::Inventory,
-            Page::Contacts,
+            Page::Mods,
             Page::Activity,
-        ] {
-            let active = self.page == page;
-            let id = match page {
-                Page::Chats => "rail-chats",
-                Page::Worlds => "rail-worlds",
-                Page::Discover => "rail-discover",
-                Page::Status => "rail-status",
-                Page::Inventory => "rail-inventory",
-                Page::Contacts => "rail-contacts",
-                Page::Mods => "rail-mods",
-                Page::Activity => "rail-activity",
-                Page::Settings => "rail-settings",
-            };
-            let label = self.page_label(page);
-            let badge = if page == Page::Chats {
-                self.unread_total()
-            } else if page == Page::Mods {
-                self.mods_prereq_alert_count()
-            } else {
-                0
-            };
-            let mut item = div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .h(px(42.0))
-                .rounded_full()
-                .cursor_pointer()
-                .when(expanded, |el| el.w_full().px(px(12.0)))
-                .when(!expanded, |el| el.w(px(40.0)).justify_center())
-                .when(active, |el| el.bg(theme::c(theme::accent_wash())))
-                .when(!active, |el| el.hover(|s| s.bg(theme::c(theme::HOVER))))
-                .on_click(cx.listener(move |this, _, _, cx| this.set_page(page, cx)))
-                .child(icon(
-                    page.icon(),
-                    18.0,
-                    if active {
-                        theme::c(theme::accent())
+            Page::Status,
+        ];
+        let t = ui.theme();
+        ui.column().fill().p(8).pt(2).gap(2).children(|ui| {
+            ui.column().w_fill().gap(2).children(|ui| {
+                for page in pages {
+                    let label = self.page_label(page);
+                    let badge = if page == Page::Chats {
+                        self.unread_total()
+                    } else if page == Page::Mods {
+                        self.mods_prereq_alert_count()
                     } else {
-                        theme::c(theme::TEXT_MUTED)
-                    },
-                ));
-            if expanded {
-                item = item
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(theme::FS_SMALL))
-                            .text_color(if active {
-                                theme::c(theme::TEXT)
-                            } else {
-                                theme::c(theme::TEXT_DIM)
-                            })
-                            .child(label),
-                    )
-                    .when(badge > 0, |el| {
-                        el.child(crate::ui::widgets::badge(
-                            badge.min(99).to_string(),
-                            theme::accent(),
-                            theme::on_accent(),
-                        ))
-                    });
+                        0
+                    };
+                    let active = selected == page;
+                    if self.nav_item(ui, page, label, badge, active, show_text, text_opacity) {
+                        selected = page;
+                    }
+                }
+            });
+            ui.spacer();
+            ui.row().w_fill().px(8).children(|ui| {
+                ui.container(Style::default().w_fill().h(1).bg(t.border));
+            });
+            let active = selected == Page::Settings;
+            let label = self.l10n.text("settings-title");
+            if self.nav_item(
+                ui,
+                Page::Settings,
+                label,
+                0,
+                active,
+                show_text,
+                text_opacity,
+            ) {
+                selected = Page::Settings;
             }
-            if !expanded && badge > 0 {
-                item = item.child(
-                    div()
+            self.render_account_footer(ui, show_text, text_opacity);
+        });
+        if selected != self.page {
+            self.set_page(selected);
+        }
+    }
+
+    fn nav_item(
+        &self,
+        ui: &mut Ui<'_>,
+        page: Page,
+        label: String,
+        badge: u32,
+        active: bool,
+        show_text: bool,
+        text_opacity: f32,
+    ) -> bool {
+        let t = ui.theme();
+        let active_bg = t.muted;
+        let hover_bg = t.muted;
+        let icon_color = if active { t.accent } else { t.muted_foreground };
+        let text_color = if active {
+            t.foreground
+        } else {
+            t.muted_foreground
+        };
+        let icon_name = map_icon(page.icon());
+        let row = if show_text {
+            ui.row()
+                .w_fill()
+                .h(34)
+                .px(8)
+                .gap(8)
+                .items_center()
+                .rounded(6.0)
+                .when(active, |c| c.bg(active_bg))
+                .when(!active, |c| c.hover(move |s| s.bg(hover_bg)))
+        } else {
+            ui.row()
+                .w_fill()
+                .h(36)
+                .px(0)
+                .gap(0)
+                .justify_center()
+                .items_center()
+                .rounded(8.0)
+                .when(active, |c| c.bg(active_bg))
+                .when(!active, |c| c.hover(move |s| s.bg(hover_bg)))
+        };
+        let (_, response) = row.children_with_response(|ui| {
+            if show_text && active {
+                ui.container(Style::default().w(3).h(15).rounded(2.0).bg(t.accent));
+            }
+            crate::ui::widgets::icon(
+                ui,
+                page.icon(),
+                if show_text { 16.0 } else { 18.0 },
+                icon_color,
+            );
+            if show_text {
+                ui.container(Style::default().opacity(text_opacity))
+                    .children(|ui| {
+                        ui.row().w_fill().gap(6).items_center().children(|ui| {
+                            ui.text(label.clone())
+                                .text_sm()
+                                .text_color(text_color)
+                                .when(active, |el| el.font_medium())
+                                .truncate();
+                            if badge > 0 {
+                                ui.spacer();
+                                ui.badge(badge.min(99)).warning();
+                            }
+                        });
+                    });
+            } else if badge > 0 {
+                ui.container(
+                    Style::default()
+                        .w(6)
+                        .h(6)
+                        .rounded(999.0)
+                        .bg(t.accent)
+                        .border(2, t.background)
                         .absolute()
-                        .top(px(7.0))
-                        .right(px(7.0))
-                        .size(px(6.0))
-                        .rounded_full()
-                        .bg(theme::c(theme::accent())),
+                        .top(5)
+                        .right(5),
                 );
             }
-            items.push(item.into_any_element());
-        }
+        });
+        let _ = icon_name;
+        response.clicked()
+    }
 
-        div()
-            .w(px(width))
-            .h_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .px(px(8.0))
-            .pt(px(0.0))
-            .pb(px(8.0))
-            .gap(px(3.0))
-            .bg(theme::c(theme::RAIL))
-            .children(items)
-            .into_any_element()
+    fn render_account_footer(&mut self, ui: &mut Ui<'_>, show_text: bool, text_opacity: f32) {
+        let t = ui.theme();
+        let person = self.me_person();
+        let name = person
+            .as_ref()
+            .map(|p| crate::ui::rtf::plain_text(&p.display_name))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.l10n.text("common-signed-in"));
+        let status = if matches!(self.conn, ConnState::Connected | ConnState::Demo) {
+            self.online_status_text(self.online_status)
+        } else {
+            self.conn.label(&self.l10n)
+        };
+        let dot = self.status_dot_color();
+        let hover_bg = t.muted;
+        let row = if show_text {
+            ui.row()
+                .w_fill()
+                .h(44)
+                .px(8)
+                .gap(8)
+                .items_center()
+                .rounded(6.0)
+                .hover(move |s| s.bg(hover_bg))
+        } else {
+            ui.row()
+                .w_fill()
+                .h(40)
+                .px(0)
+                .gap(0)
+                .justify_center()
+                .items_center()
+                .rounded(6.0)
+                .hover(move |s| s.bg(hover_bg))
+        };
+        let (_, trigger) = row.children_with_response(|ui| {
+            if !show_text {
+                ui.container(
+                    Style::default()
+                        .w(36)
+                        .h(36)
+                        .rounded(999.0)
+                        .justify_center()
+                        .items_center(),
+                )
+                .children(|ui| {
+                    if let Some(person) = &person {
+                        avatar(ui, &self.avatars, person, 28.0, true);
+                    } else {
+                        ui.container(Style::default().w(28).h(28).rounded(999.0).bg(t.muted));
+                    }
+                    ui.container(
+                        Style::default()
+                            .w(8)
+                            .h(8)
+                            .rounded(999.0)
+                            .bg(dot)
+                            .border(2, t.background)
+                            .absolute()
+                            .bottom(3)
+                            .right(3),
+                    );
+                });
+            } else if let Some(person) = &person {
+                avatar(ui, &self.avatars, person, 28.0, true);
+            } else {
+                ui.container(Style::default().w(28).h(28).rounded(999.0).bg(t.muted));
+            }
+            if show_text {
+                ui.container(Style::default().opacity(text_opacity))
+                    .children(|ui| {
+                        ui.column().w_fill().gap(0).children(|ui| {
+                            ui.text(name.clone()).text_sm().font_medium().truncate();
+                            ui.row().gap(5).items_center().children(|ui| {
+                                ui.container(Style::default().w(5).h(5).rounded(999.0).bg(dot));
+                                ui.text(status.clone()).text_size(10.0).muted().truncate();
+                            });
+                        });
+                    });
+            }
+        });
+        ui.dropdown_menu(&trigger).children(|ui| {
+            for status in [
+                OnlineStatus::Sociable,
+                OnlineStatus::Online,
+                OnlineStatus::Away,
+                OnlineStatus::Busy,
+                OnlineStatus::Invisible,
+            ] {
+                let text = self.online_status_text(status);
+                if ui.menu_item(text).clicked() {
+                    self.set_online_status(status);
+                }
+            }
+            ui.menu_separator();
+            if ui.menu_item(self.l10n.text("menu-copy-id")).clicked() {
+                let id = self.me_id.clone();
+                self.copy_to_clipboard(id);
+            }
+            if ui.menu_item(self.l10n.text("common-sign-out")).clicked() {
+                self.logout_stored();
+            }
+        });
+    }
+
+    fn status_dot_color(&self) -> cpui::Color {
+        if matches!(self.conn, ConnState::Connected | ConnState::Demo) {
+            self.online_status_color(self.online_status)
+        } else {
+            self.conn.color()
+        }
+    }
+
+    fn render_list(&mut self, ui: &mut Ui<'_>) {
+        match self.page {
+            Page::Chats => self.render_thread_list(ui),
+            Page::Contacts => self.render_contact_list(ui),
+            _ => {}
+        }
     }
 
     fn online_status_text(&self, status: OnlineStatus) -> String {
@@ -336,6 +617,15 @@ impl Root {
             OnlineStatus::Sociable => "presence-sociable",
             OnlineStatus::Offline => "presence-offline",
         })
+    }
+
+    fn online_status_color(&self, status: OnlineStatus) -> cpui::Color {
+        match status {
+            OnlineStatus::Sociable | OnlineStatus::Online => theme::c(theme::GREEN),
+            OnlineStatus::Away => theme::c(theme::YELLOW),
+            OnlineStatus::Busy => theme::c(theme::RED),
+            OnlineStatus::Invisible | OnlineStatus::Offline => theme::c(theme::TEXT_FAINT),
+        }
     }
 
     fn page_label(&self, page: Page) -> String {
@@ -352,431 +642,308 @@ impl Root {
         })
     }
 
-    fn render_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        match self.page {
-            Page::Chats => self.render_thread_list(window, cx),
-            Page::Contacts => self.render_contact_list(window, cx),
-            _ => div().into_any_element(),
+    fn dialog_key(&self) -> Option<&'static str> {
+        match &self.dialog {
+            Dialog::None => None,
+            Dialog::AddContact => Some("add-contact"),
+            Dialog::RemoveContact { .. } => Some("remove-contact"),
+            Dialog::ClearHistory => Some("clear-history"),
+            Dialog::NewFolder => Some("new-folder"),
+            Dialog::DeleteRecord { .. } => Some("delete-record"),
+            Dialog::GameMigration => Some("game-migration"),
+            Dialog::UninstallMod { .. } => Some("uninstall-mod"),
         }
     }
 
-    fn render_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let mut layer = div().absolute().top_0().left_0().size_full().child(div());
-
-        if self.user_menu_open {
-            let backdrop = div()
-                .id("menu-backdrop")
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.user_menu_open = false;
-                    cx.notify();
-                }));
-            layer = layer
-                .child(backdrop)
-                .child(self.render_user_menu(window, cx));
+    fn render_overlays(&mut self, ui: &mut Ui<'_>) {
+        let key = self.dialog_key();
+        if key != self.dialog_shown {
+            if let Some(old) = self.dialog_shown {
+                ui.close_dialog(old);
+            }
+            if let Some(new) = key {
+                ui.open_dialog(new);
+            }
+            self.dialog_shown = key;
         }
+        let Some(key) = key else {
+            return;
+        };
 
-        if !matches!(self.dialog, Dialog::None) {
-            let dialog = match self.dialog.clone() {
-                Dialog::AddContact => self.render_add_dialog(window, cx),
-                Dialog::RemoveContact { peer_id } => self.render_remove_dialog(&peer_id, cx),
-                Dialog::ClearHistory => self.render_clear_history_dialog(cx),
-                Dialog::NewFolder => self.render_new_folder_dialog(window, cx),
-                Dialog::DeleteRecord { id } => self.render_delete_record_dialog(&id, cx),
-                Dialog::GameMigration => self.render_game_migration_dialog(window, cx),
-                Dialog::UninstallMod { mod_id } => self.render_uninstall_mod_dialog(&mod_id, cx),
-                Dialog::None => div().into_any_element(),
-            };
-            layer = layer.child(dialog);
-        }
-
-        if let Some(banner) = self.banner.clone() {
-            let (bg, border, fg, icon_name) = match banner.tone {
-                BannerTone::Info => (theme::CARD, theme::BORDER_STRONG, theme::TEXT, "check"),
-                BannerTone::Error => (theme::DARK_RED, theme::SUB_RED, theme::RED, "alert"),
-            };
-            layer = layer.child(
-                div()
-                    .absolute()
-                    .top(px(theme::TITLEBAR_HEIGHT + 8.0))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .id("banner")
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .h(px(36.0))
-                            .px(px(14.0))
-                            .rounded_full()
-                            .bg(theme::c(bg))
-                            .border_1()
-                            .border_color(theme::c(border))
-                            .text_size(px(theme::FS_SMALL))
-                            .text_color(theme::c(fg))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| this.dismiss_banner(cx)))
-                            .child(icon(icon_name, 13.0, theme::c(fg)))
-                            .child(rtf_label(
-                                &banner.text,
-                                RtfOptions::new(theme::FS_SMALL, 16.0, fg),
-                            )),
-                    ),
-            );
-        }
-
-        layer.into_any_element()
-    }
-
-    fn render_user_menu(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let me = self.me.clone();
-        let name = me
-            .as_ref()
-            .map(|u| u.display_name().to_string())
-            .unwrap_or_else(|| self.l10n.text("common-signed-in"));
-        let username = me
-            .as_ref()
-            .map(|u| format!("@{}", u.username))
-            .unwrap_or_default();
-        let user_id = self.me_id.clone();
-        let copy_id = user_id.clone();
-
-        div()
-            .absolute()
-            .right(px(12.0))
-            .top(px(theme::TITLEBAR_HEIGHT + 8.0))
-            .w(px(236.0))
-            .flex()
-            .flex_col()
-            .p(px(6.0))
-            .rounded(px(theme::RADIUS_LG))
-            .bg(theme::c(theme::PANEL))
-            .border_1()
-            .border_color(theme::c(theme::BORDER_STRONG))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .child(
-                        div().w_full().min_w_0().child(rtf_label(
-                            &name,
-                            RtfOptions::new(theme::FS_BODY, 18.0, theme::TEXT)
-                                .weight(gpui::FontWeight::SEMIBOLD)
-                                .truncate(true),
-                        )),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(theme::FS_SMALL))
-                            .text_color(theme::c(theme::TEXT_MUTED))
-                            .child(username),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .size(px(6.0))
-                                    .rounded_full()
-                                    .bg(online_status_color(self.online_status)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(theme::FS_MICRO))
-                                    .text_color(theme::c(theme::TEXT_FAINT))
-                                    .child(self.online_status_text(self.online_status)),
-                            ),
-                    ),
-            )
-            .child(div().h(px(1.0)).bg(theme::c(theme::BORDER)).mx(px(6.0)))
-            .child(
-                div()
-                    .px(px(10.0))
-                    .pt(px(7.0))
-                    .pb(px(2.0))
-                    .child(section_label(self.l10n.text("menu-status"))),
-            )
-            .children(
-                [
-                    OnlineStatus::Sociable,
-                    OnlineStatus::Online,
-                    OnlineStatus::Away,
-                    OnlineStatus::Busy,
-                    OnlineStatus::Invisible,
-                ]
-                .into_iter()
-                .map(|status| {
-                    let active = self.online_status == status;
-                    status_menu_row(
-                        status,
-                        self.online_status_text(status),
-                        active,
-                        cx.listener(move |this, _, _, cx| this.set_online_status(status, cx)),
-                    )
-                }),
-            )
-            .child(div().h(px(1.0)).bg(theme::c(theme::BORDER)).mx(px(6.0)))
-            .child(menu_row(
-                "menu-copy-id",
-                "copy",
-                self.l10n.text("menu-copy-id"),
-                move |_, _, app| {
-                    app.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()));
-                },
-            ))
-            .child(menu_row(
-                "menu-signout",
-                "logout",
-                self.l10n.text("common-sign-out"),
-                cx.listener(|this, _, _, cx| this.logout_stored(cx)),
-            ))
-            .into_any_element()
-    }
-
-    fn render_clear_history_dialog(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        dialog_panel(
-            self.l10n.text("dialog-clear-history-title"),
-            div()
-                .text_size(px(12.5))
-                .line_height(px(19.0))
-                .text_color(theme::c(theme::TEXT_DIM))
-                .child(self.l10n.text("dialog-clear-history-body"))
-                .into_any_element(),
-            div()
-                .flex()
-                .justify_end()
-                .gap(px(8.0))
-                .child(crate::ui::widgets::secondary_button(
-                    "dialog-cancel-clear",
-                    self.l10n.text("common-cancel"),
-                    cx.listener(|this, _, _, cx| {
-                        this.dialog = Dialog::None;
-                        cx.notify();
-                    }),
-                ))
-                .child(crate::ui::widgets::danger_button(
-                    "dialog-confirm-clear",
-                    self.l10n.text("dialog-clear-history-confirm"),
-                    cx.listener(|this, _, _, cx| {
-                        this.clear_history(cx);
-                        this.dialog = Dialog::None;
-                        cx.notify();
-                    }),
-                ))
-                .into_any_element(),
-            cx,
-        )
-    }
-
-    fn render_remove_dialog(&mut self, peer_id: &str, cx: &mut Context<Self>) -> AnyElement {
-        let person = self.people.get(peer_id);
-        let name = person
-            .map(|p| p.display_name.clone())
-            .unwrap_or_else(|| peer_id.to_string());
-        let peer = peer_id.to_string();
-        dialog_panel(
-            self.l10n.text("dialog-remove-title"),
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .text_color(theme::c(theme::TEXT_DIM))
-                        .child(
-                            self.l10n
-                                .text_with("dialog-remove-body", &[("name", name.as_str())]),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .line_height(px(18.0))
-                        .text_color(theme::c(theme::TEXT_MUTED))
-                        .child(self.l10n.text("dialog-remove-note")),
-                )
-                .into_any_element(),
-            div()
-                .flex()
-                .justify_end()
-                .gap(px(8.0))
-                .child(crate::ui::widgets::secondary_button(
-                    "dialog-cancel-remove",
-                    self.l10n.text("common-cancel"),
-                    cx.listener(|this, _, _, cx| {
-                        this.dialog = Dialog::None;
-                        cx.notify();
-                    }),
-                ))
-                .child(crate::ui::widgets::danger_button(
-                    "dialog-confirm-remove",
-                    self.l10n.text("common-remove"),
-                    cx.listener(move |this, _, _, cx| {
-                        this.contact_action(&peer, crate::net::ContactAction::Remove, cx);
-                    }),
-                ))
-                .into_any_element(),
-            cx,
-        )
-    }
-
-    pub(crate) fn me_person(&self) -> Option<Person> {
-        self.me.as_ref().map(|user| Person {
-            id: user.id.clone(),
-            username: user.username.clone(),
-            display_name: user.display_name().to_string(),
-            icon_url: user.profile.as_ref().and_then(|p| p.icon_asset_url()),
-            registered_at: user.registration_date,
-            contact: None,
-            meta: Default::default(),
-            presence: None,
-        })
-    }
-}
-
-fn online_status_color(status: OnlineStatus) -> Rgba {
-    theme::c(match status {
-        OnlineStatus::Away => theme::YELLOW,
-        OnlineStatus::Busy => theme::RED,
-        OnlineStatus::Online => theme::GREEN,
-        OnlineStatus::Sociable => theme::BLUE,
-        OnlineStatus::Invisible | OnlineStatus::Offline => theme::TEXT_FAINT,
-    })
-}
-
-fn status_menu_row(
-    status: OnlineStatus,
-    label: impl Into<gpui::SharedString>,
-    active: bool,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> AnyElement {
-    let label: gpui::SharedString = label.into();
-    div()
-        .id(gpui::ElementId::Name(
-            format!("menu-status-{}", status.code()).into(),
-        ))
-        .flex()
-        .items_center()
-        .gap(px(8.0))
-        .h(px(34.0))
-        .px(px(12.0))
-        .rounded_full()
-        .cursor_pointer()
-        .when(active, |el| el.bg(theme::c(theme::accent_wash())))
-        .when(!active, |el| el.hover(|s| s.bg(theme::c(theme::HOVER))))
-        .on_click(on_click)
-        .child(
-            div()
-                .size(px(7.0))
-                .rounded_full()
-                .bg(online_status_color(status)),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(px(theme::FS_SMALL))
-                .text_color(if active {
-                    theme::c(theme::TEXT)
-                } else {
-                    theme::c(theme::TEXT_DIM)
-                })
-                .child(label),
-        )
-        .when(active, |el| {
-            el.child(icon("check", 11.0, theme::c(theme::accent())))
-        })
-        .into_any_element()
-}
-
-fn menu_row(
-    id: &'static str,
-    icon_name: &'static str,
-    label: impl Into<gpui::SharedString>,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> AnyElement {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap(px(9.0))
-        .h(px(34.0))
-        .px(px(12.0))
-        .rounded_full()
-        .cursor_pointer()
-        .text_size(px(theme::FS_SMALL))
-        .text_color(theme::c(theme::TEXT_DIM))
-        .hover(|s| s.bg(theme::c(theme::HOVER)))
-        .on_click(on_click)
-        .child(icon(icon_name, 14.0, theme::c(theme::TEXT_MUTED)))
-        .child(label.into())
-        .into_any_element()
-}
-
-pub(crate) fn dialog_panel(
-    title: impl Into<gpui::SharedString>,
-    body: AnyElement,
-    actions: AnyElement,
-    cx: &mut Context<Root>,
-) -> AnyElement {
-    div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(theme::alpha(theme::OVERLAY, 0.55))
-        .child(
-            div()
-                .w(px(460.0))
-                .max_h(px(560.0))
-                .flex()
-                .flex_col()
-                .gap(px(16.0))
-                .p(px(22.0))
-                .rounded(px(theme::RADIUS_XL))
-                .bg(theme::c(theme::PANEL))
-                .border_1()
-                .border_color(theme::c(theme::BORDER_STRONG))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(17.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child(title.into()),
+        match self.dialog.clone() {
+            Dialog::AddContact => {
+                if ui.is_dialog_open(key) {
+                    ui.dialog(key)
+                        .title(self.l10n.text("common-add-contact"))
+                        .children(|ui| {
+                            let hint = self.l10n.text("contacts-add-hint");
+                            ui.text(hint).muted().text_sm();
+                            let input = ui
+                                .text_input(&mut self.add_search)
+                                .placeholder(self.l10n.text("placeholder-add-search"))
+                                .autofocus();
+                            if input.changed() {
+                                self.queue_add_search();
+                            }
+                            if self.add_busy {
+                                ui.row().children(|ui| {
+                                    ui.spinner();
+                                });
+                            }
+                            for user in self.add_results.clone() {
+                                let name = user.display_name().to_string();
+                                let username = user.username.clone();
+                                if ui
+                                    .button(format_args!("{name} ({username})"))
+                                    .w_fill()
+                                    .clicked()
+                                {
+                                    self.contact_action(&user.id, crate::net::ContactAction::Add);
+                                }
+                            }
+                            ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                                if ui.button(self.l10n.text("common-cancel")).clicked() {
+                                    self.dialog = Dialog::None;
+                                }
+                            });
+                        });
+                }
+                if ui.dialog_dismissed(key) {
+                    self.dialog = Dialog::None;
+                    self.dialog_shown = None;
+                }
+            }
+            Dialog::RemoveContact { peer_id } => {
+                let title = self.l10n.text("dialog-remove-title");
+                let name = self
+                    .people
+                    .get(&peer_id)
+                    .map(|p| crate::ui::rtf::plain_text(&p.display_name))
+                    .unwrap_or_else(|| peer_id.clone());
+                let body = self
+                    .l10n
+                    .text_with("dialog-remove-body", &[("name", name.as_str())]);
+                let dialog = ui
+                    .alert_dialog(key, title)
+                    .description(body)
+                    .confirm(self.l10n.text("common-remove"))
+                    .danger();
+                if dialog.confirmed() {
+                    self.contact_action(&peer_id, crate::net::ContactAction::Remove);
+                    ui.close_dialog(key);
+                    self.dialog = Dialog::None;
+                    self.dialog_shown = None;
+                }
+                if ui.dialog_dismissed(key) {
+                    self.dialog = Dialog::None;
+                    self.dialog_shown = None;
+                }
+            }
+            Dialog::ClearHistory => {
+                let title = self.l10n.text("dialog-clear-history-title");
+                let body = self.l10n.text("dialog-clear-history-body");
+                let dialog = ui
+                    .alert_dialog(key, title)
+                    .description(body)
+                    .confirm(self.l10n.text("dialog-clear-history-confirm"))
+                    .danger();
+                if dialog.confirmed() {
+                    self.clear_history();
+                    ui.close_dialog(key);
+                    self.dialog = Dialog::None;
+                    self.dialog_shown = None;
+                }
+                if ui.dialog_dismissed(key) {
+                    self.dialog = Dialog::None;
+                    self.dialog_shown = None;
+                }
+            }
+            Dialog::NewFolder => {
+                if ui.is_dialog_open(key) {
+                    ui.dialog(key)
+                        .title(self.l10n.text("inventory-new-folder"))
+                        .children(|ui| {
+                            let body = self.l10n.text("inventory-new-folder-body");
+                            ui.text(body).muted().text_sm();
+                            let submitted = ui
+                                .text_input(&mut self.folder_input)
+                                .placeholder(self.l10n.text("placeholder-folder-name"))
+                                .autofocus()
+                                .submitted();
+                            if submitted {
+                                self.create_folder();
+                            }
+                            ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                                if ui.button(self.l10n.text("common-cancel")).clicked() {
+                                    self.dialog = Dialog::None;
+                                }
+                                if ui
+                                    .button(self.l10n.text("inventory-create-folder"))
+                                    .primary()
+                                    .clicked()
+                                {
+                                    self.create_folder();
+                                }
+                            });
+                        });
+                }
+                if ui.dialog_dismissed(key) {
+                    self.dialog = Dialog::None;
+                    self.dialog_shown = None;
+                }
+            }
+            Dialog::DeleteRecord { id } => {
+                if ui.is_dialog_open(key) {
+                    ui.dialog(key)
+                        .title(self.l10n.text("inventory-delete-title"))
+                        .children(|ui| {
+                            let is_folder = self
+                                .inventory_records
+                                .iter()
+                                .find(|r| r.id == id)
+                                .is_some_and(resonite_api::models::Record::is_directory);
+                            let name = self
+                                .inventory_records
+                                .iter()
+                                .find(|r| r.id == id)
+                                .map(|r| crate::ui::rtf::plain_text(&r.name))
+                                .unwrap_or_else(|| id.clone());
+                            if is_folder {
+                                ui.text(self.l10n.text("inventory-delete-folder-body"))
+                                    .muted()
+                                    .text_sm();
+                                ui.text_input(&mut self.delete_confirm)
+                                    .placeholder(self.l10n.text("placeholder-delete-confirm"))
+                                    .autofocus();
+                            } else {
+                                let body = self
+                                    .l10n
+                                    .text_with("inventory-delete-body", &[("name", name.as_str())]);
+                                ui.text(body).muted().text_sm();
+                            }
+                            let typed = self.delete_confirm.trim().to_string();
+                            let can_delete = !is_folder
+                                || typed
+                                    .eq_ignore_ascii_case(crate::inventory::DELETE_CONFIRMATION);
+                            ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                                if ui.button(self.l10n.text("common-cancel")).clicked() {
+                                    self.dialog = Dialog::None;
+                                }
+                                if ui
+                                    .button(self.l10n.text("common-delete"))
+                                    .danger()
+                                    .disabled(!can_delete)
+                                    .clicked()
+                                {
+                                    self.delete_inventory_record(id.clone());
+                                }
+                            });
+                        });
+                }
+                if ui.dialog_dismissed(key) {
+                    self.dialog = Dialog::None;
+                    self.dialog_shown = None;
+                }
+            }
+            Dialog::GameMigration => {
+                if ui.is_dialog_open(key) {
+                    let options = self.game_options();
+                    let data = options.data_path.clone();
+                    let cache = options.cache_path.clone();
+                    let phrase = self.l10n.text("game-migration-confirm-phrase");
+                    ui.dialog(key)
+                        .title(self.l10n.text("game-migration-dialog-title"))
+                        .children(|ui| {
+                            let body = self.l10n.text_with(
+                                "game-migration-dialog-body",
+                                &[("data", data.as_str()), ("cache", cache.as_str())],
+                            );
+                            ui.text(body).text_sm();
+                            let hint = self.l10n.text_with(
+                                "game-migration-dialog-hint",
+                                &[("phrase", phrase.as_str())],
+                            );
+                            ui.text(hint).muted().text_sm();
+                            ui.text_input(&mut self.game_migration_phrase)
+                                .placeholder(self.l10n.text("game-migration-confirm-phrase"))
+                                .autofocus();
+                            if self.game_migration.running {
+                                let label = self.game_migration.label.clone();
+                                ui.text(label).text_sm();
+                                let progress = if self.game_migration.total == 0 {
+                                    None
+                                } else {
+                                    Some(
+                                        self.game_migration.copied as f64
+                                            / self.game_migration.total as f64,
+                                    )
+                                };
+                                ui.progress(progress);
+                            }
+                            if let Some(error) = self.game_migration.error.clone() {
+                                let danger = ui.theme().danger;
+                                ui.text(error).text_color(danger).text_sm();
+                            }
+                            ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                                if ui
+                                    .button(self.l10n.text("common-cancel"))
+                                    .disabled(self.game_migration.running)
+                                    .clicked()
+                                {
+                                    self.dialog = Dialog::None;
+                                }
+                                if ui
+                                    .button(self.l10n.text("game-migration-start"))
+                                    .primary()
+                                    .disabled(self.game_migration.running)
+                                    .clicked()
+                                {
+                                    self.confirm_game_migration();
+                                }
+                            });
+                        });
+                }
+                if ui.dialog_dismissed(key) && !self.game_migration.running {
+                    self.dialog = Dialog::None;
+                    self.dialog_shown = None;
+                }
+            }
+            Dialog::UninstallMod { mod_id } => {
+                let title = self.l10n.text("mods-uninstall-confirm-title");
+                let (name, version) = self
+                    .mods_map
+                    .get(&mod_id)
+                    .map(|m| {
+                        (
+                            m.name.clone(),
+                            m.installed_version
+                                .as_ref()
+                                .map(|v| v.to_string())
+                                .unwrap_or_default(),
                         )
-                        .child(icon_button(
-                            "dialog-close",
-                            "x",
-                            14.0,
-                            theme::c(theme::TEXT_MUTED),
-                            cx.listener(|this, _, _, cx| {
-                                this.dialog = Dialog::None;
-                                cx.notify();
-                            }),
-                        )),
-                )
-                .child(body)
-                .child(actions),
-        )
-        .into_any_element()
+                    })
+                    .unwrap_or((mod_id.clone(), String::new()));
+                let body = self.l10n.text_with(
+                    "mods-uninstall-confirm-body",
+                    &[("name", name.as_str()), ("version", version.as_str())],
+                );
+                let dialog = ui
+                    .alert_dialog(key, title)
+                    .description(body)
+                    .confirm(self.l10n.text("mods-uninstall"))
+                    .danger();
+                if dialog.confirmed() {
+                    self.uninstall_mod(&mod_id);
+                    ui.close_dialog(key);
+                    self.dialog = Dialog::None;
+                    self.dialog_shown = None;
+                }
+                if ui.dialog_dismissed(key) {
+                    self.dialog = Dialog::None;
+                    self.dialog_shown = None;
+                }
+            }
+            Dialog::None => {}
+        }
+    }
 }

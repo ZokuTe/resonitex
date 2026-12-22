@@ -1,27 +1,42 @@
 use chrono::{Datelike, Local};
-use gpui::{AnyElement, Context, ObjectFit, Window, div, img, prelude::*, px};
+use cpui::{Style, Ui};
 
 use crate::events::Event;
 use crate::format;
 use crate::state::{ActivityFilter, ActivityTab, Page, Root};
 use crate::theme;
-use crate::ui::rtf::{RtfOptions, rtf_label};
-use crate::ui::widgets::{empty_state, filter_pill, icon, page_title, section_label};
+use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
+use crate::ui::widgets::{avatar, icon_button, section_label};
 
 impl Root {
-    pub(crate) fn render_activity(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(crate) fn render_activity(&mut self, ui: &mut Ui<'_>) {
         if self.activity_tab == ActivityTab::Events {
-            return self.render_events(window, cx);
+            self.render_events(ui);
+        } else {
+            self.render_activity_feed(ui);
         }
-        self.render_activity_feed(window, cx)
     }
 
-    fn render_activity_feed(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let viewport_width: f32 = window.viewport_size().width.into();
+    fn activity_tabs(&mut self, ui: &mut Ui<'_>) {
+        ui.row().gap(6).children(|ui| {
+            if crate::ui::widgets::choice_button(
+                ui,
+                self.l10n.text("activity-tab-feed"),
+                self.activity_tab == ActivityTab::Feed,
+            ) {
+                self.set_activity_tab(ActivityTab::Feed);
+            }
+            if crate::ui::widgets::choice_button(
+                ui,
+                self.l10n.text("activity-tab-events"),
+                self.activity_tab == ActivityTab::Events,
+            ) {
+                self.set_activity_tab(ActivityTab::Events);
+            }
+        });
+    }
+
+    fn render_activity_feed(&mut self, ui: &mut Ui<'_>) {
         let filter = self.activity_filter;
         let events: Vec<_> = self
             .events
@@ -33,615 +48,355 @@ impl Root {
             })
             .cloned()
             .collect();
-
-        let mut rows: Vec<AnyElement> = Vec::new();
-        let mut last_day: Option<(i32, u32, u32)> = None;
-        for event in events {
-            let day = format::day_key(event.at);
-            if last_day != Some(day) {
-                last_day = Some(day);
-                rows.push(
-                    div()
-                        .px(px(8.0))
-                        .pt(px(14.0))
-                        .pb(px(6.0))
-                        .child(section_label(format::day_label(event.at, &self.l10n)))
-                        .into_any_element(),
-                );
-            }
-            let icon_name = if event.kind == "contact" {
-                "users"
+        let l10n_title = self.l10n.text("activity-title");
+        let l10n_sub = self.l10n.text("activity-subtitle");
+        let t = ui.theme();
+        ui.column().fill().bg(t.background).children(|ui| {
+            ui.row().w_fill().justify_center().children(|ui| {
+                ui.column()
+                    .w_fill()
+                    .max_w(860)
+                    .px(18)
+                    .pt(14)
+                    .pb(10)
+                    .gap(8)
+                    .children(|ui| {
+                        ui.row().w_fill().items_center().children(|ui| {
+                            ui.column().gap(1).children(|ui| {
+                                ui.text(l10n_title).text_size(20.0).font_semibold();
+                                ui.text(l10n_sub).text_size(12.2).muted();
+                            });
+                            ui.spacer();
+                            self.activity_tabs(ui);
+                        });
+                        ui.row().w_fill().flex_wrap().gap(6).children(|ui| {
+                            for (value, key) in [
+                                (ActivityFilter::All, "activity-filter-all"),
+                                (ActivityFilter::Presence, "activity-filter-presence"),
+                                (ActivityFilter::Contacts, "activity-filter-contacts"),
+                            ] {
+                                if crate::ui::widgets::choice_button(
+                                    ui,
+                                    self.l10n.text(key),
+                                    filter == value,
+                                ) {
+                                    self.activity_filter = value;
+                                }
+                            }
+                        });
+                    });
+            });
+            ui.container(Style::default().w_fill().h(1).bg(t.border));
+            if events.is_empty() {
+                ui.column()
+                    .fill()
+                    .items_center()
+                    .justify_center()
+                    .gap(6)
+                    .children(|ui| {
+                        ui.heading(self.l10n.text("activity-empty-title"));
+                        ui.text(self.l10n.text("activity-empty-body")).muted();
+                    });
             } else {
-                "world"
-            };
-            let color = if event.kind == "contact" {
-                theme::accent()
-            } else {
-                theme::BLUE
-            };
-            let user_id = event.user_id.clone();
-            let person = user_id.as_ref().and_then(|id| self.people.get(id)).cloned();
-            let mut row = div()
-                .id(gpui::SharedString::from(format!("event-{}", event.id)))
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .h(px(44.0))
-                .px(px(12.0))
-                .rounded(px(theme::RADIUS_SM))
-                .text_size(px(12.5))
-                .text_color(theme::c(theme::TEXT_DIM))
-                .child(
-                    div()
-                        .w(px(42.0))
-                        .flex_shrink_0()
-                        .text_size(px(theme::FS_MICRO))
-                        .text_color(theme::c(theme::TEXT_FAINT))
-                        .child(format::clock(event.at)),
-                )
-                .child(match &person {
-                    Some(person) => {
-                        crate::ui::widgets::avatar(&self.avatars, person, 20.0).into_any_element()
-                    }
-                    None => div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(20.0))
-                        .rounded_full()
-                        .bg(theme::c(theme::CARD))
-                        .child(icon(icon_name, 10.0, theme::c(color)))
-                        .into_any_element(),
-                })
-                .child(div().flex_1().min_w_0().child({
-                    let localized = match (event.i18n_key.as_deref(), event.i18n_args.as_deref()) {
-                        (Some(key), Some(args)) => {
-                            serde_json::from_str::<std::collections::HashMap<String, String>>(args)
-                                .ok()
-                                .map(|args| self.l10n.text_map(key, &args))
-                        }
-                        _ => None,
-                    };
-                    let detail = localized.unwrap_or_else(|| event.detail.clone());
-                    rtf_label(
-                        &detail,
-                        RtfOptions::new(12.5, 16.0, theme::TEXT_DIM).truncate(true),
-                    )
-                }));
-            if let Some(user_id) = user_id {
-                row = row
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme::c(theme::HOVER)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.people.contains_key(&user_id) {
-                            this.page_contact = Some(user_id.clone());
-                            this.set_page(Page::Contacts, cx);
-                        }
-                    }));
+                ui.scroll().fill().children(|ui| {
+                    ui.row().w_fill().justify_center().children(|ui| {
+                        ui.column()
+                            .w_fill()
+                            .max_w(860)
+                            .px(18)
+                            .py(10)
+                            .gap(2)
+                            .children(|ui| {
+                                let mut last_day = None;
+                                for event in events {
+                                    let day = format::day_key(event.at);
+                                    if last_day != Some(day) {
+                                        last_day = Some(day);
+                                        section_label(ui, &format::day_label(event.at, &self.l10n));
+                                    }
+                                    let icon_name = if event.kind == "contact" {
+                                        "users"
+                                    } else {
+                                        "world"
+                                    };
+                                    let color = if event.kind == "contact" {
+                                        theme::accent()
+                                    } else {
+                                        theme::BLUE
+                                    };
+                                    let person = event
+                                        .user_id
+                                        .as_ref()
+                                        .and_then(|id| self.people.get(id))
+                                        .cloned();
+                                    let localized = match (
+                                        event.i18n_key.as_deref(),
+                                        event.i18n_args.as_deref(),
+                                    ) {
+                                        (Some(key), Some(args)) => {
+                                            serde_json::from_str::<
+                                                std::collections::HashMap<String, String>,
+                                            >(args)
+                                            .ok()
+                                            .map(|args| self.l10n.text_map(key, &args))
+                                        }
+                                        _ => None,
+                                    };
+                                    let detail = localized.unwrap_or_else(|| event.detail.clone());
+                                    let tt = ui.theme();
+                                    let (_, row) = ui
+                                        .row()
+                                        .w_fill()
+                                        .min_h(42)
+                                        .px(10)
+                                        .gap(10)
+                                        .items_center()
+                                        .rounded(8.0)
+                                        .text_size(12.5)
+                                        .text_color(tt.muted_foreground)
+                                        .hover(move |s| s.bg(tt.muted))
+                                        .children_with_response(|ui| {
+                                            ui.text(format::clock(event.at))
+                                                .text_size(11.0)
+                                                .muted()
+                                                .w(44);
+                                            if let Some(person) = &person {
+                                                avatar(ui, &self.avatars, person, 22.0, false);
+                                            } else {
+                                                crate::ui::widgets::icon(
+                                                    ui,
+                                                    icon_name,
+                                                    15.0,
+                                                    theme::c(color),
+                                                );
+                                            }
+                                            rtf_label(
+                                                ui,
+                                                &detail,
+                                                RtfOptions::new(12.5, 17.0, theme::TEXT_DIM)
+                                                    .truncate(true),
+                                            );
+                                        });
+                                    if row.clicked() {
+                                        if let Some(user_id) = event.user_id.clone() {
+                                            if self.people.contains_key(&user_id) {
+                                                self.page_contact = Some(user_id);
+                                                self.set_page(Page::Contacts);
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                    });
+                });
             }
-            rows.push(row.into_any_element());
-        }
-
-        let controls = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0))
-            .child(activity_tabs(self, cx))
-            .child(
-                div()
-                    .w(px(1.0))
-                    .h(px(18.0))
-                    .mx(px(2.0))
-                    .bg(theme::c(theme::BORDER)),
-            )
-            .child(filter_pill(
-                "activity-all",
-                self.l10n.text("activity-filter-all"),
-                filter == ActivityFilter::All,
-                cx.listener(|this, _, _, cx| {
-                    this.activity_filter = ActivityFilter::All;
-                    cx.notify();
-                }),
-            ))
-            .child(filter_pill(
-                "activity-presence",
-                self.l10n.text("activity-filter-presence"),
-                filter == ActivityFilter::Presence,
-                cx.listener(|this, _, _, cx| {
-                    this.activity_filter = ActivityFilter::Presence;
-                    cx.notify();
-                }),
-            ))
-            .child(filter_pill(
-                "activity-contacts",
-                self.l10n.text("activity-filter-contacts"),
-                filter == ActivityFilter::Contacts,
-                cx.listener(|this, _, _, cx| {
-                    this.activity_filter = ActivityFilter::Contacts;
-                    cx.notify();
-                }),
-            ))
-            .into_any_element();
-
-        div()
-            .w_full()
-            .flex_1()
-            .min_w(px(0.0))
-            .h_full()
-            .flex()
-            .flex_col()
-            .rounded_tl(px(theme::WINDOW_RADIUS))
-            .bg(theme::c(theme::BG))
-            .child(activity_header(
-                viewport_width,
-                self.l10n.text("activity-title"),
-                self.l10n.text("activity-subtitle"),
-                controls,
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .id("activity-scroll")
-                    .overflow_y_scroll()
-                    .child(
-                        div().w_full().px(px(20.0)).child(
-                            div()
-                                .w_full()
-                                .max_w(px(760.0))
-                                .mx_auto()
-                                .py(px(14.0))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .flex_col()
-                                        .p(px(8.0))
-                                        .rounded(px(theme::RADIUS_MD))
-                                        .border_1()
-                                        .border_color(theme::c(theme::BORDER))
-                                        .bg(theme::c(theme::PANEL))
-                                        .children(rows),
-                                ),
-                        ),
-                    )
-                    .when(self.events.is_empty(), |el| {
-                        el.child(empty_state(
-                            "activity",
-                            self.l10n.text("activity-empty-title"),
-                            self.l10n.text("activity-empty-body"),
-                        ))
-                    }),
-            )
-            .into_any_element()
+        });
     }
-}
 
-impl Root {
-    fn render_events(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_events(&mut self, ui: &mut Ui<'_>) {
         let events = self.community_events.clone();
-        let favorites = self.prefs.event_favorites.clone();
-        let loading = self.community_events_loading;
-        let error = self.community_events_error.clone();
         let thumbnails: Vec<String> = events.iter().filter_map(Event::image_url).collect();
         for url in thumbnails {
             self.ensure_asset_image(&url);
         }
-
-        let viewport_width: f32 = window.viewport_size().width.into();
-        let available = (viewport_width - self.sidebar_width() - 40.0).clamp(300.0, 1020.0);
-        let gap = 12.0;
-        let content_width = (available - 40.0).max(260.0);
-        let columns = ((content_width + gap) / (300.0 + 2.0 + gap))
-            .floor()
-            .clamp(1.0, 3.0);
-        let card_width =
-            ((content_width - gap * (columns - 1.0) - 2.0 * columns) / columns).clamp(260.0, 500.0);
-
-        let content: AnyElement = if loading && events.is_empty() {
-            empty_state(
-                "activity",
-                self.l10n.text("events-loading"),
-                self.l10n.text("events-loading-body"),
-            )
-            .into_any_element()
-        } else if let Some(error) = error.filter(|_| events.is_empty()) {
-            let _ = error;
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(12.0))
-                .size_full()
-                .child(
-                    div()
-                        .max_w(px(420.0))
-                        .text_center()
-                        .text_size(px(theme::FS_SMALL))
-                        .line_height(px(18.0))
-                        .text_color(theme::c(theme::TEXT_MUTED))
-                        .child(self.l10n.text("events-error")),
-                )
-                .child(crate::ui::widgets::secondary_button(
-                    "events-retry",
-                    self.l10n.text("common-retry"),
-                    cx.listener(|this, _, _, cx| this.load_community_events(cx)),
-                ))
-                .into_any_element()
-        } else if events.is_empty() {
-            empty_state(
-                "activity",
-                self.l10n.text("events-empty"),
-                self.l10n.text("events-empty-body"),
-            )
-            .into_any_element()
+        let l10n = &self.l10n;
+        let title = l10n.text("activity-title");
+        let loading = self.community_events_loading;
+        let subtitle = if loading && self.community_events.is_empty() {
+            l10n.text("events-loading")
         } else {
-            let mut rows = div()
-                .w(px(content_width))
-                .flex()
-                .flex_wrap()
-                .items_start()
-                .gap(px(gap))
-                .py(px(14.0));
-            for event in events {
-                rows = rows.child(event_card(
-                    &self.l10n,
-                    &self.asset_images,
-                    &event,
-                    favorites.iter().any(|id| id == &event.id),
-                    card_width,
-                    cx,
-                ));
-            }
-            div()
-                .id("events-scroll")
-                .w_full()
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .child(
-                    div()
-                        .w_full()
-                        .max_w(px(available))
-                        .mx_auto()
-                        .px(px(20.0))
-                        .child(rows),
-                )
-                .into_any_element()
+            l10n.text_with(
+                "events-subtitle",
+                &[("count", self.community_events.len().to_string().as_str())],
+            )
         };
-
-        div()
-            .w_full()
-            .flex_1()
-            .min_w(px(0.0))
-            .h_full()
-            .flex()
-            .flex_col()
-            .rounded_tl(px(theme::WINDOW_RADIUS))
-            .bg(theme::c(theme::BG))
-            .child(activity_header(
-                viewport_width,
-                self.l10n.text("activity-title"),
-                self.l10n.text_with(
-                    "events-subtitle",
-                    &[("count", self.community_events.len().to_string().as_str())],
-                ),
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(activity_tabs(self, cx))
-                    .child(crate::ui::widgets::icon_button(
-                        "events-refresh",
-                        "refresh",
-                        14.0,
-                        theme::c(theme::TEXT_MUTED),
-                        cx.listener(|this, _, _, cx| this.load_community_events(cx)),
-                    ))
-                    .into_any_element(),
-            ))
-            .child(content)
-            .into_any_element()
-    }
-}
-
-fn activity_header(
-    viewport_width: f32,
-    title: String,
-    subtitle: String,
-    controls: AnyElement,
-) -> AnyElement {
-    let narrow = viewport_width < 1080.0;
-    if narrow {
-        div()
-            .w_full()
-            .h(px(138.0))
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(theme::c(theme::BORDER))
-            .flex()
-            .flex_col()
-            .items_start()
-            .justify_center()
-            .gap(px(8.0))
-            .px(px(20.0))
-            .child(page_title(title, subtitle))
-            .child(controls)
-            .into_any_element()
-    } else {
-        div()
-            .w_full()
-            .h(px(theme::HEADER_HEIGHT))
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(theme::c(theme::BORDER))
-            .flex()
-            .items_center()
-            .gap(px(16.0))
-            .px(px(20.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .child(page_title(title, subtitle)),
-            )
-            .child(controls)
-            .into_any_element()
-    }
-}
-
-fn activity_tabs(root: &Root, cx: &mut Context<Root>) -> AnyElement {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(6.0))
-        .child(crate::ui::widgets::filter_pill(
-            "activity-tab-feed",
-            root.l10n.text("activity-tab-feed"),
-            root.activity_tab == ActivityTab::Feed,
-            cx.listener(|this, _, _, cx| this.set_activity_tab(ActivityTab::Feed, cx)),
-        ))
-        .child(crate::ui::widgets::filter_pill(
-            "activity-tab-events",
-            root.l10n.text("activity-tab-events"),
-            root.activity_tab == ActivityTab::Events,
-            cx.listener(|this, _, _, cx| this.set_activity_tab(ActivityTab::Events, cx)),
-        ))
-        .into_any_element()
-}
-
-fn event_card(
-    l10n: &crate::i18n::Localizer,
-    images: &std::collections::HashMap<String, std::sync::Arc<gpui::Image>>,
-    event: &Event,
-    favorite: bool,
-    width: f32,
-    cx: &mut Context<Root>,
-) -> AnyElement {
-    let event_id = event.id.clone();
-    let open_url = event.web_url();
-    let title = event.name.clone();
-    let community = event.community_name.clone();
-    let description = crate::ui::rtf::plain_text(&event.description);
-    let when = event
-        .start()
-        .map(|time| {
-            let start = format!(
-                "{} · {}",
-                format::full_date(time, l10n),
-                format::clock(time)
-            );
-            match event.end() {
-                Some(end) if end.date_naive() == time.date_naive() => {
-                    format!("{start}–{}", format::clock(end))
-                }
-                _ => start,
-            }
-        })
-        .unwrap_or_default();
-    let date = event_date(event, l10n);
-    let tags = event.tags();
-    let location = event
-        .location_str
-        .as_deref()
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
-    let image = event.image_url().and_then(|url| images.get(&url).cloned());
-    let has_image = image.is_some();
-    let cover_height = (width * 0.52).clamp(148.0, 196.0);
-    let favorite_id = event_id.clone();
-
-    let cover = div()
-        .relative()
-        .w_full()
-        .h(px(cover_height))
-        .flex_shrink_0()
-        .overflow_hidden()
-        .rounded_tl(px(theme::RADIUS_MD))
-        .rounded_tr(px(theme::RADIUS_MD))
-        .bg(theme::c(theme::CARD))
-        .when_some(image, |el, image| {
-            el.child(
-                img(image)
-                    .size_full()
-                    .object_fit(ObjectFit::Cover)
-                    .rounded_tl(px(theme::RADIUS_MD))
-                    .rounded_tr(px(theme::RADIUS_MD)),
-            )
-        })
-        .when(!has_image, |el| {
-            el.child(
-                div()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(theme::c(theme::accent_wash()))
-                    .rounded_tl(px(theme::RADIUS_MD))
-                    .rounded_tr(px(theme::RADIUS_MD))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(50.0))
-                            .rounded_full()
-                            .bg(theme::alpha(theme::accent(), 0.12))
-                            .child(icon("world", 24.0, theme::c(theme::accent()))),
-                    ),
-            )
-        })
-        .when_some(date, |el, (day, month)| {
-            el.child(
-                div()
-                    .absolute()
-                    .left(px(10.0))
-                    .bottom(px(10.0))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .w(px(42.0))
-                    .py(px(4.0))
-                    .rounded(px(theme::RADIUS_SM))
-                    .bg(theme::alpha(theme::BG, 0.88))
-                    .border_1()
-                    .border_color(theme::alpha(theme::TEXT, 0.10))
-                    .child(
-                        div()
-                            .text_size(px(15.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme::c(theme::accent()))
-                            .child(day),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(8.5))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme::c(theme::TEXT_MUTED))
-                            .child(month),
-                    ),
-            )
-        })
-        .child(
-            div()
-                .id(gpui::SharedString::from(format!(
-                    "event-favorite-{event_id}"
-                )))
-                .absolute()
-                .right(px(10.0))
-                .top(px(10.0))
-                .flex()
+        let error = self.community_events_error.clone();
+        let t = ui.theme();
+        ui.column().fill().bg(t.background).children(|ui| {
+            ui.row()
+                .w_fill()
+                .px(18)
+                .pt(14)
+                .pb(10)
+                .gap(10)
                 .items_center()
-                .justify_center()
-                .size(px(30.0))
-                .rounded_full()
-                .bg(theme::alpha(theme::BG, 0.82))
-                .border_1()
-                .border_color(theme::alpha(theme::TEXT, 0.10))
-                .cursor_pointer()
-                .hover(|s| s.bg(theme::c(theme::HOVER)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.toggle_event_favorite(favorite_id.clone(), cx);
-                }))
-                .child(icon(
-                    "pin",
-                    14.0,
-                    if favorite {
-                        theme::c(theme::accent())
-                    } else {
-                        theme::c(theme::TEXT_MUTED)
-                    },
-                )),
-        );
-
-    let mut meta = community;
-    if let Some(location) = location {
-        if !meta.is_empty() {
-            meta.push_str(" · ");
-        }
-        meta.push_str(&location);
+                .children(|ui| {
+                    ui.column().gap(1).children(|ui| {
+                        ui.text(title.clone()).text_size(20.0).font_semibold();
+                        ui.text(subtitle.clone()).text_size(12.2).muted();
+                    });
+                    ui.spacer();
+                    if icon_button(ui, "refresh", self.l10n.text("common-refresh")) {
+                        self.load_community_events();
+                    }
+                    self.activity_tabs(ui);
+                });
+            if loading && events.is_empty() {
+                ui.column()
+                    .fill()
+                    .items_center()
+                    .justify_center()
+                    .gap(6)
+                    .children(|ui| {
+                        ui.spinner();
+                        ui.heading(self.l10n.text("events-loading"));
+                        ui.text(self.l10n.text("events-loading-body")).muted();
+                    });
+            } else if let Some(_error) = error.filter(|_| events.is_empty()) {
+                ui.column()
+                    .fill()
+                    .items_center()
+                    .justify_center()
+                    .gap(8)
+                    .children(|ui| {
+                        ui.text(self.l10n.text("events-error")).muted();
+                        if ui.button(self.l10n.text("common-retry")).clicked() {
+                            self.load_community_events();
+                        }
+                    });
+            } else if events.is_empty() {
+                ui.column()
+                    .fill()
+                    .items_center()
+                    .justify_center()
+                    .gap(6)
+                    .children(|ui| {
+                        ui.heading(self.l10n.text("events-empty"));
+                        ui.text(self.l10n.text("events-empty-body")).muted();
+                    });
+            } else {
+                let inner = (ui.available_width() - 36.0).max(280.0);
+                let columns = (((inner + 12.0) / (300.0 + 12.0)).floor() as u32).max(1);
+                ui.scroll().fill().children(|ui| {
+                    ui.grid_cols(columns)
+                        .w_fill()
+                        .px(18)
+                        .py(14)
+                        .gap(12)
+                        .children(|ui| {
+                            for event in events {
+                                self.render_event_card(ui, &event);
+                            }
+                        });
+                });
+            }
+        });
     }
 
-    let body = div()
-        .h(px(158.0))
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
-        .p(px(12.0))
-        .overflow_hidden()
-        .child(
-            div()
-                .truncate()
-                .text_size(px(theme::FS_MICRO))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(theme::c(theme::accent()))
-                .child(when),
-        )
-        .child(
-            div()
-                .line_clamp(2)
-                .text_size(px(14.5))
-                .line_height(px(18.5))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme::c(theme::TEXT))
-                .child(title),
-        )
-        .child(
-            div()
-                .truncate()
-                .text_size(px(theme::FS_MICRO))
-                .text_color(theme::c(theme::TEXT_MUTED))
-                .child(meta),
-        )
-        .when(!description.is_empty(), |el| {
-            el.child(
-                div()
-                    .truncate()
-                    .text_size(px(theme::FS_SMALL))
-                    .line_height(px(17.0))
-                    .text_color(theme::c(theme::TEXT_DIM))
-                    .child(description),
-            )
-        })
-        .when(!tags.is_empty(), |el| {
-            el.child(
-                div()
-                    .mt(px(2.0))
-                    .flex()
-                    .gap(px(4.0))
-                    .overflow_hidden()
-                    .children(tags.into_iter().take(2).map(crate::ui::widgets::tag)),
-            )
-        });
-
-    div()
-        .id(gpui::SharedString::from(format!("event-card-{event_id}")))
-        .w(px(width))
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .overflow_hidden()
-        .rounded(px(theme::RADIUS_MD))
-        .border_1()
-        .border_color(theme::c(theme::BORDER))
-        .bg(theme::c(theme::PANEL))
-        .when(open_url.is_some(), |el| {
-            el.cursor_pointer().hover(|s| {
-                s.bg(theme::c(theme::HOVER))
-                    .border_color(theme::accent_line())
+    fn render_event_card(&mut self, ui: &mut Ui<'_>, event: &Event) {
+        let id = event.id.clone();
+        let favorite = self.prefs.event_favorites.iter().any(|value| value == &id);
+        let open_url = event.web_url();
+        let title = event.name.clone();
+        let community = event.community_name.clone();
+        let description = plain_text(&event.description);
+        let when = event
+            .start()
+            .map(|time| {
+                let start = format!(
+                    "{} · {}",
+                    format::full_date(time, &self.l10n),
+                    format::clock(time)
+                );
+                match event.end() {
+                    Some(end) if end.date_naive() == time.date_naive() => {
+                        format!("{start}–{}", format::clock(end))
+                    }
+                    _ => start,
+                }
             })
-        })
-        .when_some(open_url, |el, url| {
-            el.on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url)))
-        })
-        .child(cover)
-        .child(body)
-        .into_any_element()
+            .unwrap_or_default();
+        let date = event_date(event, &self.l10n);
+        let tags = event.tags();
+        let location = event
+            .location_str
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let image = event
+            .image_url()
+            .and_then(|url| self.asset_images.get(&url))
+            .cloned();
+        let t = ui.theme();
+        let favorite_id = id.clone();
+        let (_, card) = ui
+            .column()
+            .w_fill()
+            .rounded(12.0)
+            .bg(t.surface)
+            .border(1, t.border)
+            .hover(|s| s.bg(t.muted))
+            .children_with_response(|ui| {
+                ui.container(Style::column().w_fill().h(150).bg(t.muted))
+                    .children(|ui| {
+                        if let Some(image) = &image {
+                            ui.image(image).size(cpui::Sizing::FILL, 150);
+                        } else {
+                            ui.row()
+                                .fill()
+                                .justify_center()
+                                .items_center()
+                                .children(|ui| {
+                                    crate::ui::widgets::icon(ui, "world", 28.0, t.accent);
+                                });
+                        }
+                    });
+                ui.column().w_fill().p(12).gap(4).children(|ui| {
+                    ui.row().w_fill().items_center().children(|ui| {
+                        ui.text(when.clone()).text_size(10.5).text_color(t.accent);
+                        ui.spacer();
+                        if let Some((day, month)) = &date {
+                            ui.text(format!("{day} {month}")).text_size(10.5).muted();
+                        }
+                        let pin_color = if favorite {
+                            t.accent
+                        } else {
+                            t.muted_foreground
+                        };
+                        if ui
+                            .button("")
+                            .ghost()
+                            .small()
+                            .icon(crate::ui::widgets::map_icon("pin"))
+                            .icon_only()
+                            .tooltip(if favorite {
+                                self.l10n.text("common-unpin")
+                            } else {
+                                self.l10n.text("common-pin")
+                            })
+                            .clicked()
+                        {
+                            self.toggle_event_favorite(favorite_id.clone());
+                        }
+                        let _ = pin_color;
+                    });
+                    ui.text(title.clone()).font_semibold().line_clamp(2);
+                    let mut meta = community;
+                    if let Some(location) = location {
+                        if !meta.is_empty() {
+                            meta.push_str(" · ");
+                        }
+                        meta.push_str(&location);
+                    }
+                    ui.text(meta).text_size(10.5).muted().truncate();
+                    if !description.is_empty() {
+                        ui.text(description).text_sm().muted().line_clamp(2);
+                    }
+                    if !tags.is_empty() {
+                        ui.row().gap(4).children(|ui| {
+                            for tag in tags.into_iter().take(2) {
+                                ui.badge(tag);
+                            }
+                        });
+                    }
+                });
+            });
+        if card.clicked() {
+            if let Some(url) = open_url {
+                let _ = open::that(url);
+            }
+        }
+    }
 }
 
 fn event_date(event: &Event, l10n: &crate::i18n::Localizer) -> Option<(String, String)> {

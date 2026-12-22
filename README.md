@@ -12,8 +12,9 @@ inventory, and Resonite mod management in one window.
 
 ## Run
 
-Requirements: Rust 1.92+, a Wayland compositor, Vulkan, fontconfig, ALSA headers,
-a notification daemon, and an `xdg-desktop-portal` backend. See
+Requirements: Rust 1.92+, a Wayland compositor or X11 desktop, fontconfig, ALSA
+headers, a notification daemon, and an `xdg-desktop-portal` backend. CPUI renders
+on the CPU, so no GPU or Vulkan driver is required. See
 [Development and local data](docs/development.md) for details.
 
 ```sh
@@ -35,7 +36,6 @@ These are deliberate gaps rather than half-working features:
 - Mod management does not yet support enable/disable toggles, drag-and-drop
   installation, or dependency resolution.
 - One signed-in account at a time.
-- Wayland only. X11 support is disabled at build time.
 
 ## License
 

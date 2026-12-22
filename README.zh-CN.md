@@ -10,7 +10,7 @@
 
 ## 运行
 
-环境要求：Rust 1.92+、Wayland 合成器、Vulkan、fontconfig、ALSA 头文件、通知守护进程，以及 `xdg-desktop-portal` 后端。详情见 [开发与本地数据](docs/development.md)。
+环境要求：Rust 1.92+、Wayland 合成器或 X11 桌面、fontconfig、ALSA 头文件、通知守护进程，以及 `xdg-desktop-portal` 后端。CPUI 使用 CPU 渲染，不需要 GPU 或 Vulkan 驱动。详情见 [开发与本地数据](docs/development.md)。
 
 ```sh
 cargo run -p resonitex
@@ -27,7 +27,6 @@ cargo run -p resonitex -- --demo  # 使用虚构的本地数据，不联网
 - 聊天附件限制为 25 MiB；录制的语音消息限制为 10 MiB。
 - Mod 管理暂不支持启用/禁用、拖拽安装或依赖解析。
 - 同一时间只能登录一个账户。
-- 仅支持 Wayland。X11 支持在构建时被禁用。
 
 ## 许可证
 

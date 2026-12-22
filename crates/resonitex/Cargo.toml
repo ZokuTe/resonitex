@@ -15,12 +15,11 @@ async-channel.workspace = true
 bson = { version = "3.1.0", features = ["serde", "serde_json-1"] }
 brotli = "9.1.5"
 chrono.workspace = true
+cpui.workspace = true
+cpui-desktop.workspace = true
 hex.workspace = true
-gpui = { version = "0.3.0", default-features = false, features = ["wayland"] }
-gpui_platform = { version = "0.3.0", default-features = false, features = ["wayland"] }
 notify = "9.0.0"
 notify-rust = "4.19.0"
-tray-icon = { version = "0.28.0", default-features = false, features = ["ksni"] }
 open = "5"
 resonite-mod = { path = "../resonite-mod" }
 resonite-api = { path = "../resonite-api" }

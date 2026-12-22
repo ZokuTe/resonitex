@@ -48,7 +48,7 @@ not part of Resolute.
 | `crates/resonitex/src/game.rs` | Already discovers Steam libraries/app dirs (`GAME_DIR_NAME = "Resonite"`, AppID `2519830`), identifies `Resonite.exe`/`Resonite_Data`/`Logs`, and models `LaunchOptions` including `load_assembly` |
 | `crates/resonitex/src/prefs.rs` | Machine-level preferences candidate for a custom manifest URL / mod settings |
 | `crates/resonitex/src/state.rs` | UI state/event wiring; do not put mod I/O here, but eventually project mod actor state |
-| `crates/resonitex/src/views/` | Future GPUI mod-management views |
+| `crates/resonitex/src/views/` | Future CPUI mod-management views |
 | `crates/resonitex/src/net.rs` | Reference for actor + channel architecture to mirror for a mod actor |
 | `crates/resonitex/src/store.rs` | Per-account chat SQLite; should **not** be used for machine-level mod state |
 | `crates/resonitex/src/discover.rs` | Community item indexer client; unrelated to mod index but shares network/async patterns |
