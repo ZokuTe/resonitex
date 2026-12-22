@@ -434,31 +434,37 @@ impl Root {
 }
 
 fn render_stats(ui: &mut Ui<'_>, l10n: &crate::i18n::Localizer, stats: &OnlineStats) {
+    let accent = ui.theme().accent;
     let cards = [
-        ("status-users", compact(stats.users), "users", theme::GREEN),
+        (
+            "status-users",
+            compact(stats.users),
+            "users",
+            theme::c(theme::GREEN),
+        ),
         (
             "status-sessions",
             compact(stats.sessions),
             "activity",
-            theme::accent(),
+            accent,
         ),
         (
             "status-active",
             compact(stats.active_sessions),
             "world",
-            theme::BLUE,
+            theme::c(theme::BLUE),
         ),
         (
             "status-instances",
             compact(stats.instance_count),
             "server",
-            theme::TEXT_DIM,
+            theme::c(theme::TEXT_DIM),
         ),
         (
             "status-vr",
             compact(stats.users_in_vr),
             "panel",
-            theme::YELLOW,
+            theme::c(theme::YELLOW),
         ),
     ];
     ui.row().w_fill().flex_wrap().gap(10).children(|ui| {
@@ -476,7 +482,7 @@ fn render_stats(ui: &mut Ui<'_>, l10n: &crate::i18n::Localizer, stats: &OnlineSt
             )
             .children(|ui| {
                 ui.row().gap(6).items_center().children(|ui| {
-                    crate::ui::widgets::icon(ui, icon_name, 14.0, theme::c(color));
+                    crate::ui::widgets::icon(ui, icon_name, 14.0, color);
                     ui.text(l10n.text(label_key)).text_size(10.5).muted();
                 });
                 ui.text(value).text_size(25.0).font_bold();

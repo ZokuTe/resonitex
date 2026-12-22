@@ -119,10 +119,11 @@ impl Root {
                                     } else {
                                         "world"
                                     };
+                                    let theme = ui.theme();
                                     let color = if event.kind == "contact" {
-                                        theme::accent()
+                                        theme.accent
                                     } else {
-                                        theme::BLUE
+                                        theme::c(theme::BLUE)
                                     };
                                     let person = event
                                         .user_id
@@ -164,10 +165,7 @@ impl Root {
                                                 avatar(ui, &self.avatars, person, 22.0, false);
                                             } else {
                                                 crate::ui::widgets::icon(
-                                                    ui,
-                                                    icon_name,
-                                                    15.0,
-                                                    theme::c(color),
+                                                    ui, icon_name, 15.0, color,
                                                 );
                                             }
                                             rtf_label(

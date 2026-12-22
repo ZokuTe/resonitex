@@ -215,7 +215,7 @@ impl Root {
                         let selected =
                             theme::Accent::from_code(&self.current_accent_code()) == accent;
                         let label = self.l10n.text(accent.label_key());
-                        let dot = theme::c(accent.color());
+                        let dot = theme::c(accent.color_for(ui.theme().is_dark()));
                         if choice_button_with_dot(ui, label, selected, Some(dot)) {
                             self.set_accent(accent);
                             let (light, dark) = theme::cpui_themes();
@@ -280,7 +280,7 @@ impl Root {
         self.prefs
             .accent
             .clone()
-            .unwrap_or_else(|| Accent::Orange.code().to_string())
+            .unwrap_or_else(|| Accent::Purple.code().to_string())
     }
 
     fn settings_notifications(&mut self, ui: &mut Ui<'_>) {

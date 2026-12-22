@@ -444,16 +444,16 @@ impl Root {
                         let read = message.delivery == Delivery::Sent && message.read_at.is_some();
                         let (label, color) = match message.delivery {
                             Delivery::Pending => {
-                                (self.l10n.text("message-sending"), theme::TEXT_MUTED)
+                                (self.l10n.text("message-sending"), t.muted_foreground)
                             }
-                            Delivery::Failed => (self.l10n.text("message-failed"), theme::RED),
-                            Delivery::Sent if read => {
-                                (self.l10n.text("message-read"), theme::accent())
+                            Delivery::Failed => (self.l10n.text("message-failed"), t.danger),
+                            Delivery::Sent if read => (self.l10n.text("message-read"), t.accent),
+                            Delivery::Sent => {
+                                (self.l10n.text("message-sent"), theme::c(theme::TEXT_FAINT))
                             }
-                            Delivery::Sent => (self.l10n.text("message-sent"), theme::TEXT_FAINT),
                         };
                         ui.row().gap(4).items_center().children(|ui| {
-                            ui.text(label).text_size(10.5).text_color(theme::c(color));
+                            ui.text(label).text_size(10.5).text_color(color);
                             if message.delivery == Delivery::Failed {
                                 if ui
                                     .button(self.l10n.text("common-retry"))

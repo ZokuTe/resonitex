@@ -505,11 +505,11 @@ impl Root {
                                 record.is_link().then_some("link").unwrap_or("folder");
                             let shared = record.is_public && !record.is_link();
                             let label_color = if dark {
-                                theme::c(0xECEFF2)
+                                theme::c(theme::FOLDER_LABEL_DARK)
                             } else if own {
-                                theme::c(0x5a4214)
+                                theme::c(theme::FOLDER_OWN_LABEL_LIGHT)
                             } else {
-                                theme::c(0x1d4f91)
+                                theme::c(theme::FOLDER_OTHER_LABEL_LIGHT)
                             };
                             let mark_color = if dark {
                                 theme::c(theme::SHARED_MARK)
@@ -608,11 +608,12 @@ impl Root {
                                         if let Some(image) = &image {
                                             ui.image(image).size(72, 72);
                                         } else {
+                                            let theme = ui.theme();
                                             crate::ui::widgets::icon(
                                                 ui,
                                                 record_icon(kind),
                                                 30.0,
-                                                record_icon_color(kind),
+                                                record_icon_color(&theme, kind),
                                             );
                                         }
                                     });
@@ -759,11 +760,12 @@ impl Root {
                             .items_center(),
                     )
                     .children(|ui| {
+                        let theme = ui.theme();
                         crate::ui::widgets::icon(
                             ui,
                             record_icon(record.kind()),
                             22.0,
-                            record_icon_color(record.kind()),
+                            record_icon_color(&theme, record.kind()),
                         );
                     });
                 });
@@ -870,13 +872,13 @@ fn record_icon(kind: RecordKind) -> &'static str {
     }
 }
 
-fn record_icon_color(kind: RecordKind) -> cpui::Color {
-    theme::c(match kind {
-        RecordKind::Directory | RecordKind::Link => theme::accent(),
-        RecordKind::Audio => theme::BLUE,
-        RecordKind::World => theme::GREEN,
-        _ => theme::TEXT_MUTED,
-    })
+fn record_icon_color(theme: &cpui::Theme, kind: RecordKind) -> cpui::Color {
+    match kind {
+        RecordKind::Directory | RecordKind::Link => theme.accent,
+        RecordKind::Audio => theme::c(theme::BLUE),
+        RecordKind::World => theme::c(theme::GREEN),
+        _ => theme::c(theme::TEXT_MUTED),
+    }
 }
 
 fn short_folder_name(label: &str) -> String {
