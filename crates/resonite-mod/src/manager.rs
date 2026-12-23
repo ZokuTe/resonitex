@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use semver::Version;
@@ -14,6 +16,14 @@ use crate::error::{Error, Result};
 use crate::manifest::{self, ManifestClient, ManifestConfig};
 use crate::models::{Mod, ModArtifact, ModIndex, ModVersion};
 use crate::store::ModStore;
+
+/// Emit progress at most once per this many downloaded bytes.
+const PROGRESS_BYTES_STEP: u64 = 64 * 1024;
+/// Emit progress at most once per this much wall-clock time.
+const PROGRESS_TIME_STEP: Duration = Duration::from_millis(50);
+/// Accumulate downloaded bytes into batches of this size before hashing on a
+/// blocking worker.
+const HASH_BATCH_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoadedMods {
@@ -49,7 +59,7 @@ struct AppliedArtifact {
 pub struct ModManager {
     base_dest: PathBuf,
     http: reqwest::Client,
-    store: ModStore,
+    store: Arc<ModStore>,
     manifest: ManifestConfig,
 }
 
@@ -63,13 +73,13 @@ impl ModManager {
         Self {
             base_dest: base_dest.into(),
             http,
-            store,
+            store: Arc::new(store),
             manifest,
         }
     }
 
     pub fn store(&self) -> &ModStore {
-        &self.store
+        self.store.as_ref()
     }
 
     pub fn base_dest(&self) -> &Path {
@@ -119,120 +129,33 @@ impl ModManager {
         } else {
             client.retrieve().await?
         };
-        let data = client.parse(&json)?;
-        let mut mods = manifest::load_manifest(data);
-        let stored = self.store.load_all()?;
-        let removed = self.merge_stored(&mut mods, stored)?;
-        Ok(LoadedMods { mods, removed })
+        let store = Arc::clone(&self.store);
+        // Parsing, manifest model construction, store reads, and the merge all
+        // touch JSON/SQLite and are moved off the async worker in one hop.
+        run_blocking(move || {
+            let data = client.parse(&json)?;
+            let mut mods = manifest::load_manifest(data);
+            let stored = store.load_all()?;
+            let removed = merge_stored_into(&store, &mut mods, stored)?;
+            Ok(LoadedMods { mods, removed })
+        })
+        .await
     }
 
     pub async fn load_installed(&self) -> Result<ModIndex> {
-        Ok(self
-            .store
-            .load_installed()?
-            .into_iter()
-            .collect::<BTreeMap<_, _>>())
+        let store = Arc::clone(&self.store);
+        run_blocking(move || {
+            Ok(store
+                .load_installed()?
+                .into_iter()
+                .collect::<BTreeMap<_, _>>())
+        })
+        .await
     }
 
+    #[cfg(test)]
     fn merge_stored(&self, mods: &mut ModIndex, stored: HashMap<String, Mod>) -> Result<Vec<Mod>> {
-        let mut unrecognized = Vec::new();
-        for (id, stored_mod) in stored {
-            if stored_mod.is_unrecognized() {
-                unrecognized.push(stored_mod);
-                continue;
-            }
-            if let Some(rmod) = mods.get_mut(&id) {
-                if let Some(version) = stored_mod.installed_version.as_ref() {
-                    rmod.installed_version = Some(version.clone());
-                    if !rmod.versions.contains_key(version) {
-                        let copied =
-                            stored_mod.versions.get(version).cloned().ok_or_else(|| {
-                                Error::UnknownVersion {
-                                    id: stored_mod.id.clone(),
-                                    version: version.clone(),
-                                }
-                            })?;
-                        rmod.versions.insert(version.clone(), copied);
-                    }
-                }
-            } else {
-                mods.insert(id, stored_mod);
-            }
-        }
-
-        // Keep unrecognized records visible unless they are repaired into a
-        // known manifest mod below.
-        for rmod in &unrecognized {
-            mods.insert(rmod.id.clone(), rmod.clone());
-        }
-
-        let mut removed = Vec::new();
-        let mut replaced: HashSet<String> = HashSet::new();
-        let known_ids: Vec<String> = mods
-            .values()
-            .filter(|rmod| !rmod.is_unrecognized())
-            .map(|rmod| rmod.id.clone())
-            .collect();
-
-        for known_id in known_ids {
-            let Some(known) = mods.get(&known_id) else {
-                continue;
-            };
-            let Some(latest) = known.latest_version() else {
-                continue;
-            };
-            let expected: HashSet<String> = latest
-                .artifacts
-                .iter()
-                .filter_map(|artifact| artifact.usable_filename().ok())
-                .collect();
-            if expected.is_empty() {
-                continue;
-            }
-            let matches: Vec<Mod> = unrecognized
-                .iter()
-                .filter(|umod| !replaced.contains(&umod.id))
-                .filter(|umod| {
-                    let Some(version) = umod.latest_version() else {
-                        return false;
-                    };
-                    let names: Vec<String> = version
-                        .artifacts
-                        .iter()
-                        .filter_map(|artifact| artifact.usable_filename().ok())
-                        .collect();
-                    !names.is_empty() && names.iter().all(|name| expected.contains(name))
-                })
-                .cloned()
-                .collect();
-            if matches.is_empty() {
-                continue;
-            }
-
-            let artifacts: Vec<ModArtifact> = matches
-                .iter()
-                .filter_map(|umod| umod.latest_version())
-                .flat_map(|version| version.artifacts.iter().cloned())
-                .collect();
-            let unknown = ModVersion::new_unrecognized_with_artifacts(artifacts);
-            let semver = unknown.semver.clone();
-
-            if let Some(rmod) = mods.get_mut(&known_id) {
-                rmod.versions.insert(semver.clone(), unknown);
-                rmod.installed_version = Some(semver);
-            }
-            for umod in matches {
-                replaced.insert(umod.id.clone());
-                mods.remove(&umod.id);
-                self.store.remove(&umod.id)?;
-                removed.push(umod);
-            }
-            if let Some(rmod) = mods.get(&known_id) {
-                self.store.save(rmod)?;
-            }
-        }
-
-        Ok(removed)
+        merge_stored_into(&self.store, mods, stored)
     }
 
     pub async fn install<F>(
@@ -267,12 +190,14 @@ impl ModManager {
         if let Some(version_data) = installed.versions.get(version).cloned() {
             installed.versions.insert(version.clone(), version_data);
         }
-        if let Err(error) = self.store.save(&installed) {
+        let installed_id = installed.id.clone();
+        let store = Arc::clone(&self.store);
+        if let Err(error) = run_blocking(move || store.save(&installed)).await {
             rollback_applied(&applied).await;
             return Err(error);
         }
         delete_old_files(&applied).await;
-        info!(id = %installed.id, %version, "installed mod version");
+        info!(id = %installed_id, %version, "installed mod version");
         Ok(())
     }
 
@@ -349,7 +274,9 @@ impl ModManager {
         if !failures.is_empty() {
             return Err(Error::Artifact(failures.join("; ")));
         }
-        self.store.remove(&rmod.id)?;
+        let store = Arc::clone(&self.store);
+        let id = rmod.id.clone();
+        run_blocking(move || store.remove(&id)).await?;
         info!(id = %rmod.id, version = %version, "uninstalled mod");
         Ok(())
     }
@@ -371,60 +298,25 @@ impl ModManager {
 
     async fn sync_discovered(&self) -> Result<(ModIndex, LoadedMods)> {
         let base = self.require_base().await?.to_path_buf();
-        let LoadedMods {
-            mut mods,
-            mut removed,
-        } = self.load_all(false).await?;
-        let scan_index = mods.clone();
-        let base_for_task = base.clone();
-        let discovered =
-            tokio::task::spawn_blocking(move || discover_mods(&base_for_task, &scan_index))
-                .await
-                .map_err(|error| Error::Task(error.to_string()))??;
-        let stale_removed = self.reconcile_discovered(&mut mods, &discovered)?;
+        let LoadedMods { mods, mut removed } = self.load_all(false).await?;
+        let store = Arc::clone(&self.store);
+        // Filesystem scanning/hashing and the reconciliation writes are one
+        // contained blocking section.
+        let (mods, discovered, stale_removed) = run_blocking(move || {
+            let mut mods = mods;
+            let scan_index = mods.clone();
+            let discovered = discover_mods(&base, &scan_index)?;
+            let stale_removed = reconcile_discovered_into(&store, &mut mods, &discovered)?;
+            Ok((mods, discovered, stale_removed))
+        })
+        .await?;
         removed.extend(stale_removed);
         Ok((discovered, LoadedMods { mods, removed }))
     }
 
+    #[cfg(test)]
     fn reconcile_discovered(&self, mods: &mut ModIndex, discovered: &ModIndex) -> Result<Vec<Mod>> {
-        for rmod in discovered.values() {
-            self.store.save(rmod)?;
-            mods.insert(rmod.id.clone(), rmod.clone());
-        }
-
-        let mut removed = Vec::new();
-        let stale_unrecognized: Vec<String> = mods
-            .values()
-            .filter(|rmod| rmod.is_unrecognized() && !discovered.contains_key(&rmod.id))
-            .map(|rmod| rmod.id.clone())
-            .collect();
-        for id in stale_unrecognized {
-            if let Some(rmod) = mods.remove(&id) {
-                self.store.remove(&id)?;
-                removed.push(rmod);
-            }
-        }
-
-        // A recognized mod whose files were deleted or no longer match any
-        // known artifact is no longer installed; keep the manifest entry but
-        // drop the stale installed state and database row.
-        let missing_installed: Vec<String> = mods
-            .values()
-            .filter(|rmod| {
-                !rmod.is_unrecognized()
-                    && rmod.installed_version.is_some()
-                    && !discovered.contains_key(&rmod.id)
-            })
-            .map(|rmod| rmod.id.clone())
-            .collect();
-        for id in missing_installed {
-            if let Some(rmod) = mods.get_mut(&id) {
-                rmod.installed_version = None;
-                rmod.active = false;
-            }
-            self.store.remove(&id)?;
-        }
-        Ok(removed)
+        reconcile_discovered_into(&self.store, mods, discovered)
     }
 
     pub async fn hash_file(path: impl AsRef<Path> + Send + 'static) -> Result<String> {
@@ -530,18 +422,86 @@ impl ModManager {
         let total = response.content_length();
         let mut file = tokio::fs::File::create(dest).await?;
         let mut stream = response.bytes_stream();
-        let mut hasher = Sha256::new();
-        let mut downloaded = 0u64;
-        while let Some(chunk) = stream.next().await {
-            if is_cancelled(cancel) {
-                drop(file);
-                let _ = tokio::fs::remove_file(dest).await;
-                return Err(Error::Cancelled);
+
+        // Stream SHA-256 updates off the async worker. Batches are bounded so
+        // memory stays flat and the network loop still applies backpressure.
+        let (hash_tx, mut hash_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+        let hasher = tokio::task::spawn_blocking(move || {
+            let mut hasher = Sha256::new();
+            while let Some(batch) = hash_rx.blocking_recv() {
+                hasher.update(&batch);
             }
-            let chunk = chunk?;
-            file.write_all(&chunk).await?;
-            hasher.update(&chunk);
-            downloaded += chunk.len() as u64;
+            hex::encode(hasher.finalize())
+        });
+
+        let mut batch = Vec::with_capacity(HASH_BATCH_BYTES);
+        let mut downloaded = 0u64;
+        let mut last_reported = 0u64;
+        let mut last_report = Instant::now();
+        let mut reported_any = false;
+
+        let transfer = async {
+            while let Some(chunk) = stream.next().await {
+                if is_cancelled(cancel) {
+                    return Err(Error::Cancelled);
+                }
+                let chunk = chunk?;
+                file.write_all(&chunk).await?;
+                batch.extend_from_slice(&chunk);
+                if batch.len() >= HASH_BATCH_BYTES {
+                    let outgoing = std::mem::take(&mut batch);
+                    if hash_tx.send(outgoing).await.is_err() {
+                        return Err(Error::Task("hash worker stopped".to_owned()));
+                    }
+                }
+                downloaded += chunk.len() as u64;
+                let now = Instant::now();
+                if !reported_any
+                    || downloaded - last_reported >= PROGRESS_BYTES_STEP
+                    || now.duration_since(last_report) >= PROGRESS_TIME_STEP
+                {
+                    reported_any = true;
+                    last_reported = downloaded;
+                    last_report = now;
+                    progress(InstallProgress {
+                        artifact_index,
+                        artifact_count,
+                        filename: filename.to_owned(),
+                        downloaded,
+                        total,
+                    });
+                }
+            }
+            file.flush().await?;
+            Ok(())
+        }
+        .await;
+
+        if let Err(error) = transfer {
+            drop(hash_tx);
+            let _ = hasher.await;
+            drop(file);
+            let _ = tokio::fs::remove_file(dest).await;
+            return Err(error);
+        }
+
+        if !batch.is_empty() && hash_tx.send(batch).await.is_err() {
+            drop(hash_tx);
+            let _ = hasher.await;
+            drop(file);
+            let _ = tokio::fs::remove_file(dest).await;
+            return Err(Error::Task("hash worker stopped".to_owned()));
+        }
+        drop(hash_tx);
+        drop(file);
+
+        let actual = hasher
+            .await
+            .map_err(|error| Error::Task(error.to_string()))?;
+
+        // Always finish with an exact report so consumers cannot get stuck on
+        // a throttled value.
+        if last_reported != downloaded {
             progress(InstallProgress {
                 artifact_index,
                 artifact_count,
@@ -550,9 +510,7 @@ impl ModManager {
                 total,
             });
         }
-        file.flush().await?;
-        drop(file);
-        let actual = hex::encode(hasher.finalize());
+
         if actual != artifact.sha256.to_lowercase() {
             let _ = tokio::fs::remove_file(dest).await;
             return Err(Error::Checksum {
@@ -563,6 +521,165 @@ impl ModManager {
         }
         Ok(())
     }
+}
+
+async fn run_blocking<T, F>(f: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|error| Error::Task(error.to_string()))?
+}
+
+fn merge_stored_into(
+    store: &ModStore,
+    mods: &mut ModIndex,
+    stored: HashMap<String, Mod>,
+) -> Result<Vec<Mod>> {
+    let mut unrecognized = Vec::new();
+    for (id, stored_mod) in stored {
+        if stored_mod.is_unrecognized() {
+            unrecognized.push(stored_mod);
+            continue;
+        }
+        if let Some(rmod) = mods.get_mut(&id) {
+            if let Some(version) = stored_mod.installed_version.as_ref() {
+                rmod.installed_version = Some(version.clone());
+                if !rmod.versions.contains_key(version) {
+                    let copied = stored_mod.versions.get(version).cloned().ok_or_else(|| {
+                        Error::UnknownVersion {
+                            id: stored_mod.id.clone(),
+                            version: version.clone(),
+                        }
+                    })?;
+                    rmod.versions.insert(version.clone(), copied);
+                }
+            }
+        } else {
+            mods.insert(id, stored_mod);
+        }
+    }
+
+    // Keep unrecognized records visible unless they are repaired into a
+    // known manifest mod below.
+    for rmod in &unrecognized {
+        mods.insert(rmod.id.clone(), rmod.clone());
+    }
+
+    let mut removed = Vec::new();
+    let mut replaced: HashSet<String> = HashSet::new();
+    let known_ids: Vec<String> = mods
+        .values()
+        .filter(|rmod| !rmod.is_unrecognized())
+        .map(|rmod| rmod.id.clone())
+        .collect();
+
+    for known_id in known_ids {
+        let Some(known) = mods.get(&known_id) else {
+            continue;
+        };
+        let Some(latest) = known.latest_version() else {
+            continue;
+        };
+        let expected: HashSet<String> = latest
+            .artifacts
+            .iter()
+            .filter_map(|artifact| artifact.usable_filename().ok())
+            .collect();
+        if expected.is_empty() {
+            continue;
+        }
+        let matches: Vec<Mod> = unrecognized
+            .iter()
+            .filter(|umod| !replaced.contains(&umod.id))
+            .filter(|umod| {
+                let Some(version) = umod.latest_version() else {
+                    return false;
+                };
+                let names: Vec<String> = version
+                    .artifacts
+                    .iter()
+                    .filter_map(|artifact| artifact.usable_filename().ok())
+                    .collect();
+                !names.is_empty() && names.iter().all(|name| expected.contains(name))
+            })
+            .cloned()
+            .collect();
+        if matches.is_empty() {
+            continue;
+        }
+
+        let artifacts: Vec<ModArtifact> = matches
+            .iter()
+            .filter_map(|umod| umod.latest_version())
+            .flat_map(|version| version.artifacts.iter().cloned())
+            .collect();
+        let unknown = ModVersion::new_unrecognized_with_artifacts(artifacts);
+        let semver = unknown.semver.clone();
+
+        if let Some(rmod) = mods.get_mut(&known_id) {
+            rmod.versions.insert(semver.clone(), unknown);
+            rmod.installed_version = Some(semver);
+        }
+        for umod in matches {
+            replaced.insert(umod.id.clone());
+            mods.remove(&umod.id);
+            store.remove(&umod.id)?;
+            removed.push(umod);
+        }
+        if let Some(rmod) = mods.get(&known_id) {
+            store.save(rmod)?;
+        }
+    }
+
+    Ok(removed)
+}
+
+fn reconcile_discovered_into(
+    store: &ModStore,
+    mods: &mut ModIndex,
+    discovered: &ModIndex,
+) -> Result<Vec<Mod>> {
+    for rmod in discovered.values() {
+        store.save(rmod)?;
+        mods.insert(rmod.id.clone(), rmod.clone());
+    }
+
+    let mut removed = Vec::new();
+    let stale_unrecognized: Vec<String> = mods
+        .values()
+        .filter(|rmod| rmod.is_unrecognized() && !discovered.contains_key(&rmod.id))
+        .map(|rmod| rmod.id.clone())
+        .collect();
+    for id in stale_unrecognized {
+        if let Some(rmod) = mods.remove(&id) {
+            store.remove(&id)?;
+            removed.push(rmod);
+        }
+    }
+
+    // A recognized mod whose files were deleted or no longer match any
+    // known artifact is no longer installed; keep the manifest entry but
+    // drop the stale installed state and database row.
+    let missing_installed: Vec<String> = mods
+        .values()
+        .filter(|rmod| {
+            !rmod.is_unrecognized()
+                && rmod.installed_version.is_some()
+                && !discovered.contains_key(&rmod.id)
+        })
+        .map(|rmod| rmod.id.clone())
+        .collect();
+    for id in missing_installed {
+        if let Some(rmod) = mods.get_mut(&id) {
+            rmod.installed_version = None;
+            rmod.active = false;
+        }
+        store.remove(&id)?;
+    }
+    Ok(removed)
 }
 
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
@@ -840,6 +957,40 @@ mod tests {
         .unwrap();
         assert!(!base.join("rml_mods/Old.dll").exists());
         assert!(base.join("rml_mods/Shared.dll").exists());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn download_progress_ends_with_exact_totals() {
+        let base = temp_base("progress");
+        let body = vec![7u8; 300 * 1024];
+        let url = serve_once(body.clone());
+        let rmod = one_artifact_mod(&url, &body);
+        let manager = ModManager::new(
+            &base,
+            ModStore::open_in_memory().unwrap(),
+            reqwest::Client::new(),
+            ManifestConfig::default(),
+        );
+        let version = Version::parse("1.0.0").unwrap();
+        let reported = std::sync::Mutex::new(Vec::new());
+        manager
+            .install(
+                &rmod,
+                &version,
+                |progress| reported.lock().unwrap().push(progress),
+                None,
+            )
+            .await
+            .unwrap();
+        let reported = reported.into_inner().unwrap();
+        let first = reported.first().expect("at least one progress update");
+        let last = reported.last().unwrap();
+        assert!(first.downloaded <= body.len() as u64);
+        assert_eq!(last.downloaded, body.len() as u64);
+        assert_eq!(last.total, Some(body.len() as u64));
+        assert_eq!(last.artifact_index, 0);
+        assert_eq!(last.artifact_count, 1);
         let _ = std::fs::remove_dir_all(base);
     }
 
