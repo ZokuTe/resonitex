@@ -46,6 +46,16 @@ SQLite is used on the UI thread only for account data. This keeps ordering
 obvious and avoids a second actor or lock around the cache. Slow network work is
 always detached from the render path.
 
+Decoded media is cached in memory only while it is visible. Image/avatar
+decoding, cover/contain resizing, SQLite media reads/writes, audio device setup,
+voice encoding and panorama projection run on blocking or dedicated worker
+threads; the UI thread only receives ready bitmaps/events. Decoded assets are
+written through to a session-scoped directory under
+`$XDG_CACHE_HOME/resonitex/session/`. Changing pages or hiding/minimizing the
+window drops the in-memory bitmaps, and the next display reads them back off the
+UI thread; the directory is removed on exit and leftovers from crashed sessions
+are cleaned on startup.
+
 Each account gets its own SQLite database. The app stores contacts, message
 history, per-contact notes and tags, last-seen data, activity entries, and
 cached avatar metadata there. The token and small preferences live in
@@ -61,9 +71,10 @@ cache lives under the app cache directory.
 
 ## Design
 
-Flexoki's warm ink-and-paper palette, one of six switchable accent colours, 1px
-hairlines, no gradients or shadows. The three-pane layout is a rail, a list, and
-either a conversation or a profile.
+A semantic palette system (Flexoki by default, with several bundled dark/light
+palettes and custom JSON themes under the config directory), one of six
+switchable accent hues, 1px hairlines, no gradients or shadows. The three-pane
+layout is a rail, a list, and either a conversation or a profile.
 Sarasa UI keeps Latin names and CJK display names on the same baseline. Icons
 are monochrome so the accent stays meaningful.
 
@@ -95,6 +106,31 @@ and uppercase/lowercase transforms. Font family, alignment, line height,
 sprite/glyph images, gradients, sub/sup baseline shifts, and no-break spans are
 parsed but not applied; smallcaps is approximated as uppercase.
 
+## CPUI integration
+
+The interface uses CPUI's native widgets wherever possible: `ui.breadcrumb` for
+inventory paths, `ui.sidebar_item` for settings and filter navigation,
+`ui.segmented` for tab/filter choices, `ui.empty` for empty states,
+`ui.description_list` for metadata rows, `ui.separator`, `ui.skeleton` placeholders
+for loading thumbnails, native `.loading()` buttons, and native non-blocking
+file dialogs through `ui.show_file_dialog`. `ui.set_locale` follows the app's
+language so framework-supplied text matches the interface. Window controls use
+`tab_stop(false)` and `maximize_button()`, and inactive custom title bars dim
+through `window_focused()`. Keyboard actions (`refresh`, `back`) are declared
+with `cpui::actions!` and a `Keymap`; mouse Back also navigates inventory.
+
+Accessibility is part of the same layer: icon-only buttons keep their translated
+label as the accessible name, text inputs carry an `aria_label` (or field label),
+switches use translated labels, and custom clickable rows are minimized in
+favour of native focusable controls. `cpui-test` exercises these names and
+native roles in tests.
+
+Search/filter/sort results are cached in `Root` and invalidated by small state
+revisions (inventory, chat threads, contacts, mods, sessions, activity), rather
+than recomputed in every `ui` call. Card grids and the activity feed use
+virtualized `ui.list` rows, thumbnails are requested only for visible rows, and
+prepared rich-text documents and plain text are cached from the markup source.
+
 ## Inventory
 
 Inventory uses the same records the game uses, so folders, objects, worlds,
@@ -120,8 +156,14 @@ Live session rows update from the hub's `ReceiveSessionUpdate` and
 
 World and session thumbnails are monoscopic 360° equirectangular photographs.
 The preview projects them into a rectilinear view and pans with the pointer.
-CPUI has no GPU layer, so the projection runs in Rust and produces a small RGBA
-`Bitmap`; only drags and selection changes recompute it.
+CPUI has no GPU layer, so the projection runs in Rust on a blocking worker and
+produces a small RGBA `Bitmap`. Pointer moves only update the target orientation
+and coalesce into at most one in-flight render; completed intermediate frames are
+shown immediately, drag previews are rendered at half resolution and capped near
+60 FPS, and releasing the pointer renders the full-resolution view once. The
+projection uses linearised row/column ray terms, a fast `atan2`, and fixed-point
+bilinear sampling, so a preview frame costs about 1 ms instead of blocking the
+render thread or spinning the CPU when the pointer stops.
 
 ## Server status
 
@@ -163,7 +205,15 @@ Closing to the tray closes the window while the CPUI `App` state keeps the
 network actor, SQLite store, and background event pipeline alive without a
 mapped surface. The tray opens the main window again and the same app state is
 rendered into it, so no reconnect is needed. The tray lives on the CPUI app
-lifecycle, not inside a window, so it survives window destruction.
+lifecycle, not inside a window, so it survives window destruction. Hiding,
+minimizing, or closing to the tray also suspends the media cache; the session
+spill directory survives until the process exits.
+
+The window can draw its own title bar (matching the window frame colour) or let
+the desktop decorate it. The Appearance → Window setting chooses between
+following the desktop, the app frame, and system decorations; in automatic
+mode Linux tiling compositors that hide decorations get a borderless window,
+while system decoration mode lets window-manager rules hide the title bar.
 
 The tray uses CPUI's `cpui-desktop` integration (StatusNotifierItem on Linux), which needs only a StatusNotifierItem host and no GTK or AppIndicator system libraries. The icon is drawn
 programmatically in RGBA and follows the selected accent colour.

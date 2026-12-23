@@ -3,4 +3,6 @@
 *.db-wal
 *.db-shm
 .directory
+.claude
+.pi
 DESIGN.md

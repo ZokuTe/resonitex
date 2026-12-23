@@ -7,6 +7,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 
+use resonite_api::models::OnlineStatus;
 use serde::{Deserialize, Serialize};
 
 /// What the window close button should do.
@@ -36,6 +37,134 @@ impl CloseAction {
             Self::Tray => "appearance-close-tray",
         }
     }
+}
+
+/// The least available presence status that still counts as an online
+/// friend in the status bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FriendOnlineThreshold {
+    /// Only friends looking to socialize.
+    Sociable,
+    /// Friends looking to socialize or online.
+    #[default]
+    Online,
+    /// Also friends who are away.
+    Away,
+    /// Also friends who are busy.
+    Busy,
+}
+
+impl FriendOnlineThreshold {
+    pub const ALL: [Self; 4] = [Self::Sociable, Self::Online, Self::Away, Self::Busy];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Sociable => "sociable",
+            Self::Online => "online",
+            Self::Away => "away",
+            Self::Busy => "busy",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Self {
+        match code {
+            "sociable" => Self::Sociable,
+            "away" => Self::Away,
+            "busy" => Self::Busy,
+            _ => Self::Online,
+        }
+    }
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Sociable => "presence-sociable",
+            Self::Online => "presence-online",
+            Self::Away => "presence-away",
+            Self::Busy => "presence-busy",
+        }
+    }
+
+    /// Whether `status` is at least as available as this threshold. Invisible
+    /// and offline friends never count.
+    pub fn includes(self, status: OnlineStatus) -> bool {
+        let limit = match self {
+            Self::Sociable => 0,
+            Self::Online => 1,
+            Self::Away => 2,
+            Self::Busy => 3,
+        };
+        !matches!(status, OnlineStatus::Offline | OnlineStatus::Invisible) && status.rank() <= limit
+    }
+}
+
+/// How the main window is framed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WindowFrame {
+    /// Use the desktop's own decoration behaviour. Linux tiling compositors
+    /// that hide window decorations therefore get a borderless window.
+    #[default]
+    Auto,
+    /// Draw Resonitex's own title bar and window controls.
+    Custom,
+    /// Leave decorations to the desktop so window-manager rules (including
+    /// hiding decorations) apply.
+    System,
+}
+
+impl WindowFrame {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Custom, Self::System];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Custom => "custom",
+            Self::System => "system",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Self {
+        match code {
+            "custom" => Self::Custom,
+            "system" => Self::System,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Auto => "appearance-window-frame-auto",
+            Self::Custom => "appearance-window-frame-custom",
+            Self::System => "appearance-window-frame-system",
+        }
+    }
+}
+
+/// On Linux, tiling compositors either draw no server-side decorations at all
+/// or expect the user to hide them, so drawing our own frame would ignore the
+/// user's desktop preference.
+fn linux_desktop_hides_decorations() -> bool {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let session = std::env::var("XDG_SESSION_DESKTOP").unwrap_or_default();
+    const HIDDEN: &[&str] = &[
+        "hyprland",
+        "sway",
+        "river",
+        "niri",
+        "wayfire",
+        "labwc",
+        "bspwm",
+        "dwm",
+        "awesome",
+        "qtile",
+        "herbstluftwm",
+        "xmonad",
+        "spectrwm",
+    ];
+    desktop
+        .split([':', ';'])
+        .chain(session.split([':', ';']))
+        .map(|part| part.trim().to_ascii_lowercase())
+        .any(|part| HIDDEN.contains(&part.as_str()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -276,6 +405,8 @@ pub struct Prefs {
     #[serde(default)]
     pub sidebar_expanded: Option<bool>,
     #[serde(default)]
+    pub split_list_width: Option<f32>,
+    #[serde(default)]
     pub settings_tab: Option<String>,
     #[serde(default)]
     pub accent: Option<String>,
@@ -285,7 +416,20 @@ pub struct Prefs {
     #[serde(default)]
     pub online_status: Option<String>,
     #[serde(default)]
+    pub friend_online_threshold: Option<String>,
+    /// Built-in theme id or `custom:<file-stem>`; `None` uses Flexoki.
+    #[serde(default)]
+    pub theme: Option<String>,
+    /// Outermost window backdrop opacity, 0.0–1.0; `None` is fully opaque.
+    #[serde(default)]
+    pub window_opacity: Option<f32>,
+    /// Sidebar and main-content background card opacity, 0.0–1.0.
+    #[serde(default)]
+    pub panel_opacity: Option<f32>,
+    #[serde(default)]
     pub close_action: CloseAction,
+    #[serde(default)]
+    pub window_frame: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_updates_on_startup: Option<bool>,
     #[serde(default)]
@@ -313,6 +457,42 @@ pub struct Prefs {
 impl Prefs {
     pub fn auto_check_updates(&self) -> bool {
         self.check_updates_on_startup.unwrap_or(true)
+    }
+
+    pub fn theme_id(&self) -> &str {
+        self.theme.as_deref().unwrap_or("flexoki")
+    }
+
+    pub fn window_opacity(&self) -> f32 {
+        self.window_opacity.unwrap_or(1.0).clamp(0.0, 1.0)
+    }
+
+    pub fn panel_opacity(&self) -> f32 {
+        self.panel_opacity.unwrap_or(1.0).clamp(0.0, 1.0)
+    }
+
+    pub fn friend_online_threshold(&self) -> FriendOnlineThreshold {
+        self.friend_online_threshold
+            .as_deref()
+            .map(FriendOnlineThreshold::from_code)
+            .unwrap_or_default()
+    }
+
+    pub fn window_frame(&self) -> WindowFrame {
+        self.window_frame
+            .as_deref()
+            .map(WindowFrame::from_code)
+            .unwrap_or_default()
+    }
+
+    /// Whether the window should let the desktop draw (or omit) decorations
+    /// instead of drawing Resonitex's own title bar.
+    pub fn uses_system_decorations(&self) -> bool {
+        match self.window_frame() {
+            WindowFrame::Custom => false,
+            WindowFrame::System => true,
+            WindowFrame::Auto => cfg!(target_os = "linux") && linux_desktop_hides_decorations(),
+        }
     }
 
     pub fn path() -> PathBuf {
@@ -429,6 +609,69 @@ mod tests {
             let decoded: CloseAction = serde_json::from_str(&encoded).unwrap();
             assert_eq!(decoded, action);
         }
+    }
+
+    #[test]
+    fn window_frame_modes_round_trip_and_respect_explicit_choice() {
+        for mode in WindowFrame::ALL {
+            assert_eq!(WindowFrame::from_code(mode.code()), mode);
+            assert!(!mode.label_key().is_empty());
+        }
+        let custom = Prefs {
+            window_frame: Some("custom".into()),
+            ..Prefs::default()
+        };
+        assert!(!custom.uses_system_decorations());
+        let system = Prefs {
+            window_frame: Some("system".into()),
+            ..Prefs::default()
+        };
+        assert!(system.uses_system_decorations());
+        assert_eq!(WindowFrame::default(), WindowFrame::Auto);
+    }
+
+    #[test]
+    fn theme_and_window_opacity_defaults_are_compatible() {
+        let prefs: Prefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(prefs.theme_id(), "flexoki");
+        assert_eq!(prefs.window_opacity(), 1.0);
+        let prefs: Prefs =
+            serde_json::from_str(r#"{"theme":"nord","window_opacity":0.7}"#).unwrap();
+        assert_eq!(prefs.theme_id(), "nord");
+        assert!((prefs.window_opacity() - 0.7).abs() < 0.001);
+        let clamped = Prefs {
+            window_opacity: Some(-0.5),
+            panel_opacity: Some(1.5),
+            ..Prefs::default()
+        };
+        assert_eq!(clamped.window_opacity(), 0.0);
+        assert_eq!(clamped.panel_opacity(), 1.0);
+    }
+
+    #[test]
+    fn friend_online_threshold_round_trips_and_filters_by_availability() {
+        assert_eq!(
+            FriendOnlineThreshold::default(),
+            FriendOnlineThreshold::Online
+        );
+        for threshold in FriendOnlineThreshold::ALL {
+            assert_eq!(
+                FriendOnlineThreshold::from_code(threshold.code()),
+                threshold
+            );
+            assert!(!threshold.label_key().is_empty());
+        }
+        use OnlineStatus::*;
+        assert!(FriendOnlineThreshold::Sociable.includes(Sociable));
+        assert!(!FriendOnlineThreshold::Sociable.includes(Online));
+        assert!(FriendOnlineThreshold::Online.includes(Sociable));
+        assert!(FriendOnlineThreshold::Online.includes(Online));
+        assert!(!FriendOnlineThreshold::Online.includes(Away));
+        assert!(FriendOnlineThreshold::Away.includes(Away));
+        assert!(!FriendOnlineThreshold::Away.includes(Busy));
+        assert!(FriendOnlineThreshold::Busy.includes(Busy));
+        assert!(!FriendOnlineThreshold::Busy.includes(Invisible));
+        assert!(!FriendOnlineThreshold::Busy.includes(Offline));
     }
 
     #[test]

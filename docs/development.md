@@ -7,7 +7,7 @@
 - fontconfig
 - ALSA headers (`libasound2-dev` / `alsa-lib-devel`) for audio playback
 - A desktop notification daemon for notifications
-- An `xdg-desktop-portal` backend for the file chooser
+- An `xdg-desktop-portal` backend (or `zenity`/`kdialog`) for the CPUI native file chooser
 
 The UI prefers the Sarasa UI font family and falls back to the system UI font.
 CJK text needs a font with CJK coverage.
@@ -31,8 +31,11 @@ Tests live next to the code:
 cargo test
 ```
 
-The workspace currently has tests for API models, message delivery, storage,
-preferences, localization keys, and other non-UI behaviour.
+The workspace has tests for API models, message delivery, storage,
+preferences, localization keys, panorama projection, and non-UI behaviour, plus
+`cpui-test` harness tests that render the real demo interface offscreen and
+check accessible names, native breadcrumb navigation, keyboard/action wiring,
+and narrow-window motion. Run them with `cargo test --workspace`.
 
 CI is manually triggered from **Actions → CI → Run workflow**, or:
 
@@ -64,6 +67,50 @@ with mode `0600` inside a `0700` directory. It is a plain file, not a keyring
 entry; treat it like a password. Signing out revokes the token through the API
 and removes it locally.
 
+### Custom themes
+
+Colour themes can be selected under **Settings → Appearance → Color theme**.
+Besides the bundled palettes, Resonitex reads JSON theme files from:
+
+```text
+$XDG_CONFIG_HOME/resonitex/themes/*.json   # ~/.config/resonitex/themes/*.json
+```
+
+Files named `<name>.theme.json` directly in `~/.config/resonitex/` are also
+accepted. A file can define a `dark` palette, a `light` palette, or both; if
+only one is given it is used for both appearances. `background` and
+`foreground` are required, while the other roles fall back to colours derived
+from them (hues fall back to Flexoki):
+
+```json
+{
+  "name": "My Theme",
+  "dark": {
+    "background": "#1e1e2e",
+    "surface": "#181825",
+    "muted": "#313244",
+    "border": "#313244",
+    "border_strong": "#45475a",
+    "foreground": "#cdd6f4",
+    "muted_foreground": "#a6adc8",
+    "red": "#f38ba8",
+    "orange": "#fab387",
+    "yellow": "#f9e2af",
+    "green": "#a6e3a1",
+    "cyan": "#94e2d5",
+    "blue": "#89b4fa",
+    "purple": "#cba6f7"
+  },
+  "light": {
+    "background": "#eff1f5",
+    "foreground": "#4c4f69"
+  }
+}
+```
+
+Use **Open theme folder** / **Reload themes** in Appearance to add files without
+restarting.
+
 Account data is stored separately:
 
 ```text
@@ -79,6 +126,16 @@ Machine-level mod state is stored separately:
 $XDG_DATA_HOME/resonitex/mods.db                 # ~/.local/share/resonitex/mods.db
 $XDG_CACHE_HOME/resonitex/mod-manifest.json       # ~/.cache/resonitex/mod-manifest.json
 ```
+
+Decoded media bitmaps are spilled for the current process session only:
+
+```text
+$XDG_CACHE_HOME/resonitex/session/s-<pid>-<nonce>/  # removed when Resonitex exits
+```
+
+The directory holds decoded asset/avatar bitmaps and audio bytes so inactive
+pages and hidden windows can release memory and read it back on the next
+display. Stale `s-*` directories whose process is gone are removed at startup.
 
 `mods.db` keeps installed mod records and the manifest cache keeps the last
 downloaded Resonite Mod Manifest. They are shared by all accounts. In `--demo`

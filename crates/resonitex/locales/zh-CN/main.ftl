@@ -664,6 +664,10 @@ game-migration-phrase-mismatch = 确认文字不匹配。
 appearance-window-group = 窗口
 appearance-close-action = 关闭窗口时
 appearance-close-action-description = 让 Resonitex 继续在系统托盘中运行，或在关闭窗口时退出应用。
+appearance-window-frame-description = 使用应用自绘标题栏，或交由桌面绘制窗口装饰。系统装饰会遵循桌面规则，并能被窗口管理器隐藏。
+appearance-window-frame-auto = 跟随桌面
+appearance-window-frame-custom = 应用自绘
+appearance-window-frame-system = 系统装饰
 appearance-close-quit = 退出应用
 appearance-close-tray = 关闭到托盘
 tray-show = 显示 Resonitex
@@ -810,3 +814,26 @@ login-show-password = 显示密码
 login-hide-password = 隐藏密码
 common-copy-path = 复制路径
 contacts-subtitle = 好友、请求与屏蔽
+
+file-dialog-unavailable = 系统无法打开文件选择窗口。
+
+# Status bar online friends
+status-online-friends = 在线好友 { $count }
+
+# Appearance status bar settings
+appearance-statusbar-group = 状态栏
+appearance-friend-online-threshold = 在线好友数量
+appearance-friend-online-threshold-description = 选择状态栏中计入在线好友的状态范围；选择更活跃的状态时统计的好友更少。
+
+# Theme palette and window opacity
+appearance-palette-group = 配色主题
+appearance-palette-description = 选择内置配色，或将自定义 JSON 主题文件放入下方目录。
+appearance-palette-custom-hint = 自定义主题目录：{ $path }
+appearance-palette-open-folder = 打开主题目录
+appearance-palette-reload = 重新加载主题
+appearance-window-opacity = 窗口透明度
+appearance-window-opacity-description = 仅让窗口最外层的背景半透明，面板与文字保持不透明；0% 为完全不透明。
+
+# Background card opacity
+appearance-panel-opacity = 背景卡片透明度
+appearance-panel-opacity-description = 让侧边栏与主要内容区的背景卡片半透明，0% 为完全不透明。

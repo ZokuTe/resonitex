@@ -1,6 +1,10 @@
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use cpui::{Appearance, BaseColor, Color, Theme};
+use serde::Deserialize;
 
 /// Sarasa UI is Source Han Sans with an Iosevka-derived Latin, which keeps
 /// Latin names and CJK display names on the same baseline.
@@ -165,14 +169,6 @@ pub enum Accent {
     Orange,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct AccentShades {
-    accent: u32,
-    hover: u32,
-    active: u32,
-    foreground: u32,
-}
-
 impl Accent {
     pub const ALL: [Self; 6] = [
         Self::Yellow,
@@ -217,106 +213,35 @@ impl Accent {
         }
     }
 
-    /// The bright Flexoki 400 shade, used for the tray icon and other
-    /// theme-independent accents.
-    pub fn color(self) -> u32 {
-        self.dark().accent
+    /// The accent hue in `palette`.
+    pub fn hue(self, palette: &Palette) -> u32 {
+        match self {
+            Self::Yellow => palette.yellow,
+            Self::Green => palette.green,
+            Self::Red => palette.red,
+            Self::Purple => palette.purple,
+            Self::Cyan => palette.cyan,
+            Self::Orange => palette.orange,
+        }
     }
 
-    /// The accent colour for the active appearance: 600 on light paper,
-    /// 400 on dark ink.
+    /// The accent colour for the active palette and appearance.
     pub fn color_for(self, dark: bool) -> u32 {
-        if dark {
-            self.dark().accent
-        } else {
-            self.light().accent
-        }
+        let def = active_theme();
+        let palette = if dark { &def.dark } else { &def.light };
+        self.hue(palette)
     }
 
-    fn dark(self) -> AccentShades {
-        match self {
-            Self::Yellow => AccentShades {
-                accent: YELLOW_400,
-                hover: YELLOW_300,
-                active: YELLOW_500,
-                foreground: BLACK,
-            },
-            Self::Green => AccentShades {
-                accent: GREEN_400,
-                hover: GREEN_300,
-                active: GREEN_500,
-                foreground: BLACK,
-            },
-            Self::Red => AccentShades {
-                accent: RED_400,
-                hover: RED_300,
-                active: RED_500,
-                foreground: BLACK,
-            },
-            Self::Purple => AccentShades {
-                accent: PURPLE_400,
-                hover: PURPLE_300,
-                active: PURPLE_500,
-                foreground: BLACK,
-            },
-            Self::Cyan => AccentShades {
-                accent: CYAN_400,
-                hover: CYAN_300,
-                active: CYAN_500,
-                foreground: BLACK,
-            },
-            Self::Orange => AccentShades {
-                accent: ORANGE_400,
-                hover: ORANGE_300,
-                active: ORANGE_500,
-                foreground: BLACK,
-            },
-        }
-    }
-
-    fn light(self) -> AccentShades {
-        match self {
-            Self::Yellow => AccentShades {
-                accent: YELLOW_600,
-                hover: YELLOW_500,
-                active: YELLOW_700,
-                foreground: BLACK,
-            },
-            Self::Green => AccentShades {
-                accent: GREEN_600,
-                hover: GREEN_500,
-                active: GREEN_700,
-                foreground: PAPER,
-            },
-            Self::Red => AccentShades {
-                accent: RED_600,
-                hover: RED_500,
-                active: RED_700,
-                foreground: PAPER,
-            },
-            Self::Purple => AccentShades {
-                accent: PURPLE_600,
-                hover: PURPLE_500,
-                active: PURPLE_700,
-                foreground: PAPER,
-            },
-            Self::Cyan => AccentShades {
-                accent: CYAN_600,
-                hover: CYAN_500,
-                active: CYAN_700,
-                foreground: PAPER,
-            },
-            Self::Orange => AccentShades {
-                accent: ORANGE_600,
-                hover: ORANGE_500,
-                active: ORANGE_700,
-                foreground: PAPER,
-            },
-        }
+    /// The accent colour on the active dark palette, used for theme-independent
+    /// accents such as the tray icon.
+    pub fn color(self) -> u32 {
+        self.color_for(true)
     }
 }
 
 static ACCENT: AtomicU8 = AtomicU8::new(0);
+static DARK: AtomicBool = AtomicBool::new(true);
+static PANEL_OPACITY: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0f32
 
 pub fn set_accent(accent: Accent) {
     let id = match accent {
@@ -341,28 +266,989 @@ fn current_accent() -> Accent {
     }
 }
 
+/// The resolved appearance (dark or light) of the active CPUI theme. Updated
+/// every frame so legacy token lookups follow system appearance changes.
+pub fn set_dark(dark: bool) {
+    DARK.store(dark, Ordering::Relaxed);
+}
+
+fn current_dark() -> bool {
+    DARK.load(Ordering::Relaxed)
+}
+
+/// Opacity of the background cards one layer above the window backdrop
+/// (the sidebar card and the main content panes).
+pub fn set_panel_opacity(opacity: f32) {
+    PANEL_OPACITY.store(opacity.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+}
+
+pub fn panel_opacity() -> f32 {
+    f32::from_bits(PANEL_OPACITY.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+}
+
+/// The active theme background tinted with the background-card opacity.
+pub fn panel_bg(theme: &Theme) -> Color {
+    theme.background.alpha(panel_opacity())
+}
+
 pub fn accent() -> u32 {
-    current_accent().color()
+    let def = active_theme();
+    let palette = if current_dark() {
+        &def.dark
+    } else {
+        &def.light
+    };
+    current_accent().hue(palette)
 }
 
-pub fn accent_hover() -> u32 {
-    current_accent().dark().hover
+/// A complete semantic colour palette for one appearance variant.
+#[derive(Debug, Clone, Copy)]
+pub struct Palette {
+    pub background: u32,
+    pub surface: u32,
+    pub muted: u32,
+    pub border: u32,
+    pub border_strong: u32,
+    pub foreground: u32,
+    pub muted_foreground: u32,
+    pub red: u32,
+    pub orange: u32,
+    pub yellow: u32,
+    pub green: u32,
+    pub cyan: u32,
+    pub blue: u32,
+    pub purple: u32,
 }
 
-pub fn accent_dim() -> u32 {
-    current_accent().dark().active
+impl Palette {
+    fn frame(&self, dark: bool) -> u32 {
+        if dark {
+            mix_hex(self.background, 0x000000, 0.35)
+        } else {
+            mix_hex(self.background, self.foreground, 0.08)
+        }
+    }
 }
 
-pub fn on_accent() -> u32 {
-    current_accent().dark().foreground
+/// A named theme with dark and light palettes.
+#[derive(Debug, Clone)]
+pub struct ThemeDef {
+    pub id: String,
+    pub name: String,
+    pub dark: Palette,
+    pub light: Palette,
 }
 
-pub fn c(hex: u32) -> Color {
-    Color::hex(hex)
+/// A theme entry shown in the settings picker.
+#[derive(Debug, Clone)]
+pub struct ThemeChoice {
+    pub id: String,
+    pub name: String,
 }
 
-pub fn alpha(hex: u32, alpha: f32) -> Color {
-    c(hex).alpha(alpha)
+const FLEXOKI_DARK: Palette = Palette {
+    background: BASE_950,
+    surface: BASE_900,
+    muted: BASE_850,
+    border: BASE_850,
+    border_strong: BASE_800,
+    foreground: BASE_200,
+    muted_foreground: BASE_500,
+    red: RED_400,
+    orange: ORANGE_400,
+    yellow: YELLOW_400,
+    green: GREEN_400,
+    cyan: CYAN_400,
+    blue: BLUE_400,
+    purple: PURPLE_400,
+};
+
+const FLEXOKI_LIGHT: Palette = Palette {
+    background: PAPER,
+    surface: BASE_50,
+    muted: BASE_100,
+    border: BASE_150,
+    border_strong: BASE_300,
+    foreground: BLACK,
+    muted_foreground: BASE_600,
+    red: RED_600,
+    orange: ORANGE_600,
+    yellow: YELLOW_600,
+    green: GREEN_600,
+    cyan: CYAN_600,
+    blue: BLUE_600,
+    purple: PURPLE_600,
+};
+
+const ROSE_PINE_DARK: Palette = Palette {
+    background: 0x191724,
+    surface: 0x1f1d2e,
+    muted: 0x21202e,
+    border: 0x403d52,
+    border_strong: 0x524f67,
+    foreground: 0xe0def4,
+    muted_foreground: 0x908caa,
+    red: 0xeb6f92,
+    orange: 0xebbcba,
+    yellow: 0xf6c177,
+    green: 0x31748f,
+    cyan: 0x9ccfd8,
+    blue: 0x31748f,
+    purple: 0xc4a7e7,
+};
+
+const ROSE_PINE_LIGHT: Palette = Palette {
+    background: 0xfaf4ed,
+    surface: 0xfffaf3,
+    muted: 0xf4ede8,
+    border: 0xdfdad9,
+    border_strong: 0xcecacd,
+    foreground: 0x575279,
+    muted_foreground: 0x797593,
+    red: 0xb4637a,
+    orange: 0xd7827e,
+    yellow: 0xea9d34,
+    green: 0x286983,
+    cyan: 0x56949f,
+    blue: 0x286983,
+    purple: 0x907aa9,
+};
+
+const ROSE_PINE_MOON_DARK: Palette = Palette {
+    background: 0x232136,
+    surface: 0x2a273f,
+    muted: 0x2a283e,
+    border: 0x44415a,
+    border_strong: 0x56526e,
+    foreground: 0xe0def4,
+    muted_foreground: 0x908caa,
+    red: 0xeb6f92,
+    orange: 0xea9a97,
+    yellow: 0xf6c177,
+    green: 0x3e8fb0,
+    cyan: 0x9ccfd8,
+    blue: 0x3e8fb0,
+    purple: 0xc4a7e7,
+};
+
+const TOKYO_NIGHT_STORM_DARK: Palette = Palette {
+    background: 0x24283b,
+    surface: 0x1f2335,
+    muted: 0x292e42,
+    border: 0x1b1e2e,
+    border_strong: 0x414868,
+    foreground: 0xc0caf5,
+    muted_foreground: 0x565f89,
+    red: 0xf7768e,
+    orange: 0xff9e64,
+    yellow: 0xe0af68,
+    green: 0x9ece6a,
+    cyan: 0x7dcfff,
+    blue: 0x7aa2f7,
+    purple: 0xbb9af7,
+};
+
+const CATPPUCCIN_MACCHIATO_DARK: Palette = Palette {
+    background: 0x24273a,
+    surface: 0x363a4f,
+    muted: 0x494d64,
+    border: 0x494d64,
+    border_strong: 0x5b6078,
+    foreground: 0xcad3f5,
+    muted_foreground: 0xa5adcb,
+    red: 0xed8796,
+    orange: 0xf5a97f,
+    yellow: 0xeed49f,
+    green: 0xa6da95,
+    cyan: 0x8bd5ca,
+    blue: 0x8aadf4,
+    purple: 0xc6a0f6,
+};
+
+const CATPPUCCIN_FRAPPE_DARK: Palette = Palette {
+    background: 0x303446,
+    surface: 0x414559,
+    muted: 0x51576d,
+    border: 0x51576d,
+    border_strong: 0x626880,
+    foreground: 0xc6d0f5,
+    muted_foreground: 0xa5adce,
+    red: 0xe78284,
+    orange: 0xef9f76,
+    yellow: 0xe5c890,
+    green: 0xa6d189,
+    cyan: 0x81c8be,
+    blue: 0x8caaee,
+    purple: 0xca9ee6,
+};
+
+const TOKYO_NIGHT_DARK: Palette = Palette {
+    background: 0x1a1b26,
+    surface: 0x16161e,
+    muted: 0x1e202e,
+    border: 0x292e42,
+    border_strong: 0x414868,
+    foreground: 0xc0caf5,
+    muted_foreground: 0x565f89,
+    red: 0xf7768e,
+    orange: 0xff9e64,
+    yellow: 0xe0af68,
+    green: 0x9ece6a,
+    cyan: 0x7dcfff,
+    blue: 0x7aa2f7,
+    purple: 0xbb9af7,
+};
+
+const TOKYO_NIGHT_LIGHT: Palette = Palette {
+    background: 0xe6e7ed,
+    surface: 0xd6d8df,
+    muted: 0xe1e2e8,
+    border: 0xc1c2c7,
+    border_strong: 0x9da0ab,
+    foreground: 0x343b58,
+    muted_foreground: 0x6c6e75,
+    red: 0x8c4351,
+    orange: 0x965027,
+    yellow: 0x8f5e15,
+    green: 0x385f0d,
+    cyan: 0x006c86,
+    blue: 0x2959aa,
+    purple: 0x5a3e8e,
+};
+
+const ONE_DARK_PRO_DARKER: Palette = Palette {
+    background: 0x000000,
+    surface: 0x0e0e0e,
+    muted: 0x171717,
+    border: 0x1f1f1f,
+    border_strong: 0x434852,
+    foreground: 0xabb2bf,
+    muted_foreground: 0x7f848e,
+    red: 0xef596f,
+    orange: 0xd19a66,
+    yellow: 0xe5c07b,
+    green: 0x89ca78,
+    cyan: 0x2bbac5,
+    blue: 0x61afef,
+    purple: 0xd55fde,
+};
+
+const ONE_DARK_PRO_VIVID: Palette = Palette {
+    background: 0x282c34,
+    surface: 0x22252c,
+    muted: 0x2e333c,
+    border: 0x3b4048,
+    border_strong: 0x5c6370,
+    foreground: 0xabb2bf,
+    muted_foreground: 0x7f848e,
+    red: 0xef596f,
+    orange: 0xd19a66,
+    yellow: 0xe5c07b,
+    green: 0x89ca78,
+    cyan: 0x2bbac5,
+    blue: 0x61afef,
+    purple: 0xd55fde,
+};
+
+const ONE_DARK_PRO_VAPORWAVE: Palette = Palette {
+    background: 0x222435,
+    surface: 0x1d1f2d,
+    muted: 0x2a2c41,
+    border: 0x30334b,
+    border_strong: 0x585b89,
+    foreground: 0xb4b7cf,
+    muted_foreground: 0x7679a7,
+    red: 0xe16765,
+    orange: 0xeaa041,
+    yellow: 0xeae852,
+    green: 0x75be78,
+    cyan: 0x46a3af,
+    blue: 0x25abe4,
+    purple: 0xc678dd,
+};
+
+const MONOKAI_PRO_PRO_DARK: Palette = Palette {
+    background: 0x2d2a2e,
+    surface: 0x221f22,
+    muted: 0x403e41,
+    border: 0x403e41,
+    border_strong: 0x939293,
+    foreground: 0xfcfcfa,
+    muted_foreground: 0x939293,
+    red: 0xff6188,
+    orange: 0xfc9867,
+    yellow: 0xffd866,
+    green: 0xa9dc76,
+    cyan: 0x78dce8,
+    blue: 0x78dce8,
+    purple: 0xab9df2,
+};
+
+const MONOKAI_PRO_OCTAGON_DARK: Palette = Palette {
+    background: 0x282a3a,
+    surface: 0x1e1f2b,
+    muted: 0x3a3d4b,
+    border: 0x3a3d4b,
+    border_strong: 0x888d94,
+    foreground: 0xeaf2f1,
+    muted_foreground: 0x888d94,
+    red: 0xff657a,
+    orange: 0xff9b5e,
+    yellow: 0xffd76d,
+    green: 0xbad761,
+    cyan: 0x9cd1bb,
+    blue: 0x9cd1bb,
+    purple: 0xc39ac9,
+};
+
+const MONOKAI_PRO_MACHINE_DARK: Palette = Palette {
+    background: 0x273136,
+    surface: 0x1d2528,
+    muted: 0x3a4449,
+    border: 0x3a4449,
+    border_strong: 0x8b9798,
+    foreground: 0xf2fffc,
+    muted_foreground: 0x8b9798,
+    red: 0xff6d7e,
+    orange: 0xffb270,
+    yellow: 0xffed72,
+    green: 0xa2e57b,
+    cyan: 0x7cd5f1,
+    blue: 0x7cd5f1,
+    purple: 0xbaa0f8,
+};
+
+const MONOKAI_PRO_RISTRETTO_DARK: Palette = Palette {
+    background: 0x2c2525,
+    surface: 0x211c1c,
+    muted: 0x403838,
+    border: 0x403838,
+    border_strong: 0x948a8b,
+    foreground: 0xfff1f3,
+    muted_foreground: 0x948a8b,
+    red: 0xfd6883,
+    orange: 0xf38d70,
+    yellow: 0xf9cc6c,
+    green: 0xadda78,
+    cyan: 0x85dacc,
+    blue: 0x85dacc,
+    purple: 0xa8a9eb,
+};
+
+const MONOKAI_PRO_SPECTRUM_DARK: Palette = Palette {
+    background: 0x222222,
+    surface: 0x191919,
+    muted: 0x363537,
+    border: 0x363537,
+    border_strong: 0x8b888f,
+    foreground: 0xf7f1ff,
+    muted_foreground: 0x8b888f,
+    red: 0xfc618d,
+    orange: 0xfd9353,
+    yellow: 0xfce566,
+    green: 0x7bd88f,
+    cyan: 0x5ad4e6,
+    blue: 0x5ad4e6,
+    purple: 0x948ae3,
+};
+
+const VAGUE_DARK: Palette = Palette {
+    background: 0x141415,
+    surface: 0x1c1c24,
+    muted: 0x252530,
+    border: 0x333738,
+    border_strong: 0x878787,
+    foreground: 0xcdcdcd,
+    muted_foreground: 0x606079,
+    red: 0xd8647e,
+    orange: 0xe0a363,
+    yellow: 0xf3be7c,
+    green: 0x7fa563,
+    cyan: 0xb4d4cf,
+    blue: 0x6e94b2,
+    purple: 0xbb9dbd,
+};
+
+const ONE_DARK_PRO_DARK: Palette = Palette {
+    background: 0x282c34,
+    surface: 0x21252b,
+    muted: 0x2d313b,
+    border: 0x3b4048,
+    border_strong: 0x5c6370,
+    foreground: 0xabb2bf,
+    muted_foreground: 0x7f848e,
+    red: 0xe06c75,
+    orange: 0xd19a66,
+    yellow: 0xe5c07b,
+    green: 0x98c379,
+    cyan: 0x56b6c2,
+    blue: 0x61afef,
+    purple: 0xc678dd,
+};
+
+const ONE_DARK_PRO_LIGHT: Palette = Palette {
+    background: 0xfafafa,
+    surface: 0xefefef,
+    muted: 0xf4f4f4,
+    border: 0xe7e7e7,
+    border_strong: 0xbebebe,
+    foreground: 0x6a6a6a,
+    muted_foreground: 0x9b9fa6,
+    red: 0xe05661,
+    orange: 0xee9025,
+    yellow: 0xeea825,
+    green: 0x1da912,
+    cyan: 0x56b6c2,
+    blue: 0x118dc3,
+    purple: 0x9a77cf,
+};
+
+const MONOKAI_PRO_CLASSIC_DARK: Palette = Palette {
+    background: 0x272822,
+    surface: 0x1d1e19,
+    muted: 0x3b3c35,
+    border: 0x3b3c35,
+    border_strong: 0x919288,
+    foreground: 0xfdfff1,
+    muted_foreground: 0x919288,
+    red: 0xf92672,
+    orange: 0xfd971f,
+    yellow: 0xe6db74,
+    green: 0xa6e22e,
+    cyan: 0x66d9ef,
+    blue: 0x66d9ef,
+    purple: 0xae81ff,
+};
+
+const MONOKAI_PRO_LIGHT: Palette = Palette {
+    background: 0xfaf4f2,
+    surface: 0xede7e5,
+    muted: 0xd3cdcc,
+    border: 0xbfb9ba,
+    border_strong: 0x918c8e,
+    foreground: 0x29242a,
+    muted_foreground: 0x918c8e,
+    red: 0xe14775,
+    orange: 0xe16032,
+    yellow: 0xcc7a0a,
+    green: 0x269d69,
+    cyan: 0x1c8ca8,
+    blue: 0x1c8ca8,
+    purple: 0x7058be,
+};
+
+const CATPPUCCIN_DARK: Palette = Palette {
+    background: 0x1e1e2e,
+    surface: 0x313244,
+    muted: 0x45475a,
+    border: 0x45475a,
+    border_strong: 0x585b70,
+    foreground: 0xcdd6f4,
+    muted_foreground: 0xa6adc8,
+    red: 0xf38ba8,
+    orange: 0xfab387,
+    yellow: 0xf9e2af,
+    green: 0xa6e3a1,
+    cyan: 0x94e2d5,
+    blue: 0x89b4fa,
+    purple: 0xcba6f7,
+};
+
+const CATPPUCCIN_LIGHT: Palette = Palette {
+    background: 0xeff1f5,
+    surface: 0xccd0da,
+    muted: 0xbcc0cc,
+    border: 0xbcc0cc,
+    border_strong: 0xacb0be,
+    foreground: 0x4c4f69,
+    muted_foreground: 0x6c6f85,
+    red: 0xd20f39,
+    orange: 0xfe640b,
+    yellow: 0xdf8e1d,
+    green: 0x40a02b,
+    cyan: 0x179299,
+    blue: 0x1e66f5,
+    purple: 0x8839ef,
+};
+
+const NORD_DARK: Palette = Palette {
+    background: 0x2e3440,
+    surface: 0x3b4252,
+    muted: 0x434c5e,
+    border: 0x434c5e,
+    border_strong: 0x4c566a,
+    foreground: 0xd8dee9,
+    muted_foreground: 0x8a94a7,
+    red: 0xbf616a,
+    orange: 0xd08770,
+    yellow: 0xebcb8b,
+    green: 0xa3be8c,
+    cyan: 0x88c0d0,
+    blue: 0x81a1c1,
+    purple: 0xb48ead,
+};
+
+const NORD_LIGHT: Palette = Palette {
+    background: 0xeceff4,
+    surface: 0xe5e9f0,
+    muted: 0xd8dee9,
+    border: 0xd8dee9,
+    border_strong: 0x4c566a,
+    foreground: 0x2e3440,
+    muted_foreground: 0x4c566a,
+    red: 0xbf616a,
+    orange: 0xd08770,
+    yellow: 0xebcb8b,
+    green: 0xa3be8c,
+    cyan: 0x88c0d0,
+    blue: 0x81a1c1,
+    purple: 0xb48ead,
+};
+
+const ICEBERG_DARK: Palette = Palette {
+    background: 0x161821,
+    surface: 0x1e2132,
+    muted: 0x272c42,
+    border: 0x242940,
+    border_strong: 0x3e445e,
+    foreground: 0xc6c8d1,
+    muted_foreground: 0x6b7089,
+    red: 0xe27878,
+    orange: 0xe2a478,
+    yellow: 0xe2a478,
+    green: 0xb4be82,
+    cyan: 0x89b8c2,
+    blue: 0x84a0c6,
+    purple: 0xa093c7,
+};
+
+const ICEBERG_LIGHT: Palette = Palette {
+    background: 0xe8e9ec,
+    surface: 0xdcdfe7,
+    muted: 0xc9cdd7,
+    border: 0xcad0de,
+    border_strong: 0xa7b2cd,
+    foreground: 0x33374c,
+    muted_foreground: 0x8389a3,
+    red: 0xcc517a,
+    orange: 0xc57339,
+    yellow: 0xc57339,
+    green: 0x668e3d,
+    cyan: 0x3f83a6,
+    blue: 0x2d539e,
+    purple: 0x7759b4,
+};
+
+struct BuiltinTheme {
+    id: &'static str,
+    name: &'static str,
+    dark: Palette,
+    light: Palette,
+}
+
+const BUILTINS: &[BuiltinTheme] = &[
+    BuiltinTheme {
+        id: "flexoki",
+        name: "Flexoki",
+        dark: FLEXOKI_DARK,
+        light: FLEXOKI_LIGHT,
+    },
+    BuiltinTheme {
+        id: "rose-pine",
+        name: "Rosé Pine",
+        dark: ROSE_PINE_DARK,
+        light: ROSE_PINE_LIGHT,
+    },
+    BuiltinTheme {
+        id: "rose-pine-moon",
+        name: "Rosé Pine Moon",
+        dark: ROSE_PINE_MOON_DARK,
+        light: ROSE_PINE_MOON_DARK,
+    },
+    BuiltinTheme {
+        id: "rose-pine-dawn",
+        name: "Rosé Pine Dawn",
+        dark: ROSE_PINE_LIGHT,
+        light: ROSE_PINE_LIGHT,
+    },
+    BuiltinTheme {
+        id: "tokyo-night",
+        name: "Tokyo Night",
+        dark: TOKYO_NIGHT_DARK,
+        light: TOKYO_NIGHT_LIGHT,
+    },
+    BuiltinTheme {
+        id: "tokyo-night-storm",
+        name: "Tokyo Night Storm",
+        dark: TOKYO_NIGHT_STORM_DARK,
+        light: TOKYO_NIGHT_STORM_DARK,
+    },
+    BuiltinTheme {
+        id: "tokyo-night-day",
+        name: "Tokyo Night Day",
+        dark: TOKYO_NIGHT_LIGHT,
+        light: TOKYO_NIGHT_LIGHT,
+    },
+    BuiltinTheme {
+        id: "catppuccin",
+        name: "Catppuccin",
+        dark: CATPPUCCIN_DARK,
+        light: CATPPUCCIN_LIGHT,
+    },
+    BuiltinTheme {
+        id: "catppuccin-mocha",
+        name: "Catppuccin Mocha",
+        dark: CATPPUCCIN_DARK,
+        light: CATPPUCCIN_DARK,
+    },
+    BuiltinTheme {
+        id: "catppuccin-macchiato",
+        name: "Catppuccin Macchiato",
+        dark: CATPPUCCIN_MACCHIATO_DARK,
+        light: CATPPUCCIN_MACCHIATO_DARK,
+    },
+    BuiltinTheme {
+        id: "catppuccin-frappe",
+        name: "Catppuccin Frappé",
+        dark: CATPPUCCIN_FRAPPE_DARK,
+        light: CATPPUCCIN_FRAPPE_DARK,
+    },
+    BuiltinTheme {
+        id: "catppuccin-latte",
+        name: "Catppuccin Latte",
+        dark: CATPPUCCIN_LIGHT,
+        light: CATPPUCCIN_LIGHT,
+    },
+    BuiltinTheme {
+        id: "nord",
+        name: "Nord",
+        dark: NORD_DARK,
+        light: NORD_LIGHT,
+    },
+    BuiltinTheme {
+        id: "iceberg",
+        name: "Iceberg",
+        dark: ICEBERG_DARK,
+        light: ICEBERG_LIGHT,
+    },
+    BuiltinTheme {
+        id: "vague",
+        name: "Vague",
+        dark: VAGUE_DARK,
+        light: VAGUE_DARK,
+    },
+    BuiltinTheme {
+        id: "one-dark-pro",
+        name: "One Dark Pro",
+        dark: ONE_DARK_PRO_DARK,
+        light: ONE_DARK_PRO_LIGHT,
+    },
+    BuiltinTheme {
+        id: "one-dark-pro-darker",
+        name: "One Dark Pro Darker",
+        dark: ONE_DARK_PRO_DARKER,
+        light: ONE_DARK_PRO_DARKER,
+    },
+    BuiltinTheme {
+        id: "one-dark-pro-vivid",
+        name: "One Dark Pro Vivid",
+        dark: ONE_DARK_PRO_VIVID,
+        light: ONE_DARK_PRO_VIVID,
+    },
+    BuiltinTheme {
+        id: "one-dark-pro-vaporwave",
+        name: "One Dark Pro Vaporwave",
+        dark: ONE_DARK_PRO_VAPORWAVE,
+        light: ONE_DARK_PRO_VAPORWAVE,
+    },
+    BuiltinTheme {
+        id: "one-dark-pro-light",
+        name: "One Dark Pro Light",
+        dark: ONE_DARK_PRO_LIGHT,
+        light: ONE_DARK_PRO_LIGHT,
+    },
+    BuiltinTheme {
+        id: "monokai-pro",
+        name: "Monokai Pro",
+        dark: MONOKAI_PRO_PRO_DARK,
+        light: MONOKAI_PRO_LIGHT,
+    },
+    BuiltinTheme {
+        id: "monokai-pro-classic",
+        name: "Monokai Pro Classic",
+        dark: MONOKAI_PRO_CLASSIC_DARK,
+        light: MONOKAI_PRO_CLASSIC_DARK,
+    },
+    BuiltinTheme {
+        id: "monokai-pro-light",
+        name: "Monokai Pro Light",
+        dark: MONOKAI_PRO_LIGHT,
+        light: MONOKAI_PRO_LIGHT,
+    },
+    BuiltinTheme {
+        id: "monokai-pro-octagon",
+        name: "Monokai Pro Octagon",
+        dark: MONOKAI_PRO_OCTAGON_DARK,
+        light: MONOKAI_PRO_OCTAGON_DARK,
+    },
+    BuiltinTheme {
+        id: "monokai-pro-machine",
+        name: "Monokai Pro Machine",
+        dark: MONOKAI_PRO_MACHINE_DARK,
+        light: MONOKAI_PRO_MACHINE_DARK,
+    },
+    BuiltinTheme {
+        id: "monokai-pro-ristretto",
+        name: "Monokai Pro Ristretto",
+        dark: MONOKAI_PRO_RISTRETTO_DARK,
+        light: MONOKAI_PRO_RISTRETTO_DARK,
+    },
+    BuiltinTheme {
+        id: "monokai-pro-spectrum",
+        name: "Monokai Pro Spectrum",
+        dark: MONOKAI_PRO_SPECTRUM_DARK,
+        light: MONOKAI_PRO_SPECTRUM_DARK,
+    },
+];
+
+fn builtin_def(theme: &BuiltinTheme) -> ThemeDef {
+    ThemeDef {
+        id: theme.id.to_string(),
+        name: theme.name.to_string(),
+        dark: theme.dark,
+        light: theme.light,
+    }
+}
+
+fn flexoki_def() -> ThemeDef {
+    builtin_def(&BUILTINS[0])
+}
+
+static ACTIVE_THEME: OnceLock<RwLock<Arc<ThemeDef>>> = OnceLock::new();
+
+fn active_theme() -> Arc<ThemeDef> {
+    ACTIVE_THEME
+        .get_or_init(|| RwLock::new(Arc::new(flexoki_def())))
+        .read()
+        .map(|guard| guard.clone())
+        .unwrap_or_else(|_| Arc::new(flexoki_def()))
+}
+
+pub fn active_theme_id() -> String {
+    active_theme().id.clone()
+}
+
+/// The directory where custom theme JSON files are read from.
+pub fn themes_dir() -> PathBuf {
+    config_dir().join("themes")
+}
+
+fn config_dir() -> PathBuf {
+    crate::prefs::Prefs::path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn custom_theme_paths() -> BTreeMap<String, PathBuf> {
+    let mut paths = BTreeMap::new();
+    let dir = themes_dir();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            paths.insert(stem.to_string(), path);
+        }
+    }
+    // Also accept `<name>.theme.json` directly in the config directory.
+    if let Ok(entries) = std::fs::read_dir(config_dir()) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix(".theme.json") else {
+                continue;
+            };
+            paths.entry(stem.to_string()).or_insert(path);
+        }
+    }
+    paths
+}
+
+fn parse_hex(raw: &str) -> Option<u32> {
+    let raw = raw.trim().trim_start_matches('#');
+    if raw.len() != 6 {
+        return None;
+    }
+    u32::from_str_radix(raw, 16).ok()
+}
+
+fn mix_hex(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |shift: u32| {
+        let ca = ((a >> shift) & 0xff) as f32;
+        let cb = ((b >> shift) & 0xff) as f32;
+        ((ca + (cb - ca) * t).round() as u32).clamp(0, 255)
+    };
+    (mix(16) << 16) | (mix(8) << 8) | mix(0)
+}
+
+fn contrast_hex(hex: u32) -> u32 {
+    if luminance_hex(hex) > 0.45 {
+        0x000000
+    } else {
+        0xffffff
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ThemeFile {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    dark: Option<PaletteFile>,
+    #[serde(default)]
+    light: Option<PaletteFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PaletteFile {
+    background: String,
+    foreground: String,
+    #[serde(default)]
+    surface: Option<String>,
+    #[serde(default)]
+    muted: Option<String>,
+    #[serde(default)]
+    border: Option<String>,
+    #[serde(default)]
+    border_strong: Option<String>,
+    #[serde(default)]
+    muted_foreground: Option<String>,
+    #[serde(default)]
+    red: Option<String>,
+    #[serde(default)]
+    orange: Option<String>,
+    #[serde(default)]
+    yellow: Option<String>,
+    #[serde(default)]
+    green: Option<String>,
+    #[serde(default)]
+    cyan: Option<String>,
+    #[serde(default)]
+    blue: Option<String>,
+    #[serde(default)]
+    purple: Option<String>,
+}
+
+impl PaletteFile {
+    fn resolve(&self, fallback: &Palette) -> Option<Palette> {
+        let background = parse_hex(&self.background)?;
+        let foreground = parse_hex(&self.foreground)?;
+        let opt = |value: &Option<String>, default: u32| {
+            value.as_deref().and_then(parse_hex).unwrap_or(default)
+        };
+        Some(Palette {
+            background,
+            foreground,
+            surface: opt(&self.surface, mix_hex(background, foreground, 0.05)),
+            muted: opt(&self.muted, mix_hex(background, foreground, 0.10)),
+            border: opt(&self.border, mix_hex(background, foreground, 0.14)),
+            border_strong: opt(&self.border_strong, mix_hex(background, foreground, 0.25)),
+            muted_foreground: opt(
+                &self.muted_foreground,
+                mix_hex(foreground, background, 0.35),
+            ),
+            red: opt(&self.red, fallback.red),
+            orange: opt(&self.orange, fallback.orange),
+            yellow: opt(&self.yellow, fallback.yellow),
+            green: opt(&self.green, fallback.green),
+            cyan: opt(&self.cyan, fallback.cyan),
+            blue: opt(&self.blue, fallback.blue),
+            purple: opt(&self.purple, fallback.purple),
+        })
+    }
+}
+
+fn load_custom_theme(stem: &str, path: &Path) -> Option<ThemeDef> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let file: ThemeFile = serde_json::from_str(&text).ok()?;
+    let dark = file
+        .dark
+        .as_ref()
+        .and_then(|palette| palette.resolve(&FLEXOKI_DARK));
+    let light = file
+        .light
+        .as_ref()
+        .and_then(|palette| palette.resolve(&FLEXOKI_LIGHT));
+    let (dark, light) = match (dark, light) {
+        (Some(dark), Some(light)) => (dark, light),
+        (Some(dark), None) => (dark, dark),
+        (None, Some(light)) => (light, light),
+        (None, None) => return None,
+    };
+    Some(ThemeDef {
+        id: format!("custom:{stem}"),
+        name: file.name.unwrap_or_else(|| stem.to_string()),
+        dark,
+        light,
+    })
+}
+
+/// All built-in and custom themes, in picker order.
+pub fn available_theme_choices() -> Vec<ThemeChoice> {
+    let mut choices: Vec<ThemeChoice> = BUILTINS
+        .iter()
+        .map(|theme| ThemeChoice {
+            id: theme.id.to_string(),
+            name: theme.name.to_string(),
+        })
+        .collect();
+    let mut custom: Vec<ThemeChoice> = custom_theme_paths()
+        .into_iter()
+        .filter_map(|(stem, path)| {
+            let def = load_custom_theme(&stem, &path)?;
+            Some(ThemeChoice {
+                id: def.id,
+                name: def.name,
+            })
+        })
+        .collect();
+    custom.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    choices.extend(custom);
+    choices
+}
+
+pub fn find_theme(id: &str) -> Option<ThemeDef> {
+    if let Some(theme) = BUILTINS.iter().find(|theme| theme.id == id) {
+        return Some(builtin_def(theme));
+    }
+    let stem = id.strip_prefix("custom:")?;
+    let path = custom_theme_paths().remove(stem)?;
+    load_custom_theme(stem, &path)
+}
+
+/// Switches the active palette. Returns false and falls back to Flexoki when
+/// the requested theme no longer exists.
+pub fn set_theme(id: &str) -> bool {
+    let (def, found) = match find_theme(id) {
+        Some(def) => (def, true),
+        None => (flexoki_def(), false),
+    };
+    if let Some(lock) = ACTIVE_THEME.get() {
+        if let Ok(mut guard) = lock.write() {
+            *guard = Arc::new(def);
+        }
+    } else {
+        let _ = ACTIVE_THEME.set(RwLock::new(Arc::new(def)));
+    }
+    found
 }
 
 /// Resolves the legacy `theme::TEXT*` sentinels and the current accent used
@@ -381,48 +1267,68 @@ pub fn rtf_color(ui: &cpui::Ui<'_>, raw: u32) -> Color {
     } else if raw == accent() {
         t.accent
     } else {
-        c(raw)
+        Color::hex(raw)
     }
 }
 
-fn flexoki_dark(
-    accent: Color,
-    accent_hover: Color,
-    accent_active: Color,
-    accent_fg: Color,
-) -> Theme {
-    let mut t = Theme::dark()
+fn luminance_hex(hex: u32) -> f32 {
+    let channel = |shift: u32| {
+        let value = ((hex >> shift) & 0xff) as f32 / 255.0;
+        if value <= 0.03928 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+fn build_theme(palette: &Palette, _dark: bool, accent: Accent) -> Theme {
+    let dark = luminance_hex(palette.background) < 0.5;
+    let accent_hex = accent.hue(palette);
+    let accent_color = Color::hex(accent_hex);
+    let base = if dark { Theme::dark() } else { Theme::light() };
+    let mut t = base
         .with_base_color(BaseColor::Zinc)
-        .with_accent(accent)
+        .with_accent(accent_color)
         .with_font_size(13.0)
         .with_radius(6.0);
-    t.background = c(BASE_950);
-    t.surface = c(BASE_900);
-    t.muted = c(BASE_850);
-    t.foreground = c(BASE_200);
-    t.muted_foreground = c(BASE_500);
-    t.border = c(BASE_850);
-    t.border_strong = c(BASE_800);
-    t.accent = accent;
-    t.accent_hover = accent_hover;
-    t.accent_active = accent_active;
-    t.accent_foreground = accent_fg;
-    t.secondary = c(BASE_800);
-    t.secondary_foreground = c(BASE_200);
-    t.danger = c(RED_400);
-    t.danger_hover = c(RED_300);
-    t.danger_active = c(RED_500);
-    t.danger_foreground = c(BLACK);
-    t.success = c(GREEN_400);
-    t.success_foreground = c(BLACK);
-    t.warning = c(ORANGE_400);
-    t.warning_foreground = c(BLACK);
-    t.ring = accent;
-    t.shadow = c(BLACK).alpha(0.65);
-    t.scrim = c(BLACK).alpha(0.68);
-    t.tooltip = c(BASE_800);
-    t.tooltip_foreground = c(BASE_50);
-    t.selection = accent.alpha(0.24);
+    t.background = Color::hex(palette.background);
+    t.surface = Color::hex(palette.surface);
+    t.muted = Color::hex(palette.muted);
+    t.foreground = Color::hex(palette.foreground);
+    t.muted_foreground = Color::hex(palette.muted_foreground);
+    t.border = Color::hex(palette.border);
+    t.border_strong = Color::hex(palette.border_strong);
+    t.accent = accent_color;
+    t.secondary = Color::hex(palette.muted);
+    t.secondary_foreground = Color::hex(palette.foreground);
+    t.danger = Color::hex(palette.red);
+    t.danger_hover = Color::hex(mix_hex(
+        palette.red,
+        if dark { 0xffffff } else { 0x000000 },
+        0.16,
+    ));
+    t.danger_active = Color::hex(mix_hex(palette.red, 0x000000, 0.16));
+    t.danger_foreground = Color::hex(contrast_hex(palette.red));
+    t.success = Color::hex(palette.green);
+    t.success_foreground = Color::hex(contrast_hex(palette.green));
+    t.warning = Color::hex(palette.orange);
+    t.warning_foreground = Color::hex(contrast_hex(palette.orange));
+    t.ring = accent_color;
+    t.shadow = Color::hex(0x000000).alpha(if dark { 0.65 } else { 0.12 });
+    t.scrim = Color::hex(0x000000).alpha(if dark { 0.68 } else { 0.32 });
+    t.tooltip = Color::hex(if dark {
+        mix_hex(palette.surface, palette.foreground, 0.12)
+    } else {
+        palette.foreground
+    });
+    t.tooltip_foreground = Color::hex(if dark {
+        palette.foreground
+    } else {
+        palette.background
+    });
+    t.selection = accent_color.alpha(if dark { 0.24 } else { 0.22 });
     t.radius_sm = 4.0;
     t.radius = 6.0;
     t.radius_lg = 10.0;
@@ -435,73 +1341,13 @@ fn flexoki_dark(
     t
 }
 
-fn flexoki_light(
-    accent: Color,
-    accent_hover: Color,
-    accent_active: Color,
-    accent_fg: Color,
-) -> Theme {
-    let mut t = Theme::light()
-        .with_base_color(BaseColor::Zinc)
-        .with_accent(accent)
-        .with_font_size(13.0)
-        .with_radius(6.0);
-    t.background = c(PAPER);
-    t.surface = c(BASE_50);
-    t.muted = c(BASE_100);
-    t.foreground = c(BLACK);
-    t.muted_foreground = c(BASE_600);
-    t.border = c(BASE_150);
-    t.border_strong = c(BASE_300);
-    t.accent = accent;
-    t.accent_hover = accent_hover;
-    t.accent_active = accent_active;
-    t.accent_foreground = accent_fg;
-    t.secondary = c(BASE_100);
-    t.secondary_foreground = c(BASE_800);
-    t.danger = c(RED_600);
-    t.danger_hover = c(RED_500);
-    t.danger_active = c(RED_700);
-    t.danger_foreground = c(PAPER);
-    t.success = c(GREEN_600);
-    t.success_foreground = c(PAPER);
-    t.warning = c(ORANGE_600);
-    t.warning_foreground = c(PAPER);
-    t.ring = accent;
-    t.shadow = c(BLACK).alpha(0.12);
-    t.scrim = c(BLACK).alpha(0.32);
-    t.tooltip = c(BASE_900);
-    t.tooltip_foreground = c(PAPER);
-    t.selection = accent.alpha(0.22);
-    t.radius_sm = 4.0;
-    t.radius = 6.0;
-    t.radius_lg = 10.0;
-    t.control_height_sm = 28.0;
-    t.control_height = 32.0;
-    t.control_height_lg = 36.0;
-    t.row_height = 32.0;
-    t.spacing = 7.0;
-    t.motion = 0.14;
-    t
-}
-
-/// Both appearance variants for the active accent.
+/// Both appearance variants for the active palette and accent.
 pub fn cpui_themes() -> (Theme, Theme) {
-    let light = current_accent().light();
-    let dark = current_accent().dark();
+    let def = active_theme();
+    let accent = current_accent();
     (
-        flexoki_light(
-            c(light.accent),
-            c(light.hover),
-            c(light.active),
-            c(light.foreground),
-        ),
-        flexoki_dark(
-            c(dark.accent),
-            c(dark.hover),
-            c(dark.active),
-            c(dark.foreground),
-        ),
+        build_theme(&def.light, false, accent),
+        build_theme(&def.dark, true, accent),
     )
 }
 
@@ -514,31 +1360,236 @@ pub fn appearance_from_code(code: Option<&str>) -> Appearance {
 }
 
 pub fn frame_color(theme: &Theme) -> Color {
-    if theme.is_dark() {
-        c(FRAME_DARK)
+    let def = active_theme();
+    let dark = theme.is_dark();
+    let palette = if dark { &def.dark } else { &def.light };
+    Color::hex(palette.frame(dark))
+}
+
+/// The tray glyph colour, matching the active dark frame.
+pub fn rail() -> u32 {
+    active_theme().dark.frame(true)
+}
+
+#[derive(Clone, Copy)]
+struct FolderColors {
+    own_bg: u32,
+    own_border: u32,
+    own_hover: u32,
+    own_fg: u32,
+    other_bg: u32,
+    other_border: u32,
+    other_hover: u32,
+    other_fg: u32,
+    label: u32,
+    own_label: u32,
+    other_label: u32,
+}
+
+fn folder_colors(palette: &Palette, dark: bool) -> FolderColors {
+    let (own_bg_t, own_border_t, own_hover_t, other_bg_t, other_border_t, other_hover_t) = if dark {
+        (0.14, 0.38, 0.20, 0.14, 0.38, 0.20)
     } else {
-        c(FRAME_LIGHT)
+        (0.18, 0.45, 0.28, 0.18, 0.45, 0.28)
+    };
+    FolderColors {
+        own_bg: mix_hex(palette.background, palette.yellow, own_bg_t),
+        own_border: mix_hex(palette.background, palette.yellow, own_border_t),
+        own_hover: mix_hex(palette.background, palette.yellow, own_hover_t),
+        own_fg: palette.yellow,
+        other_bg: mix_hex(palette.background, palette.blue, other_bg_t),
+        other_border: mix_hex(palette.background, palette.blue, other_border_t),
+        other_hover: mix_hex(palette.background, palette.blue, other_hover_t),
+        other_fg: palette.blue,
+        label: palette.foreground,
+        own_label: if dark {
+            palette.foreground
+        } else {
+            mix_hex(palette.foreground, palette.yellow, 0.35)
+        },
+        other_label: if dark {
+            palette.foreground
+        } else {
+            mix_hex(palette.foreground, palette.blue, 0.35)
+        },
+    }
+}
+
+/// Resolves the legacy Flexoki token constants to the active palette.
+pub fn c(hex: u32) -> Color {
+    let def = active_theme();
+    let dark = current_dark();
+    let palette = if dark { &def.dark } else { &def.light };
+    let resolved = match hex {
+        TEXT => palette.foreground,
+        TEXT_DIM => mix_hex(palette.foreground, palette.background, 0.18),
+        TEXT_MUTED => palette.muted_foreground,
+        TEXT_FAINT => mix_hex(palette.muted_foreground, palette.background, 0.35),
+        RED => palette.red,
+        GREEN => palette.green,
+        YELLOW => palette.yellow,
+        BLUE => palette.blue,
+        SHARED_MARK => def.dark.cyan,
+        SHARED_MARK_LIGHT => def.light.cyan,
+        FOLDER_OWN_BG => folder_colors(&def.dark, true).own_bg,
+        FOLDER_OWN_BORDER => folder_colors(&def.dark, true).own_border,
+        FOLDER_OWN_HOVER => folder_colors(&def.dark, true).own_hover,
+        FOLDER_OWN_FG => folder_colors(&def.dark, true).own_fg,
+        FOLDER_OTHER_BG => folder_colors(&def.dark, true).other_bg,
+        FOLDER_OTHER_BORDER => folder_colors(&def.dark, true).other_border,
+        FOLDER_OTHER_HOVER => folder_colors(&def.dark, true).other_hover,
+        FOLDER_OTHER_FG => folder_colors(&def.dark, true).other_fg,
+        FOLDER_OWN_BG_LIGHT => folder_colors(&def.light, false).own_bg,
+        FOLDER_OWN_BORDER_LIGHT => folder_colors(&def.light, false).own_border,
+        FOLDER_OWN_HOVER_LIGHT => folder_colors(&def.light, false).own_hover,
+        FOLDER_OWN_FG_LIGHT => folder_colors(&def.light, false).own_fg,
+        FOLDER_OTHER_BG_LIGHT => folder_colors(&def.light, false).other_bg,
+        FOLDER_OTHER_BORDER_LIGHT => folder_colors(&def.light, false).other_border,
+        FOLDER_OTHER_HOVER_LIGHT => folder_colors(&def.light, false).other_hover,
+        FOLDER_OTHER_FG_LIGHT => folder_colors(&def.light, false).other_fg,
+        FOLDER_LABEL_DARK => folder_colors(&def.dark, true).label,
+        FOLDER_OWN_LABEL_LIGHT => folder_colors(&def.light, false).own_label,
+        FOLDER_OTHER_LABEL_LIGHT => folder_colors(&def.light, false).other_label,
+        _ => hex,
+    };
+    Color::hex(resolved)
+}
+
+/// Flexoki tone for an online status: gray offline, red busy, yellow away,
+/// green online, blue looking to socialize.
+pub fn online_status_color(status: resonite_api::models::OnlineStatus, online: bool) -> Color {
+    use resonite_api::models::OnlineStatus;
+    if !online {
+        return c(TEXT_FAINT);
+    }
+    match status {
+        OnlineStatus::Busy => c(RED),
+        OnlineStatus::Away => c(YELLOW),
+        OnlineStatus::Sociable => c(BLUE),
+        OnlineStatus::Online => c(GREEN),
+        OnlineStatus::Offline | OnlineStatus::Invisible => c(TEXT_FAINT),
     }
 }
 
 pub fn presence_color(status: Option<&crate::state::PresenceView>) -> Color {
     match status {
-        Some(p) if p.online => match p.status {
-            resonite_api::models::OnlineStatus::Away => c(YELLOW),
-            resonite_api::models::OnlineStatus::Busy => c(RED),
-            _ => c(GREEN),
-        },
-        _ => c(TEXT_FAINT),
+        Some(p) => online_status_color(p.status, p.online),
+        None => c(TEXT_FAINT),
     }
 }
 
 /// A stable, muted color per user, used for fallback avatars.
 pub fn avatar_tint(id: &str) -> Color {
-    const TINTS: [u32; 8] = [
-        0x133051, 0x59290d, 0x3a2d04, 0x313d07, 0x143f3c, 0x31234e, 0x4f1b39, 0x551b18,
+    let def = active_theme();
+    let dark = current_dark();
+    let palette = if dark { &def.dark } else { &def.light };
+    let hues = [
+        palette.blue,
+        palette.orange,
+        palette.yellow,
+        palette.green,
+        palette.cyan,
+        palette.purple,
+        palette.red,
+        palette.red,
     ];
     let sum = id
         .bytes()
         .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
-    c(TINTS[(sum as usize) % TINTS.len()])
+    let hue = hues[(sum as usize) % hues.len()];
+    Color::hex(mix_hex(
+        palette.background,
+        hue,
+        if dark { 0.35 } else { 0.22 },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_choices_include_all_bundled_themes() {
+        let choices = available_theme_choices();
+        for id in [
+            "flexoki",
+            "rose-pine",
+            "rose-pine-moon",
+            "rose-pine-dawn",
+            "tokyo-night",
+            "tokyo-night-storm",
+            "tokyo-night-day",
+            "catppuccin",
+            "catppuccin-mocha",
+            "catppuccin-macchiato",
+            "catppuccin-frappe",
+            "catppuccin-latte",
+            "nord",
+            "iceberg",
+            "vague",
+            "one-dark-pro",
+            "one-dark-pro-darker",
+            "one-dark-pro-vivid",
+            "one-dark-pro-vaporwave",
+            "one-dark-pro-light",
+            "monokai-pro",
+            "monokai-pro-classic",
+            "monokai-pro-light",
+            "monokai-pro-octagon",
+            "monokai-pro-machine",
+            "monokai-pro-ristretto",
+            "monokai-pro-spectrum",
+        ] {
+            assert!(
+                choices.iter().any(|choice| choice.id == id),
+                "missing built-in theme {id}"
+            );
+            assert!(
+                find_theme(id).is_some(),
+                "could not find built-in theme {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_theme_file_parses_and_fills_partial_palettes() {
+        let path =
+            std::env::temp_dir().join(format!("resonitex-theme-test-{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r##"{
+                "name": "Test Theme",
+                "dark": {
+                    "background": "#101010",
+                    "foreground": "#f0f0f0",
+                    "red": "#ff0000"
+                }
+            }"##,
+        )
+        .unwrap();
+        let theme = load_custom_theme("test-theme", &path).unwrap();
+        assert_eq!(theme.id, "custom:test-theme");
+        assert_eq!(theme.name, "Test Theme");
+        assert_eq!(theme.dark.background, 0x101010);
+        assert_eq!(theme.dark.red, 0xff0000);
+        assert_eq!(theme.light.background, theme.dark.background);
+        let _ = std::fs::remove_file(path);
+
+        let missing =
+            load_custom_theme("missing", &std::env::temp_dir().join("no-such-theme.json"));
+        assert!(missing.is_none());
+    }
+
+    #[test]
+    fn invalid_palette_colors_are_rejected() {
+        let bad: ThemeFile =
+            serde_json::from_str(r##"{"dark":{"background":"#xyzxyz","foreground":"#ffffff"}}"##)
+                .unwrap();
+        assert!(
+            bad.dark
+                .as_ref()
+                .and_then(|p| p.resolve(&FLEXOKI_DARK))
+                .is_none()
+        );
+    }
 }

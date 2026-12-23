@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
@@ -17,17 +17,23 @@ use crate::discover::{DiscoverCategory, DiscoverItem, DiscoverSource};
 use crate::events::Event as CommunityEvent;
 use crate::format;
 use crate::i18n::{Language, Localizer};
+use crate::media::AssetEntry;
 use crate::mods::{ModAction, ModsEvent, ModsHandle};
 use crate::net::{self, Command, ContactAction, Net, UploadStage};
-use crate::prefs::{CloseAction, NotificationKind, NotificationSetting, Prefs};
+use crate::prefs::{
+    CloseAction, FriendOnlineThreshold, NotificationKind, NotificationSetting, Prefs,
+};
+use crate::session_cache::SessionCache;
 use crate::store::{
-    ContactMeta, Delivery, MessageKind, Store, StoredMessage, ThreadRow, invite_name, user_db_path,
+    ContactMeta, Delivery, EventRow, MessageKind, Store, StoredMessage, ThreadRow, invite_name,
+    user_db_path,
 };
 use crate::theme;
 
 const MESSAGE_LIMIT: u32 = 600;
 const WORLD_PAGE_SIZE: u32 = 60;
 const ASSET_IMAGE_CONCURRENCY: usize = 12;
+const AVATAR_CONCURRENCY: usize = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -122,7 +128,7 @@ impl SettingsTab {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Page {
     Chats,
     Worlds,
@@ -596,18 +602,34 @@ pub struct Banner {
     pub tone: BannerTone,
 }
 
+pub(crate) struct CachedSnapshot {
+    user_id: String,
+    contacts: Vec<Contact>,
+    events: Vec<EventRow>,
+    meta: HashMap<String, ContactMeta>,
+    threads: Vec<ThreadRow>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum FileDialogRequest {
+    Upload,
+    Download { url: String, name: String },
+    Media { peer_id: String },
+    GamePath { field: crate::game::GamePathField },
+    ModsPath,
+}
+
 pub enum UiEvent {
     Net(net::Event),
+    CachedLoaded(CachedSnapshot),
     Avatar {
         user_id: String,
         url: String,
-        format: String,
-        bytes: Vec<u8>,
+        image: Option<Bitmap>,
     },
     AssetImage {
         url: String,
-        format: String,
-        bytes: Vec<u8>,
+        entry: AssetEntry,
     },
     AssetImageFailed {
         url: String,
@@ -623,6 +645,31 @@ pub enum UiEvent {
         mime: String,
         data: Vec<u8>,
         duration_ms: Option<u64>,
+    },
+    MediaPrepared {
+        peer_id: String,
+        id: String,
+        at: DateTime<Utc>,
+        result: Result<Box<PreparedMedia>, String>,
+    },
+    VoiceStarted(Result<crate::voice::VoiceRecorder, String>),
+    VoiceClip(Result<(Vec<u8>, u64), String>),
+    AudioStarted {
+        id: String,
+        duration: Option<Duration>,
+    },
+    AudioEnded {
+        id: String,
+    },
+    PanoramaSource {
+        url: String,
+        generation: u64,
+        result: Option<Arc<crate::ui::panorama::Equirect>>,
+    },
+    PanoramaFrame {
+        generation: u64,
+        seq: u64,
+        frame: Option<Bitmap>,
     },
     DownloadPicked {
         url: String,
@@ -695,9 +742,10 @@ pub struct Backend {
     pub prefs: Prefs,
     pub demo: bool,
     pub wake: Arc<Mutex<Option<Waker>>>,
+    pub session_cache: Arc<SessionCache>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InventoryLocation {
     pub label: String,
     pub owner: String,
@@ -721,9 +769,22 @@ pub struct MediaProgressView {
     pub total: u64,
 }
 
-pub struct AudioOutput {
-    _stream: rodio::MixerDeviceSink,
-    player: rodio::Player,
+pub struct PreparedMedia {
+    pub upload: crate::inventory::InventoryUpload,
+    pub kind: crate::inventory::MessageMediaKind,
+    pub body: String,
+    pub preview: Option<(String, AssetEntry)>,
+}
+
+pub(crate) enum AudioCommand {
+    Play {
+        id: String,
+        url: String,
+        bytes: Vec<u8>,
+    },
+    Pause,
+    Resume,
+    Stop,
 }
 
 #[derive(Default)]
@@ -733,13 +794,42 @@ pub struct AudioState {
     pub paused: bool,
     pub duration: Option<Duration>,
     pub error: Option<String>,
-    pub cache: HashMap<String, Vec<u8>>,
-    output: Option<AudioOutput>,
+    worker: Option<std::sync::mpsc::Sender<AudioCommand>>,
+}
+
+pub(crate) struct ModsViewCache {
+    pub query: String,
+    pub filter: ModsFilter,
+    pub category: Option<String>,
+    pub show_deprecated: bool,
+    pub revision: u64,
+    pub mods: Arc<Vec<resonite_mod::Mod>>,
+    pub categories: Arc<Vec<String>>,
+    pub visible_count: usize,
+    pub installed_count: usize,
+    pub updates_count: usize,
+}
+
+pub(crate) struct ActivityViewCache {
+    pub filter: ActivityFilter,
+    pub language: Language,
+    pub revision: u64,
+    pub rows: Arc<Vec<(crate::store::EventRow, String)>>,
+}
+
+pub(crate) struct VisibleSessionsCache {
+    pub category: crate::state::WorldCategory,
+    pub search: String,
+    pub filters: SessionFilters,
+    pub sessions_revision: u64,
+    pub people_revision: u64,
+    pub sessions: Arc<Vec<Session>>,
 }
 
 pub struct Root {
     pub(crate) screen: Screen,
     pub(crate) window_active: bool,
+    pub(crate) window_hidden: bool,
     started: bool,
     pub(crate) pending_clipboard: Option<String>,
     pub(crate) focus_window_requested: bool,
@@ -768,6 +858,8 @@ pub struct Root {
     pub(crate) game_migration: GameMigration,
     pub(crate) game_migration_confirm: bool,
     pub(crate) store: Option<Store>,
+    pub(crate) message_count: Option<u64>,
+    pub(crate) session_cache: Arc<SessionCache>,
     pub(crate) net: Net,
     pub(crate) runtime: tokio::runtime::Handle,
     pub(crate) ui_tx: Sender<UiEvent>,
@@ -794,7 +886,7 @@ pub struct Root {
     pub(crate) inventory_root_path: String,
     pub(crate) inventory_root_label: String,
     pub(crate) inventory_read_only: bool,
-    pub(crate) inventory_parents: Vec<InventoryLocation>,
+    pub(crate) inventory_trail: Vec<InventoryLocation>,
     pub(crate) inventory_path: String,
     pub(crate) inventory_records: Vec<Record>,
     pub(crate) inventory_loading: bool,
@@ -805,6 +897,30 @@ pub struct Root {
     pub(crate) inventory_storage: Option<StorageQuota>,
     pub(crate) inventory_upload: Option<UploadView>,
     pub(crate) inventory_search: String,
+    pub(crate) single_instance: Option<cpui_desktop::SingleInstance>,
+    pub(crate) applied_theme_key: Option<(Option<String>, Option<String>, Option<String>)>,
+    pub(crate) theme_choices: Vec<theme::ThemeChoice>,
+    pub(crate) window_opacity_dirty: bool,
+    pub(crate) panel_opacity_dirty: bool,
+    pub(crate) file_dialog_request: Option<FileDialogRequest>,
+    pub(crate) file_dialog_active: Option<FileDialogRequest>,
+    pub(crate) inventory_revision: u64,
+    pub(crate) inventory_view_key: Option<(String, u64)>,
+    pub(crate) inventory_view_records: Arc<Vec<Record>>,
+    pub(crate) threads_revision: u64,
+    pub(crate) thread_view_key: Option<(String, u64)>,
+    pub(crate) thread_view_rows: Arc<Vec<ThreadView>>,
+    pub(crate) people_revision: u64,
+    pub(crate) contact_view_key: Option<(String, u64, u64)>,
+    pub(crate) contact_view_rows: Arc<Vec<crate::views::contacts::ContactListRow>>,
+    pub(crate) contact_view_unread: Arc<HashMap<String, u32>>,
+    pub(crate) mods_revision: u64,
+    pub(crate) mods_view_cache: Option<ModsViewCache>,
+    pub(crate) activity_revision: u64,
+    pub(crate) activity_view_cache: Option<ActivityViewCache>,
+    pub(crate) sessions_revision: u64,
+    pub(crate) visible_sessions_cache: Option<VisibleSessionsCache>,
+    world_session_counts: Option<(u64, HashMap<(String, String), usize>)>,
     pub(crate) world_search: String,
     pub(crate) folder_input: String,
     pub(crate) delete_confirm: String,
@@ -848,14 +964,14 @@ pub struct Root {
     pub(crate) mods_manifest_input: String,
 
     pub(crate) update: crate::update::UpdateState,
-    pub(crate) status_data: Option<net::ServerStatusData>,
+    pub(crate) status_data: Option<Arc<net::ServerStatusData>>,
     pub(crate) status_loading: bool,
     status_incidents_seen: Option<HashSet<u64>>,
     pub(crate) status_error: Option<String>,
     status_seq: u64,
 
     pub(crate) world_category: WorldCategory,
-    pub(crate) worlds: Vec<Record>,
+    pub(crate) worlds: Arc<Vec<Record>>,
     pub(crate) worlds_loading: bool,
     pub(crate) worlds_error: Option<String>,
     pub(crate) worlds_offset: u32,
@@ -875,16 +991,29 @@ pub struct Root {
     session_detail_seq: u64,
     pub(crate) panorama_yaw: f32,
     pub(crate) panorama_pitch: f32,
+    pub(crate) panorama_fov: f32,
     pub(crate) panorama_drag: Option<(f32, f32, f32, f32)>,
+    panorama_velocity: (f32, f32),
+    panorama_last_move: Option<std::time::Instant>,
+    panorama_inertia: bool,
+    panorama_last_tick: Option<std::time::Instant>,
     pub(crate) panorama_url: Option<String>,
     pub(crate) panorama_source: Option<Arc<crate::ui::panorama::Equirect>>,
     pub(crate) panorama_frame: Option<Bitmap>,
-    panorama_frame_at: Option<std::time::Instant>,
+    panorama_generation: u64,
+    panorama_source_pending: bool,
+    panorama_source_loading: bool,
+    panorama_render_seq: u64,
+    panorama_frame_seq: u64,
+    panorama_render_inflight: bool,
+    panorama_render_dirty: bool,
+    panorama_render_dragging: bool,
+    panorama_last_render_at: Option<std::time::Instant>,
 
     pub(crate) discover_search: String,
     pub(crate) discover_source: DiscoverSource,
     pub(crate) discover_category: DiscoverCategory,
-    pub(crate) discover_items: Vec<DiscoverItem>,
+    pub(crate) discover_items: Arc<Vec<DiscoverItem>>,
     pub(crate) discover_loading: bool,
     pub(crate) discover_error: Option<String>,
     pub(crate) discover_query: String,
@@ -900,14 +1029,14 @@ pub struct Root {
     pub(crate) selected_peer: Option<String>,
     composer_drafts: HashMap<String, String>,
     pub(crate) page_contact: Option<String>,
-    pub(crate) thread_messages: Vec<StoredMessage>,
+    pub(crate) thread_messages: Arc<Vec<StoredMessage>>,
     pub(crate) thread_loading: bool,
     pub(crate) fetched_threads: HashSet<String>,
     pub(crate) detail_open: bool,
 
     pub(crate) events: Vec<crate::store::EventRow>,
     pub(crate) activity_tab: ActivityTab,
-    pub(crate) community_events: Vec<CommunityEvent>,
+    pub(crate) community_events: Arc<Vec<CommunityEvent>>,
     pub(crate) community_events_loading: bool,
     pub(crate) community_events_error: Option<String>,
     pub(crate) activity_filter: ActivityFilter,
@@ -936,7 +1065,6 @@ pub struct Root {
     pub(crate) dialog: Dialog,
     pub(crate) dialog_shown: Option<&'static str>,
     pub(crate) update_calls: u32,
-    pub(crate) page_started: std::time::Instant,
     pub(crate) toast_seq: u64,
     pub(crate) add_results: Vec<User>,
     pub(crate) add_busy: bool,
@@ -945,9 +1073,14 @@ pub struct Root {
 
     pub(crate) avatars: HashMap<String, Bitmap>,
     pub(crate) avatar_pending: HashSet<String>,
+    avatar_failed: HashSet<String>,
 }
 
 impl Root {
+    pub fn attach_single_instance(&mut self, instance: cpui_desktop::SingleInstance) {
+        self.single_instance = Some(instance);
+    }
+
     pub(crate) fn copy_to_clipboard(&mut self, text: impl Into<String>) {
         self.pending_clipboard = Some(text.into());
     }
@@ -988,9 +1121,11 @@ impl Root {
     fn with_backend(backend: Backend, store: Option<Store>, me_id: String, screen: Screen) -> Self {
         let debug = std::env::var("RESONITEX_DEBUG").is_ok();
         let prefs = backend.prefs.clone();
+        theme::set_theme(prefs.theme_id());
         if let Some(accent) = prefs.accent.as_deref() {
             theme::set_accent(theme::Accent::from_code(accent));
         }
+        let theme_choices = theme::available_theme_choices();
         let language = prefs
             .language
             .as_deref()
@@ -1004,6 +1139,7 @@ impl Root {
         let mut root = Self {
             screen,
             window_active: false,
+            window_hidden: false,
             started: false,
             pending_clipboard: None,
             focus_window_requested: false,
@@ -1053,6 +1189,8 @@ impl Root {
             game_migration: GameMigration::default(),
             game_migration_confirm: false,
             store,
+            message_count: None,
+            session_cache: backend.session_cache.clone(),
             net: backend.net.clone(),
             runtime: backend.runtime.clone(),
             ui_tx: backend.tx.clone(),
@@ -1074,7 +1212,7 @@ impl Root {
             selected_peer: None,
             composer_drafts: HashMap::new(),
             page_contact: None,
-            thread_messages: Vec::new(),
+            thread_messages: Arc::new(Vec::new()),
             thread_loading: false,
             fetched_threads: HashSet::new(),
             detail_open: true,
@@ -1083,7 +1221,15 @@ impl Root {
             inventory_root_path: "Inventory".into(),
             inventory_root_label: "Inventory".into(),
             inventory_read_only: false,
-            inventory_parents: Vec::new(),
+            inventory_trail: vec![InventoryLocation {
+                label: "Inventory".into(),
+                owner: me_id.clone(),
+                owner_name: None,
+                root_path: "Inventory".into(),
+                root_label: "Inventory".into(),
+                read_only: false,
+                path: "Inventory".into(),
+            }],
             inventory_path: "Inventory".into(),
             inventory_records: Vec::new(),
             inventory_loading: false,
@@ -1098,6 +1244,30 @@ impl Root {
             inventory_storage: None,
             inventory_upload: None,
             inventory_search: String::new(),
+            single_instance: None,
+            applied_theme_key: None,
+            theme_choices,
+            window_opacity_dirty: false,
+            panel_opacity_dirty: false,
+            file_dialog_request: None,
+            file_dialog_active: None,
+            inventory_revision: 0,
+            inventory_view_key: None,
+            inventory_view_records: Arc::new(Vec::new()),
+            threads_revision: 0,
+            thread_view_key: None,
+            thread_view_rows: Arc::new(Vec::new()),
+            people_revision: 0,
+            contact_view_key: None,
+            contact_view_rows: Arc::new(Vec::new()),
+            contact_view_unread: Arc::new(HashMap::new()),
+            mods_revision: 0,
+            mods_view_cache: None,
+            activity_revision: 0,
+            activity_view_cache: None,
+            sessions_revision: 0,
+            visible_sessions_cache: None,
+            world_session_counts: None,
             world_search: String::new(),
             folder_input: String::new(),
             delete_confirm: String::new(),
@@ -1123,7 +1293,7 @@ impl Root {
                 .as_deref()
                 .map(WorldCategory::from_code)
                 .unwrap_or(WorldCategory::All),
-            worlds: Vec::new(),
+            worlds: Arc::new(Vec::new()),
             worlds_loading: false,
             worlds_error: None,
             worlds_offset: 0,
@@ -1143,15 +1313,28 @@ impl Root {
             session_detail_seq: 0,
             panorama_yaw: 0.0,
             panorama_pitch: 0.0,
+            panorama_fov: 82.0,
             panorama_drag: None,
+            panorama_velocity: (0.0, 0.0),
+            panorama_last_move: None,
+            panorama_inertia: false,
+            panorama_last_tick: None,
             panorama_url: None,
             panorama_source: None,
             panorama_frame: None,
-            panorama_frame_at: None,
+            panorama_generation: 0,
+            panorama_source_pending: false,
+            panorama_source_loading: false,
+            panorama_render_seq: 0,
+            panorama_frame_seq: 0,
+            panorama_render_inflight: false,
+            panorama_render_dirty: false,
+            panorama_render_dragging: false,
+            panorama_last_render_at: None,
             discover_search: String::new(),
             discover_source: DiscoverSource::All,
             discover_category: DiscoverCategory::All,
-            discover_items: Vec::new(),
+            discover_items: Arc::new(Vec::new()),
             discover_loading: false,
             discover_error: None,
             discover_query: String::new(),
@@ -1190,7 +1373,7 @@ impl Root {
                 .as_deref()
                 .map(ActivityTab::from_code)
                 .unwrap_or(ActivityTab::Feed),
-            community_events: Vec::new(),
+            community_events: Arc::new(Vec::new()),
             community_events_loading: false,
             community_events_error: None,
             activity_filter: ActivityFilter::All,
@@ -1217,7 +1400,6 @@ impl Root {
             dialog: Dialog::None,
             dialog_shown: None,
             update_calls: 0,
-            page_started: std::time::Instant::now(),
             toast_seq: 0,
             add_results: Vec::new(),
             add_busy: false,
@@ -1225,6 +1407,7 @@ impl Root {
             profile_requested: HashSet::new(),
             avatars: HashMap::new(),
             avatar_pending: HashSet::new(),
+            avatar_failed: HashSet::new(),
         };
         if debug {
             root.banner = Some(Banner {
@@ -1267,6 +1450,7 @@ impl Root {
                 .as_ref()
                 .map(|s| s.events(200))
                 .unwrap_or_default();
+            self.activity_revision = self.activity_revision.wrapping_add(1);
             self.ensure_contact_selection();
             if self.page == Page::Worlds {
                 self.reload_worlds();
@@ -1295,6 +1479,8 @@ impl Root {
             self.load_cached();
             if self.page == Page::Inventory {
                 self.load_inventory();
+            } else {
+                self.net.send(Command::RefreshStorage);
             }
             if self.page == Page::Worlds {
                 self.reload_worlds();
@@ -1311,19 +1497,29 @@ impl Root {
         }
     }
 
-    pub(crate) fn drain_ui_events(&mut self) {
+    pub(crate) fn drain_ui_events(&mut self, budget: Option<usize>) -> bool {
+        let mut processed = 0usize;
+        let mut more = false;
         loop {
+            if budget.is_some_and(|limit| processed >= limit) {
+                more = true;
+                break;
+            }
             let event = match self.ui_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
                 Some(event) => event,
                 None => break,
             };
             self.on_ui_event(event);
+            processed += 1;
         }
+        more
     }
 
     /// Runs periodic UI work (banner expiry, audio completion, recording clock)
     /// and asks CPUI to wake again when it still has something to do.
     pub(crate) fn tick(&mut self, ui: &mut Ui<'_>) {
+        let now = std::time::Instant::now();
+        let panorama_moving = self.tick_panorama_inertia(now);
         let mut active = false;
         if let Some(deadline) = self.banner_deadline {
             if std::time::Instant::now() >= deadline {
@@ -1333,31 +1529,20 @@ impl Root {
                 active = true;
             }
         }
-        if self.audio.playing.is_some() {
-            if self
-                .audio
-                .output
-                .as_ref()
-                .is_some_and(|output| output.player.empty())
-            {
-                self.audio.playing = None;
-                self.audio.paused = false;
-                self.audio.duration = None;
-            } else {
-                active = true;
-            }
-        }
         if self.voice_recorder.is_some() {
             active = true;
         }
-        if active {
+        if panorama_moving {
+            ui.request_repaint_after(Duration::from_millis(16));
+        } else if active {
             ui.request_repaint_after(Duration::from_millis(250));
         }
     }
 
-    fn on_ui_event(&mut self, event: UiEvent) {
+    pub(crate) fn on_ui_event(&mut self, event: UiEvent) {
         match event {
             UiEvent::Net(event) => self.on_net(event),
+            UiEvent::CachedLoaded(snapshot) => self.apply_cached_snapshot(snapshot),
             UiEvent::UpdateCheck(result) => {
                 self.update.checking = false;
                 self.update.checked = true;
@@ -1384,7 +1569,7 @@ impl Root {
                 self.community_events_loading = false;
                 match result {
                     Ok(events) => {
-                        self.community_events = events;
+                        self.community_events = Arc::new(events);
                         self.community_events_error = None;
                     }
                     Err(error) => {
@@ -1400,12 +1585,12 @@ impl Root {
                 self.discover_loading = false;
                 match result {
                     Ok(items) => {
-                        self.discover_items = items;
+                        self.discover_items = Arc::new(items);
                         self.discover_error = None;
                     }
                     Err(error) => {
                         tracing::warn!(%error, "discover request failed");
-                        self.discover_items.clear();
+                        Arc::make_mut(&mut self.discover_items).clear();
                         self.discover_error = Some(error);
                     }
                 }
@@ -1445,6 +1630,12 @@ impl Root {
                         .unwrap_or("attachment")
                         .to_string();
                     let mime = crate::inventory::mime_for(&filename).to_string();
+                    if let Ok(metadata) = std::fs::metadata(&path) {
+                        if metadata.len() > 25 * 1024 * 1024 {
+                            tracing::warn!(path = %path.display(), "attachment is too large");
+                            return;
+                        }
+                    }
                     match std::fs::read(&path) {
                         Ok(data) => {
                             let _ = tx.send_blocking(UiEvent::MediaReady {
@@ -1468,44 +1659,85 @@ impl Root {
                 data,
                 duration_ms,
             } => {
-                self.send_media_data(peer_id, filename, mime, data, duration_ms);
+                self.prepare_media_async(peer_id, filename, mime, data, duration_ms);
+            }
+            UiEvent::MediaPrepared {
+                peer_id,
+                id,
+                at,
+                result,
+            } => {
+                self.finish_prepared_media(peer_id, id, at, result);
+            }
+            UiEvent::VoiceStarted(result) => match result {
+                Ok(recorder) => {
+                    self.voice_recorder = Some(recorder);
+                    self.notify_info(self.l10n.text("media-recording"));
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not start the microphone");
+                    self.notify_error(self.l10n.text("media-mic-unavailable"));
+                }
+            },
+            UiEvent::VoiceClip(result) => {
+                let peer = self.selected_peer.clone().unwrap_or_default();
+                match result {
+                    Ok((data, duration_ms)) => {
+                        self.prepare_media_async(
+                            peer,
+                            "voice.wav".into(),
+                            "audio/wav".into(),
+                            data,
+                            Some(duration_ms),
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "voice recording failed");
+                        self.notify_error(self.l10n.text("media-mic-unavailable"));
+                    }
+                }
             }
             UiEvent::Avatar {
                 user_id,
                 url,
-                format,
-                bytes,
+                image,
             } => {
                 self.avatar_pending.remove(&user_id);
-                if let Some(image) = decode_avatar(&format, &bytes) {
-                    if let Some(store) = &self.store {
-                        store.save_avatar(&user_id, &url, &format, &bytes);
+                match image {
+                    Some(image) => {
+                        if !self.window_hidden {
+                            self.avatars.insert(user_id, image);
+                        }
                     }
-                    self.avatars.insert(user_id, image);
+                    None => {
+                        if !self.window_hidden {
+                            self.avatar_failed.insert(format!("{user_id}\0{url}"));
+                        }
+                    }
                 }
             }
             UiEvent::AssetImageFailed { url } => {
                 self.asset_image_pending.remove(&url);
-                self.retry_asset_image(url);
+                if !self.window_hidden {
+                    self.retry_asset_image(url);
+                }
             }
-            UiEvent::AssetImage { url, format, bytes } => {
+            UiEvent::AssetImage { url, entry } => {
                 self.asset_image_pending.remove(&url);
-                if let Some(image) = decode_asset(&format, &bytes) {
-                    if let Some(store) = &self.store {
-                        store.save_image(&url, &format, &bytes);
-                    }
-                    if let Some(dims) = crate::inventory::image_dimensions(&bytes) {
+                self.asset_image_retries.remove(&url);
+                self.asset_image_retry_at.remove(&url);
+                self.asset_image_failed.remove(&url);
+                if !self.window_hidden {
+                    let dims = entry.dims;
+                    if let Some(dims) = dims {
                         self.asset_image_dims.insert(url.clone(), dims);
                     }
-                    self.remember_asset_image(url.clone(), image);
-                    self.asset_image_retries.remove(&url);
-                    self.asset_image_retry_at.remove(&url);
+                    self.asset_images.insert(url.clone(), entry.original);
+                    self.asset_covers.insert(url.clone(), entry.cover);
+                    self.asset_contains.insert(url.clone(), entry.contain);
                     if self.panorama_url.as_deref() == Some(url.as_str()) {
                         self.prepare_panorama();
                     }
-                } else {
-                    tracing::debug!(%url, format, "asset image could not be decoded");
-                    self.retry_asset_image(url);
                 }
             }
             UiEvent::UploadPicked(path) => {
@@ -1565,16 +1797,89 @@ impl Root {
                 }
             }
             UiEvent::AudioReady { id, url, bytes } => {
+                if self.audio.loading.as_deref() != Some(id.as_str()) {
+                    return;
+                }
+                self.ensure_audio_worker();
+                let Some(worker) = &self.audio.worker else {
+                    self.audio.loading = None;
+                    self.audio.error = Some("Audio output unavailable.".into());
+                    return;
+                };
+                if worker.send(AudioCommand::Play { id, url, bytes }).is_err() {
+                    self.audio.loading = None;
+                    self.audio.error = Some("Audio output unavailable.".into());
+                }
+            }
+            UiEvent::AudioStarted { id, duration } => {
                 self.audio.loading = None;
+                self.audio.playing = Some(id);
+                self.audio.paused = false;
+                self.audio.duration = duration;
                 self.audio.error = None;
-                self.play_audio_bytes(&id, &url, bytes);
+            }
+            UiEvent::AudioEnded { id } => {
+                if self.audio.playing.as_deref() == Some(id.as_str()) {
+                    self.audio.playing = None;
+                    self.audio.paused = false;
+                    self.audio.duration = None;
+                }
             }
             UiEvent::AudioFailed { id, error } => {
                 if self.audio.loading.as_deref() == Some(id.as_str()) {
                     self.audio.loading = None;
                 }
+                if self.audio.playing.as_deref() == Some(id.as_str()) {
+                    self.audio.playing = None;
+                    self.audio.paused = false;
+                    self.audio.duration = None;
+                }
                 self.audio.error = Some(error.clone());
                 self.notify_error(error);
+            }
+            UiEvent::PanoramaSource {
+                url,
+                generation,
+                result,
+            } => {
+                if generation != self.panorama_generation
+                    || self.panorama_url.as_deref() != Some(url.as_str())
+                    || !self.panorama_source_loading
+                {
+                    return;
+                }
+                self.panorama_source_pending = false;
+                self.panorama_source_loading = false;
+                if let Some(source) = result {
+                    self.panorama_source = Some(source);
+                    self.panorama_frame = None;
+                    self.panorama_frame_seq = 0;
+                    self.panorama_render_seq = 0;
+                    self.panorama_render_inflight = false;
+                    self.panorama_render_dirty = false;
+                    self.request_panorama_frame(self.panorama_drag.is_some());
+                }
+            }
+            UiEvent::PanoramaFrame {
+                generation,
+                seq,
+                frame,
+            } => {
+                if generation != self.panorama_generation {
+                    return;
+                }
+                self.panorama_render_inflight = false;
+                if let Some(frame) = frame
+                    && seq >= self.panorama_frame_seq
+                {
+                    self.panorama_frame = Some(frame);
+                    self.panorama_frame_seq = seq;
+                }
+                if self.panorama_source.is_some() {
+                    self.start_panorama_render_if_idle();
+                } else {
+                    self.panorama_render_dirty = false;
+                }
             }
             UiEvent::GamePathPicked { field, path } => {
                 let text = path.display().to_string();
@@ -1685,6 +1990,8 @@ impl Root {
                 self.load_cached();
                 if self.page == Page::Inventory {
                     self.load_inventory();
+                } else {
+                    self.net.send(Command::RefreshStorage);
                 }
                 if self.page == Page::Worlds {
                     self.reload_worlds();
@@ -1723,6 +2030,7 @@ impl Root {
                 if let Some(icon) = user.profile.as_ref().and_then(|p| p.icon_asset_url()) {
                     self.ensure_avatar(&user.id, &icon);
                 }
+                self.people_revision = self.people_revision.wrapping_add(1);
                 self.people.insert(
                     user.id.clone(),
                     Person {
@@ -1840,6 +2148,7 @@ impl Root {
                         self.sessions_list[index] = session.clone();
                     } else if session.is_live() {
                         self.sessions_list.push(session.clone());
+                        self.sessions_revision = self.sessions_revision.wrapping_add(1);
                     }
                     if !known && session.is_live() {
                         self.log_session_event("event-session-opened", &session);
@@ -2058,6 +2367,7 @@ impl Root {
                     self.inventory_loading = false;
                     self.inventory_error = None;
                     self.inventory_records = records;
+                    self.inventory_revision = self.inventory_revision.wrapping_add(1);
                     if self.inventory_owner_name.is_none() {
                         self.inventory_owner_name = self
                             .inventory_records
@@ -2082,13 +2392,19 @@ impl Root {
                 path,
                 label,
             } => {
+                self.sync_inventory_trail();
                 self.inventory_owner = owner.clone();
                 self.inventory_owner_name = (!owner_name.is_empty()).then_some(owner_name);
                 self.inventory_read_only = owner != self.me_id;
                 self.inventory_root_path = path.clone();
                 self.inventory_path = path;
                 self.inventory_root_label = label;
+                let target = self.inventory_root_location();
+                if self.inventory_trail.last() != Some(&target) {
+                    self.inventory_trail.push(target);
+                }
                 self.inventory_records.clear();
+                self.inventory_revision = self.inventory_revision.wrapping_add(1);
                 self.inventory_selected = None;
                 self.inventory_storage = None;
                 self.inventory_upload = None;
@@ -2179,11 +2495,11 @@ impl Root {
                 if append {
                     for record in records {
                         if !self.worlds.iter().any(|seen| seen.id == record.id) {
-                            self.worlds.push(record);
+                            Arc::make_mut(&mut self.worlds).push(record);
                         }
                     }
                 } else {
-                    self.worlds = records;
+                    self.worlds = Arc::new(records);
                 }
                 self.finish_worlds_loaded();
             }
@@ -2196,7 +2512,7 @@ impl Root {
                 self.worlds_offset = 0;
                 self.worlds_has_more = false;
                 let query = self.world_search.trim().to_string();
-                self.worlds = filter_and_sort_my_worlds(records, &query);
+                self.worlds = Arc::new(filter_and_sort_my_worlds(records, &query));
                 self.finish_worlds_loaded();
             }
             net::Event::WorldsFailed { seq, error } => {
@@ -2242,6 +2558,7 @@ impl Root {
                 self.sessions_loading = false;
                 self.sessions_error = None;
                 self.sessions_list = sessions;
+                self.sessions_revision = self.sessions_revision.wrapping_add(1);
                 let thumbnails: Vec<String> = self
                     .sessions_list
                     .iter()
@@ -2337,7 +2654,7 @@ impl Root {
                         );
                     }
                 }
-                self.status_data = Some(status);
+                self.status_data = Some(Arc::new(status));
             }
             net::Event::ServerStatusFailed { seq, error } => {
                 if seq != self.status_seq {
@@ -2362,11 +2679,13 @@ impl Root {
     fn reset_data(&mut self) {
         self.contacts.clear();
         self.people.clear();
+        self.people_revision = self.people_revision.wrapping_add(1);
         self.statuses.clear();
         self.sessions.clear();
         self.live_statuses.clear();
         self.threads.clear();
-        self.thread_messages.clear();
+        self.threads_revision = self.threads_revision.wrapping_add(1);
+        self.thread_messages = Arc::new(Vec::new());
         self.selected_peer = None;
         self.page_contact = None;
         self.fetched_threads.clear();
@@ -2375,6 +2694,7 @@ impl Root {
         self.events.clear();
         self.avatars.clear();
         self.avatar_pending.clear();
+        self.avatar_failed.clear();
         self.asset_images.clear();
         self.asset_covers.clear();
         self.asset_contains.clear();
@@ -2383,14 +2703,17 @@ impl Root {
         self.asset_image_failed.clear();
         self.asset_image_retries.clear();
         self.asset_image_retry_at.clear();
+        self.message_count = None;
         self.inventory_records.clear();
+        self.inventory_revision = self.inventory_revision.wrapping_add(1);
         self.inventory_owner = self.me_id.clone();
         self.inventory_owner_name = None;
         self.inventory_root_path = "Inventory".into();
         self.inventory_root_label = "Inventory".into();
         self.inventory_read_only = false;
-        self.inventory_parents.clear();
         self.inventory_path = "Inventory".into();
+        self.inventory_trail.clear();
+        self.inventory_trail.push(self.inventory_root_location());
         self.inventory_selected = None;
         self.inventory_loading = false;
         self.inventory_error = None;
@@ -2401,7 +2724,7 @@ impl Root {
         self.status_loading = false;
         self.status_error = None;
         self.status_incidents_seen = None;
-        self.worlds.clear();
+        Arc::make_mut(&mut self.worlds).clear();
         self.worlds_loading = false;
         self.worlds_error = None;
         self.worlds_offset = 0;
@@ -2410,17 +2733,12 @@ impl Root {
         self.world_preview_open = false;
         self.world_detail_loading = false;
         self.sessions_list.clear();
+        self.sessions_revision = self.sessions_revision.wrapping_add(1);
         self.sessions_loading = false;
         self.sessions_error = None;
         self.selected_session = None;
         self.session_detail_loading = false;
-        self.panorama_yaw = 0.0;
-        self.panorama_pitch = 0.0;
-        self.panorama_drag = None;
-        self.panorama_url = None;
-        self.panorama_source = None;
-        self.panorama_frame = None;
-        self.panorama_frame_at = None;
+        self.reset_panorama_state();
         self.profile_requested.clear();
     }
 
@@ -2428,16 +2746,84 @@ impl Root {
         let Some(store) = &self.store else {
             return;
         };
-        self.contacts = store.cached_contacts();
-        self.events = store.events(200);
-        self.rebuild_people();
+        if let Some(path) = store.path().map(PathBuf::from) {
+            let me_id = self.me_id.clone();
+            let user_id = me_id.clone();
+            let tx = self.ui_tx.clone();
+            let runtime = self.runtime.clone();
+            runtime.spawn(async move {
+                let snapshot = tokio::task::spawn_blocking(move || -> Option<CachedSnapshot> {
+                    let store = Store::open_background(&path)?;
+                    let contacts = store.cached_contacts();
+                    let events = store.events(200);
+                    let meta = store.contact_meta_all();
+                    let threads = if me_id.is_empty() {
+                        Vec::new()
+                    } else {
+                        store.threads(&me_id)
+                    };
+                    Some(CachedSnapshot {
+                        user_id,
+                        contacts,
+                        events,
+                        meta,
+                        threads,
+                    })
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(snapshot) = snapshot {
+                    let _ = tx.send(UiEvent::CachedLoaded(snapshot)).await;
+                }
+            });
+            return;
+        }
+        // The in-memory demo store is tiny and has no background connection.
+        let contacts = store.cached_contacts();
+        let events = store.events(200);
+        let meta = store.contact_meta_all();
+        let threads = if self.me_id.is_empty() {
+            Vec::new()
+        } else {
+            store.threads(&self.me_id)
+        };
+        let user_id = self.me_id.clone();
+        self.apply_cached_snapshot(CachedSnapshot {
+            user_id,
+            contacts,
+            events,
+            meta,
+            threads,
+        });
+    }
+
+    fn apply_cached_snapshot(&mut self, snapshot: CachedSnapshot) {
+        let CachedSnapshot {
+            user_id,
+            contacts,
+            events,
+            meta,
+            threads,
+        } = snapshot;
+        if self.me_id.is_empty() || self.me_id != user_id {
+            return;
+        }
+        if !self.loaded_once {
+            self.contacts = contacts;
+            self.rebuild_people_with(meta);
+            self.refresh_threads_from(threads);
+            self.ensure_contact_selection();
+        }
+        if self.events.is_empty() {
+            self.events = events;
+            self.activity_revision = self.activity_revision.wrapping_add(1);
+        }
         for contact in self.contacts.clone() {
             if let Some(url) = contact.profile.as_ref().and_then(|p| p.icon_asset_url()) {
                 self.ensure_avatar(&contact.id, &url);
             }
         }
-        self.refresh_threads();
-        self.ensure_contact_selection();
     }
 
     fn apply_contacts(&mut self, contacts: Vec<Contact>, first_load: bool, window_active: bool) {
@@ -2458,6 +2844,15 @@ impl Root {
     }
 
     pub(crate) fn rebuild_people(&mut self) {
+        let stored_meta = self
+            .store
+            .as_ref()
+            .map(Store::contact_meta_all)
+            .unwrap_or_default();
+        self.rebuild_people_with(stored_meta);
+    }
+
+    fn rebuild_people_with(&mut self, stored_meta: HashMap<String, ContactMeta>) {
         let mut people: HashMap<String, Person> = HashMap::new();
         for contact in &self.contacts {
             let (meta, presence, registered_at) = match self.people.get(&contact.id) {
@@ -2467,10 +2862,7 @@ impl Root {
                     existing.registered_at,
                 ),
                 None => (
-                    self.store
-                        .as_ref()
-                        .map(|s| s.contact_meta(&contact.id))
-                        .unwrap_or_default(),
+                    stored_meta.get(&contact.id).cloned().unwrap_or_default(),
                     None,
                     None,
                 ),
@@ -2491,6 +2883,7 @@ impl Root {
             }
         }
         self.people = people;
+        self.people_revision = self.people_revision.wrapping_add(1);
         self.recompute_presence_inner();
         self.update_contact_state();
     }
@@ -2580,6 +2973,7 @@ impl Root {
         } else {
             self.people.insert(id.to_string(), Person::placeholder(id));
         }
+        self.people_revision = self.people_revision.wrapping_add(1);
     }
 
     fn apply_user_profile(&mut self, user: &User) {
@@ -2595,6 +2989,7 @@ impl Root {
         if let Some(url) = user.profile.as_ref().and_then(|p| p.icon_asset_url()) {
             self.ensure_avatar(&user.id, &url);
         }
+        self.people_revision = self.people_revision.wrapping_add(1);
     }
 
     fn apply_status(&mut self, status: Status, window_active: bool) {
@@ -2696,6 +3091,7 @@ impl Root {
                 }
             }
         }
+        self.people_revision = self.people_revision.wrapping_add(1);
     }
 
     fn recompute_presence(&mut self) {
@@ -2710,6 +3106,7 @@ impl Root {
                 person.presence = presence;
             }
         }
+        self.people_revision = self.people_revision.wrapping_add(1);
     }
 
     fn resolve_presence(&self, user_id: &str) -> Option<PresenceView> {
@@ -2741,13 +3138,49 @@ impl Root {
     pub(crate) fn refresh_threads(&mut self) {
         let Some(store) = &self.store else {
             self.threads.clear();
+            self.threads_revision = self.threads_revision.wrapping_add(1);
             return;
         };
         if self.me_id.is_empty() {
             self.threads.clear();
+            self.threads_revision = self.threads_revision.wrapping_add(1);
             return;
         }
         let rows: Vec<ThreadRow> = store.threads(&self.me_id);
+        self.refresh_threads_from(rows);
+    }
+
+    pub(crate) fn filtered_threads(&mut self) -> Arc<Vec<ThreadView>> {
+        let revision = self.threads_revision;
+        if let Some((query, cached_revision)) = &self.thread_view_key
+            && *cached_revision == revision
+            && query == self.chat_search.as_str()
+        {
+            return self.thread_view_rows.clone();
+        }
+        let query = self.chat_search.trim().to_lowercase();
+        let rows: Vec<ThreadView> = self
+            .threads
+            .iter()
+            .filter(|thread| {
+                query.is_empty()
+                    || crate::ui::rtf::plain_text(&thread.name)
+                        .to_lowercase()
+                        .contains(&query)
+                    || crate::ui::rtf::plain_text(&thread.preview)
+                        .to_lowercase()
+                        .contains(&query)
+            })
+            .cloned()
+            .collect();
+        self.thread_view_rows = Arc::new(rows);
+        self.thread_view_key = Some((self.chat_search.clone(), revision));
+        self.thread_view_rows.clone()
+    }
+
+    fn refresh_threads_from(&mut self, rows: Vec<ThreadRow>) {
+        self.threads_revision = self.threads_revision.wrapping_add(1);
+        self.message_count = None;
         let mut threads: Vec<ThreadView> = rows
             .into_iter()
             .map(|row| {
@@ -2816,8 +3249,8 @@ impl Root {
             self.composer = draft;
         }
         self.selected_peer = Some(peer.clone());
-        if self.page != Page::Chats || changed {
-            self.page_started = std::time::Instant::now();
+        if changed {
+            self.evict_asset_caches();
         }
         self.page = Page::Chats;
         self.detail_open = true;
@@ -2845,14 +3278,14 @@ impl Root {
 
     pub(crate) fn reload_thread(&mut self) {
         let Some(peer) = self.selected_peer.clone() else {
-            self.thread_messages.clear();
+            self.thread_messages = Arc::new(Vec::new());
             return;
         };
         let Some(store) = &self.store else {
-            self.thread_messages.clear();
+            self.thread_messages = Arc::new(Vec::new());
             return;
         };
-        self.thread_messages = store.messages_between(&peer, MESSAGE_LIMIT);
+        self.thread_messages = Arc::new(store.messages_between(&peer, MESSAGE_LIMIT));
     }
 
     pub(crate) fn mark_selected_read(&mut self) {
@@ -2983,60 +3416,31 @@ impl Root {
         let Some(peer) = self.selected_peer.clone() else {
             return;
         };
-        let tx = self.ui_tx.clone();
-        std::thread::spawn(move || {
-            let path = rfd::FileDialog::new()
-                .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
-                .add_filter("Audio", &["wav", "ogg", "mp3", "flac"])
-                .add_filter("All files", &["*"])
-                .pick_file();
-            if let Some(path) = path {
-                let _ = tx.send_blocking(UiEvent::MediaPicked {
-                    peer_id: peer,
-                    path,
-                });
-            }
-        });
+        self.file_dialog_request = Some(FileDialogRequest::Media { peer_id: peer });
     }
 
     pub(crate) fn toggle_voice(&mut self) {
+        let tx = self.ui_tx.clone();
         if let Some(recorder) = self.voice_recorder.take() {
-            match recorder.stop() {
-                Ok((data, duration_ms)) => {
-                    self.send_media_data(
-                        self.selected_peer.clone().unwrap_or_default(),
-                        "voice.wav".into(),
-                        "audio/wav".into(),
-                        data,
-                        Some(duration_ms),
-                    );
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "voice recording failed");
-                    self.notify_error(self.l10n.text("media-mic-unavailable"));
-                }
-            }
+            std::thread::spawn(move || {
+                let result = recorder.stop();
+                let _ = tx.send_blocking(UiEvent::VoiceClip(result));
+            });
         } else {
-            match crate::voice::VoiceRecorder::start() {
-                Ok(recorder) => {
-                    self.voice_recorder = Some(recorder);
-                    self.notify_info(self.l10n.text("media-recording"));
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "could not start the microphone");
-                    self.notify_error(self.l10n.text("media-mic-unavailable"));
-                }
-            }
+            std::thread::spawn(move || {
+                let result = crate::voice::VoiceRecorder::start();
+                let _ = tx.send_blocking(UiEvent::VoiceStarted(result));
+            });
         }
     }
 
     pub(crate) fn cancel_voice(&mut self) {
         if let Some(recorder) = self.voice_recorder.take() {
-            recorder.cancel();
+            std::thread::spawn(move || recorder.cancel());
         }
     }
 
-    fn send_media_data(
+    fn prepare_media_async(
         &mut self,
         peer_id: String,
         filename: String,
@@ -3058,50 +3462,112 @@ impl Root {
         }
         let id = format!("MSG-{}", uuid::Uuid::new_v4());
         let at = Utc::now();
+        let id_for_worker = id.clone();
         let machine_id = resonite_api::device_uid(&self.prefs.machine_id);
-        let (upload, kind) = match crate::inventory::prepare_message_media(
-            &self.me_id,
-            &machine_id,
-            &id,
-            &filename,
-            &mime,
-            data,
-            duration_ms,
-        ) {
+        let me_id = self.me_id.clone();
+        let session_cache = self.session_cache.clone();
+        let store_path = self
+            .store
+            .as_ref()
+            .and_then(|store| store.path())
+            .map(PathBuf::from);
+        let runtime = self.runtime.clone();
+        let tx = self.ui_tx.clone();
+        self.media_progress = Some(MediaProgressView {
+            stage: UploadStage::Reading,
+            done: 0,
+            total: 1,
+        });
+        runtime.spawn(async move {
+            let result =
+                tokio::task::spawn_blocking(move || -> Result<Box<PreparedMedia>, String> {
+                    let (upload, kind) = crate::inventory::prepare_message_media(
+                        &me_id,
+                        &machine_id,
+                        &id_for_worker,
+                        &filename,
+                        &mime,
+                        data,
+                        duration_ms,
+                    )?;
+                    // Show an image immediately from the bytes the user picked;
+                    // the source asset is not on the archive yet, so waiting for
+                    // the remote thumbnail would 404 during upload.
+                    let preview = upload
+                        .record
+                        .image_url()
+                        .or_else(|| upload.record.thumbnail_url())
+                        .and_then(|url| {
+                            let asset = upload.assets.first()?;
+                            let format = crate::media::detect_format(&asset.data, &url)?;
+                            let entry = crate::media::decode_and_store_asset(
+                                &url,
+                                format,
+                                &asset.data,
+                                &session_cache,
+                                store_path.as_deref(),
+                            )?;
+                            Some((url, entry))
+                        });
+                    let body = serde_json::to_string(&upload.record).map_err(|e| e.to_string())?;
+                    Ok(Box::new(PreparedMedia {
+                        upload,
+                        kind,
+                        body,
+                        preview,
+                    }))
+                })
+                .await;
+            let result = match result {
+                Ok(result) => result,
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = tx
+                .send(UiEvent::MediaPrepared {
+                    peer_id,
+                    id,
+                    at,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    fn finish_prepared_media(
+        &mut self,
+        peer_id: String,
+        id: String,
+        at: DateTime<Utc>,
+        result: Result<Box<PreparedMedia>, String>,
+    ) {
+        let prepared = match result {
             Ok(prepared) => prepared,
             Err(error) => {
                 tracing::warn!(%error, "could not prepare media message");
+                self.media_progress = None;
                 self.notify_error(self.l10n.text("media-failed"));
                 return;
             }
         };
-        // Show an image immediately from the bytes the user picked; the
-        // source asset is not on the archive yet, so waiting for the remote
-        // thumbnail would 404 during the upload and stay failed.
-        if let Some(url) = upload
-            .record
-            .image_url()
-            .or_else(|| upload.record.thumbnail_url())
-            && let Some(asset) = upload.assets.first()
-            && let Some(format) = detect_format(&asset.data, &url)
-            && let Some(image) = decode_asset(format, &asset.data)
-        {
-            if let Some(dims) = crate::inventory::image_dimensions(&asset.data) {
-                self.asset_image_dims.insert(url.clone(), dims);
-            }
-            self.remember_asset_image(url.clone(), image);
+        let PreparedMedia {
+            upload,
+            kind,
+            body,
+            preview,
+        } = *prepared;
+        if let Some((url, entry)) = preview {
             self.asset_image_failed.remove(&url);
             self.asset_image_retries.remove(&url);
             self.asset_image_retry_at.remove(&url);
-        }
-        let body = match serde_json::to_string(&upload.record) {
-            Ok(body) => body,
-            Err(error) => {
-                tracing::warn!(%error, "could not serialize media record");
-                self.notify_error(self.l10n.text("media-failed"));
-                return;
+            if !self.window_hidden {
+                if let Some(dims) = entry.dims {
+                    self.asset_image_dims.insert(url.clone(), dims);
+                }
+                self.asset_images.insert(url.clone(), entry.original);
+                self.asset_covers.insert(url.clone(), entry.cover);
+                self.asset_contains.insert(url.clone(), entry.contain);
             }
-        };
+        }
         let wire_kind = if kind == crate::inventory::MessageMediaKind::Voice {
             "Sound"
         } else {
@@ -3179,11 +3645,37 @@ impl Root {
         self.status_loading = true;
         self.status_error = None;
         if self.demo {
-            self.status_data = Some(crate::demo::server_status());
+            self.status_data = Some(Arc::new(crate::demo::server_status()));
             self.status_loading = false;
         } else {
             self.net.send(Command::LoadServerStatus { seq });
         }
+    }
+
+    pub(crate) fn session_count_for_world(&mut self, world: &Record) -> usize {
+        let revision = self.sessions_revision;
+        if self
+            .world_session_counts
+            .as_ref()
+            .is_none_or(|(cached, _)| *cached != revision)
+        {
+            let mut counts: HashMap<(String, String), usize> = HashMap::new();
+            for session in &self.sessions_list {
+                if let Some((owner, record)) = session.world_ref() {
+                    *counts
+                        .entry((owner.to_string(), record.to_string()))
+                        .or_default() += 1;
+                }
+            }
+            self.world_session_counts = Some((revision, counts));
+        }
+        let Some(owner) = world.owner_id.as_deref() else {
+            return 0;
+        };
+        self.world_session_counts
+            .as_ref()
+            .and_then(|(_, counts)| counts.get(&(owner.to_string(), world.id.clone())).copied())
+            .unwrap_or(0)
     }
 
     pub(crate) fn sessions_for_world(&self, world: &Record) -> Vec<Session> {
@@ -3237,7 +3729,7 @@ impl Root {
             self.worlds_loading = false;
             self.load_sessions(true);
         } else if self.world_category == WorldCategory::Mine {
-            self.worlds.clear();
+            Arc::make_mut(&mut self.worlds).clear();
             self.load_sessions(false);
             self.worlds_seq += 1;
             self.net.send(Command::LoadMyWorlds {
@@ -3259,7 +3751,7 @@ impl Root {
         self.worlds_seq += 1;
         self.worlds_offset = offset;
         if !append {
-            self.worlds.clear();
+            Arc::make_mut(&mut self.worlds).clear();
         }
         self.worlds_loading = true;
         self.worlds_error = None;
@@ -3332,6 +3824,7 @@ impl Root {
     fn load_sessions(&mut self, clear: bool) {
         if clear {
             self.sessions_list.clear();
+            self.sessions_revision = self.sessions_revision.wrapping_add(1);
         }
         self.sessions_seq += 1;
         let seq = self.sessions_seq;
@@ -3347,7 +3840,18 @@ impl Root {
         self.net.send(Command::LoadSessions { seq, query });
     }
 
-    pub(crate) fn visible_sessions(&self) -> Vec<Session> {
+    pub(crate) fn visible_sessions(&mut self) -> Arc<Vec<Session>> {
+        let revision = self.sessions_revision;
+        let people_revision = self.people_revision;
+        if let Some(cache) = &self.visible_sessions_cache
+            && cache.category == self.world_category
+            && cache.search == self.world_search
+            && cache.filters == self.session_filters
+            && cache.sessions_revision == revision
+            && cache.people_revision == people_revision
+        {
+            return cache.sessions.clone();
+        }
         let query = self.world_search.trim().to_lowercase();
         let friends: HashSet<String> = self
             .contacts
@@ -3392,10 +3896,20 @@ impl Root {
             })
             .cloned()
             .collect();
-        sessions.sort_by(|a, b| {
-            b.user_count()
-                .cmp(&a.user_count())
-                .then_with(|| a.name().to_lowercase().cmp(&b.name().to_lowercase()))
+        sessions.sort_by_cached_key(|session| {
+            (
+                std::cmp::Reverse(session.user_count()),
+                session.name().to_lowercase(),
+            )
+        });
+        let sessions = Arc::new(sessions);
+        self.visible_sessions_cache = Some(VisibleSessionsCache {
+            category: self.world_category,
+            search: self.world_search.clone(),
+            filters: self.session_filters,
+            sessions_revision: revision,
+            people_revision,
+            sessions: sessions.clone(),
         });
         sessions
     }
@@ -3434,14 +3948,8 @@ impl Root {
     }
 
     pub(crate) fn open_world(&mut self, record: Record) {
-        self.page_started = std::time::Instant::now();
         self.selected_session = None;
-        self.panorama_yaw = 0.0;
-        self.panorama_pitch = 0.0;
-        self.panorama_url = None;
-        self.panorama_source = None;
-        self.panorama_frame = None;
-        self.panorama_frame_at = None;
+        self.reset_panorama_state();
         if let Some(url) = record.thumbnail_url() {
             self.ensure_asset_image(&url);
         }
@@ -3463,14 +3971,8 @@ impl Root {
     }
 
     pub(crate) fn open_session(&mut self, session: Session) {
-        self.page_started = std::time::Instant::now();
         self.selected_world = None;
-        self.panorama_yaw = 0.0;
-        self.panorama_pitch = 0.0;
-        self.panorama_url = None;
-        self.panorama_source = None;
-        self.panorama_frame = None;
-        self.panorama_frame_at = None;
+        self.reset_panorama_state();
         if let Some(url) = session.thumbnail() {
             self.ensure_asset_image(&url);
         }
@@ -3489,20 +3991,40 @@ impl Root {
     }
 
     pub(crate) fn close_world_preview(&mut self) {
-        self.page_started = std::time::Instant::now();
         self.selected_world = None;
         self.selected_session = None;
         self.world_preview_open = false;
+        self.reset_panorama_state();
+    }
+
+    fn reset_panorama_state(&mut self) {
+        self.panorama_generation = self.panorama_generation.wrapping_add(1);
         self.panorama_yaw = 0.0;
         self.panorama_pitch = 0.0;
+        self.panorama_fov = 82.0;
+        self.panorama_drag = None;
+        self.panorama_velocity = (0.0, 0.0);
+        self.panorama_last_move = None;
+        self.panorama_inertia = false;
+        self.panorama_last_tick = None;
         self.panorama_url = None;
         self.panorama_source = None;
         self.panorama_frame = None;
-        self.panorama_frame_at = None;
+        self.panorama_source_pending = false;
+        self.panorama_source_loading = false;
+        self.panorama_render_seq = 0;
+        self.panorama_frame_seq = 0;
+        self.panorama_render_inflight = false;
+        self.panorama_render_dirty = false;
+        self.panorama_render_dragging = false;
+        self.panorama_last_render_at = None;
     }
 
     pub(crate) fn panorama_drag_start(&mut self, x: f32, y: f32) {
         self.panorama_drag = Some((x, y, self.panorama_yaw, self.panorama_pitch));
+        self.panorama_velocity = (0.0, 0.0);
+        self.panorama_last_move = Some(std::time::Instant::now());
+        self.panorama_inertia = false;
     }
 
     pub(crate) fn panorama_drag_move(&mut self, x: f32, y: f32) {
@@ -3511,21 +4033,84 @@ impl Root {
         };
         let dx = x - start_x;
         let dy = y - start_y;
-        self.panorama_yaw = (start_yaw - dx * 0.34).rem_euclid(360.0);
-        self.panorama_pitch = (start_pitch + dy * 0.24).clamp(-55.0, 55.0);
-
-        let due = self
-            .panorama_frame_at
-            .is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(24));
-        if due {
-            self.render_panorama_frame(true);
+        let raw_yaw = start_yaw - dx * 0.34;
+        let yaw = raw_yaw.rem_euclid(360.0);
+        let pitch = (start_pitch + dy * 0.24).clamp(-55.0, 55.0);
+        if (yaw - self.panorama_yaw).abs() < 0.0001 && (pitch - self.panorama_pitch).abs() < 0.0001
+        {
+            return;
         }
+        let now = std::time::Instant::now();
+        if let Some(previous) = self.panorama_last_move {
+            let dt = now.duration_since(previous).as_secs_f32();
+            if dt >= 0.004 {
+                let mut delta_yaw = yaw - self.panorama_yaw;
+                if delta_yaw > 180.0 {
+                    delta_yaw -= 360.0;
+                } else if delta_yaw < -180.0 {
+                    delta_yaw += 360.0;
+                }
+                let delta_pitch = pitch - self.panorama_pitch;
+                let instant = (delta_yaw / dt, delta_pitch / dt);
+                self.panorama_velocity = (
+                    self.panorama_velocity.0 * 0.45 + instant.0 * 0.55,
+                    self.panorama_velocity.1 * 0.45 + instant.1 * 0.55,
+                );
+            }
+        }
+        self.panorama_last_move = Some(now);
+        self.panorama_yaw = yaw;
+        self.panorama_pitch = pitch;
+        self.request_panorama_frame(true);
     }
 
     pub(crate) fn reset_panorama(&mut self) {
         self.panorama_yaw = 0.0;
         self.panorama_pitch = 0.0;
-        self.render_panorama_frame(false);
+        self.panorama_fov = 82.0;
+        self.panorama_inertia = false;
+        self.panorama_velocity = (0.0, 0.0);
+        self.request_panorama_frame(false);
+    }
+
+    pub(crate) fn panorama_pinch(&mut self, factor: f32) {
+        if !(factor.is_finite() && factor > 0.0) {
+            return;
+        }
+        let fov = (self.panorama_fov / factor).clamp(35.0, 110.0);
+        if (fov - self.panorama_fov).abs() > 0.01 {
+            self.panorama_fov = fov;
+            self.request_panorama_frame(false);
+        }
+    }
+
+    fn tick_panorama_inertia(&mut self, now: std::time::Instant) -> bool {
+        if !self.panorama_inertia || self.panorama_source.is_none() {
+            self.panorama_inertia = false;
+            return false;
+        }
+        let dt = self
+            .panorama_last_tick
+            .map(|at| now.duration_since(at).as_secs_f32())
+            .unwrap_or(1.0 / 60.0)
+            .clamp(0.001, 0.05);
+        self.panorama_last_tick = Some(now);
+        self.panorama_yaw = (self.panorama_yaw + self.panorama_velocity.0 * dt).rem_euclid(360.0);
+        self.panorama_pitch =
+            (self.panorama_pitch + self.panorama_velocity.1 * dt).clamp(-55.0, 55.0);
+        let decay = (-dt * 5.0).exp();
+        self.panorama_velocity = (
+            self.panorama_velocity.0 * decay,
+            self.panorama_velocity.1 * decay,
+        );
+        let speed = self.panorama_velocity.0.hypot(self.panorama_velocity.1);
+        if speed < 4.0 {
+            self.panorama_inertia = false;
+            self.request_panorama_frame(false);
+            return false;
+        }
+        self.request_panorama_frame(true);
+        true
     }
 
     pub(crate) fn prepare_panorama(&mut self) {
@@ -3533,26 +4118,70 @@ impl Root {
             self.panorama_url = None;
             self.panorama_source = None;
             self.panorama_frame = None;
+            self.panorama_source_pending = false;
+            self.panorama_source_loading = false;
             return;
         };
-        if self.panorama_url.as_deref() == Some(url.as_str())
-            && self.panorama_source.is_some()
-            && self.panorama_frame.is_some()
-        {
+        if self.panorama_url.as_deref() == Some(url.as_str()) {
+            if self.panorama_source.is_some() && self.panorama_frame.is_some() {
+                return;
+            }
+            if !self.panorama_source_pending && !self.panorama_source_loading {
+                // Source creation already failed for this image.
+                return;
+            }
+        }
+        if self.panorama_url.as_deref() != Some(url.as_str()) {
+            self.reset_panorama_state();
+            self.panorama_url = Some(url.clone());
+            self.panorama_source_pending = true;
+        }
+        self.ensure_asset_image(&url);
+        if self.panorama_source_loading {
             return;
         }
-        self.panorama_url = Some(url.clone());
-        self.panorama_source = None;
-        self.panorama_frame = None;
-        self.ensure_asset_image(&url);
         let Some(image) = self.asset_images.get(&url).cloned() else {
             return;
         };
-        let Some(source) = crate::ui::panorama::Equirect::from_bitmap(&image) else {
-            return;
-        };
-        self.panorama_source = Some(Arc::new(source));
-        self.render_panorama_frame(false);
+        self.start_panorama_source(url, image);
+    }
+
+    fn start_panorama_source(&mut self, url: String, image: Bitmap) {
+        self.panorama_generation = self.panorama_generation.wrapping_add(1);
+        let generation = self.panorama_generation;
+        self.panorama_source_loading = true;
+        self.panorama_source = None;
+        self.panorama_frame = None;
+        self.panorama_frame_seq = 0;
+        self.panorama_render_seq = 0;
+        self.panorama_render_inflight = false;
+        self.panorama_render_dirty = false;
+        self.panorama_last_render_at = None;
+        let runtime = self.runtime.clone();
+        let tx = self.ui_tx.clone();
+        runtime.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                crate::ui::panorama::Equirect::from_bitmap(&image).map(Arc::new)
+            })
+            .await
+            .ok()
+            .flatten();
+            let _ = tx
+                .send(UiEvent::PanoramaSource {
+                    url,
+                    generation,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub(crate) fn panorama_is_loading(&self) -> bool {
+        self.panorama_source_pending
+            || self.panorama_source_loading
+            || (self.panorama_source.is_some()
+                && self.panorama_frame.is_none()
+                && self.panorama_render_inflight)
     }
 
     fn preview_image_url(&self) -> Option<String> {
@@ -3566,25 +4195,79 @@ impl Root {
             })
     }
 
-    fn render_panorama_frame(&mut self, dragging: bool) {
+    fn request_panorama_frame(&mut self, dragging: bool) {
+        if self.panorama_source.is_none() {
+            return;
+        }
+        self.panorama_render_dragging = dragging;
+        self.panorama_render_dirty = true;
+        self.start_panorama_render_if_idle();
+    }
+
+    /// Starts one render for the newest requested orientation. While a render
+    /// is in flight, pointer moves only mark the target dirty; each completed
+    /// frame is shown immediately before the next render begins, so dragging
+    /// stays responsive without flooding the CPU.
+    fn start_panorama_render_if_idle(&mut self) {
+        if self.panorama_render_inflight || !self.panorama_render_dirty {
+            return;
+        }
         let Some(source) = self.panorama_source.clone() else {
+            self.panorama_render_dirty = false;
             return;
         };
+        self.panorama_render_dirty = false;
+        self.panorama_render_inflight = true;
+        self.panorama_render_seq = self.panorama_render_seq.wrapping_add(1);
+        let seq = self.panorama_render_seq;
+        let generation = self.panorama_generation;
+        let dragging = self.panorama_render_dragging;
+        let yaw = self.panorama_yaw;
+        let pitch = self.panorama_pitch;
+        let fov = self.panorama_fov;
         let (width, height) = if dragging { (256, 138) } else { (640, 345) };
-        self.panorama_frame = Some(crate::ui::panorama::render(
-            &source,
-            self.panorama_yaw,
-            self.panorama_pitch,
-            82.0,
-            width,
-            height,
-        ));
-        self.panorama_frame_at = Some(std::time::Instant::now());
+        // Cap drag previews at about 60 fps so a high-polling mouse cannot
+        // flood the worker even though each preview frame is sub-millisecond.
+        let delay = if dragging {
+            self.panorama_last_render_at.and_then(|at| {
+                let frame_time = Duration::from_millis(16);
+                frame_time.checked_sub(at.elapsed())
+            })
+        } else {
+            None
+        };
+        self.panorama_last_render_at = dragging.then(std::time::Instant::now);
+        let runtime = self.runtime.clone();
+        let tx = self.ui_tx.clone();
+        runtime.spawn(async move {
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
+            let frame = tokio::task::spawn_blocking(move || {
+                crate::ui::panorama::render(&source, yaw, pitch, fov, width, height)
+            })
+            .await
+            .ok();
+            let _ = tx
+                .send(UiEvent::PanoramaFrame {
+                    generation,
+                    seq,
+                    frame,
+                })
+                .await;
+        });
     }
 
     pub(crate) fn finish_panorama_drag(&mut self) {
         self.panorama_drag = None;
-        self.render_panorama_frame(false);
+        let speed = self.panorama_velocity.0.hypot(self.panorama_velocity.1);
+        if speed > 25.0 {
+            self.panorama_inertia = true;
+            self.panorama_last_tick = Some(std::time::Instant::now());
+        } else {
+            self.panorama_inertia = false;
+            self.request_panorama_frame(false);
+        }
     }
 
     pub(crate) fn copy_world_link(&mut self, world: &Record) {
@@ -3603,13 +4286,13 @@ impl Root {
 
     pub(crate) fn launch_world(&mut self, world: &Record) {
         if let Some(url) = world.resrec_url() {
-            let _ = open::that(&url);
+            open_external(url);
         }
     }
 
     pub(crate) fn launch_session(&mut self, session: &Session) {
         if let Some(url) = session.session_url() {
-            let _ = open::that(&url);
+            open_external(url);
         }
     }
 
@@ -3617,7 +4300,7 @@ impl Root {
         let Some(owner) = world.owner_id.as_deref() else {
             return;
         };
-        let _ = open::that(format!(
+        open_external(format!(
             "https://go.resonite.com/world/{owner}/{}",
             world.id
         ));
@@ -3625,18 +4308,20 @@ impl Root {
 
     pub(crate) fn open_session_web(&mut self, session: &Session) {
         if let Some(id) = session.session_id.as_deref().filter(|id| !id.is_empty()) {
-            let _ = open::that(format!("https://go.resonite.com/session/{id}"));
+            open_external(format!("https://go.resonite.com/session/{id}"));
         }
     }
 
     fn load_demo_worlds(&mut self) {
-        self.worlds = crate::demo::worlds();
+        self.worlds = Arc::new(crate::demo::worlds());
         self.worlds_loading = false;
         self.worlds_has_more = false;
         if self.world_category.is_sessions() {
             self.sessions_list = crate::demo::sessions();
+            self.sessions_revision = self.sessions_revision.wrapping_add(1);
         } else {
             self.sessions_list = crate::demo::sessions();
+            self.sessions_revision = self.sessions_revision.wrapping_add(1);
         }
         let world_thumbs: Vec<String> = self
             .worlds
@@ -3663,6 +4348,37 @@ impl Root {
         }
     }
 
+    pub(crate) fn inventory_view_records(&mut self) -> Arc<Vec<Record>> {
+        let revision = self.inventory_revision;
+        if let Some((search, cached_revision)) = &self.inventory_view_key
+            && *cached_revision == revision
+            && search == self.inventory_search.as_str()
+        {
+            return self.inventory_view_records.clone();
+        }
+        let query = self.inventory_search.trim().to_lowercase();
+        {
+            let mut records: Vec<Record> = self
+                .inventory_records
+                .iter()
+                .filter(|record| {
+                    query.is_empty()
+                        || record.name.to_lowercase().contains(&query)
+                        || record
+                            .tags
+                            .iter()
+                            .any(|tag| tag.to_lowercase().contains(&query))
+                })
+                .cloned()
+                .collect();
+            records
+                .sort_by_cached_key(|record| (!record.is_directory(), record.name.to_lowercase()));
+            self.inventory_view_records = Arc::new(records);
+            self.inventory_view_key = Some((self.inventory_search.clone(), revision));
+        }
+        self.inventory_view_records.clone()
+    }
+
     pub(crate) fn open_personal_inventory(&mut self) {
         if self.demo {
             return;
@@ -3672,10 +4388,12 @@ impl Root {
         self.inventory_read_only = false;
         self.inventory_root_path = "Inventory".into();
         self.inventory_root_label = "Inventory".into();
-        self.inventory_parents.clear();
         self.inventory_path = "Inventory".into();
+        self.inventory_trail.clear();
+        self.inventory_trail.push(self.inventory_root_location());
         self.inventory_selected = None;
         self.inventory_records.clear();
+        self.inventory_revision = self.inventory_revision.wrapping_add(1);
         self.inventory_upload = None;
         self.load_inventory();
     }
@@ -3732,8 +4450,10 @@ impl Root {
             path.trim_matches('\\').to_string()
         };
         self.inventory_path = path;
+        self.sync_inventory_trail();
         self.inventory_selected = None;
         self.inventory_records.clear();
+        self.inventory_revision = self.inventory_revision.wrapping_add(1);
         self.inventory_loading = true;
         self.inventory_error = None;
         let path = self.inventory_path.clone();
@@ -3744,8 +4464,8 @@ impl Root {
         }
     }
 
-    fn current_inventory_locations(&self) -> Vec<InventoryLocation> {
-        let mut locations = vec![InventoryLocation {
+    fn inventory_root_location(&self) -> InventoryLocation {
+        InventoryLocation {
             label: self.inventory_root_label.clone(),
             owner: self.inventory_owner.clone(),
             owner_name: self.inventory_owner_name.clone(),
@@ -3753,17 +4473,46 @@ impl Root {
             root_label: self.inventory_root_label.clone(),
             read_only: self.inventory_read_only,
             path: self.inventory_root_path.clone(),
-        }];
+        }
+    }
+
+    fn inventory_relative_segments(&self) -> Vec<String> {
         let relative = self
             .inventory_path
             .strip_prefix(&self.inventory_root_path)
             .unwrap_or("")
             .trim_start_matches('\\');
+        relative
+            .split('\\')
+            .filter(|segment| !segment.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Keep `inventory_trail` in sync with the directory currently loaded.
+    /// The trail is a single canonical breadcrumb chain (current directory
+    /// included) that can cross link roots, so every navigation operation can
+    /// truncate or extend it without duplicating roots.
+    fn sync_inventory_trail(&mut self) {
+        let root = self.inventory_root_location();
+        let root_index = self.inventory_trail.iter().rposition(|location| {
+            location.owner == root.owner
+                && location.read_only == root.read_only
+                && location.root_path == root.root_path
+                && location.path == root.root_path
+        });
+        match root_index {
+            Some(index) => {
+                self.inventory_trail.truncate(index + 1);
+                self.inventory_trail[index] = root;
+            }
+            None => self.inventory_trail.push(root),
+        }
         let mut absolute = self.inventory_root_path.clone();
-        for segment in relative.split('\\').filter(|segment| !segment.is_empty()) {
+        for segment in self.inventory_relative_segments() {
             absolute = format!("{absolute}\\{segment}");
-            locations.push(InventoryLocation {
-                label: segment.to_string(),
+            self.inventory_trail.push(InventoryLocation {
+                label: segment,
                 owner: self.inventory_owner.clone(),
                 owner_name: self.inventory_owner_name.clone(),
                 root_path: self.inventory_root_path.clone(),
@@ -3772,14 +4521,16 @@ impl Root {
                 path: absolute.clone(),
             });
         }
-        locations
     }
 
     pub(crate) fn open_inventory_location(&mut self, index: usize) {
-        let Some(location) = self.inventory_parents.get(index).cloned() else {
+        if index + 1 >= self.inventory_trail.len() {
+            return;
+        }
+        let Some(location) = self.inventory_trail.get(index).cloned() else {
             return;
         };
-        self.inventory_parents.truncate(index);
+        self.inventory_trail.truncate(index + 1);
         self.inventory_owner = location.owner;
         self.inventory_owner_name = location.owner_name;
         self.inventory_root_path = location.root_path;
@@ -3787,6 +4538,7 @@ impl Root {
         self.inventory_read_only = location.read_only;
         self.inventory_path = location.path;
         self.inventory_records.clear();
+        self.inventory_revision = self.inventory_revision.wrapping_add(1);
         self.inventory_selected = None;
         self.inventory_upload = None;
         self.load_inventory();
@@ -3805,30 +4557,19 @@ impl Root {
             self.notify_info(self.l10n.text("inventory-link-hint"));
             return;
         };
-        let context = self.current_inventory_locations();
-        self.inventory_parents.extend(context);
         self.net.send(Command::OpenInventoryLink { owner, target });
         self.inventory_loading = true;
         self.inventory_error = None;
     }
 
     pub(crate) fn inventory_up(&mut self) {
-        if self.inventory_path == self.inventory_root_path {
+        let Some(index) = self.inventory_trail.len().checked_sub(2) else {
             return;
-        }
-        let path = self.inventory_path.clone();
-        if let Some(parent) = inventory_parent(&path) {
-            let parent = if parent.len() < self.inventory_root_path.len() {
-                self.inventory_root_path.clone()
-            } else {
-                parent
-            };
-            self.open_inventory_path(parent);
-        }
+        };
+        self.open_inventory_location(index);
     }
 
     pub(crate) fn select_inventory(&mut self, id: String) {
-        self.page_started = std::time::Instant::now();
         self.inventory_selected = Some(id.clone());
         if let Some(record) = self
             .inventory_records
@@ -3896,6 +4637,7 @@ impl Root {
             match crate::inventory::new_directory(&self.me_id, &path, &name) {
                 Ok(record) => {
                     self.inventory_records.push(record);
+                    self.inventory_revision = self.inventory_revision.wrapping_add(1);
                     self.dialog = Dialog::None;
                     self.notify_info(self.l10n.text("inventory-folder-created"));
                 }
@@ -3941,6 +4683,7 @@ impl Root {
         self.dialog = Dialog::None;
         if self.demo {
             self.inventory_records.retain(|record| record.id != id);
+            self.inventory_revision = self.inventory_revision.wrapping_add(1);
             if self.inventory_selected.as_deref() == Some(id.as_str()) {
                 self.inventory_selected = None;
             }
@@ -3961,11 +4704,7 @@ impl Root {
             self.notify_info(self.l10n.text("inventory-upload-demo"));
             return;
         }
-        let tx = self.ui_tx.clone();
-        std::thread::spawn(move || {
-            let path = rfd::FileDialog::new().pick_file();
-            let _ = tx.send_blocking(UiEvent::UploadPicked(path));
-        });
+        self.file_dialog_request = Some(FileDialogRequest::Upload);
     }
 
     pub(crate) fn download_inventory_record(&mut self, id: &str) {
@@ -3986,15 +4725,7 @@ impl Root {
             return;
         };
         let name = record.download_name();
-        let tx = self.ui_tx.clone();
-        std::thread::spawn(move || {
-            let path = rfd::FileDialog::new()
-                .set_file_name(name.clone())
-                .save_file();
-            if let Some(path) = path {
-                let _ = tx.send_blocking(UiEvent::DownloadPicked { url, name, path });
-            }
-        });
+        self.file_dialog_request = Some(FileDialogRequest::Download { url, name });
     }
 
     fn retry_asset_image(&mut self, url: String) {
@@ -4014,33 +4745,37 @@ impl Root {
         self.spawn_event(delay, move || UiEvent::RetryAsset(url));
     }
 
-    fn remember_asset_image(&mut self, url: String, image: Bitmap) {
-        let aspect = crate::ui::widgets::CARD_MEDIA_ASPECT;
-        let cover = crate::ui::widgets::cover_bitmap(&image, aspect);
-        let contain = crate::ui::widgets::contain_bitmap(&image, aspect);
-        self.asset_images.insert(url.clone(), image);
-        self.asset_covers.insert(url.clone(), cover);
-        self.asset_contains.insert(url, contain);
+    /// Drops decoded bitmaps from memory. They were written to the session
+    /// cache as they were decoded, so the next render can load them back off
+    /// the UI thread without a network request.
+    pub(crate) fn evict_media_caches(&mut self) {
+        self.asset_images.clear();
+        self.asset_covers.clear();
+        self.asset_contains.clear();
+        self.asset_image_dims.clear();
+        self.avatars.clear();
+        self.reset_panorama_state();
+    }
+
+    pub(crate) fn evict_asset_caches(&mut self) {
+        self.asset_images.clear();
+        self.asset_covers.clear();
+        self.asset_contains.clear();
+        self.asset_image_dims.clear();
+        self.reset_panorama_state();
+    }
+
+    pub(crate) fn suspend_media_caches(&mut self) {
+        self.evict_media_caches();
     }
 
     pub(crate) fn ensure_asset_image(&mut self, url: &str) {
-        if self.asset_images.contains_key(url)
+        if self.window_hidden
+            || self.asset_images.contains_key(url)
             || self.asset_image_failed.contains(url)
             || self.asset_image_pending.contains(url)
         {
             return;
-        }
-        if let Some(store) = &self.store {
-            if let Some((format, bytes)) = store.cached_image(url) {
-                if let Some(image) = decode_asset(&format, &bytes) {
-                    if let Some(dims) = crate::inventory::image_dimensions(&bytes) {
-                        self.asset_image_dims.insert(url.to_string(), dims);
-                    }
-                    self.remember_asset_image(url.to_string(), image);
-                    self.asset_image_retries.remove(url);
-                    return;
-                }
-            }
         }
         if let Some(at) = self.asset_image_retry_at.get(url) {
             if std::time::Instant::now() < *at {
@@ -4057,52 +4792,80 @@ impl Root {
         self.asset_image_pending.insert(url.to_string());
         let runtime = self.runtime.clone();
         let tx = self.ui_tx.clone();
-        let client = image_client().clone();
+        let cache = self.session_cache.clone();
+        let store_path = self
+            .store
+            .as_ref()
+            .and_then(|store| store.path())
+            .map(PathBuf::from);
         let url = url.to_string();
         runtime.spawn(async move {
-            let Some(fetch_url) = image_fetch_url(&url) else {
-                let _ = tx.send(UiEvent::AssetImageFailed { url }).await;
+            let url_for_cache = url.clone();
+            let cache_for_load = cache.clone();
+            let store_for_load = store_path.clone();
+            let cached = tokio::task::spawn_blocking(move || {
+                crate::media::load_asset_cached(
+                    &url_for_cache,
+                    &cache_for_load,
+                    store_for_load.as_deref(),
+                )
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(entry) = cached {
+                let _ = tx.send(UiEvent::AssetImage { url, entry }).await;
                 return;
-            };
-            let result = async {
-                let response = client
-                    .get(fetch_url)
-                    .timeout(Duration::from_secs(20))
-                    .send()
-                    .await
-                    .ok()?;
-                if !response.status().is_success() {
-                    return None;
-                }
-                let bytes = response.bytes().await.ok()?.to_vec();
-                let format = detect_format(&bytes, &url)?;
-                Some((bytes, format))
             }
-            .await;
-            if let Some((bytes, format)) = result {
-                let _ = tx
-                    .send(UiEvent::AssetImage {
-                        url,
-                        format: format.to_string(),
-                        bytes,
+            match crate::media::fetch_asset_image(&url).await {
+                Some((bytes, format)) => {
+                    let url_for_decode = url.clone();
+                    let cache_for_decode = cache.clone();
+                    let store_for_decode = store_path.clone();
+                    let format = format.to_string();
+                    let decoded = tokio::task::spawn_blocking(move || {
+                        crate::media::decode_and_store_asset(
+                            &url_for_decode,
+                            &format,
+                            &bytes,
+                            &cache_for_decode,
+                            store_for_decode.as_deref(),
+                        )
                     })
-                    .await;
-            } else {
-                let _ = tx.send(UiEvent::AssetImageFailed { url }).await;
+                    .await
+                    .ok()
+                    .flatten();
+                    match decoded {
+                        Some(entry) => {
+                            let _ = tx.send(UiEvent::AssetImage { url, entry }).await;
+                        }
+                        None => {
+                            tracing::debug!(%url, "asset image could not be decoded");
+                            let _ = tx.send(UiEvent::AssetImageFailed { url }).await;
+                        }
+                    }
+                }
+                None => {
+                    let _ = tx.send(UiEvent::AssetImageFailed { url }).await;
+                }
             }
         });
     }
 
     pub(crate) fn toggle_audio_message(&mut self, id: &str, body: &str) {
-        if self.audio.playing.as_deref() == Some(id) && self.audio.output.is_some() {
-            if let Some(output) = &self.audio.output {
-                if self.audio.paused {
-                    output.player.play();
-                    self.audio.paused = false;
-                } else {
-                    output.player.pause();
-                    self.audio.paused = true;
-                }
+        if self.audio.playing.as_deref() == Some(id) {
+            let command = if self.audio.paused {
+                AudioCommand::Resume
+            } else {
+                AudioCommand::Pause
+            };
+            if self
+                .audio
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.send(command).is_ok())
+            {
+                self.audio.paused = !self.audio.paused;
             }
             return;
         }
@@ -4122,31 +4885,36 @@ impl Root {
         self.audio.paused = false;
         self.audio.duration = None;
         self.audio.error = None;
-        if let Some(bytes) = self.audio.cache.get(&url).cloned() {
-            self.play_audio_bytes(id, &url, bytes);
-            return;
+        if let Some(worker) = &self.audio.worker {
+            let _ = worker.send(AudioCommand::Stop);
         }
         self.audio.loading = Some(id.to_string());
         let runtime = self.runtime.clone();
         let tx = self.ui_tx.clone();
+        let cache = self.session_cache.clone();
         let id = id.to_string();
         runtime.spawn(async move {
-            let result = async {
-                let hash = asset_hash_from_url(&url)?;
-                let response = reqwest::Client::new()
-                    .get(format!("https://assets.resonite.com/{hash}"))
-                    .header("User-Agent", "Resonitex/0.1.0")
-                    .timeout(Duration::from_secs(30))
-                    .send()
+            let url_for_cache = url.clone();
+            let cache_for_load = cache.clone();
+            let mut bytes =
+                tokio::task::spawn_blocking(move || cache_for_load.read_audio(&url_for_cache))
                     .await
-                    .ok()?;
-                if !response.status().is_success() {
-                    return None;
+                    .ok()
+                    .flatten();
+            if bytes.is_none() {
+                bytes = crate::media::fetch_audio(&url).await;
+                if let Some(data) = bytes {
+                    let url_for_cache = url.clone();
+                    let cache_for_store = cache.clone();
+                    bytes = tokio::task::spawn_blocking(move || {
+                        cache_for_store.write_audio(&url_for_cache, &data);
+                        data
+                    })
+                    .await
+                    .ok();
                 }
-                Some(response.bytes().await.ok()?.to_vec())
             }
-            .await;
-            match result {
+            match bytes {
                 Some(bytes) => {
                     let _ = tx.send(UiEvent::AudioReady { id, url, bytes }).await;
                 }
@@ -4162,40 +4930,22 @@ impl Root {
         });
     }
 
-    fn play_audio_bytes(&mut self, id: &str, url: &str, bytes: Vec<u8>) {
-        self.audio.cache.insert(url.to_string(), bytes.clone());
-        let stream = match rodio::DeviceSinkBuilder::open_default_sink() {
-            Ok(stream) => stream,
+    fn ensure_audio_worker(&mut self) {
+        if self.audio.worker.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ui_tx = self.ui_tx.clone();
+        match std::thread::Builder::new()
+            .name("resonitex-audio".into())
+            .spawn(move || audio_worker_thread(rx, ui_tx))
+        {
+            Ok(_) => self.audio.worker = Some(tx),
             Err(error) => {
+                tracing::warn!(%error, "could not start the audio worker");
                 self.audio.error = Some(error.to_string());
-                return;
             }
-        };
-        let player = rodio::Player::connect_new(&stream.mixer());
-        let hint = resonite_api::models::extension_of(url).unwrap_or_else(|| "ogg".into());
-        let decoder = rodio::Decoder::builder()
-            .with_data(std::io::Cursor::new(bytes.clone()))
-            .with_byte_len(bytes.len() as u64)
-            .with_hint(&hint)
-            .build();
-        let decoder = match decoder {
-            Ok(decoder) => decoder,
-            Err(error) => {
-                self.audio.error = Some(error.to_string());
-                return;
-            }
-        };
-        let duration = rodio::Source::total_duration(&decoder);
-        player.append(decoder);
-        self.audio.output = Some(AudioOutput {
-            _stream: stream,
-            player,
-        });
-        self.audio.playing = Some(id.to_string());
-        self.audio.paused = false;
-        self.audio.duration = duration;
-        self.audio.loading = None;
-        self.audio.error = None;
+        }
     }
 
     pub(crate) fn submit_login(&mut self) {
@@ -4248,6 +4998,7 @@ impl Root {
         if let Some(person) = self.people.get_mut(&peer) {
             person.meta.note = text;
         }
+        self.people_revision = self.people_revision.wrapping_add(1);
         self.note_editing = false;
         self.notify_info(self.l10n.text("notice-note-saved"));
     }
@@ -4281,6 +5032,7 @@ impl Root {
                 .any(|t| t.eq_ignore_ascii_case(&tag))
             {
                 person.meta.tags.push(tag);
+                self.people_revision = self.people_revision.wrapping_add(1);
                 let tags = person.meta.tags.clone();
                 if let Some(store) = &self.store {
                     store.set_meta_fields(&peer, None, Some(&tags), None);
@@ -4293,6 +5045,7 @@ impl Root {
     pub(crate) fn remove_tag(&mut self, peer: &str, tag: &str) {
         if let Some(person) = self.people.get_mut(peer) {
             person.meta.tags.retain(|t| t != tag);
+            self.people_revision = self.people_revision.wrapping_add(1);
             let tags = person.meta.tags.clone();
             if let Some(store) = &self.store {
                 store.set_meta_fields(peer, None, Some(&tags), None);
@@ -4303,6 +5056,7 @@ impl Root {
     pub(crate) fn toggle_pin(&mut self, peer: &str) {
         if let Some(person) = self.people.get_mut(peer) {
             person.meta.pinned = !person.meta.pinned;
+            self.people_revision = self.people_revision.wrapping_add(1);
             let pinned = person.meta.pinned;
             if let Some(store) = &self.store {
                 store.set_meta_fields(peer, None, None, Some(pinned));
@@ -4326,6 +5080,7 @@ impl Root {
                 if let Some(person) = self.people.get_mut(peer) {
                     person.contact = self.contacts.iter().find(|c| c.id == peer).cloned();
                 }
+                self.people_revision = self.people_revision.wrapping_add(1);
                 self.notify_info(
                     self.l10n
                         .text_with("notice-blocked", &[("name", username.as_str())]),
@@ -4387,49 +5142,95 @@ impl Root {
         }
     }
 
+    pub(crate) fn ensure_person_avatar(&mut self, person: &Person) {
+        if let Some(url) = person.icon_url.as_deref() {
+            self.ensure_avatar(&person.id, url);
+        }
+    }
+
     pub(crate) fn ensure_avatar(&mut self, user_id: &str, url: &str) {
-        if self.avatars.contains_key(user_id) || !self.avatar_pending.insert(user_id.to_string()) {
+        if self.window_hidden
+            || self.avatars.contains_key(user_id)
+            || self.avatar_pending.contains(user_id)
+            || self.avatar_failed.contains(&format!("{user_id}\0{url}"))
+            || self.avatar_pending.len() >= AVATAR_CONCURRENCY
+        {
             return;
         }
-        if let Some(store) = &self.store {
-            if let Some((format, bytes)) = store.cached_avatar(user_id, url) {
-                if let Some(image) = decode_avatar(&format, &bytes) {
-                    self.avatars.insert(user_id.to_string(), image);
-                    self.avatar_pending.remove(user_id);
-                    return;
-                }
-            }
-        }
+        self.avatar_pending.insert(user_id.to_string());
         let runtime = self.runtime.clone();
         let tx = self.ui_tx.clone();
-        let client = image_client().clone();
+        let cache = self.session_cache.clone();
+        let store_path = self
+            .store
+            .as_ref()
+            .and_then(|store| store.path())
+            .map(PathBuf::from);
         let user_id = user_id.to_string();
         let url = url.to_string();
         runtime.spawn(async move {
-            let result = async {
-                let response = client
-                    .get(&url)
-                    .timeout(Duration::from_secs(20))
-                    .send()
-                    .await
-                    .ok()?;
-                if !response.status().is_success() {
-                    return None;
-                }
-                let bytes = response.bytes().await.ok()?.to_vec();
-                let format = detect_format(&bytes, &url)?;
-                Some((bytes, format))
-            }
-            .await;
-            if let Some((bytes, format)) = result {
+            let user_for_cache = user_id.clone();
+            let url_for_cache = url.clone();
+            let cache_for_load = cache.clone();
+            let store_for_load = store_path.clone();
+            let cached = tokio::task::spawn_blocking(move || {
+                crate::media::load_avatar_cached(
+                    &user_for_cache,
+                    &url_for_cache,
+                    &cache_for_load,
+                    store_for_load.as_deref(),
+                )
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(image) = cached {
                 let _ = tx
                     .send(UiEvent::Avatar {
                         user_id,
                         url,
-                        format: format.to_string(),
-                        bytes,
+                        image: Some(image),
                     })
                     .await;
+                return;
+            }
+            match crate::media::fetch_avatar_image(&url).await {
+                Some((bytes, format)) => {
+                    let user_for_decode = user_id.clone();
+                    let url_for_decode = url.clone();
+                    let cache_for_decode = cache.clone();
+                    let store_for_decode = store_path.clone();
+                    let format = format.to_string();
+                    let decoded = tokio::task::spawn_blocking(move || {
+                        crate::media::decode_and_store_avatar(
+                            &user_for_decode,
+                            &url_for_decode,
+                            &format,
+                            &bytes,
+                            &cache_for_decode,
+                            store_for_decode.as_deref(),
+                        )
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    let _ = tx
+                        .send(UiEvent::Avatar {
+                            user_id,
+                            url,
+                            image: decoded,
+                        })
+                        .await;
+                }
+                None => {
+                    let _ = tx
+                        .send(UiEvent::Avatar {
+                            user_id,
+                            url,
+                            image: None,
+                        })
+                        .await;
+                }
             }
         });
     }
@@ -4473,7 +5274,14 @@ impl Root {
             registered_at: user.registration_date,
             contact: None,
             meta: ContactMeta::default(),
-            presence: None,
+            presence: Some(PresenceView {
+                status: self.online_status,
+                online: matches!(self.conn, ConnState::Connected | ConnState::Demo)
+                    && self.online_status.is_online(),
+                session_type: SessionType::Unknown,
+                session: None,
+                app_version: None,
+            }),
         })
     }
 
@@ -4528,6 +5336,7 @@ impl Root {
         if let Some(store) = &self.store {
             store.log_event(kind, user_id, &detail, Some(key), json.as_deref());
             self.events = store.events(200);
+            self.activity_revision = self.activity_revision.wrapping_add(1);
         }
     }
 
@@ -4570,6 +5379,7 @@ impl Root {
     pub(crate) fn refresh_events(&mut self) {
         if let Some(store) = &self.store {
             self.events = store.events(200);
+            self.activity_revision = self.activity_revision.wrapping_add(1);
         }
     }
 
@@ -4631,7 +5441,7 @@ impl Root {
 
     pub(crate) fn set_page(&mut self, page: Page) {
         if self.page != page {
-            self.page_started = std::time::Instant::now();
+            self.evict_media_caches();
         }
         self.page = page;
         if page == Page::Contacts {
@@ -4692,6 +5502,29 @@ impl Root {
         self.prefs.save();
     }
 
+    pub(crate) fn set_window_frame(&mut self, frame: crate::prefs::WindowFrame) {
+        self.prefs.window_frame = Some(frame.code().to_string());
+        self.prefs.save();
+    }
+
+    pub(crate) fn set_friend_online_threshold(&mut self, threshold: FriendOnlineThreshold) {
+        self.prefs.friend_online_threshold = Some(threshold.code().to_string());
+        self.prefs.save();
+    }
+
+    pub(crate) fn online_friend_count(&self) -> usize {
+        let threshold = self.prefs.friend_online_threshold();
+        self.people
+            .values()
+            .filter(|person| {
+                person.is_friend()
+                    && person.presence.as_ref().is_some_and(|presence| {
+                        presence.online && threshold.includes(presence.status)
+                    })
+            })
+            .count()
+    }
+
     pub(crate) fn toggle_sidebar(&mut self) {
         self.sidebar_expanded = !self.sidebar_expanded;
         self.prefs.sidebar_expanded = Some(self.sidebar_expanded);
@@ -4699,16 +5532,18 @@ impl Root {
     }
 
     pub(crate) fn sidebar_width(&self) -> f32 {
-        if self.sidebar_expanded { 212.0 } else { 56.0 }
+        if self.sidebar_expanded { 184.0 } else { 52.0 }
     }
 
     pub(crate) fn set_settings_tab(&mut self, tab: SettingsTab) {
-        self.page_started = std::time::Instant::now();
         self.settings_tab = tab;
         self.prefs.settings_tab = Some(tab.code().to_string());
         self.prefs.save();
         if tab == SettingsTab::Game {
             self.refresh_game_info();
+        }
+        if tab == SettingsTab::Appearance {
+            self.refresh_theme_choices();
         }
     }
 
@@ -4767,7 +5602,7 @@ impl Root {
         self.discover_query = query.clone();
         self.discover_selected = None;
         self.discover_error = None;
-        self.discover_items.clear();
+        Arc::make_mut(&mut self.discover_items).clear();
 
         if self.demo {
             let mut items = crate::discover::demo_items(self.l10n.language());
@@ -4779,7 +5614,7 @@ impl Root {
             if self.discover_category != DiscoverCategory::All {
                 items.retain(|item| item.category() == self.discover_category);
             }
-            self.discover_items = items;
+            self.discover_items = Arc::new(items);
             self.discover_loading = false;
             let thumbnails: Vec<String> = self
                 .discover_items
@@ -4806,7 +5641,6 @@ impl Root {
     }
 
     pub(crate) fn select_discover(&mut self, key: String) {
-        self.page_started = std::time::Instant::now();
         let Some(item) = self
             .discover_items
             .iter()
@@ -4822,7 +5656,6 @@ impl Root {
     }
 
     pub(crate) fn close_discover(&mut self) {
-        self.page_started = std::time::Instant::now();
         self.discover_selected = None;
     }
 
@@ -4854,7 +5687,7 @@ impl Root {
             Language::Ja => "ja",
             Language::En | Language::Zh => "en",
         };
-        let _ = open::that(format!("https://uni-pocket.com/{locale}/items/{item_id}"));
+        open_external(format!("https://uni-pocket.com/{locale}/items/{item_id}"));
     }
 
     pub(crate) fn set_appearance(&mut self, appearance: Option<&str>) {
@@ -4867,6 +5700,33 @@ impl Root {
         self.prefs.accent = Some(accent.code().to_string());
         self.prefs.save();
         crate::tray::set_accent(self.tray.as_ref());
+    }
+
+    pub(crate) fn set_theme(&mut self, id: &str) {
+        if theme::set_theme(id) {
+            self.prefs.theme = Some(id.to_string());
+            self.prefs.save();
+            crate::tray::set_accent(self.tray.as_ref());
+        }
+    }
+
+    pub(crate) fn refresh_theme_choices(&mut self) {
+        let active = theme::active_theme_id();
+        if !theme::set_theme(&active) {
+            self.prefs.theme = None;
+        }
+        self.theme_choices = theme::available_theme_choices();
+        self.applied_theme_key = None;
+    }
+
+    pub(crate) fn set_window_opacity(&mut self, opacity: f32) {
+        self.prefs.window_opacity = Some(opacity.clamp(0.0, 1.0));
+        self.window_opacity_dirty = true;
+    }
+
+    pub(crate) fn set_panel_opacity(&mut self, opacity: f32) {
+        self.prefs.panel_opacity = Some(opacity.clamp(0.0, 1.0));
+        self.panel_opacity_dirty = true;
     }
 
     pub(crate) fn refresh_game_info(&mut self) {
@@ -4928,13 +5788,7 @@ impl Root {
     }
 
     pub(crate) fn pick_game_folder(&mut self, field: crate::game::GamePathField) {
-        let tx = self.ui_tx.clone();
-        std::thread::spawn(move || {
-            let path = rfd::FileDialog::new().pick_folder();
-            if let Some(path) = path {
-                let _ = tx.send_blocking(UiEvent::GamePathPicked { field, path });
-            }
-        });
+        self.file_dialog_request = Some(FileDialogRequest::GamePath { field });
     }
 
     pub(crate) fn open_game_migration_dialog(&mut self) {
@@ -5186,8 +6040,9 @@ impl Root {
         if let Some(store) = &self.store {
             store.clear_history();
         }
-        self.thread_messages.clear();
+        self.thread_messages = Arc::new(Vec::new());
         self.events.clear();
+        self.message_count = None;
         self.refresh_threads();
         self.notify_info(self.l10n.text("notice-history-cleared"));
     }
@@ -5223,58 +6078,105 @@ fn notification_text(raw: &str, limit: usize) -> String {
     }
 }
 
-fn inventory_parent(path: &str) -> Option<String> {
-    if path == "Inventory" {
-        return None;
-    }
-    path.rsplit_once('\\')
-        .map(|(parent, _)| {
-            if parent.is_empty() {
-                "Inventory".to_string()
-            } else {
-                parent.to_string()
-            }
-        })
-        .or_else(|| Some("Inventory".to_string()))
-}
-
 pub(crate) fn parse_record(body: &str) -> Option<Record> {
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
     let record = value.get("record").cloned().unwrap_or(value);
     serde_json::from_value(record).ok()
 }
 
-fn image_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .user_agent(concat!("Resonitex/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(20))
-            .pool_max_idle_per_host(16)
-            .build()
-            .unwrap_or_default()
-    })
+struct AudioPlayback {
+    _stream: rodio::MixerDeviceSink,
+    player: rodio::Player,
 }
 
-fn image_fetch_url(url: &str) -> Option<String> {
-    let parsed = reqwest::Url::parse(url).ok()?;
-    if parsed.scheme() != "https" {
-        return None;
-    }
-    match parsed.host_str()? {
-        "assets.resonite.com" => {
-            let hash = parsed.path().trim_start_matches('/').split('/').next()?;
-            if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
-                Some(format!("https://assets.resonite.com/{hash}"))
-            } else {
-                None
+fn open_playback(url: &str, bytes: Vec<u8>) -> Result<(AudioPlayback, Option<Duration>), String> {
+    let stream =
+        rodio::DeviceSinkBuilder::open_default_sink().map_err(|error| error.to_string())?;
+    let player = rodio::Player::connect_new(&stream.mixer());
+    let hint = resonite_api::models::extension_of(url).unwrap_or_else(|| "ogg".into());
+    let len = bytes.len() as u64;
+    let decoder = rodio::Decoder::builder()
+        .with_data(std::io::Cursor::new(bytes))
+        .with_byte_len(len)
+        .with_hint(&hint)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let duration = rodio::Source::total_duration(&decoder);
+    player.append(decoder);
+    Ok((
+        AudioPlayback {
+            _stream: stream,
+            player,
+        },
+        duration,
+    ))
+}
+
+fn audio_worker_thread(rx: std::sync::mpsc::Receiver<AudioCommand>, tx: Sender<UiEvent>) {
+    let mut active: Option<(String, AudioPlayback)> = None;
+    loop {
+        let command = if active.is_some() {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(command) => Some(command),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if active
+                        .as_ref()
+                        .is_some_and(|(_, playback)| playback.player.empty())
+                    {
+                        let (id, _) = active.take().expect("active playback");
+                        let _ = tx.send_blocking(UiEvent::AudioEnded { id });
+                    }
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
+        } else {
+            match rx.recv() {
+                Ok(command) => Some(command),
+                Err(_) => break,
+            }
+        };
+        match command {
+            Some(AudioCommand::Play { id, url, bytes }) => {
+                active = None;
+                match open_playback(&url, bytes) {
+                    Ok((playback, duration)) => {
+                        let _ = tx.send_blocking(UiEvent::AudioStarted {
+                            id: id.clone(),
+                            duration,
+                        });
+                        active = Some((id, playback));
+                    }
+                    Err(error) => {
+                        let _ = tx.send_blocking(UiEvent::AudioFailed { id, error });
+                    }
+                }
+            }
+            Some(AudioCommand::Pause) => {
+                if let Some((_, playback)) = active.as_ref() {
+                    playback.player.pause();
+                }
+            }
+            Some(AudioCommand::Resume) => {
+                if let Some((_, playback)) = active.as_ref() {
+                    playback.player.play();
+                }
+            }
+            Some(AudioCommand::Stop) => active = None,
+            None => {}
         }
-        "thumbnails.resonite.com" => Some(parsed.to_string()),
-        "cdn.discordapp.com" | "media.discordapp.net" => Some(parsed.to_string()),
-        _ => None,
     }
+}
+
+/// Opens a URL or folder without blocking the render thread (on Linux
+/// `xdg-open` may wait on the desktop portal or D-Bus).
+pub(crate) fn open_external(target: impl AsRef<std::ffi::OsStr> + Send + 'static) {
+    let target = target.as_ref().to_os_string();
+    let _ = std::thread::Builder::new()
+        .name("resonitex-open".into())
+        .spawn(move || {
+            let _ = open::that(target);
+        });
 }
 
 pub(crate) fn asset_hash_from_url(url: &str) -> Option<String> {
@@ -5292,9 +6194,8 @@ pub(crate) fn asset_hash_from_url(url: &str) -> Option<String> {
 
 async fn download_asset(url: &str, path: &std::path::Path) -> std::result::Result<(), String> {
     let hash = asset_hash_from_url(url).ok_or_else(|| "Invalid asset URL".to_string())?;
-    let response = reqwest::Client::new()
+    let response = crate::media::image_client()
         .get(format!("https://assets.resonite.com/{hash}"))
-        .header("User-Agent", "Resonitex/0.1.0")
         .timeout(std::time::Duration::from_secs(60))
         .send()
         .await
@@ -5303,52 +6204,9 @@ async fn download_asset(url: &str, path: &std::path::Path) -> std::result::Resul
         return Err(format!("Asset download failed ({})", response.status()));
     }
     let bytes = response.bytes().await.map_err(|error| error.to_string())?;
-    std::fs::write(path, bytes).map_err(|error| error.to_string())
-}
-
-fn decode_bitmap(format: &str, bytes: &[u8], max_side: u32) -> Option<Bitmap> {
-    if !matches!(format, "png" | "jpeg" | "webp" | "gif") {
-        return None;
-    }
-    let image = image::load_from_memory(bytes).ok()?;
-    let image = if image.width().max(image.height()) > max_side {
-        image.resize(max_side, max_side, image::imageops::FilterType::CatmullRom)
-    } else {
-        image
-    };
-    let rgba = image.into_rgba8();
-    let (width, height) = rgba.dimensions();
-    Bitmap::from_rgba(width, height, rgba.into_raw())
-}
-
-fn decode_avatar(format: &str, bytes: &[u8]) -> Option<Bitmap> {
-    decode_bitmap(format, bytes, 192)
-}
-
-fn decode_asset(format: &str, bytes: &[u8]) -> Option<Bitmap> {
-    decode_bitmap(format, bytes, 512)
-}
-
-fn detect_format(bytes: &[u8], url: &str) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG") {
-        return Some("png");
-    }
-    if bytes.starts_with(&[0xff, 0xd8]) {
-        return Some("jpeg");
-    }
-    if bytes.starts_with(b"GIF8") {
-        return Some("gif");
-    }
-    if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Some("webp");
-    }
-    if url.ends_with(".webp") {
-        return Some("webp");
-    }
-    if url.ends_with(".png") {
-        return Some("png");
-    }
-    None
+    tokio::fs::write(path, bytes)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 impl Root {
@@ -5478,5 +6336,429 @@ mod worlds_tests {
         let by_tag = filter_and_sort_my_worlds(records, "COZY");
         assert_eq!(by_tag.len(), 1);
         assert_eq!(by_tag[0].id, "R-home");
+    }
+}
+
+#[cfg(test)]
+mod panorama_state_tests {
+    use super::*;
+
+    fn demo_root() -> (Root, tokio::runtime::Runtime) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let (raw_tx, raw_rx) = async_channel::unbounded::<UiEvent>();
+        let (net_tx, _net_rx) = tokio::sync::mpsc::unbounded_channel();
+        let net = Net::spawn(&handle, "U-test".into(), net_tx);
+        let mods = ModsHandle::new(handle.clone(), raw_tx.clone(), true);
+        let backend = Backend {
+            runtime: handle,
+            net,
+            mods,
+            tx: raw_tx,
+            rx: Some(raw_rx),
+            prefs: Prefs::default(),
+            demo: true,
+            wake: Arc::new(Mutex::new(None)),
+            session_cache: Arc::new(SessionCache::new()),
+        };
+        (Root::demo(backend), runtime)
+    }
+
+    fn wait_until(root: &mut Root, done: impl Fn(&Root) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            root.drain_ui_events(None);
+            if done(root) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for panorama frame"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn drag_displays_intermediate_frames_and_settles_without_spinning() {
+        let (mut root, _runtime) = demo_root();
+        let (width, height) = (64u32, 32u32);
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let i = ((y * width + x) * 4) as usize;
+                pixels[i] = (x * 255 / width) as u8;
+                pixels[i + 1] = (y * 255 / height) as u8;
+                pixels[i + 2] = 120;
+                pixels[i + 3] = 255;
+            }
+        }
+        let image = Bitmap::from_rgba(width, height, pixels).unwrap();
+        root.panorama_generation = 7;
+        root.panorama_url = Some("test://world".into());
+        root.panorama_source = Some(Arc::new(
+            crate::ui::panorama::Equirect::from_bitmap(&image).unwrap(),
+        ));
+        root.panorama_frame = Some(Bitmap::from_rgba(2, 1, vec![0u8; 8]).unwrap());
+        root.panorama_source_pending = false;
+        root.panorama_source_loading = false;
+        root.panorama_render_inflight = false;
+        root.panorama_render_dirty = false;
+        root.panorama_last_render_at = None;
+
+        root.panorama_drag_start(0.0, 0.0);
+        root.panorama_drag_move(100.0, 0.0);
+        // Move again while the first preview is in flight. The completed
+        // intermediate frame must still be displayed before the next render.
+        root.panorama_drag_move(200.0, 0.0);
+        wait_until(&mut root, |root| {
+            root.panorama_frame
+                .as_ref()
+                .is_some_and(|frame| frame.size() == (256, 138))
+        });
+        let first_preview = root.panorama_frame.clone().unwrap();
+        wait_until(&mut root, |root| {
+            root.panorama_frame.as_ref().is_some_and(|frame| {
+                frame.size() == (256, 138) && frame.rgba() != first_preview.rgba()
+            })
+        });
+
+        root.finish_panorama_drag();
+        wait_until(&mut root, |root| {
+            root.panorama_frame
+                .as_ref()
+                .is_some_and(|frame| frame.size() == (640, 345))
+        });
+        for _ in 0..5 {
+            root.drain_ui_events(None);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!root.panorama_render_inflight);
+        assert!(!root.panorama_render_dirty);
+    }
+}
+
+#[cfg(test)]
+mod inventory_navigation_tests {
+    use super::*;
+
+    fn demo_root() -> (Root, tokio::runtime::Runtime) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let (raw_tx, raw_rx) = async_channel::unbounded::<UiEvent>();
+        let (net_tx, _net_rx) = tokio::sync::mpsc::unbounded_channel();
+        let net = Net::spawn(&handle, "U-test".into(), net_tx);
+        let mods = ModsHandle::new(handle.clone(), raw_tx.clone(), true);
+        let backend = Backend {
+            runtime: handle,
+            net,
+            mods,
+            tx: raw_tx,
+            rx: Some(raw_rx),
+            prefs: Prefs::default(),
+            demo: true,
+            wake: Arc::new(Mutex::new(None)),
+            session_cache: Arc::new(SessionCache::new()),
+        };
+        (Root::demo(backend), runtime)
+    }
+
+    fn labels(root: &Root) -> Vec<String> {
+        root.inventory_trail
+            .iter()
+            .map(|location| location.label.clone())
+            .collect()
+    }
+
+    fn link_event(root: &mut Root, owner: &str, path: &str, label: &str) {
+        root.on_net(net::Event::InventoryLink {
+            owner: owner.into(),
+            owner_name: owner.into(),
+            path: path.into(),
+            label: label.into(),
+        });
+    }
+
+    #[test]
+    fn breadcrumb_does_not_duplicate_after_link_back_and_repeat() {
+        let (mut root, _runtime) = demo_root();
+        let me = root.me_id.clone();
+
+        // Enter a shared folder (a directory in the current root), then follow
+        // a hyperlink folder inside it.
+        root.open_inventory_path("Inventory\\Shared".into());
+        assert_eq!(labels(&root), vec!["Inventory", "Shared"]);
+
+        link_event(
+            &mut root,
+            "U-Share",
+            "Inventory\\LinkedTarget",
+            "LinkedTarget",
+        );
+        assert_eq!(labels(&root), vec!["Inventory", "Shared", "LinkedTarget"]);
+        assert_eq!(root.inventory_root_path, "Inventory\\LinkedTarget");
+        assert_eq!(root.inventory_path, "Inventory\\LinkedTarget");
+
+        // Step back one level via the Shared breadcrumb. This must restore the
+        // directory inside the personal root without repeating "Inventory".
+        root.open_inventory_location(1);
+        assert_eq!(labels(&root), vec!["Inventory", "Shared"]);
+        assert_eq!(root.inventory_root_path, "Inventory");
+        assert_eq!(root.inventory_path, "Inventory\\Shared");
+        assert_eq!(root.inventory_owner, me);
+
+        // Repeating the link/back round trip must keep the breadcrumb stable.
+        for _ in 0..6 {
+            link_event(
+                &mut root,
+                "U-Share",
+                "Inventory\\LinkedTarget",
+                "LinkedTarget",
+            );
+            assert_eq!(labels(&root), vec!["Inventory", "Shared", "LinkedTarget"]);
+            root.open_inventory_location(1);
+            assert_eq!(labels(&root), vec!["Inventory", "Shared"]);
+            assert_eq!(root.inventory_root_path, "Inventory");
+            assert_eq!(root.inventory_path, "Inventory\\Shared");
+        }
+    }
+
+    #[test]
+    fn nested_link_roots_unwind_one_breadcrumb_at_a_time() {
+        let (mut root, _runtime) = demo_root();
+
+        link_event(&mut root, "U-Share", "Inventory\\SharedRoot", "SharedRoot");
+        assert_eq!(labels(&root), vec!["Inventory", "SharedRoot"]);
+        assert_eq!(root.inventory_root_path, "Inventory\\SharedRoot");
+        assert!(root.inventory_read_only);
+
+        link_event(&mut root, "U-Link", "Inventory\\LinkTarget", "LinkTarget");
+        assert_eq!(labels(&root), vec!["Inventory", "SharedRoot", "LinkTarget"]);
+        assert_eq!(root.inventory_root_path, "Inventory\\LinkTarget");
+
+        // Going back once returns to the shared folder's root, restoring its
+        // owner, root metadata and read-only state.
+        root.inventory_up();
+        assert_eq!(labels(&root), vec!["Inventory", "SharedRoot"]);
+        assert_eq!(root.inventory_root_path, "Inventory\\SharedRoot");
+        assert_eq!(root.inventory_owner, "U-Share");
+        assert!(root.inventory_read_only);
+
+        // Going back again returns to the personal inventory root.
+        root.inventory_up();
+        assert_eq!(labels(&root), vec!["Inventory"]);
+        assert_eq!(root.inventory_path, "Inventory");
+        assert_eq!(root.inventory_owner, "U-Demo");
+        assert!(!root.inventory_read_only);
+
+        // At the personal root there is nowhere further up.
+        root.inventory_up();
+        assert_eq!(labels(&root), vec!["Inventory"]);
+    }
+
+    #[test]
+    fn directory_navigation_rewrites_only_relative_trail_entries() {
+        let (mut root, _runtime) = demo_root();
+
+        link_event(&mut root, "U-Share", "Inventory\\SharedRoot", "SharedRoot");
+        root.open_inventory_path("Inventory\\SharedRoot\\Sub".into());
+        assert_eq!(labels(&root), vec!["Inventory", "SharedRoot", "Sub"]);
+
+        root.open_inventory_path("Inventory\\SharedRoot\\Sub\\Deep".into());
+        assert_eq!(
+            labels(&root),
+            vec!["Inventory", "SharedRoot", "Sub", "Deep"]
+        );
+
+        // Clicking the Sub breadcrumb restores it and drops Deep.
+        root.open_inventory_location(2);
+        assert_eq!(labels(&root), vec!["Inventory", "SharedRoot", "Sub"]);
+        assert_eq!(root.inventory_path, "Inventory\\SharedRoot\\Sub");
+        assert_eq!(root.inventory_root_path, "Inventory\\SharedRoot");
+
+        // Clicking the root breadcrumb returns to the link root.
+        root.open_inventory_location(1);
+        assert_eq!(labels(&root), vec!["Inventory", "SharedRoot"]);
+        assert_eq!(root.inventory_path, "Inventory\\SharedRoot");
+        assert_eq!(root.inventory_root_path, "Inventory\\SharedRoot");
+
+        // Re-entering a subdirectory after truncation must not keep stale
+        // deeper crumbs around, and repeating does not grow the trail.
+        for _ in 0..4 {
+            root.open_inventory_path("Inventory\\SharedRoot\\Sub".into());
+            assert_eq!(labels(&root), vec!["Inventory", "SharedRoot", "Sub"]);
+            root.open_inventory_location(1);
+            assert_eq!(labels(&root), vec!["Inventory", "SharedRoot"]);
+        }
+    }
+
+    #[test]
+    fn link_to_current_location_does_not_duplicate_crumb() {
+        let (mut root, _runtime) = demo_root();
+        link_event(&mut root, "U-Share", "Inventory\\SharedRoot", "SharedRoot");
+        link_event(&mut root, "U-Share", "Inventory\\SharedRoot", "SharedRoot");
+        assert_eq!(labels(&root), vec!["Inventory", "SharedRoot"]);
+    }
+}
+
+#[cfg(test)]
+mod cpui_harness_tests {
+    use super::*;
+    use cpui_test::{Harness, Role, Setup};
+
+    fn demo_harness(
+        setup: Setup,
+        page: Page,
+        tab: Option<SettingsTab>,
+    ) -> (Harness<Root>, tokio::runtime::Runtime) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let (raw_tx, raw_rx) = async_channel::unbounded::<UiEvent>();
+        let (net_tx, _net_rx) = tokio::sync::mpsc::unbounded_channel();
+        let net = Net::spawn(&handle, "U-test".into(), net_tx);
+        let mods = ModsHandle::new(handle.clone(), raw_tx.clone(), true);
+        let backend = Backend {
+            runtime: handle,
+            net,
+            mods,
+            tx: raw_tx,
+            rx: Some(raw_rx),
+            prefs: Prefs::default(),
+            demo: true,
+            wake: Arc::new(Mutex::new(None)),
+            session_cache: Arc::new(SessionCache::new()),
+        };
+        let mut root = Root::demo(backend);
+        root.l10n = Localizer::new(Language::En);
+        root.start();
+        root.page = page;
+        if let Some(tab) = tab {
+            root.settings_tab = tab;
+        }
+        (Harness::with(setup, root), runtime)
+    }
+
+    #[test]
+    fn inventory_controls_and_search_are_accessible() {
+        let (mut harness, _runtime) =
+            demo_harness(Setup::new().size(1280.0, 720.0), Page::Inventory, None);
+        harness.app.inventory_selected = None;
+        harness.frame();
+        let search_label = harness.app.l10n.text("placeholder-inventory-search");
+        let input = harness.get(Role::TextInput, &search_label);
+        assert_eq!(input.name(), Some(search_label.as_str()));
+        let refresh_label = harness.app.l10n.text("common-refresh");
+        harness.get(Role::Button, &refresh_label);
+        for button in harness.all(Role::Button) {
+            assert!(
+                button.name().is_some_and(|name| !name.is_empty()),
+                "every icon-only button must carry an accessible name"
+            );
+        }
+    }
+
+    #[test]
+    fn inventory_breadcrumb_is_native_navigation_and_clickable() {
+        let (mut harness, _runtime) =
+            demo_harness(Setup::new().size(1280.0, 720.0), Page::Inventory, None);
+        harness.app.inventory_selected = None;
+        harness.app.open_inventory_path("Inventory\\Shared".into());
+        harness.frame();
+        harness.get(Role::Navigation, "Breadcrumb");
+        assert!(
+            harness
+                .all(Role::Label)
+                .iter()
+                .any(|label| label.name() == Some("Shared"))
+        );
+        let inventory_links: Vec<_> = harness
+            .all(Role::Link)
+            .into_iter()
+            .filter(|link| link.name() == Some("Inventory"))
+            .collect();
+        let breadcrumb = inventory_links
+            .into_iter()
+            .min_by(|a, b| a.rect().y.total_cmp(&b.rect().y))
+            .expect("breadcrumb and sidebar both name the root");
+        harness.click_at(breadcrumb.center());
+        assert_eq!(harness.app.inventory_trail.len(), 1);
+        assert_eq!(harness.app.inventory_path, "Inventory");
+        assert_eq!(harness.app.inventory_trail[0].label, "Inventory");
+    }
+
+    #[test]
+    fn settings_inputs_and_switches_carry_translated_labels() {
+        let (harness, _runtime) = demo_harness(
+            Setup::new().size(1160.0, 680.0),
+            Page::Settings,
+            Some(SettingsTab::Notifications),
+        );
+        let switch_label = harness.app.l10n.text("notifications-enabled-label");
+        harness.get(Role::Switch, &switch_label);
+        let (mut harness, _runtime) = demo_harness(
+            Setup::new().size(1280.0, 1200.0),
+            Page::Settings,
+            Some(SettingsTab::Account),
+        );
+        let tagline_label = harness.app.l10n.text("profile-tagline");
+        harness.get(Role::TextInput, &tagline_label);
+        let bio_label = harness.app.l10n.text("profile-bio");
+        harness.get(Role::MultilineTextInput, &bio_label);
+        let _ = &mut harness;
+    }
+
+    #[test]
+    fn narrow_window_with_motion_settles_without_breaking() {
+        let (mut harness, _runtime) = demo_harness(
+            Setup::new().size(1280.0, 720.0).motion(true),
+            Page::Inventory,
+            None,
+        );
+        harness.app.inventory_selected = None;
+        harness.frame();
+        harness.advance(Duration::from_millis(300));
+        let refresh_label = harness.app.l10n.text("common-refresh");
+        harness.get(Role::Button, &refresh_label);
+    }
+    #[test]
+    fn every_page_renders_with_demo_data_and_named_controls() {
+        let (mut harness, _runtime) =
+            demo_harness(Setup::new().size(1280.0, 800.0), Page::Chats, None);
+        for page in [
+            Page::Chats,
+            Page::Contacts,
+            Page::Worlds,
+            Page::Discover,
+            Page::Inventory,
+            Page::Mods,
+            Page::Activity,
+            Page::Status,
+            Page::Settings,
+        ] {
+            harness.app.page = page;
+            harness.frame();
+            if page == Page::Inventory {
+                harness.app.inventory_selected = None;
+                harness.frame();
+            }
+            for button in harness.all(Role::Button) {
+                assert!(
+                    button.name().is_some_and(|name| !name.is_empty()),
+                    "{page:?} shows an unnamed button"
+                );
+            }
+        }
     }
 }

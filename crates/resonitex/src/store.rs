@@ -118,6 +118,7 @@ pub struct EventRow {
 
 pub struct Store {
     conn: Connection,
+    path: Option<PathBuf>,
 }
 
 impl Store {
@@ -137,15 +138,33 @@ impl Store {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         }
-        Self::init(conn)
+        Self::init(conn, Some(path))
     }
 
     pub fn in_memory() -> rusqlite::Result<Self> {
         let conn = Connection::open_in_memory()?;
-        Self::init(conn)
+        Self::init(conn, None)
     }
 
-    fn init(conn: Connection) -> rusqlite::Result<Self> {
+    /// Path of the on-disk database, or `None` for the in-memory demo store.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Opens a second connection to the same database for a background worker.
+    /// Worker threads must not share the UI thread's `Connection`.
+    pub fn open_background(path: &Path) -> Option<Self> {
+        let conn = Connection::open(path).ok()?;
+        conn.busy_timeout(std::time::Duration::from_secs(5)).ok();
+        conn.pragma_update(None, "synchronous", "NORMAL").ok();
+        Some(Self {
+            conn,
+            path: Some(path.to_path_buf()),
+        })
+    }
+
+    fn init(conn: Connection, path: Option<PathBuf>) -> rusqlite::Result<Self> {
+        conn.busy_timeout(std::time::Duration::from_secs(5)).ok();
         conn.pragma_update(None, "journal_mode", "WAL").ok();
         conn.pragma_update(None, "synchronous", "NORMAL").ok();
         conn.execute_batch(
@@ -219,7 +238,7 @@ impl Store {
                 conn.execute(&format!("ALTER TABLE events ADD COLUMN {column} TEXT"), [])?;
             }
         }
-        Ok(Self { conn })
+        Ok(Self { conn, path })
     }
 
     pub fn cached_contacts(&self) -> Vec<Contact> {
@@ -235,7 +254,10 @@ impl Store {
 
     pub fn upsert_contacts(&self, contacts: &[Contact]) {
         let now = Utc::now().timestamp_millis();
-        let Ok(mut stmt) = self.conn.prepare(
+        let Ok(tx) = self.conn.unchecked_transaction() else {
+            return;
+        };
+        let Ok(mut stmt) = tx.prepare(
             "INSERT INTO contacts(id, json, updated_at) VALUES(?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at",
         ) else {
@@ -247,6 +269,8 @@ impl Store {
             };
             let _ = stmt.execute(params![contact.id, json, now]);
         }
+        drop(stmt);
+        let _ = tx.commit();
     }
 
     pub fn contact_meta(&self, user_id: &str) -> ContactMeta {
@@ -277,6 +301,42 @@ impl Store {
             pinned: pinned != 0,
             last_seen_online: seen.and_then(from_millis),
         }
+    }
+
+    /// Loads every contact's private metadata in one query, avoiding one
+    /// SQLite round-trip per contact while rebuilding the people index.
+    pub fn contact_meta_all(&self) -> std::collections::HashMap<String, ContactMeta> {
+        let mut output = std::collections::HashMap::new();
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT user_id, note, tags, pinned, last_seen_online FROM contact_meta")
+        else {
+            return output;
+        };
+        let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+            ))
+        }) else {
+            return output;
+        };
+        for row in rows.filter_map(Result::ok) {
+            let (user_id, note, tags, pinned, seen) = row;
+            output.insert(
+                user_id,
+                ContactMeta {
+                    note,
+                    tags: serde_json::from_str(&tags).unwrap_or_default(),
+                    pinned: pinned != 0,
+                    last_seen_online: seen.and_then(from_millis),
+                },
+            );
+        }
+        output
     }
 
     pub fn set_meta_fields(
@@ -310,7 +370,10 @@ impl Store {
 
     pub fn upsert_messages(&self, me: &str, messages: &[Message]) {
         let now = Utc::now().timestamp_millis();
-        let Ok(mut stmt) = self.conn.prepare(
+        let Ok(tx) = self.conn.unchecked_transaction() else {
+            return;
+        };
+        let Ok(mut stmt) = tx.prepare(
             "INSERT INTO messages(id, peer_id, sender_id, recipient_id, kind, body, sent_at, read_at, delivery, inserted_at)
              VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'sent', ?)
              ON CONFLICT(id) DO UPDATE SET
@@ -345,6 +408,8 @@ impl Store {
                 now
             ]);
         }
+        drop(stmt);
+        let _ = tx.commit();
     }
 
     pub fn insert_outgoing(
@@ -500,9 +565,11 @@ impl Store {
     }
 
     pub fn mark_read(&self, ids: &[String]) {
-        let Ok(mut stmt) = self
-            .conn
-            .prepare("UPDATE messages SET read_at = ? WHERE id = ? AND read_at IS NULL")
+        let Ok(tx) = self.conn.unchecked_transaction() else {
+            return;
+        };
+        let Ok(mut stmt) =
+            tx.prepare("UPDATE messages SET read_at = ? WHERE id = ? AND read_at IS NULL")
         else {
             return;
         };
@@ -510,6 +577,8 @@ impl Store {
         for id in ids {
             let _ = stmt.execute(params![now, id]);
         }
+        drop(stmt);
+        let _ = tx.commit();
     }
 
     pub fn unread_ids_from(&self, peer: &str, me: &str) -> Vec<String> {

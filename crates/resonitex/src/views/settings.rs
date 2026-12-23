@@ -2,12 +2,12 @@ use cpui::{Style, Ui};
 
 use crate::game::GamePathField;
 use crate::i18n::Language;
-use crate::prefs::{CloseAction, NotificationSetting};
+use crate::prefs::{CloseAction, FriendOnlineThreshold, NotificationSetting, WindowFrame};
 use crate::state::{Dialog, Root, SettingsTab};
 use crate::theme::{self, Accent};
 use crate::ui::widgets::{
-    avatar, choice_button, choice_button_with_dot, divider_h, icon_button, pane_frame_style,
-    pane_style, section_label,
+    avatar, divider_h, dot_bitmap, icon_button, pane_frame_style, pane_style, section_label,
+    surface_card_style,
 };
 
 impl Root {
@@ -23,42 +23,14 @@ impl Root {
                     ui.container(Style::default().px(8).pb(8)).children(|ui| {
                         ui.text(nav_title).text_size(18.0).font_semibold();
                     });
+                    let mut selected_tab = self.settings_tab;
                     for item in SettingsTab::ALL {
                         let label = self.l10n.text(item.label_key());
-                        let active = self.settings_tab == item;
-                        let btn_bg = if active { t.muted } else { t.background };
-                        let hover_bg = t.muted;
-                        let (_, row) = ui
-                            .row()
-                            .w_fill()
-                            .h(34)
-                            .px(9)
-                            .gap(8)
-                            .items_center()
-                            .rounded(6.0)
-                            .bg(btn_bg)
-                            .hover(move |s| s.bg(hover_bg))
-                            .children_with_response(|ui| {
-                                if active {
-                                    ui.container(
-                                        Style::default().w(3).h(14).rounded(2.0).bg(t.accent),
-                                    );
-                                }
-                                crate::ui::widgets::icon(
-                                    ui,
-                                    item.icon(),
-                                    15.0,
-                                    if active { t.accent } else { t.muted_foreground },
-                                );
-                                ui.text(label.clone()).text_sm().text_color(if active {
-                                    t.foreground
-                                } else {
-                                    t.muted_foreground
-                                });
-                            });
-                        if row.clicked() {
-                            self.set_settings_tab(item);
-                        }
+                        ui.sidebar_item(&mut selected_tab, item, label)
+                            .icon(crate::ui::widgets::map_icon(item.icon()));
+                    }
+                    if selected_tab != self.settings_tab {
+                        self.set_settings_tab(selected_tab);
                     }
                 });
             });
@@ -97,6 +69,9 @@ impl Root {
 
     fn settings_account(&mut self, ui: &mut Ui<'_>) {
         let me = self.me_person();
+        if let Some(person) = &me {
+            self.ensure_person_avatar(person);
+        }
         let name = self
             .me
             .as_ref()
@@ -110,13 +85,7 @@ impl Root {
         let me_id = self.me_id.clone();
         let demo = self.demo;
         let t = ui.theme();
-        ui.column()
-            .w_fill()
-            .p(14)
-            .gap(10)
-            .rounded(10.0)
-            .bg(t.surface)
-            .border(1, t.border)
+        ui.container(surface_card_style(&t, 14.0, 10.0))
             .children(|ui| {
                 ui.row().w_fill().gap(12).items_center().children(|ui| {
                     if let Some(person) = &me {
@@ -152,23 +121,28 @@ impl Root {
                 divider_h(ui);
                 ui.text(self.l10n.text("settings-profile")).font_medium();
                 ui.column().w_fill().gap(4).children(|ui| {
-                    ui.text(self.l10n.text("profile-tagline")).text_sm().muted();
+                    let tagline_label = self.l10n.text("profile-tagline");
+                    ui.text(tagline_label.clone()).text_sm().muted();
                     ui.text_input(&mut self.profile_tagline)
-                        .placeholder(self.l10n.text("profile-tagline-placeholder"));
-                    ui.text(self.l10n.text("profile-bio")).text_sm().muted();
+                        .placeholder(self.l10n.text("profile-tagline-placeholder"))
+                        .aria_label(tagline_label);
+                    let bio_label = self.l10n.text("profile-bio");
+                    ui.text(bio_label.clone()).text_sm().muted();
                     ui.text_input(&mut self.profile_bio)
                         .placeholder(self.l10n.text("profile-bio-placeholder"))
+                        .aria_label(bio_label)
                         .multiline(3);
                     let saving = self.profile_saving;
+                    let save_label = if saving {
+                        self.l10n.text("profile-saving")
+                    } else {
+                        self.l10n.text("profile-save")
+                    };
                     if ui
-                        .button(if saving {
-                            self.l10n.text("profile-saving")
-                        } else {
-                            self.l10n.text("profile-save")
-                        })
+                        .button(save_label)
                         .primary()
                         .small()
-                        .disabled(saving)
+                        .loading(saving)
                         .clicked()
                     {
                         self.save_profile();
@@ -202,57 +176,138 @@ impl Root {
                 ui.text(self.l10n.text("appearance-theme-description"))
                     .text_sm()
                     .muted();
-                let current = self.prefs.appearance.clone();
-                ui.row().w_fill().flex_wrap().gap(6).children(|ui| {
-                    for (code, label_key) in [
-                        (None, "appearance-theme-system"),
-                        (Some("light"), "appearance-theme-light"),
-                        (Some("dark"), "appearance-theme-dark"),
-                    ] {
-                        let active = current.as_deref() == code;
-                        if choice_button(ui, self.l10n.text(label_key), active) {
-                            self.set_appearance(code);
+                let mut current_appearance = self.prefs.appearance.clone();
+                let appearance_options: [(Option<String>, String); 3] = [
+                    (None, self.l10n.text("appearance-theme-system")),
+                    (
+                        Some("light".into()),
+                        self.l10n.text("appearance-theme-light"),
+                    ),
+                    (Some("dark".into()), self.l10n.text("appearance-theme-dark")),
+                ];
+                let appearance_label = self.l10n.text("appearance-theme");
+                if ui
+                    .segmented(&mut current_appearance)
+                    .small()
+                    .aria_label(appearance_label)
+                    .children(|group| {
+                        for (code, label) in &appearance_options {
+                            group.item(code.clone(), label.as_str());
                         }
+                    })
+                {
+                    self.set_appearance(current_appearance.as_deref());
+                }
+                divider_h(ui);
+                section_label(ui, &self.l10n.text("appearance-palette-group"));
+                ui.text(self.l10n.text("appearance-palette-description"))
+                    .text_sm()
+                    .muted();
+                let mut current_theme = theme::active_theme_id();
+                let theme_options: Vec<(String, String)> = self
+                    .theme_choices
+                    .iter()
+                    .map(|choice| (choice.id.clone(), choice.name.clone()))
+                    .collect();
+                let theme_label = self.l10n.text("appearance-palette-group");
+                if ui
+                    .select(&mut current_theme, &theme_options)
+                    .w(240)
+                    .aria_label(theme_label)
+                    .changed()
+                {
+                    self.set_theme(&current_theme);
+                    let (light, dark) = theme::cpui_themes();
+                    ui.set_themes(light, dark);
+                    theme::set_dark(ui.theme().is_dark());
+                }
+                let custom_dir = theme::themes_dir();
+                let custom_path = custom_dir.display().to_string();
+                ui.text(self.l10n.text_with(
+                    "appearance-palette-custom-hint",
+                    &[("path", custom_path.as_str())],
+                ))
+                .text_size(10.5)
+                .muted();
+                ui.row().gap(6).flex_wrap().children(|ui| {
+                    if ui
+                        .button(self.l10n.text("appearance-palette-open-folder"))
+                        .small()
+                        .outline()
+                        .clicked()
+                    {
+                        let _ = std::fs::create_dir_all(&custom_dir);
+                        crate::state::open_external(custom_dir.clone());
+                    }
+                    if ui
+                        .button(self.l10n.text("appearance-palette-reload"))
+                        .small()
+                        .outline()
+                        .clicked()
+                    {
+                        self.refresh_theme_choices();
                     }
                 });
                 divider_h(ui);
                 section_label(ui, &self.l10n.text("appearance-accent-group"));
                 let desc = self.l10n.text("appearance-accent-description");
                 ui.text(desc).text_sm().muted();
-                ui.row().w_fill().flex_wrap().gap(8).children(|ui| {
-                    for accent in Accent::ALL {
-                        let selected =
-                            theme::Accent::from_code(&self.current_accent_code()) == accent;
-                        let label = self.l10n.text(accent.label_key());
-                        let dot = theme::c(accent.color_for(ui.theme().is_dark()));
-                        if choice_button_with_dot(ui, label, selected, Some(dot)) {
-                            self.set_accent(accent);
-                            let (light, dark) = theme::cpui_themes();
-                            ui.set_themes(light, dark);
+                let current_accent = Accent::from_code(&self.current_accent_code());
+                let accent_labels: Vec<String> = Accent::ALL
+                    .iter()
+                    .map(|accent| self.l10n.text(accent.label_key()))
+                    .collect();
+                let dark = ui.theme().is_dark();
+                let accent_dots: Vec<cpui::Bitmap> = Accent::ALL
+                    .iter()
+                    .map(|accent| dot_bitmap(cpui::Color::hex(accent.color_for(dark))))
+                    .collect();
+                let mut chosen_accent = None;
+                ui.flow().w_fill().gap(4).children(|ui| {
+                    for (index, accent) in Accent::ALL.into_iter().enumerate() {
+                        let selected = accent == current_accent;
+                        if ui
+                            .button(accent_labels[index].as_str())
+                            .small()
+                            .icon(&accent_dots[index])
+                            .when(selected, |b| b.primary())
+                            .when(!selected, |b| b.outline())
+                            .clicked()
+                        {
+                            chosen_accent = Some(accent);
                         }
                     }
                 });
+                if let Some(accent) = chosen_accent {
+                    self.set_accent(accent);
+                    let (light, dark) = theme::cpui_themes();
+                    ui.set_themes(light, dark);
+                }
                 divider_h(ui);
                 section_label(ui, &self.l10n.text("settings-language"));
                 ui.text(self.l10n.text("settings-language-description"))
                     .text_sm()
                     .muted();
-                let current = self.prefs.language.as_deref().and_then(Language::from_code);
-                ui.row().w_fill().flex_wrap().gap(6).children(|ui| {
-                    let label = self.l10n.text("settings-language-system");
-                    if choice_button(ui, label, current.is_none()) {
-                        self.set_language(None);
-                    }
-                    for language in Language::ALL {
-                        if choice_button(
-                            ui,
-                            language.native_name().to_string(),
-                            current == Some(language),
-                        ) {
-                            self.set_language(Some(language));
+                let mut current_language =
+                    self.prefs.language.as_deref().and_then(Language::from_code);
+                let mut language_options: Vec<(Option<Language>, String)> =
+                    vec![(None, self.l10n.text("settings-language-system"))];
+                for language in Language::ALL {
+                    language_options.push((Some(language), language.native_name().to_string()));
+                }
+                let language_label = self.l10n.text("settings-language");
+                if ui
+                    .segmented(&mut current_language)
+                    .small()
+                    .aria_label(language_label)
+                    .children(|group| {
+                        for (language, label) in &language_options {
+                            group.item(*language, label.as_str());
                         }
-                    }
-                });
+                    })
+                {
+                    self.set_language(current_language);
+                }
                 ui.text(self.l10n.text("settings-language-note"))
                     .text_size(10.5)
                     .muted();
@@ -273,15 +328,115 @@ impl Root {
                 ui.text(self.l10n.text("appearance-close-action-description"))
                     .text_sm()
                     .muted();
-                let current_close = self.prefs.close_action;
-                ui.row().gap(6).children(|ui| {
-                    for action in CloseAction::ALL {
-                        let label = self.l10n.text(action.label_key());
-                        if choice_button(ui, label, current_close == action) {
-                            self.set_close_action(action);
+                let mut current_close = self.prefs.close_action;
+                let close_options: Vec<(CloseAction, String)> = CloseAction::ALL
+                    .iter()
+                    .map(|action| (*action, self.l10n.text(action.label_key())))
+                    .collect();
+                let close_label = self.l10n.text("appearance-close-action");
+                if ui
+                    .segmented(&mut current_close)
+                    .small()
+                    .aria_label(close_label)
+                    .children(|group| {
+                        for (action, label) in &close_options {
+                            group.item(*action, label.as_str());
                         }
+                    })
+                {
+                    self.set_close_action(current_close);
+                }
+                divider_h(ui);
+                ui.text(self.l10n.text("appearance-window-frame-description"))
+                    .text_sm()
+                    .muted();
+                let mut current_frame = self.prefs.window_frame();
+                let frame_options: Vec<(WindowFrame, String)> = WindowFrame::ALL
+                    .iter()
+                    .map(|frame| (*frame, self.l10n.text(frame.label_key())))
+                    .collect();
+                let frame_label = self.l10n.text("appearance-window-group");
+                if ui
+                    .segmented(&mut current_frame)
+                    .small()
+                    .aria_label(frame_label)
+                    .children(|group| {
+                        for (frame, label) in &frame_options {
+                            group.item(*frame, label.as_str());
+                        }
+                    })
+                {
+                    self.set_window_frame(current_frame);
+                }
+                divider_h(ui);
+                ui.text(self.l10n.text("appearance-window-opacity-description"))
+                    .text_sm()
+                    .muted();
+                let opacity_label = self.l10n.text("appearance-window-opacity");
+                let mut transparency = 1.0 - self.prefs.window_opacity();
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    ui.text(opacity_label.clone()).text_sm();
+                    let changed = ui
+                        .slider(&mut transparency, 0.0..=1.0)
+                        .step(0.01)
+                        .aria_label(opacity_label)
+                        .changed();
+                    ui.text(format!("{:.0}%", (transparency * 100.0).round()))
+                        .text_sm()
+                        .muted()
+                        .w(40);
+                    if changed {
+                        self.set_window_opacity(1.0 - transparency);
                     }
                 });
+                divider_h(ui);
+                ui.text(self.l10n.text("appearance-panel-opacity-description"))
+                    .text_sm()
+                    .muted();
+                let panel_label = self.l10n.text("appearance-panel-opacity");
+                let mut panel_transparency = 1.0 - self.prefs.panel_opacity();
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    ui.text(panel_label.clone()).text_sm();
+                    let changed = ui
+                        .slider(&mut panel_transparency, 0.0..=1.0)
+                        .step(0.01)
+                        .aria_label(panel_label)
+                        .changed();
+                    ui.text(format!("{:.0}%", (panel_transparency * 100.0).round()))
+                        .text_sm()
+                        .muted()
+                        .w(40);
+                    if changed {
+                        self.set_panel_opacity(1.0 - panel_transparency);
+                    }
+                });
+                divider_h(ui);
+                section_label(ui, &self.l10n.text("appearance-statusbar-group"));
+                ui.text(
+                    self.l10n
+                        .text("appearance-friend-online-threshold-description"),
+                )
+                .text_sm()
+                .muted();
+                let mut current_threshold = self.prefs.friend_online_threshold();
+                let threshold_options: Vec<(FriendOnlineThreshold, String)> =
+                    FriendOnlineThreshold::ALL
+                        .iter()
+                        .map(|threshold| (*threshold, self.l10n.text(threshold.label_key())))
+                        .collect();
+                let threshold_label = self.l10n.text("appearance-friend-online-threshold");
+                if ui
+                    .segmented(&mut current_threshold)
+                    .small()
+                    .aria_label(threshold_label)
+                    .children(|group| {
+                        for (threshold, label) in &threshold_options {
+                            group.item(*threshold, label.as_str());
+                        }
+                    })
+                {
+                    self.set_friend_online_threshold(current_threshold);
+                }
             });
     }
 
@@ -344,7 +499,7 @@ impl Root {
                     .children(|ui| {
                         for (row_index, setting) in settings.iter().enumerate() {
                             if row_index > 0 {
-                                ui.container(Style::default().w_fill().h(1).bg(card_theme.border));
+                                ui.separator();
                             }
                             let setting = *setting;
                             let current = setting.get(&self.prefs.notifications);
@@ -352,12 +507,11 @@ impl Root {
                             let description = self.l10n.text(setting.description_key());
                             ui.row().w_fill().gap(10).items_center().children(|ui| {
                                 ui.column().w_fill().gap(1).children(|ui| {
-                                    ui.text(label).text_sm();
+                                    ui.text(label.clone()).text_sm();
                                     ui.text(description).text_size(10.5).muted();
                                 });
                                 let mut value = current;
-                                let desc_id = setting.id().to_string();
-                                if ui.switch(&mut value, "").aria_label(desc_id).changed()
+                                if ui.switch(&mut value, "").aria_label(label).changed()
                                     && value != current
                                 {
                                     let mut prefs = self.prefs.notifications.clone();
@@ -492,7 +646,7 @@ impl Root {
                 .children(|ui| {
                     for index in 0..values.len() {
                         if index > 0 {
-                            ui.container(Style::default().w_fill().h(1).bg(card_theme.border));
+                            ui.separator();
                         }
                         if stacked {
                             ui.column().w_fill().min_w(0).p(12).gap(6).children(|ui| {
@@ -507,6 +661,7 @@ impl Root {
                                         if ui
                                             .text_input(&mut values[index])
                                             .placeholder(placeholders[index].clone())
+                                            .aria_label(labels[index].clone())
                                             .w_fill()
                                             .changed()
                                         {
@@ -556,6 +711,7 @@ impl Root {
                                         if ui
                                             .text_input(&mut values[index])
                                             .placeholder(placeholders[index].clone())
+                                            .aria_label(labels[index].clone())
                                             .w_fill()
                                             .changed()
                                         {
@@ -612,7 +768,7 @@ impl Root {
             }
             if let Some(index) = open_dir {
                 if let Some(dir) = dirs[index].clone() {
-                    let _ = open::that(dir);
+                    crate::state::open_external(dir);
                 }
             }
 
@@ -631,8 +787,10 @@ impl Root {
                         .text_size(11.5)
                         .muted();
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        let manifest_label = self.l10n.text("mods-manifest-label");
                         ui.text_input(&mut self.mods_manifest_input)
                             .placeholder(self.l10n.text("mods-manifest-placeholder"))
+                            .aria_label(manifest_label)
                             .w_fill();
                         if ui
                             .button(self.l10n.text("mods-manifest-save"))
@@ -709,10 +867,12 @@ impl Root {
                 self.save_game_options();
             }
             ui.column().w_fill().gap(4).children(|ui| {
-                ui.text(self.l10n.text("game-extra-args")).text_sm().muted();
+                let extra_label = self.l10n.text("game-extra-args");
+                ui.text(extra_label.clone()).text_sm().muted();
                 if ui
                     .text_input(&mut self.game_extra_args)
                     .placeholder(self.l10n.text("placeholder-game-args"))
+                    .aria_label(extra_label)
                     .changed()
                 {
                     self.save_game_options();
@@ -738,7 +898,7 @@ impl Root {
                     ui.text(log.display().to_string()).text_size(10.5).muted();
                     ui.spacer();
                     if icon_button(ui, "external", self.l10n.text("game-open")) {
-                        let _ = open::that(log);
+                        crate::state::open_external(log.clone());
                     }
                 });
                 let log_bg = ui.theme().background;
@@ -804,15 +964,16 @@ impl Root {
 
     fn settings_data(&mut self, ui: &mut Ui<'_>) {
         let db_path = self.store_path_label();
-        let messages = self.store.as_ref().map(|s| s.message_count()).unwrap_or(0);
+        let messages = match self.message_count {
+            Some(count) => count,
+            None => {
+                let count = self.store.as_ref().map(|s| s.message_count()).unwrap_or(0);
+                self.message_count = Some(count);
+                count
+            }
+        };
         let t = ui.theme();
-        ui.column()
-            .w_fill()
-            .p(12)
-            .gap(10)
-            .rounded(10.0)
-            .bg(t.surface)
-            .border(1, t.border)
+        ui.container(surface_card_style(&t, 12.0, 10.0))
             .children(|ui| {
                 ui.text(self.l10n.text("settings-database")).font_medium();
                 ui.text(self.l10n.text("settings-database-description"))
@@ -862,13 +1023,7 @@ impl Root {
 
     fn settings_about(&mut self, ui: &mut Ui<'_>) {
         let t = ui.theme();
-        ui.column()
-            .w_fill()
-            .p(12)
-            .gap(8)
-            .rounded(10.0)
-            .bg(t.surface)
-            .border(1, t.border)
+        ui.container(surface_card_style(&t, 12.0, 8.0))
             .children(|ui| {
                 ui.row().gap(6).items_center().children(|ui| {
                     ui.text(format!("Resonitex {}", env!("CARGO_PKG_VERSION")))
@@ -884,7 +1039,7 @@ impl Root {
                     .small()
                     .clicked()
                 {
-                    let _ = open::that("https://wiki.resonite.com/API");
+                    crate::state::open_external("https://wiki.resonite.com/API");
                 }
             });
         ui.column()
@@ -919,7 +1074,7 @@ impl Root {
                     } else {
                         self.l10n.text("settings-update-check")
                     };
-                    if ui.button(label).small().disabled(checking).clicked() {
+                    if ui.button(label).small().loading(checking).clicked() {
                         self.check_updates();
                     }
                     if let Some(update) = available.as_ref() {
@@ -928,7 +1083,7 @@ impl Root {
                             .small()
                             .clicked()
                         {
-                            let _ = open::that(update.url.clone());
+                            crate::state::open_external(update.url.clone());
                         }
                     }
                 });
@@ -965,7 +1120,7 @@ impl Root {
                         ("Sarasa Gothic", "https://github.com/be5invis/Sarasa-Gothic"),
                     ] {
                         if ui.button(label.to_string()).ghost().small().clicked() {
-                            let _ = open::that(url);
+                            crate::state::open_external(url);
                         }
                     }
                 });
@@ -975,8 +1130,9 @@ impl Root {
                     .small()
                     .clicked()
                 {
-                    let _ =
-                        open::that("https://github.com/ZokuTe/resonitex/blob/main/THIRD_PARTY.md");
+                    crate::state::open_external(
+                        "https://github.com/ZokuTe/resonitex/blob/main/THIRD_PARTY.md",
+                    );
                 }
             });
     }

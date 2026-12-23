@@ -1,5 +1,6 @@
 use cpui::{FontWeight, Style, Ui};
 use resonite_api::models::{ContactStatus, SessionType};
+use std::sync::Arc;
 
 use crate::format;
 use crate::state::{Dialog, Page, Person, Root};
@@ -8,14 +9,30 @@ use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
 use crate::ui::widgets::{avatar, divider_h, icon_button, pane_style, section_label};
 
 impl Root {
-    pub(crate) fn render_contact_list(&mut self, ui: &mut Ui<'_>) {
+    fn cached_contact_rows(
+        &mut self,
+    ) -> (
+        Arc<Vec<ContactListRow>>,
+        Arc<std::collections::HashMap<String, u32>>,
+    ) {
+        let people_revision = self.people_revision;
+        let threads_revision = self.threads_revision;
+        if let Some((search, cached_people, cached_threads)) = &self.contact_view_key
+            && *cached_people == people_revision
+            && *cached_threads == threads_revision
+            && search == self.contact_search.as_str()
+        {
+            return (
+                self.contact_view_rows.clone(),
+                self.contact_view_unread.clone(),
+            );
+        }
+        let key = (
+            self.contact_search.clone(),
+            people_revision,
+            threads_revision,
+        );
         let query = self.contact_search.trim().to_lowercase();
-        let active = self.page_contact.clone();
-        let unread: std::collections::HashMap<String, u32> = self
-            .threads
-            .iter()
-            .map(|t| (t.peer_id.clone(), t.unread))
-            .collect();
         let mut people: Vec<Person> = self
             .people
             .values()
@@ -34,21 +51,14 @@ impl Root {
             })
             .cloned()
             .collect();
-        people.sort_by(|a, b| {
-            section_of(a)
-                .cmp(&section_of(b))
-                .then_with(|| request_rank(a).cmp(&request_rank(b)))
-                .then_with(|| b.meta.pinned.cmp(&a.meta.pinned))
-                .then_with(|| {
-                    plain_text(&a.display_name)
-                        .to_lowercase()
-                        .cmp(&plain_text(&b.display_name).to_lowercase())
-                })
+        people.sort_by_cached_key(|person| {
+            (
+                section_of(person),
+                request_rank(person),
+                !person.meta.pinned,
+                plain_text(&person.display_name).to_lowercase(),
+            )
         });
-        let title = self.l10n.text("contacts-list-title");
-        let empty = self.l10n.text("contacts-empty");
-        let add_label = self.l10n.text("common-add-contact");
-
         let mut rows: Vec<ContactListRow> = Vec::new();
         if people.is_empty() {
             rows.push(ContactListRow::Empty);
@@ -71,6 +81,26 @@ impl Root {
                 }
             }
         }
+        let unread = self
+            .threads
+            .iter()
+            .map(|t| (t.peer_id.clone(), t.unread))
+            .collect();
+        self.contact_view_rows = Arc::new(rows);
+        self.contact_view_unread = Arc::new(unread);
+        self.contact_view_key = Some(key);
+        (
+            self.contact_view_rows.clone(),
+            self.contact_view_unread.clone(),
+        )
+    }
+
+    pub(crate) fn render_contact_list(&mut self, ui: &mut Ui<'_>) {
+        let active = self.page_contact.clone();
+        let (rows, unread) = self.cached_contact_rows();
+        let title = self.l10n.text("contacts-list-title");
+        let empty = self.l10n.text("contacts-empty");
+        let add_label = self.l10n.text("common-add-contact");
 
         ui.column().fill().children(|ui| {
             ui.row()
@@ -93,8 +123,10 @@ impl Root {
                     }
                 });
             ui.column().w_fill().px(16).pb(10).children(|ui| {
+                let search_label = self.l10n.text("placeholder-contact-search");
                 ui.text_input(&mut self.contact_search)
-                    .placeholder(self.l10n.text("placeholder-contact-search"))
+                    .placeholder(search_label.clone())
+                    .aria_label(search_label)
                     .w_fill();
             });
             let len = rows.len();
@@ -124,25 +156,22 @@ impl Root {
                                 let is_active = active.as_deref() == Some(person.id.as_str());
                                 let count = unread.get(&person.id).copied().unwrap_or(0);
                                 let t = ui.theme();
-                                let bg = if is_active {
-                                    t.accent.alpha(0.13)
-                                } else {
-                                    t.background
-                                };
+                                let selected_bg = t.accent.alpha(0.13);
                                 let hover_bg = t.muted;
                                 ui.container(Style::default().w_fill().pb(4))
                                     .children(|ui| {
                                         let (_, row) = ui
                                             .row()
                                             .w_fill()
-                                            .h(60)
+                                            .min_h(60)
                                             .px(8)
                                             .gap(10)
                                             .items_center()
                                             .rounded(10.0)
-                                            .bg(bg)
+                                            .when(is_active, move |c| c.bg(selected_bg))
                                             .hover(move |s| s.bg(hover_bg))
                                             .children_with_response(|ui| {
+                                                self.ensure_person_avatar(person);
                                                 avatar(ui, &self.avatars, person, 36.0, true);
                                                 ui.column().w_fill().gap(1).children(|ui| {
                                                     ui.row()
@@ -207,16 +236,9 @@ impl Root {
         else {
             let t = ui.theme();
             ui.container(pane_style(&t).w_fill()).children(|ui| {
-                ui.column()
-                    .fill()
-                    .justify_center()
-                    .items_center()
-                    .gap(6)
-                    .children(|ui| {
-                        ui.heading(self.l10n.text("contacts-none-selected"));
-                        ui.text(self.l10n.text("contacts-none-selected-body"))
-                            .muted();
-                    });
+                ui.empty(self.l10n.text("contacts-none-selected"))
+                    .icon(cpui::IconName::Users)
+                    .description(self.l10n.text("contacts-none-selected-body"));
             });
             return;
         };
@@ -240,6 +262,7 @@ impl Root {
         show_message: bool,
     ) {
         let peer = person.id.clone();
+        self.ensure_person_avatar(person);
         self.ensure_profile_worlds(&peer);
         let profile = person
             .contact
@@ -405,7 +428,9 @@ impl Root {
                         rtf_label(
                             ui,
                             &description,
-                            RtfOptions::new(12.5, 19.0, theme::TEXT_DIM).emphasis(),
+                            RtfOptions::new(12.5, 19.0, theme::TEXT_DIM)
+                                .emphasis()
+                                .selectable(true),
                         );
                     }
                     None => {
@@ -420,9 +445,12 @@ impl Root {
                 ui.column().w_fill().gap(5).children(|ui| {
                     section_label(ui, &self.l10n.text("profile-worlds"));
                     if self.profile_worlds_loading {
-                        ui.text(self.l10n.text("profile-worlds-loading"))
-                            .text_sm()
-                            .muted();
+                        ui.row().gap(6).items_center().children(|ui| {
+                            ui.spinner().size(14);
+                            ui.text(self.l10n.text("profile-worlds-loading"))
+                                .text_sm()
+                                .muted();
+                        });
                     } else if self.profile_worlds_error.is_some() {
                         let red = ui.theme().danger;
                         ui.text(self.l10n.text("profile-worlds-error"))
@@ -439,7 +467,7 @@ impl Root {
                             let name = plain_text(&world.name);
                             let url = format!("https://go.resonite.com/world/{owner}/{id}");
                             if ui.button(name).small().ghost().w_fill().clicked() {
-                                let _ = open::that(url);
+                                crate::state::open_external(url);
                             }
                         }
                     }
@@ -449,47 +477,41 @@ impl Root {
             if let Some(presence) = &presence {
                 ui.column().w_fill().gap(6).children(|ui| {
                     section_label(ui, &self.l10n.text("contacts-presence"));
-                    if let Some(session) = &presence.session {
-                        detail_row(
-                            ui,
-                            &self.l10n.text("contacts-session"),
-                            session
+                    ui.description_list().children(|list| {
+                        if let Some(session) = &presence.session {
+                            let session_name = session
                                 .name
                                 .as_deref()
                                 .map(|name| plain_text(name).to_string())
                                 .filter(|name| !name.trim().is_empty())
-                                .unwrap_or_else(|| self.l10n.text("contacts-unnamed-session")),
-                        );
-                        detail_row(
-                            ui,
-                            &self.l10n.text("contacts-population"),
-                            format!("{} / {}", session.active_users, session.max_users),
-                        );
-                    }
-                    if let Some(app) = &presence.app_version {
-                        detail_row(ui, &self.l10n.text("contacts-client"), app.clone());
-                    }
-                    if presence.online && presence.session_type != SessionType::GraphicalClient {
-                        detail_row(
-                            ui,
-                            &self.l10n.text("contacts-mode"),
-                            session_type_label(presence.session_type, &self.l10n),
-                        );
-                    }
-                    if !presence.online {
-                        if let Some(last) = person.meta.last_seen_online {
+                                .unwrap_or_else(|| self.l10n.text("contacts-unnamed-session"));
+                            list.item(self.l10n.text("contacts-session"))
+                                .text(session_name);
+                            list.item(self.l10n.text("contacts-population"))
+                                .text(format!("{} / {}", session.active_users, session.max_users));
+                        }
+                        if let Some(app) = &presence.app_version {
+                            list.item(self.l10n.text("contacts-client"))
+                                .text(app.clone());
+                        }
+                        if presence.online && presence.session_type != SessionType::GraphicalClient
+                        {
+                            list.item(self.l10n.text("contacts-mode"))
+                                .text(session_type_label(presence.session_type, &self.l10n));
+                        }
+                        if !presence.online
+                            && let Some(last) = person.meta.last_seen_online
+                        {
                             let ago = format::ago(last, &self.l10n);
                             let date = format::full_date(last, &self.l10n);
-                            detail_row(
-                                ui,
-                                &self.l10n.text("contacts-last-seen"),
+                            list.item(self.l10n.text("contacts-last-seen")).text(
                                 self.l10n.text_with(
                                     "contacts-last-seen-value",
                                     &[("ago", ago.as_str()), ("date", date.as_str())],
                                 ),
                             );
                         }
-                    }
+                    });
                 });
             }
 
@@ -507,13 +529,14 @@ impl Root {
                             let tag = item.clone();
                             ui.row().gap(2).items_center().children(|ui| {
                                 ui.badge(tag.clone());
+                                let remove_label = self.l10n.text("common-remove");
                                 if ui
-                                    .button("")
+                                    .button(remove_label.clone())
                                     .ghost()
                                     .small()
                                     .icon(crate::ui::widgets::map_icon("x"))
                                     .icon_only()
-                                    .tooltip(self.l10n.text("common-remove"))
+                                    .tooltip(remove_label)
                                     .clicked()
                                 {
                                     self.remove_tag(&peer, &tag);
@@ -522,9 +545,11 @@ impl Root {
                         }
                     });
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    let tag_label = self.l10n.text("placeholder-tag");
                     if ui
                         .text_input(&mut self.tag_input)
-                        .placeholder(self.l10n.text("placeholder-tag"))
+                        .placeholder(tag_label.clone())
+                        .aria_label(tag_label)
                         .submitted()
                     {
                         self.add_tag();
@@ -553,8 +578,10 @@ impl Root {
                     }
                 });
                 if note_editing {
+                    let note_label = self.l10n.text("placeholder-note");
                     ui.text_input(&mut self.note_input)
-                        .placeholder(self.l10n.text("placeholder-note"));
+                        .placeholder(note_label.clone())
+                        .aria_label(note_label);
                     ui.row().w_fill().justify_end().gap(8).children(|ui| {
                         if ui.button(self.l10n.text("common-cancel")).small().clicked() {
                             self.note_editing = false;
@@ -573,7 +600,7 @@ impl Root {
                         .text_sm()
                         .muted();
                 } else {
-                    ui.text(note).text_sm();
+                    ui.text(note).text_sm().selectable();
                 }
             });
 
@@ -581,26 +608,24 @@ impl Root {
 
             ui.column().w_fill().gap(7).children(|ui| {
                 section_label(ui, &self.l10n.text("contacts-details"));
-                detail_row(ui, &self.l10n.text("contacts-username"), username.clone());
-                detail_row(ui, &self.l10n.text("contacts-user-id"), peer.clone());
-                if let Some(registered) = person.registered_at {
-                    detail_row(
-                        ui,
-                        &self.l10n.text("contacts-registered"),
-                        format::full_date(registered, &self.l10n),
-                    );
-                }
-                if let Some(thread) = self.threads.iter().find(|t| t.peer_id == peer) {
-                    detail_row(
-                        ui,
-                        &self.l10n.text("contacts-last-message"),
-                        format::list_time(thread.at, &self.l10n),
-                    );
-                }
+                ui.description_list().children(|list| {
+                    list.item(self.l10n.text("contacts-username"))
+                        .text(username.clone());
+                    list.item(self.l10n.text("contacts-user-id"))
+                        .text(peer.clone());
+                    if let Some(registered) = person.registered_at {
+                        list.item(self.l10n.text("contacts-registered"))
+                            .text(format::full_date(registered, &self.l10n));
+                    }
+                    if let Some(thread) = self.threads.iter().find(|t| t.peer_id == peer) {
+                        list.item(self.l10n.text("contacts-last-message"))
+                            .text(format::list_time(thread.at, &self.l10n));
+                    }
+                });
             });
 
             if is_contact && (is_friend || is_outgoing) {
-                ui.container(Style::default().w_fill().h(1).bg(ui.theme().border));
+                ui.separator();
                 if ui
                     .button(self.l10n.text("common-remove-contact"))
                     .small()
@@ -616,13 +641,6 @@ impl Root {
     }
 }
 
-fn detail_row(ui: &mut Ui<'_>, label: &str, value: String) {
-    ui.row().w_fill().gap(10).items_start().children(|ui| {
-        ui.text(label.to_string()).text_size(11.5).muted().w(104);
-        ui.text(value).text_size(12.4).truncate();
-    });
-}
-
 fn request_rank(person: &Person) -> u8 {
     if person.is_incoming() {
         0
@@ -633,7 +651,7 @@ fn request_rank(person: &Person) -> u8 {
     }
 }
 
-enum ContactListRow {
+pub(crate) enum ContactListRow {
     Header(&'static str),
     Person(Person),
     Empty,

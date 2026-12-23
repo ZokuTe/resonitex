@@ -1,10 +1,11 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use resonite_mod::{Mod, unknown_version};
 use semver::Version;
 
 use crate::mods::{HARMONY_MOD_ID, ModAction, ModsEvent, PrereqState, RML_MOD_ID, prereq_state};
-use crate::state::{Dialog, ModProgressView, ModsFilter, Page, Root, UiEvent};
+use crate::state::{Dialog, ModProgressView, ModsFilter, Page, Root};
 
 // ---------------------------------------------------------------- actions
 
@@ -19,6 +20,7 @@ impl Root {
                 match result {
                     Ok(loaded) => {
                         self.mods_map = loaded.mods;
+                        self.mods_revision = self.mods_revision.wrapping_add(1);
                         self.mods_error = None;
                         self.mods_loaded = true;
                         self.drop_stale_mod_selection();
@@ -73,6 +75,7 @@ impl Root {
                 match result {
                     Ok(loaded) => {
                         self.mods_map = loaded.mods;
+                        self.mods_revision = self.mods_revision.wrapping_add(1);
                         self.mods_loaded = true;
                         self.mods_error = None;
                         self.drop_stale_mod_selection();
@@ -166,6 +169,7 @@ impl Root {
     pub(crate) fn load_demo_mods(&mut self) {
         self.mods.watch_folder(None, true);
         self.mods_map = crate::mods::demo_mods();
+        self.mods_revision = self.mods_revision.wrapping_add(1);
         self.mods_loaded = true;
         self.mods_loading = false;
         self.mods_error = None;
@@ -381,7 +385,6 @@ impl Root {
     }
 
     fn select_mod(&mut self, id: String) {
-        self.page_started = std::time::Instant::now();
         if self.mods_selected.as_deref() != Some(id.as_str()) {
             self.mods_selected_version = None;
         }
@@ -389,7 +392,6 @@ impl Root {
     }
 
     fn close_mod_detail(&mut self) {
-        self.page_started = std::time::Instant::now();
         self.mods_selected = None;
         self.mods_selected_version = None;
     }
@@ -488,13 +490,7 @@ impl Root {
     }
 
     pub(crate) fn pick_mods_folder(&mut self) {
-        let tx = self.ui_tx.clone();
-        std::thread::spawn(move || {
-            let path = rfd::FileDialog::new()
-                .set_title("Select Resonite folder")
-                .pick_folder();
-            let _ = tx.send_blocking(UiEvent::ModsPathPicked(path));
-        });
+        self.file_dialog_request = Some(crate::state::FileDialogRequest::ModsPath);
     }
 
     pub(crate) fn detect_mods_path(&mut self) {
@@ -539,11 +535,39 @@ impl Root {
             self.mods
                 .watch_folder(self.mods_effective_path(), self.demo);
         }
-        let _ = open::that(path);
+        crate::state::open_external(path);
     }
 
-    fn mods_filtered(&self) -> Vec<Mod> {
+    fn ensure_mods_view(&mut self) {
+        let revision = self.mods_revision;
+        let fresh = self.mods_view_cache.as_ref().is_some_and(|cache| {
+            cache.revision == revision
+                && cache.filter == self.mods_filter
+                && cache.category == self.mods_category
+                && cache.show_deprecated == self.prefs.mods_show_deprecated
+                && cache.query == self.mods_query
+        });
+        if fresh {
+            return;
+        }
         let query = self.mods_query.trim().to_lowercase();
+        let visible_count = self
+            .mods_map
+            .values()
+            .filter(|m| self.prefs.mods_show_deprecated || !m.is_deprecated() || m.is_installed())
+            .count();
+        let installed_count = self
+            .mods_map
+            .values()
+            .filter(|m| self.prefs.mods_show_deprecated || !m.is_deprecated() || m.is_installed())
+            .filter(|m| m.is_installed())
+            .count();
+        let updates_count = self
+            .mods_map
+            .values()
+            .filter(|m| self.prefs.mods_show_deprecated || !m.is_deprecated() || m.is_installed())
+            .filter(|m| m.has_update())
+            .count();
         let mut mods: Vec<Mod> = self
             .mods_map
             .values()
@@ -566,21 +590,61 @@ impl Root {
             .filter(|rmod| mod_matches_query(rmod, &query))
             .cloned()
             .collect();
-        mods.sort_by(|a, b| {
-            let rank = |rmod: &Mod| {
+        mods.sort_by_cached_key(|rmod| {
+            (
                 if rmod.has_update() {
                     0
                 } else if rmod.is_installed() {
                     1
                 } else {
                     2
-                }
-            };
-            rank(a)
-                .cmp(&rank(b))
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                },
+                rmod.name.to_lowercase(),
+            )
         });
-        mods
+        let mut categories: Vec<String> =
+            self.mods_map.values().map(|m| m.category.clone()).collect();
+        categories.sort();
+        categories.dedup();
+        self.mods_view_cache = Some(crate::state::ModsViewCache {
+            query: self.mods_query.clone(),
+            filter: self.mods_filter,
+            category: self.mods_category.clone(),
+            show_deprecated: self.prefs.mods_show_deprecated,
+            revision,
+            mods: Arc::new(mods),
+            categories: Arc::new(categories),
+            visible_count,
+            installed_count,
+            updates_count,
+        });
+    }
+
+    fn mods_filtered(&mut self) -> Arc<Vec<Mod>> {
+        self.ensure_mods_view();
+        self.mods_view_cache
+            .as_ref()
+            .map(|cache| cache.mods.clone())
+            .unwrap_or_default()
+    }
+
+    fn mods_categories(&mut self) -> Arc<Vec<String>> {
+        self.ensure_mods_view();
+        self.mods_view_cache
+            .as_ref()
+            .map(|cache| cache.categories.clone())
+            .unwrap_or_default()
+    }
+
+    fn mods_counts(&mut self) -> (usize, usize, usize) {
+        self.ensure_mods_view();
+        self.mods_view_cache.as_ref().map_or((0, 0, 0), |cache| {
+            (
+                cache.visible_count,
+                cache.installed_count,
+                cache.updates_count,
+            )
+        })
     }
 }
 
@@ -649,7 +713,7 @@ impl Root {
             .as_ref()
             .and_then(|id| self.mods_map.get(id))
             .cloned();
-        let compact = ui.available_width() < 1150.0;
+        let compact = ui.available_width() < 1000.0;
         ui.container(pane_frame_style(&t)).children(|ui| {
             if compact && selected.is_some() {
                 ui.container(pane_style(&t).w_fill().min_w(0))
@@ -658,8 +722,6 @@ impl Root {
                     });
                 return;
             }
-            ui.container(pane_style(&t).w(190))
-                .children(|ui| self.render_mods_filters(ui));
             ui.container(pane_style(&t).w_fill().min_w(0))
                 .children(|ui| {
                     ui.row()
@@ -683,66 +745,52 @@ impl Root {
                                             .fill()
                                             .justify_center()
                                             .items_center()
-                                            .gap(6)
+                                            .gap(8)
                                             .children(|ui| {
+                                                crate::ui::loading::loading_logo(ui, 56.0);
                                                 ui.heading(self.l10n.text("mods-loading"));
                                                 ui.text(self.l10n.text("mods-loading-body"))
                                                     .muted();
                                             });
                                     } else if self.mods_error.is_some() && self.mods_map.is_empty()
                                     {
-                                        ui.column()
-                                            .fill()
-                                            .justify_center()
-                                            .items_center()
-                                            .gap(8)
-                                            .children(|ui| {
-                                                ui.text(self.l10n.text("mods-error-body")).muted();
+                                        ui.empty(self.l10n.text("mods-error-body")).children(
+                                            |ui| {
                                                 if ui
                                                     .button(self.l10n.text("common-retry"))
                                                     .clicked()
                                                 {
                                                     self.reload_mods(false);
                                                 }
-                                            });
+                                            },
+                                        );
                                     } else if filtered.is_empty() {
-                                        ui.column()
-                                            .fill()
-                                            .justify_center()
-                                            .items_center()
-                                            .gap(6)
-                                            .children(|ui| {
-                                                ui.heading(self.l10n.text("mods-empty"));
-                                                ui.text(self.l10n.text("mods-empty-body")).muted();
-                                            });
+                                        ui.empty(self.l10n.text("mods-empty"))
+                                            .icon(cpui::IconName::Package)
+                                            .description(self.l10n.text("mods-empty-body"));
                                     } else {
                                         let items = filtered.clone();
                                         let selected_id = self.mods_selected.clone();
-                                        ui.row()
-                                            .w_fill()
-                                            .h_fill()
-                                            .min_h(0)
-                                            .justify_center()
-                                            .children(|ui| {
-                                                ui.column()
-                                                    .w_fill()
-                                                    .h_fill()
-                                                    .min_h(0)
-                                                    .px(8)
-                                                    .pb(8)
-                                                    .children(|ui| {
-                                                        ui.list(items.len())
-                                                            .row_height(78)
-                                                            .fill()
-                                                            .show(|ui, index| {
-                                                                self.render_mod_row(
-                                                                    ui,
-                                                                    &items[index],
-                                                                    selected_id.as_deref(),
-                                                                );
-                                                            });
-                                                    });
-                                            });
+                                        ui.container(
+                                            Style::column()
+                                                .w_fill()
+                                                .h_fill()
+                                                .min_h(0)
+                                                .px(18)
+                                                .pb(14),
+                                        )
+                                        .children(|ui| {
+                                            ui.list(items.len())
+                                                .estimated_row_height(76)
+                                                .fill()
+                                                .show(|ui, index| {
+                                                    self.render_mod_row(
+                                                        ui,
+                                                        &items[index],
+                                                        selected_id.as_deref(),
+                                                    );
+                                                });
+                                        });
                                     }
                                 });
                         });
@@ -755,74 +803,63 @@ impl Root {
         });
     }
 
-    fn render_mods_filters(&mut self, ui: &mut Ui<'_>) {
-        let filter = self.mods_filter;
-        let category = self.mods_category.clone();
-        let show_deprecated = self.prefs.mods_show_deprecated;
-        let mut categories: Vec<String> =
-            self.mods_map.values().map(|m| m.category.clone()).collect();
-        categories.sort();
-        categories.dedup();
-        ui.scroll().fill().children(|ui| {
-            ui.column().w_fill().p(8).gap(3).children(|ui| {
-                section_label(ui, &self.l10n.text("mods-filters"));
-                for (value, key) in [
-                    (ModsFilter::All, "mods-filter-all"),
-                    (ModsFilter::Installed, "mods-filter-installed"),
-                    (ModsFilter::Updates, "mods-filter-updates"),
-                ] {
-                    let label = self.l10n.text(key);
-                    if crate::ui::widgets::menu_choice(ui, label, filter == value) {
-                        self.set_mods_filter(value);
-                    }
+    fn render_mods_filter_bar(&mut self, ui: &mut Ui<'_>) {
+        let categories = self.mods_categories();
+        let filters_label = self.l10n.text("mods-filters");
+        let categories_label = self.l10n.text("mods-categories");
+        let all_label = self.l10n.text("mods-category-all");
+        let deprecated_label = self.l10n.text("mods-show-deprecated");
+        let filter_labels: Vec<String> = ModsFilter::ALL
+            .iter()
+            .map(|filter| self.l10n.text(filter.label_key()))
+            .collect();
+        let mut category_options: Vec<(Option<String>, String)> =
+            Vec::with_capacity(categories.len() + 1);
+        category_options.push((None, all_label));
+        for category in categories.iter() {
+            category_options.push((Some(category.clone()), category.clone()));
+        }
+        let mut selected_filter = self.mods_filter;
+        let mut selected_category = self.mods_category.clone();
+        let mut show_deprecated = self.prefs.mods_show_deprecated;
+        ui.row()
+            .w_fill()
+            .gap(8)
+            .items_center()
+            .flex_wrap()
+            .children(|ui| {
+                let filter_changed = ui
+                    .segmented(&mut selected_filter)
+                    .small()
+                    .aria_label(filters_label)
+                    .children(|group| {
+                        for (filter, label) in ModsFilter::ALL.iter().zip(filter_labels.iter()) {
+                            group.item(*filter, label.as_str());
+                        }
+                    });
+                let category_changed = ui
+                    .select(&mut selected_category, &category_options)
+                    .small()
+                    .w(180)
+                    .aria_label(categories_label)
+                    .changed();
+                let deprecated_changed = ui
+                    .checkbox(&mut show_deprecated, deprecated_label)
+                    .changed();
+                if filter_changed {
+                    self.set_mods_filter(selected_filter);
                 }
-                section_label(ui, &self.l10n.text("mods-categories"));
-                if crate::ui::widgets::menu_choice(
-                    ui,
-                    self.l10n.text("mods-category-all"),
-                    category.is_none(),
-                ) {
-                    self.set_mods_category(None);
+                if category_changed {
+                    self.set_mods_category(selected_category);
                 }
-                for item in &categories {
-                    if crate::ui::widgets::menu_choice(
-                        ui,
-                        item.clone(),
-                        category.as_deref() == Some(item.as_str()),
-                    ) {
-                        self.set_mods_category(Some(item.clone()));
-                    }
-                }
-                let mut deprecated = show_deprecated;
-                if crate::ui::widgets::switch_row(
-                    ui,
-                    self.l10n.text("mods-show-deprecated"),
-                    &mut deprecated,
-                ) {
+                if deprecated_changed {
                     self.toggle_mods_deprecated();
                 }
             });
-        });
     }
 
-    fn render_mods_header(&mut self, ui: &mut Ui<'_>, filtered: &[Mod]) {
-        let visible_count = self
-            .mods_map
-            .values()
-            .filter(|m| self.prefs.mods_show_deprecated || !m.is_deprecated() || m.is_installed())
-            .count();
-        let installed = self
-            .mods_map
-            .values()
-            .filter(|m| self.prefs.mods_show_deprecated || !m.is_deprecated() || m.is_installed())
-            .filter(|m| m.is_installed())
-            .count();
-        let updates = self
-            .mods_map
-            .values()
-            .filter(|m| self.prefs.mods_show_deprecated || !m.is_deprecated() || m.is_installed())
-            .filter(|m| m.has_update())
-            .count();
+    fn render_mods_header(&mut self, ui: &mut Ui<'_>, _filtered: &[Mod]) {
+        let (visible_count, installed, updates) = self.mods_counts();
         let subtitle = if self.demo {
             self.l10n.text("mods-subtitle-demo")
         } else if self.mods_loading {
@@ -840,15 +877,12 @@ impl Root {
             )
         };
         let title = self.l10n.text("mods-title");
-        let _ = filtered;
-        let t = ui.theme();
         ui.column()
             .w_fill()
             .px(18)
             .pt(14)
             .pb(10)
             .gap(8)
-            .bg(t.background)
             .children(|ui| {
                 ui.row().w_fill().items_center().gap(10).children(|ui| {
                     ui.column().w_fill().gap(1).children(|ui| {
@@ -869,22 +903,13 @@ impl Root {
                     }
                 });
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    let changed = ui
-                        .text_input(&mut self.mods_query)
-                        .placeholder(self.l10n.text("mods-search-placeholder"))
-                        .changed();
-                    let _ = changed;
-                    if ui
-                        .button("")
-                        .small()
-                        .icon(crate::ui::widgets::map_icon("search"))
-                        .icon_only()
-                        .tooltip(self.l10n.text("mods-search-placeholder"))
-                        .clicked()
-                    {
-                        self.reload_mods(false);
-                    }
+                    let search_label = self.l10n.text("mods-search-placeholder");
+                    ui.text_input(&mut self.mods_query)
+                        .placeholder(search_label.clone())
+                        .aria_label(search_label)
+                        .w_fill();
                 });
+                self.render_mods_filter_bar(ui);
             });
     }
 
@@ -909,47 +934,34 @@ impl Root {
                 self.l10n.text("mods-path-missing-body"),
             ),
         };
-        let warn = theme::c(theme::YELLOW);
-        ui.container(
-            Style::row()
-                .w_fill()
-                .mx(12)
-                .my(4)
-                .p(10)
-                .gap(10)
-                .items_center()
-                .rounded(8.0)
-                .bg(warn.alpha(0.12))
-                .border(1, warn.alpha(0.3)),
-        )
-        .children(|ui| {
-            ui.column().w_fill().gap(2).children(|ui| {
-                ui.text(title.clone()).font_medium().text_sm();
-                ui.text(body.clone()).text_size(10.5).muted();
+        ui.container(Style::column().w_fill().mx(18).my(4).gap(6))
+            .children(|ui| {
+                ui.alert(body.clone()).title(title.clone()).warning();
+                ui.row().w_fill().gap(6).flex_wrap().children(|ui| {
+                    if ui
+                        .button(self.l10n.text("mods-path-detect"))
+                        .small()
+                        .clicked()
+                    {
+                        self.detect_mods_path();
+                    }
+                    if ui
+                        .button(self.l10n.text("mods-path-choose"))
+                        .small()
+                        .clicked()
+                    {
+                        self.pick_mods_folder();
+                    }
+                    if self.prefs.mods_path.is_some()
+                        && ui
+                            .button(self.l10n.text("mods-path-use-detected"))
+                            .small()
+                            .clicked()
+                    {
+                        self.clear_mods_path_override();
+                    }
+                });
             });
-            if ui
-                .button(self.l10n.text("mods-path-detect"))
-                .small()
-                .clicked()
-            {
-                self.detect_mods_path();
-            }
-            if ui
-                .button(self.l10n.text("mods-path-choose"))
-                .small()
-                .clicked()
-            {
-                self.pick_mods_folder();
-            }
-            if self.prefs.mods_path.is_some()
-                && ui
-                    .button(self.l10n.text("mods-path-use-detected"))
-                    .small()
-                    .clicked()
-            {
-                self.clear_mods_path_override();
-            }
-        });
     }
 
     fn render_mods_prereq(&mut self, ui: &mut Ui<'_>) {
@@ -993,7 +1005,7 @@ impl Root {
             ui.container(
                 Style::row()
                     .w_fill()
-                    .mx(12)
+                    .mx(18)
                     .my(4)
                     .p(10)
                     .gap(8)
@@ -1035,7 +1047,7 @@ impl Root {
         let accent = ui.theme().accent;
         ui.row()
             .w_fill()
-            .px(14)
+            .px(18)
             .py(8)
             .gap(10)
             .items_center()
@@ -1074,91 +1086,100 @@ impl Root {
             .take(2)
             .collect::<Vec<_>>();
         let t = ui.theme();
-        let bg = if is_selected {
-            t.accent.alpha(0.12)
-        } else {
-            t.surface
-        };
+        let selected_bg = t.accent.alpha(0.10);
         let hover_bg = t.muted;
-        let (_, row) = ui
-            .row()
-            .w_fill()
-            .h(68)
-            .px(10)
-            .gap(10)
-            .items_center()
-            .rounded(8.0)
-            .bg(bg)
-            .hover(|s| s.bg(hover_bg))
-            .children_with_response(|ui| {
-                ui.column().w_fill().gap(2).children(|ui| {
-                    ui.row().gap(6).items_center().children(|ui| {
-                        ui.text(rmod.name.clone())
-                            .font_medium()
-                            .text_size(13.0)
-                            .truncate();
-                        if rmod.is_unrecognized() {
-                            ui.badge(status.clone()).danger();
-                        } else if rmod.has_update() {
-                            ui.badge(status.clone()).warning();
-                        } else if rmod.is_installed() {
-                            ui.badge(status.clone()).success();
-                        } else {
-                            ui.badge(status.clone());
+        let row = ui
+            .container(Style::default().w_fill().pb(6))
+            .children(|ui| {
+                let (_, row) = ui
+                    .row()
+                    .w_fill()
+                    .min_h(68)
+                    .px(10)
+                    .gap(10)
+                    .items_center()
+                    .rounded(8.0)
+                    .when(is_selected, move |c| c.bg(selected_bg))
+                    .hover(move |s| s.bg(hover_bg))
+                    .children_with_response(|ui| {
+                        ui.column().w_fill().gap(2).children(|ui| {
+                            ui.row().gap(6).items_center().children(|ui| {
+                                ui.text(rmod.name.clone())
+                                    .font_medium()
+                                    .text_size(13.0)
+                                    .truncate();
+                                if rmod.is_unrecognized() {
+                                    ui.badge(status.clone()).danger();
+                                } else if rmod.has_update() {
+                                    ui.badge(status.clone()).warning();
+                                } else if rmod.is_installed() {
+                                    ui.badge(status.clone()).success();
+                                } else {
+                                    ui.badge(status.clone());
+                                }
+                            });
+                            ui.text(rmod.description.lines().next().unwrap_or("").to_string())
+                                .text_size(12.0)
+                                .muted()
+                                .truncate();
+                            ui.row().gap(4).items_center().children(|ui| {
+                                ui.text(format!(
+                                    "@{}",
+                                    rmod.authors.first().map(|a| a.name.as_str()).unwrap_or("?")
+                                ))
+                                .text_size(11.5)
+                                .muted();
+                                for tag in tags {
+                                    ui.badge(tag);
+                                }
+                            });
+                        });
+                        let _ = status_color;
+                        if let Some(action) = busy {
+                            let label_key = match action {
+                                ModAction::Install => "mods-action-install",
+                                ModAction::Update => "mods-action-update",
+                                ModAction::Uninstall => "mods-action-uninstall",
+                            };
+                            ui.button(self.l10n.text(label_key))
+                                .small()
+                                .primary()
+                                .loading(true);
+                        } else if !demo {
+                            if !installed {
+                                let latest = rmod.latest_semver().cloned();
+                                if ui
+                                    .button(self.l10n.text("mods-install"))
+                                    .small()
+                                    .primary()
+                                    .clicked()
+                                {
+                                    self.mods_request_install(id.clone(), latest);
+                                }
+                            } else if has_update {
+                                let latest = rmod.latest_semver().cloned();
+                                if ui
+                                    .button(self.l10n.text("mods-update"))
+                                    .small()
+                                    .primary()
+                                    .clicked()
+                                {
+                                    self.mods_request_install(id.clone(), latest);
+                                }
+                            }
+                            if installed {
+                                if ui
+                                    .button(self.l10n.text("mods-uninstall"))
+                                    .small()
+                                    .ghost()
+                                    .clicked()
+                                {
+                                    self.dialog = Dialog::UninstallMod { mod_id: id.clone() };
+                                }
+                            }
                         }
                     });
-                    ui.text(rmod.description.lines().next().unwrap_or("").to_string())
-                        .text_size(12.0)
-                        .muted()
-                        .truncate();
-                    ui.row().gap(4).items_center().children(|ui| {
-                        ui.text(format!(
-                            "@{}",
-                            rmod.authors.first().map(|a| a.name.as_str()).unwrap_or("?")
-                        ))
-                        .text_size(11.5)
-                        .muted();
-                        for tag in tags {
-                            ui.badge(tag);
-                        }
-                    });
-                });
-                let _ = status_color;
-                if busy.is_some() {
-                    ui.spinner();
-                } else if !demo {
-                    if !installed {
-                        let latest = rmod.latest_semver().cloned();
-                        if ui
-                            .button(self.l10n.text("mods-install"))
-                            .small()
-                            .primary()
-                            .clicked()
-                        {
-                            self.mods_request_install(id.clone(), latest);
-                        }
-                    } else if has_update {
-                        let latest = rmod.latest_semver().cloned();
-                        if ui
-                            .button(self.l10n.text("mods-update"))
-                            .small()
-                            .primary()
-                            .clicked()
-                        {
-                            self.mods_request_install(id.clone(), latest);
-                        }
-                    }
-                    if installed {
-                        if ui
-                            .button(self.l10n.text("mods-uninstall"))
-                            .small()
-                            .ghost()
-                            .clicked()
-                        {
-                            self.dialog = Dialog::UninstallMod { mod_id: id.clone() };
-                        }
-                    }
-                }
+                row
             });
         if row.clicked() {
             self.select_mod(id);
@@ -1211,195 +1232,199 @@ impl Root {
                 .cloned()
                 .unwrap_or_else(|| unknown_version())
         });
-        let t = ui.theme();
-        ui.column()
-            .w_fill()
-            .h_fill()
-            .bg(t.background)
-            .children(|ui| {
-                ui.row().w_fill().p(8).gap(6).items_center().children(|ui| {
-                    ui.text(self.l10n.text("mods-details")).font_medium();
-                    ui.spacer();
-                    if icon_button(ui, "x", self.l10n.text("mods-detail-close")) {
-                        self.close_mod_detail();
+        ui.column().w_fill().h_fill().children(|ui| {
+            ui.row().w_fill().p(8).gap(6).items_center().children(|ui| {
+                ui.text(self.l10n.text("mods-details")).font_medium();
+                ui.spacer();
+                if icon_button(ui, "x", self.l10n.text("mods-detail-close")) {
+                    self.close_mod_detail();
+                }
+            });
+            ui.scroll().fill().children(|ui| {
+                ui.column().w_fill().p(14).gap(10).children(|ui| {
+                    rtf_label(
+                        ui,
+                        &rmod.name,
+                        RtfOptions::new(19.0, 25.0, theme::TEXT).weight(FontWeight::SEMIBOLD),
+                    );
+                    if !version_choices.is_empty()
+                        && ui.select(&mut choice, &version_choices).changed()
+                    {
+                        self.select_mod_version(choice.clone());
                     }
-                });
-                ui.scroll().fill().children(|ui| {
-                    ui.column().w_fill().p(14).gap(10).children(|ui| {
+                    if let Some(version) = &selected_version {
+                        let installed_text = match &installed {
+                            Some(v) => self.l10n.text_with(
+                                "mods-installed-version",
+                                &[("version", v.to_string().as_str())],
+                            ),
+                            None => self.l10n.text("mods-not-installed"),
+                        };
+                        ui.row().w_fill().gap(6).children(|ui| {
+                            ui.text(format!("{} {version}", self.l10n.text("mods-version")))
+                                .text_sm()
+                                .muted();
+                            ui.spacer();
+                            ui.text(installed_text).text_sm().muted();
+                        });
+                    }
+                    if !demo {
+                        ui.row().w_fill().gap(6).flex_wrap().children(|ui| {
+                            if let Some(action) = busy {
+                                let label_key = match action {
+                                    ModAction::Install => "mods-action-install",
+                                    ModAction::Update => "mods-action-update",
+                                    ModAction::Uninstall => "mods-action-uninstall",
+                                };
+                                ui.button(self.l10n.text(label_key))
+                                    .primary()
+                                    .small()
+                                    .loading(true);
+                            } else if let Some(version) = &selected_version {
+                                let is_downgrade =
+                                    installed.as_ref().is_some_and(|current| version < current);
+                                let label = if installed.is_none() {
+                                    self.l10n.text("mods-install")
+                                } else if is_downgrade {
+                                    self.l10n.text_with(
+                                        "mods-downgrade-to",
+                                        &[("version", version.to_string().as_str())],
+                                    )
+                                } else if installed.as_ref() == Some(version) {
+                                    self.l10n.text("mods-reinstall")
+                                } else {
+                                    self.l10n.text_with(
+                                        "mods-update-to",
+                                        &[("version", version.to_string().as_str())],
+                                    )
+                                };
+                                if ui.button(label).primary().small().clicked() {
+                                    self.mods_request_install(id.clone(), Some(version.clone()));
+                                }
+                            }
+                            if installed.is_some()
+                                && ui
+                                    .button(self.l10n.text("mods-uninstall"))
+                                    .small()
+                                    .danger()
+                                    .disabled(busy.is_some())
+                                    .clicked()
+                            {
+                                self.dialog = Dialog::UninstallMod { mod_id: id.clone() };
+                            }
+                        });
+                    }
+                    if !description.trim().is_empty() {
+                        section_label(ui, &self.l10n.text("mods-description"));
                         rtf_label(
                             ui,
-                            &rmod.name,
-                            RtfOptions::new(19.0, 25.0, theme::TEXT).weight(FontWeight::SEMIBOLD),
+                            &description,
+                            RtfOptions::new(theme::FS_SMALL, 18.0, theme::TEXT_DIM)
+                                .message()
+                                .selectable(true),
                         );
-                        if !version_choices.is_empty()
-                            && ui.select(&mut choice, &version_choices).changed()
+                    }
+                    if !authors.is_empty() {
+                        section_label(ui, &self.l10n.text("mods-authors"));
+                        ui.text(authors.join(", ")).text_sm().muted();
+                    }
+                    if let Some(url) = website {
+                        if ui
+                            .button(self.l10n.text("mods-website"))
+                            .link()
+                            .small()
+                            .clicked()
                         {
-                            self.select_mod_version(choice.clone());
+                            crate::state::open_external(url);
                         }
-                        if let Some(version) = &selected_version {
-                            let installed_text = match &installed {
-                                Some(v) => self.l10n.text_with(
-                                    "mods-installed-version",
-                                    &[("version", v.to_string().as_str())],
-                                ),
-                                None => self.l10n.text("mods-not-installed"),
-                            };
-                            ui.row().w_fill().gap(6).children(|ui| {
-                                ui.text(format!("{} {version}", self.l10n.text("mods-version")))
-                                    .text_sm()
-                                    .muted();
-                                ui.spacer();
-                                ui.text(installed_text).text_sm().muted();
-                            });
+                    }
+                    if let Some(url) = source {
+                        if ui
+                            .button(self.l10n.text("mods-source"))
+                            .link()
+                            .small()
+                            .clicked()
+                        {
+                            crate::state::open_external(url);
                         }
-                        if !demo {
-                            ui.row().w_fill().gap(6).flex_wrap().children(|ui| {
-                                if busy.is_some() {
-                                    ui.spinner();
-                                } else if let Some(version) = &selected_version {
-                                    let is_downgrade =
-                                        installed.as_ref().is_some_and(|current| version < current);
-                                    let label = if installed.is_none() {
-                                        self.l10n.text("mods-install")
-                                    } else if is_downgrade {
-                                        self.l10n.text_with(
-                                            "mods-downgrade-to",
-                                            &[("version", version.to_string().as_str())],
-                                        )
-                                    } else if installed.as_ref() == Some(version) {
-                                        self.l10n.text("mods-reinstall")
-                                    } else {
-                                        self.l10n.text_with(
-                                            "mods-update-to",
-                                            &[("version", version.to_string().as_str())],
-                                        )
-                                    };
-                                    if ui.button(label).primary().small().clicked() {
-                                        self.mods_request_install(
-                                            id.clone(),
-                                            Some(version.clone()),
-                                        );
-                                    }
-                                }
-                                if installed.is_some()
-                                    && ui
-                                        .button(self.l10n.text("mods-uninstall"))
-                                        .small()
-                                        .danger()
-                                        .clicked()
-                                {
-                                    self.dialog = Dialog::UninstallMod { mod_id: id.clone() };
-                                }
-                            });
-                        }
-                        if !description.trim().is_empty() {
-                            section_label(ui, &self.l10n.text("mods-description"));
-                            rtf_label(
-                                ui,
-                                &description,
-                                RtfOptions::new(theme::FS_SMALL, 18.0, theme::TEXT_DIM).message(),
-                            );
-                        }
-                        if !authors.is_empty() {
-                            section_label(ui, &self.l10n.text("mods-authors"));
-                            ui.text(authors.join(", ")).text_sm().muted();
-                        }
-                        if let Some(url) = website {
-                            if ui
-                                .button(self.l10n.text("mods-website"))
-                                .link()
-                                .small()
-                                .clicked()
-                            {
-                                let _ = open::that(url);
+                    }
+                    if !tags.is_empty() || !platforms.is_empty() {
+                        section_label(ui, &self.l10n.text("mods-tags"));
+                        ui.row().w_fill().flex_wrap().gap(4).children(|ui| {
+                            for tag in tags.into_iter().chain(platforms) {
+                                ui.badge(tag);
                             }
-                        }
-                        if let Some(url) = source {
-                            if ui
-                                .button(self.l10n.text("mods-source"))
-                                .link()
-                                .small()
-                                .clicked()
-                            {
-                                let _ = open::that(url);
-                            }
-                        }
-                        if !tags.is_empty() || !platforms.is_empty() {
-                            section_label(ui, &self.l10n.text("mods-tags"));
-                            ui.row().w_fill().flex_wrap().gap(4).children(|ui| {
-                                for tag in tags.into_iter().chain(platforms) {
-                                    ui.badge(tag);
-                                }
-                            });
-                        }
-                        if let Some(version) = version_data.clone() {
-                            if !version.artifacts.is_empty() {
-                                section_label(ui, &self.l10n.text("mods-artifacts"));
-                                for artifact in &version.artifacts {
-                                    let sha = artifact.sha256.clone();
-                                    ui.container(
-                                        Style::column()
-                                            .w_fill()
-                                            .p(8)
-                                            .gap(2)
-                                            .rounded(6.0)
-                                            .bg(ui.theme().background),
-                                    )
-                                    .children(|ui| {
-                                        ui.row().w_fill().gap(6).items_center().children(|ui| {
-                                            ui.text(artifact.display_name()).text_sm().truncate();
-                                            ui.spacer();
-                                            if ui
-                                                .button("")
-                                                .ghost()
-                                                .small()
-                                                .icon(crate::ui::widgets::map_icon("copy"))
-                                                .icon_only()
-                                                .tooltip(self.l10n.text("mods-copy-id"))
-                                                .clicked()
-                                            {
-                                                self.copy_to_clipboard(sha.clone());
-                                            }
-                                        });
-                                        if let Some(location) = &artifact.install_location {
-                                            ui.text(location.clone()).text_size(10.5).muted();
+                        });
+                    }
+                    if let Some(version) = version_data.clone() {
+                        if !version.artifacts.is_empty() {
+                            section_label(ui, &self.l10n.text("mods-artifacts"));
+                            for artifact in &version.artifacts {
+                                let sha = artifact.sha256.clone();
+                                ui.container(
+                                    Style::column()
+                                        .w_fill()
+                                        .p(8)
+                                        .gap(2)
+                                        .rounded(6.0)
+                                        .bg(ui.theme().background),
+                                )
+                                .children(|ui| {
+                                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                        ui.text(artifact.display_name()).text_sm().truncate();
+                                        ui.spacer();
+                                        let copy_label = self.l10n.text("mods-copy-id");
+                                        if ui
+                                            .button(copy_label.clone())
+                                            .ghost()
+                                            .small()
+                                            .icon(crate::ui::widgets::map_icon("copy"))
+                                            .icon_only()
+                                            .tooltip(copy_label)
+                                            .clicked()
+                                        {
+                                            self.copy_to_clipboard(sha.clone());
                                         }
-                                        ui.text(sha.clone()).mono().text_size(9.5).muted();
                                     });
-                                }
-                            }
-                            if !version.dependencies.is_empty() {
-                                section_label(ui, &self.l10n.text("mods-dependencies"));
-                                for (dep, req) in &version.dependencies {
-                                    ui.text(format!("{dep} {req}")).text_sm().muted();
-                                }
-                            }
-                            if !version.conflicts.is_empty() {
-                                section_label(ui, &self.l10n.text("mods-conflicts"));
-                                for (dep, req) in &version.conflicts {
-                                    ui.text(format!("{dep} {req}")).text_sm().muted();
-                                }
-                            }
-                            if let Some(changelog) =
-                                version.changelog.clone().filter(|c| !c.trim().is_empty())
-                            {
-                                section_label(ui, &self.l10n.text("mods-changelog"));
-                                ui.text(changelog).text_sm().muted();
-                            }
-                            if let Some(url) = version.release_url.clone() {
-                                if ui
-                                    .button(self.l10n.text("mods-release"))
-                                    .link()
-                                    .small()
-                                    .clicked()
-                                {
-                                    let _ = open::that(url);
-                                }
+                                    if let Some(location) = &artifact.install_location {
+                                        ui.text(location.clone()).text_size(10.5).muted();
+                                    }
+                                    ui.text(sha.clone()).mono().text_size(9.5).muted();
+                                });
                             }
                         }
-                    });
+                        if !version.dependencies.is_empty() {
+                            section_label(ui, &self.l10n.text("mods-dependencies"));
+                            for (dep, req) in &version.dependencies {
+                                ui.text(format!("{dep} {req}")).text_sm().muted();
+                            }
+                        }
+                        if !version.conflicts.is_empty() {
+                            section_label(ui, &self.l10n.text("mods-conflicts"));
+                            for (dep, req) in &version.conflicts {
+                                ui.text(format!("{dep} {req}")).text_sm().muted();
+                            }
+                        }
+                        if let Some(changelog) =
+                            version.changelog.clone().filter(|c| !c.trim().is_empty())
+                        {
+                            section_label(ui, &self.l10n.text("mods-changelog"));
+                            ui.text(changelog).text_sm().muted();
+                        }
+                        if let Some(url) = version.release_url.clone() {
+                            if ui
+                                .button(self.l10n.text("mods-release"))
+                                .link()
+                                .small()
+                                .clicked()
+                            {
+                                crate::state::open_external(url);
+                            }
+                        }
+                    }
                 });
             });
+        });
     }
 }
 

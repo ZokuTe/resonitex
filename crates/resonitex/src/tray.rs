@@ -54,7 +54,7 @@ pub(crate) fn app_icon() -> Bitmap {
     const SIZE: usize = 32;
     const SAMPLES: usize = 4;
     let accent = unpack(theme::accent());
-    let glyph = unpack(theme::RAIL);
+    let glyph = unpack(theme::rail());
 
     let mut rgba = vec![0u8; SIZE * SIZE * 4];
     for y in 0..SIZE {

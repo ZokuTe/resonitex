@@ -6,17 +6,22 @@ use crate::format;
 use crate::state::Root;
 use crate::theme;
 use crate::ui::rtf::plain_text;
-use crate::ui::widgets::{icon_button, section_label};
+use crate::ui::widgets::{icon_button, pane_style, section_label};
 
 impl Root {
     pub(crate) fn render_status(&mut self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        ui.container(pane_style(&t).w_fill().min_w(0))
+            .children(|ui| self.render_status_content(ui));
+    }
+
+    fn render_status_content(&mut self, ui: &mut Ui<'_>) {
         let loading = self.status_loading;
         let error = self.status_error.clone();
         let has_data = self.status_data.is_some();
         let title = self.l10n.text("nav-status");
         let subtitle = self.l10n.text("status-description");
-        let t = ui.theme();
-        ui.column().fill().bg(t.background).children(|ui| {
+        ui.column().fill().children(|ui| {
             ui.row().w_fill().justify_center().children(|ui| {
                 ui.row()
                     .w_fill()
@@ -33,7 +38,7 @@ impl Root {
                         });
                         ui.spacer();
                         if loading {
-                            ui.spinner();
+                            ui.spinner().size(18);
                         }
                         if icon_button(ui, "refresh", self.l10n.text("common-refresh")) {
                             self.load_server_status();
@@ -45,23 +50,18 @@ impl Root {
                     .fill()
                     .justify_center()
                     .items_center()
-                    .gap(6)
+                    .gap(8)
                     .children(|ui| {
+                        crate::ui::loading::loading_logo(ui, 56.0);
                         ui.heading(self.l10n.text("status-loading"));
                         ui.text(self.l10n.text("status-loading-body")).muted();
                     });
             } else if let Some(error) = error.filter(|_| !has_data) {
-                ui.column()
-                    .fill()
-                    .justify_center()
-                    .items_center()
-                    .gap(8)
-                    .children(|ui| {
-                        ui.text(error).muted();
-                        if ui.button(self.l10n.text("common-retry")).clicked() {
-                            self.load_server_status();
-                        }
-                    });
+                ui.empty(error).children(|ui| {
+                    if ui.button(self.l10n.text("common-retry")).clicked() {
+                        self.load_server_status();
+                    }
+                });
             } else if let Some(data) = self.status_data.clone() {
                 ui.scroll().fill().children(|ui| {
                     ui.row().w_fill().justify_center().children(|ui| {
@@ -167,15 +167,9 @@ impl Root {
                     });
                 });
             } else {
-                ui.column()
-                    .fill()
-                    .justify_center()
-                    .items_center()
-                    .gap(6)
-                    .children(|ui| {
-                        ui.heading(self.l10n.text("status-empty"));
-                        ui.text(self.l10n.text("status-empty-body")).muted();
-                    });
+                ui.empty(self.l10n.text("status-empty"))
+                    .icon(cpui::IconName::Server)
+                    .description(self.l10n.text("status-empty-body"));
             }
         });
     }
@@ -198,7 +192,7 @@ impl Root {
             .children(|ui| {
                 ui.row()
                     .w_fill()
-                    .h(28)
+                    .min_h(28)
                     .px(10)
                     .gap(8)
                     .items_center()
@@ -214,7 +208,7 @@ impl Root {
                 for group in &feed.page.public_group_list {
                     ui.row()
                         .w_fill()
-                        .h(32)
+                        .min_h(32)
                         .px(10)
                         .gap(6)
                         .items_center()
@@ -237,32 +231,11 @@ impl Root {
                                     .text_with("status-ms", &[("ms", ping.to_string().as_str())])
                             })
                             .unwrap_or_else(|| "—".into());
-                        let bars: Vec<cpui::Color> = feed
-                            .heartbeat_list
-                            .get(&monitor.id.to_string())
-                            .map(|beats| {
-                                beats
-                                    .iter()
-                                    .rev()
-                                    .take(24)
-                                    .rev()
-                                    .map(|beat| {
-                                        theme::c(if beat.status == 1 {
-                                            theme::GREEN
-                                        } else if beat.status == 0 {
-                                            theme::RED
-                                        } else if beat.status == 3 {
-                                            theme::BLUE
-                                        } else {
-                                            theme::YELLOW
-                                        })
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
+                        let monitor_key = monitor.id.to_string();
+                        let beats = feed.heartbeat_list.get(&monitor_key);
                         ui.row()
                             .w_fill()
-                            .h(34)
+                            .min_h(34)
                             .px(10)
                             .gap(8)
                             .items_center()
@@ -281,14 +254,25 @@ impl Root {
                                     .rounded(3.0)
                                     .bg(track)
                                     .children(|ui| {
-                                        for bar in &bars {
-                                            ui.container(
-                                                Style::default()
-                                                    .w(cpui::Sizing::FILL)
-                                                    .h(8)
-                                                    .rounded(1.0)
-                                                    .bg(*bar),
-                                            );
+                                        if let Some(beats) = beats {
+                                            for beat in beats.iter().rev().take(24).rev() {
+                                                let color = theme::c(if beat.status == 1 {
+                                                    theme::GREEN
+                                                } else if beat.status == 0 {
+                                                    theme::RED
+                                                } else if beat.status == 3 {
+                                                    theme::BLUE
+                                                } else {
+                                                    theme::YELLOW
+                                                });
+                                                ui.container(
+                                                    Style::default()
+                                                        .w(cpui::Sizing::FILL)
+                                                        .h(8)
+                                                        .rounded(1.0)
+                                                        .bg(color),
+                                                );
+                                            }
                                         }
                                     });
                                 ui.text(uptime).text_size(11.0).muted().w(52);
@@ -419,7 +403,7 @@ impl Root {
                             }
                         });
                     if card.clicked() && !url.is_empty() {
-                        let _ = open::that(url);
+                        crate::state::open_external(url);
                     }
                 }
             });
@@ -438,7 +422,8 @@ impl Root {
 }
 
 fn render_stats(ui: &mut Ui<'_>, l10n: &crate::i18n::Localizer, stats: &OnlineStats) {
-    let accent = ui.theme().accent;
+    let theme = ui.theme();
+    let accent = theme.accent;
     let cards = [
         (
             "status-users",
@@ -462,7 +447,7 @@ fn render_stats(ui: &mut Ui<'_>, l10n: &crate::i18n::Localizer, stats: &OnlineSt
             "status-instances",
             compact(stats.instance_count),
             "server",
-            theme::c(theme::TEXT_DIM),
+            theme.muted_foreground,
         ),
         (
             "status-vr",

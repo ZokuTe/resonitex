@@ -664,6 +664,10 @@ game-migration-phrase-mismatch = 確認テキストが一致しません。
 appearance-window-group = ウィンドウ
 appearance-close-action = ウィンドウを閉じるとき
 appearance-close-action-description = Resonitex をシステムトレイで動かし続けるか、ウィンドウを閉じたときに終了します。
+appearance-window-frame-description = アプリ独自のタイトルバーを描画するか、デスクトップにウィンドウ装飾を任せます。システム装飾はデスクトップの規則に従い、ウィンドウマネージャーで非表示にできます。
+appearance-window-frame-auto = デスクトップに従う
+appearance-window-frame-custom = アプリの枠
+appearance-window-frame-system = システム装飾
 appearance-close-quit = 終了
 appearance-close-tray = トレイに閉じる
 tray-show = Resonitex を表示
@@ -810,3 +814,26 @@ login-show-password = パスワードを表示
 login-hide-password = パスワードを隠す
 common-copy-path = パスをコピー
 contacts-subtitle = フレンド、リクエスト、ブロック
+
+file-dialog-unavailable = システムがファイル選択ダイアログを開けませんでした。
+
+# Status bar online friends
+status-online-friends = オンラインの友達 { $count }
+
+# Appearance status bar settings
+appearance-statusbar-group = ステータスバー
+appearance-friend-online-threshold = オンラインの友達の数
+appearance-friend-online-threshold-description = ステータスバーでオンラインとして数える状態を選択します。より利用可能な状態を選ぶと対象の友達が少なくなります。
+
+# Theme palette and window opacity
+appearance-palette-group = カラーテーマ
+appearance-palette-description = 内蔵パレットを選ぶか、下のフォルダーに独自の JSON テーマファイルを追加します。
+appearance-palette-custom-hint = カスタムテーマ: { $path }
+appearance-palette-open-folder = テーマフォルダーを開く
+appearance-palette-reload = テーマを再読み込み
+appearance-window-opacity = ウィンドウの透明度
+appearance-window-opacity-description = ウィンドウ最外側の背景だけを半透明にします。パネルと文字は不透明のままです。0% は完全不透明です。
+
+# Background card opacity
+appearance-panel-opacity = 背景カードの透明度
+appearance-panel-opacity-description = サイドバーとメイン領域の背景カードを半透明にします。0% は完全不透明です。

@@ -284,7 +284,10 @@ Steam feed.
 - A tray icon is created at startup. Left click shows the window; the menu also
   offers **Show Resonitex** and **Quit Resonitex**.
 - Settings → Appearance → Window controls what the window close button does:
-  quit (the default) or **Close to tray**.
+  quit (the default) or **Close to tray**, plus two 0–100 % transparency sliders
+  (1 % steps): one for the outermost window backdrop and one for the
+  background cards one layer above it (the sidebar card and main content
+  panes). Text, controls and foreground cards stay opaque.
 - Closing to the tray keeps the view, network session, local store and event
   pipeline alive without a mapped window. Incoming messages still produce
   desktop notifications, and the tray reopens the same in-memory state instead
@@ -321,9 +324,15 @@ and **About**, with group labels in a left column and flat separated rows. The
 main navigation sidebar can be collapsed or expanded, stays out of the way at
 56 px by default, and remembers the chosen width.
 
-- **Appearance** changes the accent colour (yellow, green, red, purple, cyan,
-  or orange), interface language, sidebar expansion and close-to-tray behaviour
-  without restarting.
+- **Appearance** switches the colour palette (Flexoki; Rosé Pine with Moon and
+  Dawn; Tokyo Night with Storm and Day; Catppuccin with Mocha, Macchiato,
+  Frappé and Latte; Nord; Iceberg; Vague; One Dark Pro with Darker, Vivid,
+  Vaporwave and Light; Monokai Pro with Classic, Light, Octagon, Machine,
+  Ristretto and Spectrum; or custom JSON themes in
+  `~/.config/resonitex/themes/`), the accent colour (yellow, green, red,
+  purple, cyan, or orange), interface language, sidebar expansion, window
+  frame, the two 0–100 % opacity sliders and close-to-tray behaviour without
+  restarting. The status-bar online-friend threshold is also configured there.
 - **Notifications** keeps the per-event switches and test button.
 - **Game** discovers the Steam installation and the Resonite data/cache/log
   directories. Each detected directory has an open-folder button. The newest

@@ -5,10 +5,12 @@ mod format;
 mod game;
 mod i18n;
 mod inventory;
+mod media;
 mod mods;
 mod net;
 mod notify;
 mod prefs;
+mod session_cache;
 mod state;
 mod store;
 mod theme;
@@ -20,24 +22,45 @@ mod voice;
 
 use std::sync::{Arc, Mutex};
 
-use cpui::{FontSpec, Options, Waker};
+cpui::actions! {
+    pub(crate) enum AppCommand {
+        Refresh = "refresh",
+        Back = "back",
+    }
+}
+
+use cpui::{FontSpec, Keymap, Options, Waker};
 use prefs::Prefs;
 use state::{Backend, Root, UiEvent};
 
 pub(crate) fn main_window_options() -> Options {
+    let prefs = Prefs::load();
+    theme::set_theme(prefs.theme_id());
     let (light, dark) = theme::cpui_themes();
-    let appearance = theme::appearance_from_code(Prefs::load().appearance.as_deref());
+    let appearance = theme::appearance_from_code(prefs.appearance.as_deref());
+    let system_decorations = prefs.uses_system_decorations();
     Options::new("Resonitex")
         .size(1160, 680)
         .min_size(860, 540)
         .centered()
         .app_id("com.resonitex.Resonitex")
-        .decorations(false)
+        .decorations(!system_decorations)
+        .transparent(
+            !cfg!(target_os = "windows")
+                || prefs.window_opacity() < 1.0
+                || prefs.panel_opacity() < 1.0,
+        )
         .font(FontSpec::Name(theme::FONT.to_string()))
         .mono_font(FontSpec::Name(theme::MONO.to_string()))
         .icon(tray::app_icon())
         .themes(light, dark)
         .appearance(appearance)
+        .keymap(
+            Keymap::new()
+                .bind("f5", AppCommand::Refresh)
+                .bind("mod-r", AppCommand::Refresh)
+                .bind("alt-left", AppCommand::Back),
+        )
 }
 
 fn main() -> Result<(), cpui::Error> {
@@ -51,8 +74,28 @@ fn main() -> Result<(), cpui::Error> {
 
     let demo = std::env::args().any(|a| a == "--demo") || std::env::var("RESONITEX_DEMO").is_ok();
 
+    let single_instance = if demo {
+        None
+    } else {
+        match cpui_desktop::SingleInstance::acquire("com.resonitex.Resonitex") {
+            Ok(cpui_desktop::Acquired::Held(instance)) => Some(instance),
+            Ok(cpui_desktop::Acquired::Forwarded) => return Ok(()),
+            Err(error) => {
+                tracing::warn!(%error, "could not check for a running instance");
+                None
+            }
+        }
+    };
+
+    // Network, image fetching and mod tasks share this runtime. Keep a few
+    // workers available instead of two so one busy task cannot stall everyone;
+    // blocking file/SQLite/decode work is moved to `spawn_blocking`.
+    let worker_threads = std::thread::available_parallelism()
+        .map(|count| count.get().clamp(2, 8))
+        .unwrap_or(4);
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(worker_threads)
+        .thread_name("resonitex-worker")
         .enable_all()
         .build()
         .expect("tokio runtime");
@@ -92,6 +135,7 @@ fn main() -> Result<(), cpui::Error> {
         }
     });
 
+    let session_cache = Arc::new(session_cache::SessionCache::new());
     let backend = Backend {
         runtime: runtime_handle.clone(),
         net,
@@ -101,6 +145,7 @@ fn main() -> Result<(), cpui::Error> {
         prefs,
         demo,
         wake,
+        session_cache: session_cache.clone(),
     };
 
     let mut root = if demo {
@@ -108,7 +153,12 @@ fn main() -> Result<(), cpui::Error> {
     } else {
         Root::new(backend)
     };
+    if let Some(instance) = single_instance {
+        root.attach_single_instance(instance);
+    }
     root.start();
 
-    cpui::run(main_window_options(), root)
+    let result = cpui::run(main_window_options(), root);
+    session_cache.clear();
+    result
 }

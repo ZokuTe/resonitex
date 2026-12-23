@@ -5,7 +5,65 @@
 //! it into CPUI rich text runs. Unknown/unsupported tags are ignored;
 //! `noparse` keeps its contents literal.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use cpui::{Color, FontWeight, Response, Ui};
+
+thread_local! {
+    /// Parsed and prepared documents, keyed by source markup and prepared mode.
+    /// Rendering is a pure read, so the same visible messages and names are
+    /// parsed only once instead of once per frame.
+    static RTF_CACHE: RefCell<[HashMap<String, Arc<RtfDocument>>; 6]> =
+        RefCell::new(std::array::from_fn(|_| HashMap::new()));
+}
+
+fn cache_slot(mode: RtfMode, truncate: bool) -> usize {
+    let base = match mode {
+        RtfMode::Plain => 0,
+        RtfMode::Emphasis => 2,
+        RtfMode::Message => 4,
+    };
+    base + usize::from(truncate)
+}
+
+fn cached_document(text: &str, mode: RtfMode, truncate: bool) -> Arc<RtfDocument> {
+    let slot = cache_slot(mode, truncate);
+    if let Some(document) = RTF_CACHE.with(|cache| cache.borrow()[slot].get(text).cloned()) {
+        return document;
+    }
+    let mut document = parse_rtf(text);
+    match mode {
+        RtfMode::Plain => {
+            if truncate {
+                document.text = document.text.replace('\n', " ");
+            }
+        }
+        RtfMode::Emphasis => sanitize_emphasis(&mut document),
+        RtfMode::Message => sanitize_message(&mut document),
+    }
+    if mode != RtfMode::Plain && truncate {
+        for span in &mut document.spans {
+            span.text = span.text.replace('\n', " ");
+        }
+        document.text = document
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect();
+    }
+    let document = Arc::new(document);
+    RTF_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let map = &mut cache[slot];
+        if map.len() >= 2048 {
+            map.clear();
+        }
+        map.insert(text.to_string(), document.clone());
+    });
+    document
+}
 
 /// How much of the markup a label should honour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +81,7 @@ pub struct RtfOptions {
     pub line_height: f32,
     pub weight: FontWeight,
     pub truncate: bool,
+    pub selectable: bool,
     pub mode: RtfMode,
 }
 
@@ -34,6 +93,7 @@ impl RtfOptions {
             line_height,
             weight: FontWeight::NORMAL,
             truncate: false,
+            selectable: false,
             mode: RtfMode::Plain,
         }
     }
@@ -45,6 +105,11 @@ impl RtfOptions {
 
     pub fn truncate(mut self, truncate: bool) -> Self {
         self.truncate = truncate;
+        self
+    }
+
+    pub fn selectable(mut self, selectable: bool) -> Self {
+        self.selectable = selectable;
         self
     }
 
@@ -70,43 +135,27 @@ enum RtfAlign {
 /// it inside a container or read `clicked` when needed.
 pub fn rtf_label(ui: &mut Ui, text: &str, options: RtfOptions) -> Response {
     let base_color = crate::theme::rtf_color(ui, options.color);
-    let mut document = parse_rtf(text);
+    let document = cached_document(text, options.mode, options.truncate);
+    let base = base_color;
 
     if options.mode == RtfMode::Plain {
-        let mut text = document.text;
-        if options.truncate {
-            text = text.replace('\n', " ");
-        }
-        if text.is_empty() {
+        if document.text.is_empty() {
             return ui.text("").text_size(options.size).response();
         }
         let mut element = ui
-            .text(text)
+            .text(document.text.as_str())
             .text_size(options.size.clamp(4.0, 96.0))
             .text_color(base_color)
             .font_weight(options.weight);
         if options.truncate {
             element = element.truncate();
         }
+        if options.selectable {
+            element = element.selectable();
+        }
         return element.response();
     }
 
-    if options.mode == RtfMode::Emphasis {
-        sanitize_emphasis(&mut document);
-    } else {
-        sanitize_message(&mut document);
-    }
-
-    if options.truncate {
-        for span in &mut document.spans {
-            span.text = span.text.replace('\n', " ");
-        }
-        document.text = document
-            .spans
-            .iter()
-            .map(|span| span.text.as_str())
-            .collect();
-    }
     if document.spans.is_empty() {
         return ui.text("").text_size(options.size).response();
     }
@@ -130,12 +179,11 @@ pub fn rtf_label(ui: &mut Ui, text: &str, options: RtfOptions) -> Response {
         }
     }
 
-    let base = base_color;
     let spans = &document.spans;
     let mut paragraph = ui.rich_text::<()>(|t| {
         for span in spans {
             let color = style_color(span, base);
-            let mut run = t.text(&span.text).text_color(color);
+            let mut run = t.text(span.text.as_str()).text_color(color);
             if span.style.bold {
                 run = run.font_bold();
             } else {
@@ -166,6 +214,9 @@ pub fn rtf_label(ui: &mut Ui, text: &str, options: RtfOptions) -> Response {
         .line_height(line_height.clamp(6.0, 240.0));
     if options.truncate {
         paragraph = paragraph.truncate();
+    }
+    if options.selectable {
+        paragraph = paragraph.selectable();
     }
     paragraph.response()
 }
@@ -207,7 +258,7 @@ fn sanitize_message(document: &mut RtfDocument) {
 }
 
 pub fn plain_text(text: &str) -> String {
-    parse_rtf(text).text
+    cached_document(text, RtfMode::Plain, false).text.clone()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

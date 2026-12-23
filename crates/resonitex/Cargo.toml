@@ -13,34 +13,36 @@ path = "src/main.rs"
 anyhow.workspace = true
 async-channel.workspace = true
 bson = { version = "3.1.0", features = ["serde", "serde_json-1"] }
-brotli = "9.1.5"
+brotli = "9.1.6"
 chrono.workspace = true
 cpui.workspace = true
 cpui-desktop.workspace = true
 hex.workspace = true
-notify = "9.0.0"
-notify-rust = "4.19.0"
-open = "5"
+notify = "9.0.1"
+notify-rust = "4.19.1"
+open = "5.4.5"
 resonite-mod = { path = "../resonite-mod" }
 resonite-api = { path = "../resonite-api" }
-rfd = "0.18.0"
 rodio = "0.23.0"
 reqwest.workspace = true
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde.workspace = true
 serde_json.workspace = true
 semver.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-unicode-segmentation = "1.14"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+unicode-segmentation = "1.14.0"
 uuid.workspace = true
 fluent-bundle = "0.16.0"
 fluent-langneg = "0.14.2"
 unic-langid = "0.9.6"
 sys-locale = "0.3.2"
 image = "0.25.10"
-smallvec = "1.15"
+smallvec = "1.16.7"
 cpal = "0.18.2"
 hound = "3.5.1"
+
+[dev-dependencies]
+cpui-test = "0.4.3"

@@ -11,16 +11,7 @@ use crate::ui::widgets::{avatar, icon_button, pane_style};
 impl Root {
     pub(crate) fn render_thread_list(&mut self, ui: &mut Ui<'_>) {
         let query = self.chat_search.trim().to_lowercase();
-        let threads: Vec<_> = self
-            .threads
-            .iter()
-            .filter(|t| {
-                query.is_empty()
-                    || plain_text(&t.name).to_lowercase().contains(&query)
-                    || plain_text(&t.preview).to_lowercase().contains(&query)
-            })
-            .cloned()
-            .collect();
+        let threads = self.filtered_threads();
         let active = self.selected_peer.clone();
         let title = self.l10n.text("chats-title");
         let list_title = self.l10n.text("chats-list-title");
@@ -46,8 +37,10 @@ impl Root {
                     ui.spacer();
                 });
             ui.column().w_fill().px(16).pb(10).children(|ui| {
+                let search_label = self.l10n.text("placeholder-chat-search");
                 ui.text_input(&mut self.chat_search)
-                    .placeholder(self.l10n.text("placeholder-chat-search"))
+                    .placeholder(search_label.clone())
+                    .aria_label(search_label)
                     .w_fill();
             });
             if threads.is_empty() {
@@ -63,72 +56,83 @@ impl Root {
                     .px(8)
                     .pb(8)
                     .children(|ui| {
-                        ui.list(len).row_height(64).fill().show(|ui, index| {
-                            let thread = threads[index].clone();
-                            let person = self.people.get(&thread.peer_id).cloned();
-                            let is_active = active.as_deref() == Some(thread.peer_id.as_str());
-                            let t = ui.theme();
-                            let bg = if is_active {
-                                t.accent.alpha(0.13)
-                            } else {
-                                t.background
-                            };
-                            let hover_bg = t.muted;
-                            let (_, row) = ui
-                                .row()
-                                .w_fill()
-                                .h(62)
-                                .px(8)
-                                .gap(10)
-                                .items_center()
-                                .rounded(10.0)
-                                .bg(bg)
-                                .hover(|s| s.bg(hover_bg))
-                                .children_with_response(|ui| {
-                                    if let Some(person) = &person {
-                                        avatar(ui, &self.avatars, person, 36.0, true);
-                                    }
-                                    ui.column().w_fill().gap(2).children(|ui| {
-                                        ui.row().w_fill().gap(4).items_center().children(|ui| {
-                                            rtf_label(
-                                                ui,
-                                                &thread.name,
-                                                RtfOptions::new(theme::FS_BODY, 18.0, theme::TEXT)
-                                                    .weight(FontWeight::MEDIUM)
-                                                    .truncate(true),
-                                            );
-                                            ui.spacer();
-                                            let time = format::list_time(thread.at, &self.l10n);
-                                            ui.text(time).text_size(10.5).muted();
-                                        });
-                                        ui.row().w_fill().gap(6).items_center().children(|ui| {
-                                            ui.container(Style::default().w_fill().min_w(0))
-                                                .children(|ui| {
+                        ui.list(len)
+                            .estimated_row_height(64)
+                            .fill()
+                            .show(|ui, index| {
+                                let thread = &threads[index];
+                                let person = self.people.get(&thread.peer_id).cloned();
+                                let is_active = active.as_deref() == Some(thread.peer_id.as_str());
+                                let t = ui.theme();
+                                let selected_bg = t.accent.alpha(0.13);
+                                let hover_bg = t.muted;
+                                let (_, row) = ui
+                                    .row()
+                                    .w_fill()
+                                    .min_h(62)
+                                    .px(8)
+                                    .gap(10)
+                                    .items_center()
+                                    .rounded(10.0)
+                                    .when(is_active, move |c| c.bg(selected_bg))
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .children_with_response(|ui| {
+                                        if let Some(person) = &person {
+                                            self.ensure_person_avatar(person);
+                                            avatar(ui, &self.avatars, person, 36.0, true);
+                                        }
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.row().w_fill().gap(4).items_center().children(
+                                                |ui| {
                                                     rtf_label(
                                                         ui,
-                                                        &thread.preview,
+                                                        &thread.name,
                                                         RtfOptions::new(
-                                                            11.8,
-                                                            16.0,
-                                                            if thread.unread > 0 {
-                                                                theme::TEXT_DIM
-                                                            } else {
-                                                                theme::TEXT_MUTED
-                                                            },
+                                                            theme::FS_BODY,
+                                                            18.0,
+                                                            theme::TEXT,
                                                         )
+                                                        .weight(FontWeight::MEDIUM)
                                                         .truncate(true),
                                                     );
-                                                });
-                                            if thread.unread > 0 {
-                                                ui.badge(thread.unread.min(99)).warning();
-                                            }
+                                                    ui.spacer();
+                                                    let time =
+                                                        format::list_time(thread.at, &self.l10n);
+                                                    ui.text(time).text_size(10.5).muted();
+                                                },
+                                            );
+                                            ui.row().w_fill().gap(6).items_center().children(
+                                                |ui| {
+                                                    ui.container(
+                                                        Style::default().w_fill().min_w(0),
+                                                    )
+                                                    .children(|ui| {
+                                                        rtf_label(
+                                                            ui,
+                                                            &thread.preview,
+                                                            RtfOptions::new(
+                                                                11.8,
+                                                                16.0,
+                                                                if thread.unread > 0 {
+                                                                    theme::TEXT_DIM
+                                                                } else {
+                                                                    theme::TEXT_MUTED
+                                                                },
+                                                            )
+                                                            .truncate(true),
+                                                        );
+                                                    });
+                                                    if thread.unread > 0 {
+                                                        ui.badge(thread.unread.min(99)).warning();
+                                                    }
+                                                },
+                                            );
                                         });
                                     });
-                                });
-                            if row.clicked() {
-                                self.open_thread(thread.peer_id.clone());
-                            }
-                        });
+                                if row.clicked() {
+                                    self.open_thread(thread.peer_id.clone());
+                                }
+                            });
                     });
             }
         });
@@ -138,25 +142,20 @@ impl Root {
         let Some(person) = self.selected_person().cloned() else {
             let t = ui.theme();
             ui.container(pane_style(&t).w_fill()).children(|ui| {
-                ui.column()
-                    .fill()
-                    .justify_center()
-                    .items_center()
-                    .gap(6)
-                    .children(|ui| {
-                        ui.heading(self.l10n.text("chats-none-selected"));
-                        ui.text(self.l10n.text("chats-none-selected-body")).muted();
-                    });
+                ui.empty(self.l10n.text("chats-none-selected"))
+                    .icon(cpui::IconName::MessageSquare)
+                    .description(self.l10n.text("chats-none-selected-body"));
             });
             return;
         };
         let show_detail = self.detail_open && ui.available_width() >= 720.0;
+        self.ensure_person_avatar(&person);
         let t = ui.theme();
         ui.row().fill().gap(6).children(|ui| {
             ui.container(pane_style(&t).w_fill().min_w(0))
                 .children(|ui| {
                     self.render_chat_header(ui, &person);
-                    ui.container(Style::default().w_fill().h(1).bg(t.border));
+                    ui.separator();
                     self.render_messages(ui, &person);
                     self.render_composer(ui);
                 });
@@ -177,10 +176,11 @@ impl Root {
         let display_name = plain_text(&person.display_name);
         let presence = person.presence.clone();
         let detail_open = self.detail_open;
+        self.ensure_person_avatar(person);
 
         ui.row()
             .w_fill()
-            .h(64)
+            .min_h(64)
             .px(16)
             .gap(10)
             .items_center()
@@ -227,8 +227,9 @@ impl Root {
     fn render_messages(&mut self, ui: &mut Ui<'_>, person: &Person) {
         let messages = self.thread_messages.clone();
         let me = self.me_id.clone();
+        self.ensure_person_avatar(person);
 
-        for message in &messages {
+        for message in messages.iter() {
             if matches!(message.kind(), MessageKind::Object | MessageKind::Sound) {
                 if let Some(record) = parse_record(&message.body) {
                     if let Some(url) = record.image_url().or_else(|| record.thumbnail_url()) {
@@ -243,15 +244,9 @@ impl Root {
                 "chats-no-messages",
                 &[("name", person.display_name.as_str())],
             );
-            ui.column()
-                .fill()
-                .justify_center()
-                .items_center()
-                .gap(6)
-                .children(|ui| {
-                    ui.heading(text);
-                    ui.text(self.l10n.text("chats-send-first")).muted();
-                });
+            ui.empty(text)
+                .icon(cpui::IconName::MessageSquare)
+                .description(self.l10n.text("chats-send-first"));
             return;
         }
 
@@ -263,6 +258,7 @@ impl Root {
             .h_fill()
             .min_h(0)
             .justify_center()
+            .px(16)
             .children(|ui| {
                 ui.column()
                     .w_fill()
@@ -383,7 +379,9 @@ impl Root {
                                     rtf_label(
                                         ui,
                                         &message.body,
-                                        RtfOptions::new(13.2, 19.5, theme::TEXT).message(),
+                                        RtfOptions::new(13.2, 19.5, theme::TEXT)
+                                            .message()
+                                            .selectable(true),
                                     );
                                 });
                             } else {
@@ -391,7 +389,9 @@ impl Root {
                                     rtf_label(
                                         ui,
                                         &message.body,
-                                        RtfOptions::new(13.2, 19.5, theme::TEXT).message(),
+                                        RtfOptions::new(13.2, 19.5, theme::TEXT)
+                                            .message()
+                                            .selectable(true),
                                     );
                                 });
                             }
@@ -449,9 +449,7 @@ impl Root {
                             }
                             Delivery::Failed => (self.l10n.text("message-failed"), t.danger),
                             Delivery::Sent if read => (self.l10n.text("message-read"), t.accent),
-                            Delivery::Sent => {
-                                (self.l10n.text("message-sent"), theme::c(theme::TEXT_FAINT))
-                            }
+                            Delivery::Sent => (self.l10n.text("message-sent"), t.muted_foreground),
                         };
                         ui.row().gap(4).items_center().children(|ui| {
                             ui.text(label).text_size(10.5).text_color(color);
@@ -483,7 +481,13 @@ impl Root {
         let Some(invite) = invite else {
             ui.container(Style::column().p(10).rounded(12.0).bg(bg).border(1, border))
                 .children(|ui| {
-                    rtf_label(ui, body, RtfOptions::new(13.2, 19.5, theme::TEXT).message());
+                    rtf_label(
+                        ui,
+                        body,
+                        RtfOptions::new(13.2, 19.5, theme::TEXT)
+                            .message()
+                            .selectable(true),
+                    );
                 });
             return;
         };
@@ -715,13 +719,14 @@ impl Root {
                     ui.text(meta.clone()).text_size(10.5).muted().truncate();
                     ui.spacer();
                     if let Some(url) = &url {
+                        let copy_label = self.l10n.text("common-copy-id");
                         if ui
-                            .button("")
+                            .button(copy_label.clone())
                             .ghost()
                             .small()
                             .icon(crate::ui::widgets::map_icon("copy"))
                             .icon_only()
-                            .tooltip(self.l10n.text("common-copy-id"))
+                            .tooltip(copy_label)
                             .clicked()
                         {
                             self.copy_to_clipboard(url.clone());
@@ -789,12 +794,14 @@ impl Root {
                                 ui.spacer();
                             });
                     }
+                    let composer_label = self.l10n.text("placeholder-composer");
                     let mut input_changed = false;
                     let mut input_submitted = false;
                     ui.with_theme(input_theme, |ui| {
                         let input = ui
                             .text_input(&mut self.composer)
-                            .placeholder(self.l10n.text("placeholder-composer"))
+                            .placeholder(composer_label.as_str())
+                            .aria_label(composer_label.as_str())
                             .w_fill()
                             .response();
                         input_changed = input.changed();
@@ -833,37 +840,40 @@ impl Root {
                                     self.toggle_voice();
                                 }
                             } else {
+                                let attach_label = self.l10n.text("message-item");
                                 if ui
-                                    .button("")
+                                    .button(attach_label.clone())
                                     .ghost()
                                     .small()
                                     .icon(crate::ui::widgets::map_icon("paperclip"))
                                     .icon_only()
-                                    .tooltip(self.l10n.text("message-item"))
+                                    .tooltip(attach_label)
                                     .clicked()
                                 {
                                     self.start_media_picker();
                                 }
+                                let voice_label = self.l10n.text("message-voice");
                                 if ui
-                                    .button("")
+                                    .button(voice_label.clone())
                                     .ghost()
                                     .small()
                                     .icon(crate::ui::widgets::map_icon("mic"))
                                     .icon_only()
-                                    .tooltip(self.l10n.text("message-voice"))
+                                    .tooltip(voice_label)
                                     .clicked()
                                 {
                                     self.toggle_voice();
                                 }
                             }
                             ui.spacer();
+                            let send_label = self.l10n.text("message-send");
                             if ui
-                                .button("")
+                                .button(send_label.clone())
                                 .primary()
                                 .icon(crate::ui::widgets::map_icon("send"))
                                 .icon_only()
                                 .disabled(!can_send)
-                                .tooltip(self.l10n.text("message-send"))
+                                .tooltip(send_label)
                                 .clicked()
                             {
                                 self.send_current();

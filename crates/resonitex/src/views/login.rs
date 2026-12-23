@@ -1,6 +1,7 @@
 use cpui::{Style, Ui};
 
 use crate::state::Root;
+use crate::theme;
 
 impl Root {
     pub(crate) fn render_login(&mut self, ui: &mut Ui<'_>) {
@@ -21,7 +22,7 @@ impl Root {
                 Style::column()
                     .fill()
                     .rounded(12.0)
-                    .bg(t.background)
+                    .bg(theme::panel_bg(&t))
                     .overflow_hidden(),
             )
             .children(|ui| {
@@ -62,12 +63,12 @@ impl Root {
 
                                     ui.column().w_fill().gap(14).children(|ui| {
                                         ui.column().w_fill().gap(6).children(|ui| {
-                                            ui.text(self.l10n.text("login-username"))
-                                                .text_size(12.5)
-                                                .muted();
+                                            let username_label = self.l10n.text("login-username");
+                                            ui.text(username_label.clone()).text_size(12.5).muted();
                                             let submitted = ui
                                                 .text_input(&mut self.username_input)
                                                 .placeholder("name@example.com")
+                                                .aria_label(username_label)
                                                 .autofocus()
                                                 .submitted();
                                             if submitted {
@@ -75,15 +76,15 @@ impl Root {
                                             }
                                         });
                                         ui.column().w_fill().gap(6).children(|ui| {
-                                            ui.text(self.l10n.text("login-password"))
-                                                .text_size(12.5)
-                                                .muted();
+                                            let password_label = self.l10n.text("login-password");
+                                            ui.text(password_label.clone()).text_size(12.5).muted();
                                             let mut submitted_pw = false;
                                             ui.row().w_fill().gap(6).items_center().children(
                                                 |ui| {
                                                     let mut field = ui
                                                         .text_input(&mut self.password_input)
-                                                        .placeholder("••••••••");
+                                                        .placeholder("••••••••")
+                                                        .aria_label(password_label.as_str());
                                                     if !show_password {
                                                         field = field.password();
                                                     }
@@ -125,12 +126,12 @@ impl Root {
 
                                     if show_totp {
                                         ui.column().w_fill().gap(6).children(|ui| {
-                                            ui.text(self.l10n.text("login-totp"))
-                                                .text_size(12.5)
-                                                .muted();
+                                            let totp_label = self.l10n.text("login-totp");
+                                            ui.text(totp_label.clone()).text_size(12.5).muted();
                                             if ui
                                                 .text_input(&mut self.totp_input)
                                                 .placeholder("123456")
+                                                .aria_label(totp_label)
                                                 .submitted()
                                             {
                                                 self.submit_login_direct();
@@ -157,8 +158,7 @@ impl Root {
                                     } else {
                                         self.l10n.text("login-submit")
                                     };
-                                    if ui.button(label).primary().w_fill().disabled(busy).clicked()
-                                    {
+                                    if ui.button(label).primary().w_fill().loading(busy).clicked() {
                                         self.submit_login();
                                     }
                                     ui.text(self.l10n.text("app-disclaimer"))

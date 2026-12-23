@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use cpui::{Bitmap, Color, FontWeight, IconName, Response, Ui};
@@ -14,18 +15,26 @@ const CARD_INNER_RADIUS: f32 = 8.0;
 const CARD_CONTAIN_PADDING: f32 = 0.84;
 const CARD_CONTAIN_MAX_SIDE: f32 = 512.0;
 
-const PANE_INSET: f32 = 6.0;
 const PANE_GAP: f32 = 6.0;
 const PANE_RADIUS: f32 = 10.0;
 
-/// The frame-colored backdrop for a multi-pane page, matching the shell:
-/// bordered cards sit inside it with a 6px gap and inset.
-pub fn pane_frame_style(t: &cpui::Theme) -> cpui::Style {
-    cpui::Style::row()
-        .fill()
-        .p(PANE_INSET)
-        .gap(PANE_GAP)
-        .bg(theme::frame_color(t))
+/// The transparent backdrop for a multi-pane page: bordered panes sit directly
+/// on the shell's frame backdrop with a 6px gap between them. The shell already
+/// provides the background and window margin, so no extra fill is added here;
+/// this also lets the window backdrop's transparency show through the gaps.
+pub fn pane_frame_style(_t: &cpui::Theme) -> cpui::Style {
+    cpui::Style::row().fill().gap(PANE_GAP)
+}
+
+/// The flat inner surface card used by settings and detail sections.
+pub fn surface_card_style(t: &cpui::Theme, padding: f32, gap: f32) -> cpui::Style {
+    cpui::Style::column()
+        .w_fill()
+        .p(padding)
+        .gap(gap)
+        .rounded(10.0)
+        .bg(t.surface)
+        .border(1, t.border)
 }
 
 /// A column card inside [`pane_frame_style`]. Every pane shares the same
@@ -34,7 +43,7 @@ pub fn pane_style(t: &cpui::Theme) -> cpui::Style {
     cpui::Style::column()
         .h_fill()
         .rounded(PANE_RADIUS)
-        .bg(t.background)
+        .bg(theme::panel_bg(t))
         .border(1, t.border)
         .overflow_hidden()
 }
@@ -114,24 +123,41 @@ pub fn contain_bitmap(bitmap: &Bitmap, aspect: f32) -> Bitmap {
 pub fn card_shell(ui: &mut Ui<'_>, selected: bool, content: impl FnOnce(&mut Ui<'_>)) -> Response {
     let t = ui.theme();
     let border = if selected { t.accent } else { t.border };
-    let border_width = if selected { 2 } else { 1 };
+    let bg = if selected {
+        t.surface.mix(t.accent, 0.07)
+    } else {
+        t.surface
+    };
     let hover_bg = t.muted;
+    let active_bg = t.secondary;
     let (_, response) = ui
         .column()
         .w_fill()
         .rounded(CARD_RADIUS)
-        .bg(t.surface)
-        .border(border_width, border)
+        .bg(bg)
+        .border(1, border)
         .p(CARD_INSET)
         .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(active_bg))
         .children_with_response(content);
     response
 }
 
 /// The image card nested inside a media tile. The preview keeps a fixed
 /// aspect ratio, has its own rounded frame, and clips the cover-cropped bitmap.
+/// Newly loaded images fade in over the theme's feedback motion.
 pub fn card_media(ui: &mut Ui<'_>, image: Option<&Bitmap>, fallback: impl FnOnce(&mut Ui<'_>)) {
+    card_media_state(ui, image, false, fallback);
+}
+
+pub fn card_media_state(
+    ui: &mut Ui<'_>,
+    image: Option<&Bitmap>,
+    loading: bool,
+    fallback: impl FnOnce(&mut Ui<'_>),
+) {
     let t = ui.theme();
+    let fade = ui.animate("card-media-fade", if image.is_some() { 1.0 } else { 0.0 });
     ui.container(
         cpui::Style::column()
             .w_fill()
@@ -143,8 +169,27 @@ pub fn card_media(ui: &mut Ui<'_>, image: Option<&Bitmap>, fallback: impl FnOnce
     )
     .children(|ui| {
         if let Some(image) = image {
-            ui.image(image)
-                .size(cpui::Sizing::Percent(1.0), cpui::Sizing::Percent(1.0));
+            // Percent sizing (rather than `.fill()`) is required here: a growing
+            // child cannot shrink below the bitmap's intrinsic height, which would
+            // stretch and clip the preview inside the fixed-aspect frame.
+            ui.container(
+                cpui::Style::default()
+                    .w(cpui::Sizing::Percent(1.0))
+                    .h(cpui::Sizing::Percent(1.0))
+                    .opacity(fade),
+            )
+            .children(|ui| {
+                ui.image(image)
+                    .size(cpui::Sizing::Percent(1.0), cpui::Sizing::Percent(1.0));
+            });
+        } else if loading {
+            ui.row()
+                .fill()
+                .justify_center()
+                .items_center()
+                .children(|ui| {
+                    ui.skeleton().fill();
+                });
         } else {
             ui.row()
                 .fill()
@@ -214,27 +259,61 @@ pub fn map_icon(name: &str) -> IconName {
     }
 }
 
-/// Emits a built-in icon at the requested size and color. CPUI sizes icons
-/// from the inherited text size, so a zero-gap row carries the size.
+/// Emits a built-in icon at the requested size and color.
 pub fn icon(ui: &mut Ui, name: &str, size: f32, color: Color) {
-    ui.row()
-        .gap(0)
-        .text_size((size - 2.0).max(1.0))
-        .text_color(color)
-        .children(|ui| {
-            ui.icon(map_icon(name));
-        });
+    ui.icon(map_icon(name)).size(size).text_color(color);
 }
 
-/// A borderless icon button; returns true when clicked.
-pub fn icon_button(ui: &mut Ui, name: &str, tooltip: impl Into<String>) -> bool {
-    let tooltip = tooltip.into();
-    ui.button("")
+/// A borderless icon button; returns true when clicked. The visible label stays
+/// the accessible name of the button, as CPUI recommends for icon-only buttons.
+pub fn icon_button(ui: &mut Ui, name: &str, label: impl Into<String>) -> bool {
+    let label = label.into();
+    ui.button(label.clone())
         .ghost()
         .icon(map_icon(name))
-        .tooltip(tooltip.clone())
-        .aria_label(tooltip)
+        .icon_only()
+        .tooltip(label)
         .clicked()
+}
+
+/// A small circular colour swatch as an `IconSource`, cached per colour so the
+/// segmented controls can show accent dots without allocating every frame.
+pub fn dot_bitmap(color: Color) -> Bitmap {
+    thread_local! {
+        static CACHE: RefCell<HashMap<u32, Bitmap>> = RefCell::new(HashMap::new());
+    }
+    let key = ((color.a.clamp(0.0, 1.0) * 255.0) as u32) << 24
+        | ((color.r.clamp(0.0, 1.0) * 255.0) as u32) << 16
+        | ((color.g.clamp(0.0, 1.0) * 255.0) as u32) << 8
+        | (color.b.clamp(0.0, 1.0) * 255.0) as u32;
+    CACHE.with(|cache| {
+        if let Some(bitmap) = cache.borrow().get(&key) {
+            return bitmap.clone();
+        }
+        const SIZE: usize = 16;
+        const CENTER: f32 = 7.5;
+        const RADIUS: f32 = 5.0;
+        let mut rgba = vec![0u8; SIZE * SIZE * 4];
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let dx = x as f32 - CENTER;
+                let dy = y as f32 - CENTER;
+                let distance = (dx * dx + dy * dy).sqrt();
+                let coverage = (RADIUS + 0.5 - distance).clamp(0.0, 1.0);
+                if coverage <= 0.0 {
+                    continue;
+                }
+                let i = (y * SIZE + x) * 4;
+                rgba[i] = (color.r * 255.0) as u8;
+                rgba[i + 1] = (color.g * 255.0) as u8;
+                rgba[i + 2] = (color.b * 255.0) as u8;
+                rgba[i + 3] = (color.a * coverage * 255.0) as u8;
+            }
+        }
+        let bitmap = Bitmap::from_rgba(SIZE as u32, SIZE as u32, rgba).expect("dot bitmap");
+        cache.borrow_mut().insert(key, bitmap.clone());
+        bitmap
+    })
 }
 
 pub fn avatar(
@@ -242,20 +321,50 @@ pub fn avatar(
     avatars: &HashMap<String, cpui::Bitmap>,
     person: &Person,
     size: f32,
-    _show_dot: bool,
+    show_dot: bool,
 ) -> Response {
     let image = avatars.get(&person.id).cloned();
     let name = crate::ui::rtf::plain_text(&person.display_name);
     let tint = theme::avatar_tint(&person.id);
-    let mut a = ui
-        .avatar(name)
-        .size(size)
-        .bg(tint)
-        .text_color(theme::c(theme::TEXT));
-    if let Some(bitmap) = image.as_ref() {
-        a = a.image(bitmap);
+    let build = |ui: &mut Ui<'_>| {
+        let foreground = ui.theme().foreground;
+        let mut a = ui.avatar(name).size(size).bg(tint).text_color(foreground);
+        if let Some(bitmap) = image.as_ref() {
+            a = a.image(bitmap);
+        }
+        a.response()
+    };
+    if !show_dot {
+        return build(ui);
     }
-    a.response()
+    let t = ui.theme();
+    let color = theme::presence_color(person.presence.as_ref());
+    let dot = (size * 0.3).clamp(8.0, 16.0);
+    let ring = if size >= 48.0 { 2.5 } else { 2.0 };
+    let (response, _) = ui
+        .container(
+            cpui::Style::default()
+                .w(size)
+                .h(size)
+                .justify_center()
+                .items_center(),
+        )
+        .children_with_response(|ui| {
+            let response = build(ui);
+            ui.container(
+                cpui::Style::default()
+                    .w(dot)
+                    .h(dot)
+                    .rounded(999.0)
+                    .bg(color)
+                    .border(ring, t.background)
+                    .absolute()
+                    .bottom(0)
+                    .right(0),
+            );
+            response
+        });
+    response
 }
 
 pub fn section_label(ui: &mut Ui, text: &str) {
@@ -269,101 +378,13 @@ pub fn section_label(ui: &mut Ui, text: &str) {
 /// A compact choice chip used for filters, tabs and option groups. Selected
 /// chips use a quiet accent tint instead of a solid primary fill so they do
 /// not compete with the page's main action button.
-pub fn choice_button(ui: &mut Ui, label: impl Into<String>, selected: bool) -> bool {
-    choice_button_with_dot(ui, label.into(), selected, None)
-}
-
-pub fn choice_button_with_dot(
-    ui: &mut Ui,
-    label: impl Into<String>,
-    selected: bool,
-    dot: Option<Color>,
-) -> bool {
-    let t = ui.theme();
-    let bg = if selected { t.muted } else { t.background };
-    let border = if selected {
-        t.accent.alpha(0.38)
-    } else {
-        t.border
-    };
-    let fg = if selected {
-        t.foreground
-    } else {
-        t.muted_foreground
-    };
-    let hover_bg = t.muted;
-    let label = label.into();
-    let (_, response) = ui
-        .row()
-        .h(30)
-        .px(10)
-        .gap(6)
-        .items_center()
-        .rounded(8.0)
-        .bg(bg)
-        .border(1, border)
-        .hover(move |s| s.bg(hover_bg))
-        .children_with_response(|ui| {
-            if let Some(dot) = dot {
-                ui.container(cpui::Style::default().w(9).h(9).rounded(999.0).bg(dot));
-            }
-            ui.text(label).text_sm().text_color(fg);
-        });
-    response.clicked()
-}
-
-pub fn badge_text(tone: &str, ui: &mut Ui, text: &str) {
-    match tone {
-        "success" => {
-            ui.badge(text).success();
-        }
-        "danger" => {
-            ui.badge(text).danger();
-        }
-        "warning" => {
-            ui.badge(text).warning();
-        }
-        _ => {
-            ui.badge(text);
-        }
-    }
-}
 
 pub fn divider_h(ui: &mut Ui) {
-    let t = ui.theme();
-    ui.container(cpui::Style::row().w_fill().h(1).bg(t.border));
+    ui.separator();
 }
 
 /// A full-width secondary navigation row. Selected rows stay neutral and rely
 /// on the accent icon/text plus a slim indicator rather than a solid fill.
-pub fn menu_choice(ui: &mut Ui, label: impl Into<String>, selected: bool) -> bool {
-    let t = ui.theme();
-    let bg = if selected { t.muted } else { t.background };
-    let hover_bg = t.muted;
-    let fg = if selected {
-        t.foreground
-    } else {
-        t.muted_foreground
-    };
-    let label = label.into();
-    let (_, response) = ui
-        .row()
-        .w_fill()
-        .h(32)
-        .px(8)
-        .gap(7)
-        .items_center()
-        .rounded(6.0)
-        .bg(bg)
-        .hover(move |s| s.bg(hover_bg))
-        .children_with_response(|ui| {
-            if selected {
-                ui.container(cpui::Style::default().w(3).h(14).rounded(2.0).bg(t.accent));
-            }
-            ui.text(label).text_sm().text_color(fg);
-        });
-    response.clicked()
-}
 
 /// A settings row with a right-aligned switch and a visible label.
 pub fn switch_row(ui: &mut Ui, label: impl Into<String>, value: &mut bool) -> bool {
@@ -382,4 +403,71 @@ pub fn switch_row(ui: &mut Ui, label: impl Into<String>, value: &mut bool) -> bo
             }
         });
     changed
+}
+
+#[cfg(test)]
+mod card_media_tests {
+    use super::*;
+    use cpui::{App, Context, Offscreen, Theme, Ui};
+
+    /// A 100 px square centered in a wide transparent bitmap.
+    fn square_bitmap() -> Bitmap {
+        let (w, h) = (320u32, 180u32);
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 40..140 {
+            for x in 110..210 {
+                let i = ((y * w + x) * 4) as usize;
+                pixels[i] = 255;
+                pixels[i + 3] = 255;
+            }
+        }
+        Bitmap::from_rgba(w, h, pixels).unwrap()
+    }
+
+    struct Card {
+        bitmap: Bitmap,
+    }
+
+    impl App for Card {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            ui.column().w(300).children(|ui| {
+                card_shell(ui, false, |ui| {
+                    card_media_state(ui, Some(&self.bitmap), false, |_| {});
+                    ui.text("item");
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn card_media_preserves_bitmap_aspect() {
+        let source = square_bitmap();
+        let bitmap = contain_bitmap(&source, CARD_MEDIA_ASPECT);
+        let mut target = Offscreen::new(360.0, 320.0, 1.0).unwrap();
+        let mut ctx = Context::new(Theme::dark());
+        let mut app = Card { bitmap };
+        ctx.frame(&mut target, &mut app);
+        let snap = target.snapshot();
+        let mut min = (u32::MAX, u32::MAX);
+        let mut max = (0u32, 0u32);
+        for y in 0..snap.height {
+            for x in 0..snap.width {
+                let p = snap.pixels[(y * snap.width + x) as usize];
+                let (r, g, b) = ((p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff);
+                if r > 200 && g < 50 && b < 50 {
+                    min.0 = min.0.min(x);
+                    min.1 = min.1.min(y);
+                    max.0 = max.0.max(x);
+                    max.1 = max.1.max(y);
+                }
+            }
+        }
+        assert!(min.0 != u32::MAX, "bitmap was not drawn");
+        let drawn_w = (max.0 - min.0 + 1) as f32;
+        let drawn_h = (max.1 - min.1 + 1) as f32;
+        assert!(
+            (drawn_w / drawn_h - 1.0).abs() < 0.03,
+            "square content stretched: {drawn_w} x {drawn_h}"
+        );
+    }
 }

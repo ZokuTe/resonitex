@@ -702,6 +702,10 @@ game-migration-phrase-mismatch = The confirmation text does not match.
 appearance-window-group = Window
 appearance-close-action = When closing the window
 appearance-close-action-description = Keep Resonitex running in the system tray, or quit when the window closes.
+appearance-window-frame-description = Draw the app's own title bar, or let the desktop decorate the window. System decorations follow desktop rules and can be hidden by the window manager.
+appearance-window-frame-auto = Follow desktop
+appearance-window-frame-custom = App frame
+appearance-window-frame-system = System decorations
 appearance-close-quit = Quit
 appearance-close-tray = Close to tray
 tray-show = Show Resonitex
@@ -848,3 +852,26 @@ login-show-password = Show password
 login-hide-password = Hide password
 common-copy-path = Copy path
 contacts-subtitle = Friends, requests and blocking
+
+file-dialog-unavailable = The system could not open a file dialog.
+
+# Status bar online friends
+status-online-friends = Online friends: { $count }
+
+# Appearance status bar settings
+appearance-statusbar-group = Status bar
+appearance-friend-online-threshold = Online friends count
+appearance-friend-online-threshold-description = Choose which presence statuses count as online in the status bar. Choosing a more available status counts fewer friends.
+
+# Theme palette and window opacity
+appearance-palette-group = Color theme
+appearance-palette-description = Choose a built-in palette or add your own JSON theme files to the folder below.
+appearance-palette-custom-hint = Custom themes: { $path }
+appearance-palette-open-folder = Open theme folder
+appearance-palette-reload = Reload themes
+appearance-window-opacity = Window transparency
+appearance-window-opacity-description = Make only the outermost window backdrop translucent. Panels and text stay opaque; 0% is fully opaque.
+
+# Background card opacity
+appearance-panel-opacity = Background card transparency
+appearance-panel-opacity-description = Make the sidebar and main content background cards translucent. 0% is fully opaque.
