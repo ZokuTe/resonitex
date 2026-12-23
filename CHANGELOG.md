@@ -2,6 +2,17 @@
 
 Notable changes for each release. Entries are written in English.
 
+## v1.0.0-beta.1 - 2026-12-23
+
+- Rebuilt the interface on CPUI with a responsive three-pane layout, native widgets, keyboard shortcuts, accessible controls, localized built-in UI and native file dialogs.
+- Added switchable colour themes: Flexoki, Rosé Pine (Main/Moon/Dawn), Tokyo Night (Night/Storm/Day), Catppuccin (Mocha/Macchiato/Frappé/Latte), Nord, Iceberg, Vague, One Dark Pro (plus Darker/Vivid/Vaporwave/Light) and Monokai Pro (plus Classic/Light/Octagon/Machine/Ristretto/Spectrum), with custom JSON themes loaded from `~/.config/resonitex/themes/`.
+- Added independent 0–100% transparency sliders for the window backdrop and background cards, a configurable online-friend status threshold, and a status bar showing username, inventory usage and online friends.
+- Improved performance with cached filtered views, virtualized lists and grids, cached rich-text parsing, visible-only thumbnail loading and a faster interactive panorama renderer.
+- Moved media decoding, resizing, hashing and cache I/O to background workers, with a session-scoped disk cache for decoded media.
+- Redesigned the mods page with header filters, cleaner rows and a detail pane, and moved manifest, store and hashing work off async workers.
+- Polished inventory navigation, card aspect handling, chats, contacts, worlds, activity, status and settings layouts.
+- Added `cpui-test` harness tests for accessibility, navigation, responsive layout and all main pages.
+
 ## v0.2.0-rc.2 - 2026-12-18
 
 - Replaced the retired RedX discovery source with ResDex, including ResDex
