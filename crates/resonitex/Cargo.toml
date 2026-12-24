@@ -47,3 +47,9 @@ hound = "3.5.1"
 
 [dev-dependencies]
 cpui-test = "0.4.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
+libc = "0.2"

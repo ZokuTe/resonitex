@@ -3839,6 +3839,7 @@ dependencies = [
  "hound",
  "image",
  "keyring",
+ "libc",
  "notify",
  "notify-rust",
  "open",
@@ -3859,6 +3860,7 @@ dependencies = [
  "unic-langid",
  "unicode-segmentation",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

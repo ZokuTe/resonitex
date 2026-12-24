@@ -7,6 +7,7 @@ Notable changes for each release. Entries are written in English.
 - Redesigned the sign-in page with a two-pane layout that matches the rest of the app, inline field validation, a keyboard-accessible password reveal, clearer focus and error handling, and improved text contrast across themes.
 - Session tokens are now stored in the operating system credential store (macOS Keychain, Windows Credential Manager, or Secret Service on Linux/BSD), migrating existing plaintext tokens from `prefs.json` automatically. If the keyring is unavailable, Resonitex falls back to `prefs.json`. **You may need to sign in again after updating**, especially if the system keyring is locked or unavailable.
 - Release builds now use full LTO, a single codegen unit and symbol stripping for smaller, faster binaries.
+- Stale temporary media cache directories from crashed sessions are now cleaned up on Windows and macOS, matching Linux.
 
 ## v1.0.0-beta.1 - 2026-12-23
 
