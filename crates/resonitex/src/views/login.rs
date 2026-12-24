@@ -1,155 +1,292 @@
-use cpui::{Style, Ui};
+use cpui::{CursorIcon, Ui};
 
-use crate::state::Root;
+use crate::state::{LoginField, Root};
 use crate::theme;
+use crate::ui::widgets::{icon, map_icon, pane_style};
 
 impl Root {
     pub(crate) fn render_login(&mut self, ui: &mut Ui<'_>) {
         let busy = self.login_busy;
         let error = self.login_error.clone();
+        let error_field = self.login_error_field;
         let show_totp = self.show_totp;
         let show_password = self.show_password;
         let app_name = self.l10n.text("app-name");
         let tagline = self.l10n.text("app-tagline");
-        let footer = self
-            .l10n
-            .text_with("app-footer", &[("version", env!("CARGO_PKG_VERSION"))]);
+        let title = self.l10n.text("login-heading");
+        let subtitle = self.l10n.text("login-subtitle");
+        let intro = self.l10n.text("login-intro");
+        let disclaimer = self.l10n.text("app-disclaimer");
+        let features = [
+            ("chat", self.l10n.text("login-feature-messages")),
+            ("users", self.l10n.text("login-feature-contacts")),
+            ("inbox", self.l10n.text("login-feature-inventory")),
+            ("package", self.l10n.text("login-feature-mods")),
+        ];
+        let username_error = error
+            .clone()
+            .filter(|_| error_field == Some(LoginField::Username));
+        let password_error = error
+            .clone()
+            .filter(|_| error_field == Some(LoginField::Password));
+        let totp_error = error
+            .clone()
+            .filter(|_| error_field == Some(LoginField::Totp));
+        let general_error = error.filter(|_| error_field.is_none());
 
         let t = ui.theme();
+        let secondary = theme::readable_secondary(&t);
         let (_, window_h) = ui.window_size();
-        ui.column().fill().p(12).children(|ui| {
-            ui.container(
-                Style::column()
-                    .fill()
-                    .rounded(12.0)
-                    .bg(theme::panel_bg(&t))
-                    .overflow_hidden(),
-            )
-            .children(|ui| {
-                ui.scroll().fill().children(|ui| {
-                    ui.column()
-                        .w_fill()
-                        .min_h((window_h - 90.0).max(0.0))
-                        .justify_center()
-                        .items_center()
-                        .children(|ui| {
+        let chrome = if self.prefs.uses_system_decorations() {
+            36.0
+        } else {
+            78.0
+        };
+        let body_h = (window_h - chrome).max(0.0);
+        let top_pad = ((body_h - 420.0) * 0.5).clamp(16.0, 160.0);
+        let compact = ui.available_width() < 860.0;
+
+        ui.row().fill().min_h(0).gap(6).children(|ui| {
+            if !compact {
+                ui.container(pane_style(&t).w(360)).children(|ui| {
+                    ui.scroll().fill().children(|ui| {
+                        ui.column()
+                            .w_fill()
+                            .px(28)
+                            .pt(top_pad)
+                            .pb(16)
+                            .gap(16)
+                            .children(|ui| {
+                                ui.column().w_fill().gap(4).children(|ui| {
+                                    ui.text(app_name.clone()).text_size(21.0).font_semibold();
+                                    ui.text(tagline).text_size(12.5).text_color(secondary);
+                                });
+                                ui.separator();
+                                ui.text(intro).text_size(12.5).text_color(secondary);
+                                ui.column().w_fill().gap(9).children(|ui| {
+                                    for (icon_name, label) in features {
+                                        ui.row().items_center().gap(8).children(|ui| {
+                                            icon(ui, icon_name, 14.0, t.accent);
+                                            ui.text(label).text_size(12.2).text_color(t.foreground);
+                                        });
+                                    }
+                                });
+                            });
+                    });
+                });
+            }
+
+            ui.container(pane_style(&t).w_fill().min_w(0))
+                .children(|ui| {
+                    ui.scroll().fill().children(|ui| {
+                        ui.row().w_fill().justify_center().children(|ui| {
                             ui.column()
-                                .w(380)
-                                .p(28)
-                                .gap(16)
-                                .rounded(12.0)
-                                .bg(t.surface)
-                                .border(1, t.border)
+                                .w_fill()
+                                .max_w(460)
+                                .px(30)
+                                .pt(top_pad)
+                                .pb(28)
+                                .gap(18)
                                 .children(|ui| {
-                                    ui.column().gap(6).items_center().children(|ui| {
-                                        ui.container(
-                                            Style::row()
-                                                .w(48)
-                                                .h(48)
-                                                .rounded(14.0)
-                                                .bg(t.accent)
-                                                .justify_center()
-                                                .items_center(),
-                                        )
-                                        .children(|ui| {
-                                            ui.text("R")
-                                                .font_bold()
-                                                .text_color(t.accent_foreground)
-                                                .text_size(21.0);
-                                        });
-                                        ui.text(app_name.clone()).text_size(23.0).font_semibold();
-                                        ui.text(tagline.clone()).text_size(12.5).muted();
+                                    ui.column().w_fill().gap(4).children(|ui| {
+                                        ui.text(title.clone()).text_size(24.0).font_semibold();
+                                        ui.text(subtitle.clone())
+                                            .text_size(12.5)
+                                            .text_color(secondary);
                                     });
 
+                                    let mut focus_password = false;
+                                    let mut submit_from_username = false;
+                                    let mut username_response = None;
+                                    let mut password_response = None;
                                     ui.column().w_fill().gap(14).children(|ui| {
-                                        ui.column().w_fill().gap(6).children(|ui| {
-                                            let username_label = self.l10n.text("login-username");
-                                            ui.text(username_label.clone()).text_size(12.5).muted();
-                                            let submitted = ui
-                                                .text_input(&mut self.username_input)
-                                                .placeholder("name@example.com")
-                                                .aria_label(username_label)
-                                                .autofocus()
-                                                .submitted();
-                                            if submitted {
-                                                self.login_error = None;
-                                            }
-                                        });
-                                        ui.column().w_fill().gap(6).children(|ui| {
-                                            let password_label = self.l10n.text("login-password");
-                                            ui.text(password_label.clone()).text_size(12.5).muted();
-                                            let mut submitted_pw = false;
-                                            ui.row().w_fill().gap(6).items_center().children(
-                                                |ui| {
-                                                    let mut field = ui
-                                                        .text_input(&mut self.password_input)
-                                                        .placeholder("••••••••")
-                                                        .aria_label(password_label.as_str());
-                                                    if !show_password {
-                                                        field = field.password();
-                                                    }
-                                                    let response = field.response();
-                                                    if response.submitted() {
-                                                        submitted_pw = true;
-                                                    }
-                                                    let (eye, tip) = if show_password {
-                                                        (
-                                                            "eye",
-                                                            self.l10n.text("login-hide-password"),
-                                                        )
-                                                    } else {
-                                                        (
-                                                            "eye",
-                                                            self.l10n.text("login-show-password"),
-                                                        )
-                                                    };
-                                                    let _ = eye;
-                                                    if crate::ui::widgets::icon_button(
-                                                        ui, "eye", tip,
-                                                    ) {
-                                                        self.show_password = !show_password;
-                                                    }
-                                                },
-                                            );
-                                            if submitted_pw {
-                                                if self.username_input.trim().is_empty() {
-                                                    self.login_error = Some(
-                                                        self.l10n
-                                                            .text("login-error-username-first"),
-                                                    );
-                                                } else {
-                                                    self.submit_login();
+                                        let username_label = self.l10n.text("login-username");
+                                        let autofocus_username =
+                                            self.username_input.trim().is_empty();
+                                        let response = ui
+                                            .field(username_label)
+                                            .when_some(username_error.as_deref(), |field, err| {
+                                                field.error(err)
+                                            })
+                                            .children(|ui| {
+                                                let mut input = ui
+                                                    .text_input(&mut self.username_input)
+                                                    .disabled(busy);
+                                                if autofocus_username {
+                                                    input = input.autofocus();
                                                 }
+                                                input.response()
+                                            });
+                                        username_response = Some(response);
+                                        if response.changed() {
+                                            self.clear_login_error();
+                                        }
+                                        if response.submitted() {
+                                            if self.password_input.is_empty() {
+                                                focus_password = true;
+                                            } else {
+                                                submit_from_username = true;
                                             }
-                                        });
+                                        }
+
+                                        let password_label = self.l10n.text("login-password");
+                                        let password_placeholder =
+                                            self.l10n.text("login-password-placeholder");
+                                        let password_invalid = password_error.is_some();
+                                        let password_border =
+                                            if password_invalid { t.danger } else { t.border };
+                                        let hover_border = if password_invalid {
+                                            t.danger
+                                        } else {
+                                            t.border.mix(t.border_strong, 1.0)
+                                        };
+                                        let focus_border =
+                                            if password_invalid { t.danger } else { t.accent };
+                                        let focus_ring = if password_invalid {
+                                            t.danger.alpha(t.ring.a)
+                                        } else {
+                                            t.ring
+                                        };
+                                        let eye_tip = if show_password {
+                                            self.l10n.text("login-hide-password")
+                                        } else {
+                                            self.l10n.text("login-show-password")
+                                        };
+                                        let eye_icon =
+                                            if show_password { "eye-off" } else { "eye" };
+                                        let mut toggle_password = false;
+                                        let response = ui
+                                            .field(password_label)
+                                            .when_some(password_error.as_deref(), |field, err| {
+                                                field.error(err)
+                                            })
+                                            .children(|ui| {
+                                                let mut eye_hovered = false;
+                                                let (input_response, field_box) = ui
+                                                    .row()
+                                                    .w_fill()
+                                                    .h(t.control_height)
+                                                    .px(8)
+                                                    .gap(4)
+                                                    .items_center()
+                                                    .rounded(t.radius)
+                                                    .bg(t.surface)
+                                                    .border(1, password_border)
+                                                    .hover(move |style| {
+                                                        style.border(1, hover_border)
+                                                    })
+                                                    .focus_within(move |style| {
+                                                        style
+                                                            .border(1, focus_border)
+                                                            .ring(3, focus_ring)
+                                                    })
+                                                    .children_with_response(|ui| {
+                                                        let mut input = ui
+                                                            .text_input(&mut self.password_input)
+                                                            .placeholder(password_placeholder)
+                                                            .unframed()
+                                                            .disabled(busy);
+                                                        if !show_password {
+                                                            input = input.password();
+                                                        }
+                                                        let input_response = input.response();
+                                                        let eye = ui
+                                                            .button(eye_tip.clone())
+                                                            .ghost()
+                                                            .small()
+                                                            .icon(map_icon(eye_icon))
+                                                            .icon_only()
+                                                            .tooltip(eye_tip.clone())
+                                                            .disabled(busy)
+                                                            .response();
+                                                        eye_hovered = eye.hovered();
+                                                        if eye.clicked() {
+                                                            toggle_password = true;
+                                                        }
+                                                        input_response
+                                                    });
+                                                if field_box.clicked() {
+                                                    ui.focus(&input_response);
+                                                }
+                                                if field_box.hovered() && !eye_hovered {
+                                                    ui.set_cursor(CursorIcon::Text);
+                                                }
+                                                input_response
+                                            });
+                                        password_response = Some(response);
+                                        if focus_password {
+                                            ui.focus(&response);
+                                        }
+                                        if submit_from_username {
+                                            self.submit_login();
+                                        }
+                                        if toggle_password {
+                                            self.show_password = !show_password;
+                                        }
+                                        if response.changed() {
+                                            self.clear_login_error();
+                                        }
+                                        if response.submitted() {
+                                            if self.username_input.trim().is_empty() {
+                                                self.login_field_error(
+                                                    "login-error-username-first",
+                                                    LoginField::Username,
+                                                );
+                                            } else {
+                                                self.submit_login();
+                                            }
+                                        }
                                     });
 
+                                    let mut totp_response = None;
                                     if show_totp {
-                                        ui.column().w_fill().gap(6).children(|ui| {
-                                            let totp_label = self.l10n.text("login-totp");
-                                            ui.text(totp_label.clone()).text_size(12.5).muted();
-                                            if ui
-                                                .text_input(&mut self.totp_input)
-                                                .placeholder("123456")
-                                                .aria_label(totp_label)
-                                                .submitted()
-                                            {
-                                                self.submit_login_direct();
-                                            }
-                                            ui.text(self.l10n.text("login-totp-hint"))
-                                                .text_size(11.5)
-                                                .muted();
-                                        });
+                                        let totp_label = self.l10n.text("login-totp");
+                                        let totp_hint = self.l10n.text("login-totp-hint");
+                                        let response = ui
+                                            .field(totp_label)
+                                            .description(totp_hint)
+                                            .when_some(totp_error.as_deref(), |field, err| {
+                                                field.error(err)
+                                            })
+                                            .children(|ui| {
+                                                ui.text_input(&mut self.totp_input)
+                                                    .max_length(6)
+                                                    .autofocus()
+                                                    .disabled(busy)
+                                                    .response()
+                                            });
+                                        if response.changed() {
+                                            self.clear_login_error();
+                                        }
+                                        if response.submitted() {
+                                            self.submit_login();
+                                        }
+                                        totp_response = Some(response);
+                                        if ui
+                                            .button(self.l10n.text("login-use-password"))
+                                            .link()
+                                            .small()
+                                            .disabled(busy)
+                                            .clicked()
+                                        {
+                                            self.show_totp = false;
+                                            self.totp_input.clear();
+                                            self.clear_login_error();
+                                            self.login_focus = Some(LoginField::Password);
+                                        }
                                     } else if ui
                                         .button(self.l10n.text("login-use-totp"))
-                                        .ghost()
+                                        .link()
                                         .small()
+                                        .disabled(busy)
                                         .clicked()
                                     {
                                         self.show_totp = true;
+                                        self.clear_login_error();
+                                        self.login_focus = Some(LoginField::Totp);
                                     }
 
-                                    if let Some(error) = error {
+                                    if let Some(error) = general_error {
                                         ui.alert(error).danger();
                                     }
 
@@ -161,16 +298,34 @@ impl Root {
                                     if ui.button(label).primary().w_fill().loading(busy).clicked() {
                                         self.submit_login();
                                     }
-                                    ui.text(self.l10n.text("app-disclaimer"))
-                                        .text_size(11.5)
-                                        .muted();
+                                    ui.text(disclaimer).text_size(11.5).text_color(secondary);
+
+                                    if let Some(target) = self.login_focus {
+                                        match target {
+                                            LoginField::Username => {
+                                                if let Some(response) = &username_response {
+                                                    ui.focus(response);
+                                                    self.login_focus = None;
+                                                }
+                                            }
+                                            LoginField::Password => {
+                                                if let Some(response) = &password_response {
+                                                    ui.focus(response);
+                                                    self.login_focus = None;
+                                                }
+                                            }
+                                            LoginField::Totp => {
+                                                if let Some(response) = &totp_response {
+                                                    ui.focus(response);
+                                                    self.login_focus = None;
+                                                }
+                                            }
+                                        }
+                                    }
                                 });
-                            ui.row().w_fill().justify_center().pb(18).children(|ui| {
-                                ui.text(footer).text_size(11.0).muted();
-                            });
                         });
+                    });
                 });
-            });
         });
     }
 }

@@ -1283,9 +1283,87 @@ fn luminance_hex(hex: u32) -> f32 {
     0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
 }
 
+fn contrast_ratio(a: u32, b: u32) -> f32 {
+    let (la, lb) = (luminance_hex(a), luminance_hex(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+fn readable_on(fg: u32, background: u32, refs: &[u32]) -> u32 {
+    let worst = |candidate: u32| {
+        refs.iter().fold(f32::INFINITY, |worst, reference| {
+            worst.min(contrast_ratio(candidate, *reference))
+        })
+    };
+    if worst(fg) >= 4.5 {
+        return fg;
+    }
+    let target = if luminance_hex(background) < 0.5 {
+        0xffffff
+    } else {
+        0x000000
+    };
+    let mut best = fg;
+    for step in 1..=32 {
+        let candidate = mix_hex(fg, target, step as f32 / 32.0);
+        best = candidate;
+        if worst(candidate) >= 4.5 {
+            return candidate;
+        }
+    }
+    best
+}
+
+/// Keeps secondary text readable on the window and card backgrounds.
+fn readable_muted(fg: u32, background: u32, frame: u32, surface: u32) -> u32 {
+    readable_on(fg, background, &[background, frame, surface])
+}
+
+fn luminance_color(color: Color) -> f32 {
+    let channel = |value: f32| {
+        if value <= 0.03928 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
+}
+
+fn contrast_color(a: Color, b: Color) -> f32 {
+    let (la, lb) = (luminance_color(a), luminance_color(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Secondary copy derived from foreground/background with a 4.5:1 floor.
+pub fn readable_secondary(theme: &Theme) -> Color {
+    let base = theme.foreground.mix(theme.background, 0.28);
+    let frame = frame_color(theme);
+    let worst = |candidate: Color| {
+        contrast_color(candidate, theme.background)
+            .min(contrast_color(candidate, theme.surface))
+            .min(contrast_color(candidate, frame))
+    };
+    if worst(base) >= 4.5 {
+        return base;
+    }
+    let mut result = base;
+    for step in 1..=20 {
+        let candidate = base.mix(theme.foreground, step as f32 / 20.0);
+        result = candidate;
+        if worst(candidate) >= 4.5 {
+            return candidate;
+        }
+    }
+    result
+}
+
 fn build_theme(palette: &Palette, _dark: bool, accent: Accent) -> Theme {
     let dark = luminance_hex(palette.background) < 0.5;
-    let accent_hex = accent.hue(palette);
+    let accent_hex = readable_on(
+        accent.hue(palette),
+        palette.background,
+        &[palette.background, palette.frame(dark), palette.surface],
+    );
     let accent_color = Color::hex(accent_hex);
     let base = if dark { Theme::dark() } else { Theme::light() };
     let mut t = base
@@ -1297,20 +1375,30 @@ fn build_theme(palette: &Palette, _dark: bool, accent: Accent) -> Theme {
     t.surface = Color::hex(palette.surface);
     t.muted = Color::hex(palette.muted);
     t.foreground = Color::hex(palette.foreground);
-    t.muted_foreground = Color::hex(palette.muted_foreground);
+    t.muted_foreground = Color::hex(readable_muted(
+        palette.muted_foreground,
+        palette.background,
+        palette.frame(dark),
+        palette.surface,
+    ));
     t.border = Color::hex(palette.border);
     t.border_strong = Color::hex(palette.border_strong);
     t.accent = accent_color;
     t.secondary = Color::hex(palette.muted);
     t.secondary_foreground = Color::hex(palette.foreground);
-    t.danger = Color::hex(palette.red);
-    t.danger_hover = Color::hex(mix_hex(
+    let danger = readable_on(
         palette.red,
+        palette.background,
+        &[palette.background, palette.frame(dark), palette.surface],
+    );
+    t.danger = Color::hex(danger);
+    t.danger_hover = Color::hex(mix_hex(
+        danger,
         if dark { 0xffffff } else { 0x000000 },
         0.16,
     ));
-    t.danger_active = Color::hex(mix_hex(palette.red, 0x000000, 0.16));
-    t.danger_foreground = Color::hex(contrast_hex(palette.red));
+    t.danger_active = Color::hex(mix_hex(danger, 0x000000, 0.16));
+    t.danger_foreground = Color::hex(contrast_hex(danger));
     t.success = Color::hex(palette.green);
     t.success_foreground = Color::hex(contrast_hex(palette.green));
     t.warning = Color::hex(palette.orange);

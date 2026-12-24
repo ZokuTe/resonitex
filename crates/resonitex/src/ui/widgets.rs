@@ -216,6 +216,7 @@ pub fn map_icon(name: &str) -> IconName {
         "edit" => IconName::Edit,
         "external" => IconName::ExternalLink,
         "eye" => IconName::Eye,
+        "eye-off" => IconName::EyeOff,
         "file" => IconName::File,
         "folder" => IconName::Folder,
         "folder-plus" => IconName::FolderPlus,

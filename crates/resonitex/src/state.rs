@@ -826,6 +826,13 @@ pub(crate) struct VisibleSessionsCache {
     pub sessions: Arc<Vec<Session>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoginField {
+    Username,
+    Password,
+    Totp,
+}
+
 pub struct Root {
     pub(crate) screen: Screen,
     pub(crate) window_active: bool,
@@ -1060,6 +1067,8 @@ pub struct Root {
 
     pub(crate) login_busy: bool,
     pub(crate) login_error: Option<String>,
+    pub(crate) login_error_field: Option<LoginField>,
+    pub(crate) login_focus: Option<LoginField>,
     pub(crate) show_totp: bool,
     pub(crate) show_password: bool,
     pub(crate) dialog: Dialog,
@@ -1136,6 +1145,11 @@ impl Root {
         let game_launch = prefs.game_launch.clone();
         let manifest_value = prefs.mods_manifest_url.clone().unwrap_or_default();
         let extra_value = game_launch.extra.clone();
+        let initial_login_focus = Some(if prefs.last_username.trim().is_empty() {
+            LoginField::Username
+        } else {
+            LoginField::Password
+        });
         let mut root = Self {
             screen,
             window_active: false,
@@ -1395,6 +1409,8 @@ impl Root {
             game_migration_phrase: String::new(),
             login_busy: false,
             login_error: None,
+            login_error_field: None,
+            login_focus: initial_login_focus,
             show_totp: false,
             show_password: false,
             dialog: Dialog::None,
@@ -1978,9 +1994,7 @@ impl Root {
             } => {
                 self.login_busy = false;
                 self.login_error = None;
-                self.password_input.clear();
-                self.totp_input.clear();
-                self.show_totp = false;
+                self.reset_login_form();
                 self.prefs.set_auth(&user_id, &token, &username);
                 self.store = Store::open(user_db_path(&user_id)).ok();
                 self.me_id = user_id;
@@ -2010,17 +2024,28 @@ impl Root {
             net::Event::LoginFailed(error) => {
                 self.login_busy = false;
                 let raw = error.to_string().to_ascii_lowercase();
-                self.show_totp =
+                let totp_related =
                     raw.contains("totp") || raw.contains("2fa") || raw.contains("two-factor");
+                if totp_related {
+                    self.show_totp = true;
+                    self.totp_input.clear();
+                    self.login_focus = Some(LoginField::Totp);
+                }
                 self.login_error = Some(self.login_error_text(&error));
+                self.login_error_field = totp_related.then_some(LoginField::Totp);
             }
             net::Event::LoggedOut => {
+                let was_signed_in = self.screen != Screen::Login;
                 self.prefs.clear_auth();
                 self.reset_data();
                 self.store = None;
                 self.screen = Screen::Login;
                 self.conn = ConnState::Offline;
-                self.login_error = Some(self.l10n.text("login-error-session-expired"));
+                self.login_busy = false;
+                self.reset_login_form();
+                if was_signed_in {
+                    self.login_error = Some(self.l10n.text("login-error-session-expired"));
+                }
                 self.banner = None;
             }
             net::Event::Me(user) => {
@@ -4948,41 +4973,43 @@ impl Root {
         }
     }
 
+    pub(crate) fn login_field_error(&mut self, key: &str, field: LoginField) {
+        self.login_error = Some(self.l10n.text(key));
+        self.login_error_field = Some(field);
+        self.login_focus = Some(field);
+    }
+
+    pub(crate) fn clear_login_error(&mut self) {
+        self.login_error = None;
+        self.login_error_field = None;
+    }
+
     pub(crate) fn submit_login(&mut self) {
+        if self.login_busy {
+            return;
+        }
         let username = self.username_input.trim().to_string();
         let password = self.password_input.to_string();
         let totp = self.show_totp.then(|| self.totp_input.trim().to_string());
         if username.is_empty() {
-            self.login_error = Some(self.l10n.text("login-error-username"));
+            self.login_field_error("login-error-username", LoginField::Username);
             return;
         }
         if password.is_empty() {
-            self.login_error = Some(self.l10n.text("login-error-password"));
+            self.login_field_error("login-error-password", LoginField::Password);
+            return;
+        }
+        if self.show_totp && totp.as_deref().is_none_or(|code| code.is_empty()) {
+            self.login_field_error("login-error-totp", LoginField::Totp);
             return;
         }
         self.login_busy = true;
-        self.login_error = None;
+        self.clear_login_error();
+        self.login_focus = None;
         self.net.send(Command::Login {
             username,
             password,
             totp: totp.filter(|t| !t.is_empty()),
-            machine_id: self.prefs.machine_id.clone(),
-        });
-    }
-
-    pub(crate) fn submit_login_direct(&mut self) {
-        let username = self.username_input.trim().to_string();
-        let password = self.password_input.to_string();
-        let totp = self.totp_input.trim().to_string();
-        if username.is_empty() || password.is_empty() {
-            return;
-        }
-        self.login_busy = true;
-        self.login_error = None;
-        self.net.send(Command::Login {
-            username,
-            password,
-            totp: (!totp.is_empty()).then_some(totp),
             machine_id: self.prefs.machine_id.clone(),
         });
     }
@@ -6056,7 +6083,22 @@ impl Root {
         self.conn = ConnState::Offline;
         self.login_busy = false;
         self.login_error = None;
+        self.reset_login_form();
         self.page = Page::Chats;
+    }
+
+    fn reset_login_form(&mut self) {
+        self.password_input.clear();
+        self.totp_input.clear();
+        self.show_totp = false;
+        self.show_password = false;
+        self.login_error = None;
+        self.login_error_field = None;
+        self.login_focus = Some(if self.username_input.trim().is_empty() {
+            LoginField::Username
+        } else {
+            LoginField::Password
+        });
     }
 }
 
@@ -6759,6 +6801,36 @@ mod cpui_harness_tests {
                     "{page:?} shows an unnamed button"
                 );
             }
+        }
+    }
+    #[test]
+    fn login_page_has_accessible_form_controls() {
+        let (mut harness, _runtime) =
+            demo_harness(Setup::new().size(1160.0, 680.0), Page::Chats, None);
+        harness.app.screen = Screen::Login;
+        harness.app.l10n = Localizer::new(Language::En);
+        harness.frame();
+        let username = harness.app.l10n.text("login-username");
+        let password = harness.app.l10n.text("login-password");
+        let submit = harness.app.l10n.text("login-submit");
+        let reveal = harness.app.l10n.text("login-show-password");
+        harness.get(Role::TextInput, &username);
+        let focused = harness
+            .focused()
+            .and_then(|element| element.name().map(str::to_owned));
+        assert_eq!(
+            focused.as_deref(),
+            Some(username.as_str()),
+            "username should start focused"
+        );
+        harness.get(Role::PasswordInput, &password);
+        harness.get(Role::Button, &submit);
+        harness.get(Role::Button, &reveal);
+        for button in harness.all(Role::Button) {
+            assert!(
+                button.name().is_some_and(|name| !name.is_empty()),
+                "login page shows an unnamed button"
+            );
         }
     }
 }

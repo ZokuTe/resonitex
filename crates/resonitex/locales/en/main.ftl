@@ -1,7 +1,6 @@
 # Application shell
 app-name = Resonitex
-app-tagline = Messages and contacts for Resonite
-app-footer = Resonitex { $version } · api.resonite.com
+app-tagline = A desktop companion for Resonite
 app-disclaimer = Unofficial client. Your session token is stored locally in your config directory.
 
 # Shared actions
@@ -875,3 +874,16 @@ appearance-window-opacity-description = Make only the outermost window backdrop 
 # Background card opacity
 appearance-panel-opacity = Background card transparency
 appearance-panel-opacity-description = Make the sidebar and main content background cards translucent. 0% is fully opaque.
+
+# Sign-in page
+login-title = Sign in
+login-subtitle = Continue with your Resonite account.
+login-intro = Chat with friends, keep notes, browse your inventory and manage Resonite mods from one desktop app.
+login-feature-messages = Private messages and voice clips
+login-feature-contacts = Contacts, notes and presence
+login-feature-inventory = Personal inventory browser
+login-feature-mods = Mod management and discovery
+login-status = Not signed in
+login-password-placeholder = Enter your password
+login-use-password = Use password only
+login-heading = Sign in to Resonitex

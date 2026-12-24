@@ -1,6 +1,5 @@
 app-name = Resonitex
-app-tagline = Resonite のメッセージと連絡先
-app-footer = Resonitex { $version } · api.resonite.com
+app-tagline = Resonite のデスクトップコンパニオン
 app-disclaimer = 非公式クライアントです。セッショントークンはローカルの設定ディレクトリに保存されます。
 
 common-cancel = キャンセル
@@ -837,3 +836,16 @@ appearance-window-opacity-description = ウィンドウ最外側の背景だけ�
 # Background card opacity
 appearance-panel-opacity = 背景カードの透明度
 appearance-panel-opacity-description = サイドバーとメイン領域の背景カードを半透明にします。0% は完全不透明です。
+
+# Sign-in page
+login-title = サインイン
+login-subtitle = Resonite アカウントで続行します。
+login-intro = 友達とのチャット、メモ、インベントリの閲覧、Resonite Mod の管理をひとつのデスクトップアプリで。
+login-feature-messages = ダイレクトメッセージとボイスメッセージ
+login-feature-contacts = 連絡先、メモ、オンライン状態
+login-feature-inventory = 個人インベントリの閲覧
+login-feature-mods = Mod の管理と検出
+login-status = 未サインイン
+login-password-placeholder = パスワードを入力
+login-use-password = パスワードのみ使用
+login-heading = Resonitex にサインイン

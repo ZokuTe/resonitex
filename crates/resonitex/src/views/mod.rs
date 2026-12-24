@@ -259,29 +259,6 @@ impl Root {
         }
     }
 
-    fn app_mark(ui: &mut Ui<'_>) {
-        Self::app_mark_size(ui, 22.0);
-    }
-
-    fn app_mark_size(ui: &mut Ui<'_>, size: f32) {
-        let t = ui.theme();
-        ui.container(
-            Style::row()
-                .w(size)
-                .h(size)
-                .rounded(if size > 26.0 { 7.0 } else { 6.0 })
-                .bg(t.accent)
-                .justify_center()
-                .items_center(),
-        )
-        .children(|ui| {
-            ui.text("R")
-                .text_size(size * 0.52)
-                .font_bold()
-                .text_color(t.accent_foreground);
-        });
-    }
-
     fn render_window_controls(&self, ui: &mut Ui<'_>) {
         let maximized = ui.window_maximized();
         let minimize_label = self.l10n.text("window-minimize");
@@ -329,10 +306,28 @@ impl Root {
 
     fn render_status_bar(&self, ui: &mut Ui<'_>) {
         let t = ui.theme();
+        let muted = t.muted_foreground;
+        if self.screen == crate::state::Screen::Login {
+            let status = self.l10n.text("login-status");
+            let version = format!("Resonitex {}", env!("CARGO_PKG_VERSION"));
+            ui.row()
+                .w_fill()
+                .h(26)
+                .px(14)
+                .gap(7)
+                .items_center()
+                .children(|ui| {
+                    ui.text(format_args!("{status} · api.resonite.com"))
+                        .text_size(11.0)
+                        .text_color(muted);
+                    ui.spacer();
+                    ui.text(version).text_size(11.0).text_color(muted);
+                });
+            return;
+        }
         let conn_text = self.conn.label(&self.l10n);
         let online = self.online_status_text(self.online_status);
         let dot = self.status_dot_color();
-        let muted = t.muted_foreground;
         let version = format!("Resonitex {}", env!("CARGO_PKG_VERSION"));
         let username = self.me.as_ref().map(|user| format!("@{}", user.username));
         let friends_count = self.online_friend_count().to_string();
@@ -391,44 +386,34 @@ impl Root {
             ui.container(outer).children(|ui| {
                 if !system_decorations {
                     let focused = ui.window_focused();
+                    let page_title = self.l10n.text("login-title");
                     ui.row()
                         .w_fill()
                         .h(40)
-                        .px(10)
-                        .gap(8)
+                        .px(8)
+                        .gap(4)
                         .items_center()
                         .opacity(if focused { 1.0 } else { 0.72 })
                         .drag_window()
                         .children(|ui| {
-                            Self::app_mark(ui);
-                            ui.text("Resonitex").text_size(12.5).font_semibold();
+                            ui.text(page_title)
+                                .text_size(12.5)
+                                .font_medium()
+                                .muted()
+                                .truncate();
                             ui.spacer();
                             self.render_window_controls(ui);
                         });
                 }
-                let card = if system_decorations {
-                    Style::column()
-                        .fill()
-                        .m(6)
-                        .mb(0)
-                        .rounded(10.0)
-                        .bg(theme::panel_bg(&t))
-                        .border(1, t.border)
-                        .overflow_hidden()
-                } else {
-                    Style::column()
-                        .fill()
-                        .m(6)
-                        .mt(0)
-                        .mb(0)
-                        .rounded(10.0)
-                        .bg(theme::panel_bg(&t))
-                        .border(1, t.border)
-                        .overflow_hidden()
-                };
-                ui.container(card).children(|ui| {
-                    self.render_login(ui);
-                });
+                ui.row()
+                    .w_fill()
+                    .h(cpui::Sizing::Grow(1.0))
+                    .min_h(0)
+                    .px(6)
+                    .pt(6)
+                    .children(|ui| {
+                        self.render_login(ui);
+                    });
                 self.render_status_bar(ui);
             });
         } else {

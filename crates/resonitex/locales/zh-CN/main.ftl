@@ -1,6 +1,5 @@
 app-name = Resonitex
-app-tagline = 为 Resonite 打造的消息与联系人客户端
-app-footer = Resonitex { $version } · api.resonite.com
+app-tagline = Resonite 桌面伴侣
 app-disclaimer = 非官方客户端。会话令牌保存在你本机的配置目录中。
 
 common-cancel = 取消
@@ -837,3 +836,16 @@ appearance-window-opacity-description = 仅让窗口最外层的背景半透明�
 # Background card opacity
 appearance-panel-opacity = 背景卡片透明度
 appearance-panel-opacity-description = 让侧边栏与主要内容区的背景卡片半透明，0% 为完全不透明。
+
+# Sign-in page
+login-title = 登录
+login-subtitle = 使用你的 Resonite 账户继续。
+login-intro = 在一个桌面应用里与好友聊天、记录备注、浏览库存并管理 Resonite 模组。
+login-feature-messages = 私信与语音消息
+login-feature-contacts = 联系人、备注与在线状态
+login-feature-inventory = 个人库存浏览
+login-feature-mods = 模组管理与发现
+login-status = 未登录
+login-password-placeholder = 输入密码
+login-use-password = 仅使用密码
+login-heading = 登录 Resonitex
