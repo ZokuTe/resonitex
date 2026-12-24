@@ -359,6 +359,10 @@ main navigation sidebar can be collapsed or expanded, stays out of the way at
   extended with `PATCH /userSessions` every 30 minutes and when a stored
   session is restored, so privacy-gated endpoints do not silently start
   returning 403.
+- The session token is stored in the operating system's credential store
+  (Keychain, Credential Manager, or Secret Service) when available. If the
+  keyring fails, it falls back to a private `prefs.json` entry; existing
+  plaintext tokens migrate to the keyring automatically on startup.
 - No telemetry and no analytics. Outside Resonite, the app only contacts the
   public status/Steam feeds, the GitHub Releases update check, and — when the
   Discover page is used — the UniPocket and ResDex community indexes.

@@ -58,8 +58,9 @@ are cleaned on startup.
 
 Each account gets its own SQLite database. The app stores contacts, message
 history, per-contact notes and tags, last-seen data, activity entries, and
-cached avatar metadata there. The token and small preferences live in
-`prefs.json`; see [development.md](development.md#sign-in-and-local-data).
+cached avatar metadata there. The session token prefers the system keyring with
+a plaintext fallback in `prefs.json`, which also holds small preferences; see
+[development.md](development.md#sign-in-and-local-data).
 
 Mod management is machine-level rather than per-account. `ModsHandle` owns a
 `tokio::sync::Mutex<resonite_mod::ModManager>` and spawns Tokio tasks for

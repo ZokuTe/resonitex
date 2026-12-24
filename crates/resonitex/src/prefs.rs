@@ -5,10 +5,91 @@
 
 #[cfg(unix)]
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use resonite_api::models::OnlineStatus;
+use serde::de::Deserializer;
+use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
+
+/// Service name under which the session token is stored in the system keyring.
+const KEYRING_SERVICE: &str = "com.resonitex.Resonitex";
+
+/// Small abstraction over the platform credential store so fallback and
+/// migration behaviour can be tested without touching a real keyring.
+trait SecretStore {
+    /// Returns whether the token was saved in the keyring.
+    fn store(&self, account: &str, token: &str) -> bool;
+    fn load(&self, account: &str) -> Option<String>;
+    fn delete(&self, account: &str);
+}
+
+struct KeyringStore;
+
+impl SecretStore for KeyringStore {
+    fn store(&self, account: &str, token: &str) -> bool {
+        let entry = match keyring::v1::Entry::new(KEYRING_SERVICE, account) {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "system keyring unavailable; keeping session token in prefs.json"
+                );
+                return false;
+            }
+        };
+        match entry.set_password(token) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "could not save session token in the system keyring; keeping it in prefs.json"
+                );
+                false
+            }
+        }
+    }
+
+    fn load(&self, account: &str) -> Option<String> {
+        let entry = match keyring::v1::Entry::new(KEYRING_SERVICE, account) {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "could not access the system keyring while restoring the session"
+                );
+                return None;
+            }
+        };
+        match entry.get_password() {
+            Ok(token) if !token.is_empty() => Some(token),
+            Ok(_) | Err(keyring::v1::Error::NoEntry) => None,
+            Err(error) => {
+                tracing::warn!(%error, "could not read session token from the system keyring");
+                None
+            }
+        }
+    }
+
+    fn delete(&self, account: &str) {
+        let entry = match keyring::v1::Entry::new(KEYRING_SERVICE, account) {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "could not access the system keyring while removing the session token"
+                );
+                return;
+            }
+        };
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::v1::Error::NoEntry) => {}
+            Err(error) => {
+                tracing::warn!(%error, "could not remove session token from the system keyring");
+            }
+        }
+    }
+}
 
 /// What the window close button should do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -167,12 +248,57 @@ fn linux_desktop_hides_decorations() -> bool {
         .any(|part| HIDDEN.contains(&part.as_str()))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredAuth {
     pub user_id: String,
+    /// The live token in memory. When `token_in_keyring` is set, `prefs.json`
+    /// receives an empty string and the real secret lives in the keyring.
     pub token: String,
-    #[serde(default)]
     pub username: String,
+    pub(crate) token_in_keyring: bool,
+}
+
+impl Serialize for StoredAuth {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut state = serializer.serialize_struct("StoredAuth", 3)?;
+        state.serialize_field("user_id", &self.user_id)?;
+        // Keep the field present for older versions that expect `token` to
+        // deserialize, even when the secret is held by the keyring.
+        let token = if self.token_in_keyring {
+            ""
+        } else {
+            self.token.as_str()
+        };
+        state.serialize_field("token", token)?;
+        state.serialize_field("username", &self.username)?;
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for StoredAuth {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            user_id: String,
+            #[serde(default)]
+            token: String,
+            #[serde(default)]
+            username: String,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        Ok(Self {
+            user_id: raw.user_id,
+            token: raw.token,
+            username: raw.username,
+            token_in_keyring: false,
+        })
+    }
 }
 
 /// Events that can be surfaced through the desktop notification daemon.
@@ -506,20 +632,50 @@ impl Prefs {
     }
 
     pub fn load() -> Self {
-        let path = Self::path();
-        let mut prefs: Self = std::fs::read_to_string(&path)
+        Self::load_from(&Self::path(), &KeyringStore)
+    }
+
+    fn load_from(path: &Path, store: &dyn SecretStore) -> Self {
+        let mut prefs: Self = std::fs::read_to_string(path)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default();
+        let mut dirty = false;
         if prefs.machine_id.is_empty() {
             prefs.machine_id = uuid::Uuid::new_v4().to_string();
-            prefs.save();
+            dirty = true;
+        }
+        if let Some(auth) = prefs.auth.as_mut() {
+            if auth.token.is_empty() {
+                if let Some(token) = store.load(&auth.user_id) {
+                    auth.token = token;
+                    auth.token_in_keyring = true;
+                }
+            } else if store.store(&auth.user_id, &auth.token) {
+                // Migrate tokens written by older versions (or by a previous
+                // plaintext fallback) out of prefs.json once the keyring works.
+                auth.token_in_keyring = true;
+                dirty = true;
+            }
+        }
+        if dirty {
+            prefs.save_to(path);
         }
         prefs
     }
 
+    /// The stored session only when its token is available. Keyring metadata
+    /// can outlive an unavailable keyring; that state behaves as signed out
+    /// until the token can be read again.
+    pub fn resolved_auth(&self) -> Option<&StoredAuth> {
+        self.auth.as_ref().filter(|auth| !auth.token.is_empty())
+    }
+
     pub fn save(&self) {
-        let path = Self::path();
+        self.save_to(&Self::path());
+    }
+
+    fn save_to(&self, path: &Path) {
         let Some(parent) = path.parent() else {
             return;
         };
@@ -542,29 +698,55 @@ impl Prefs {
             if let Ok(mut file) = options.open(&tmp) {
                 if file.write_all(text.as_bytes()).is_ok() {
                     let _ = file.sync_all();
-                    let _ = std::fs::rename(&tmp, &path);
+                    let _ = std::fs::rename(&tmp, path);
                 }
             }
         }
         #[cfg(not(unix))]
         {
-            let _ = std::fs::write(&path, text);
+            let _ = std::fs::write(path, text);
         }
     }
 
     pub fn set_auth(&mut self, user_id: &str, token: &str, username: &str) {
+        self.set_auth_at(&Self::path(), &KeyringStore, user_id, token, username);
+    }
+
+    fn set_auth_at(
+        &mut self,
+        path: &Path,
+        store: &dyn SecretStore,
+        user_id: &str,
+        token: &str,
+        username: &str,
+    ) {
+        if let Some(previous) = self.auth.take() {
+            if previous.token_in_keyring && previous.user_id != user_id {
+                store.delete(&previous.user_id);
+            }
+        }
+        let token_in_keyring = store.store(user_id, token);
         self.auth = Some(StoredAuth {
             user_id: user_id.to_string(),
             token: token.to_string(),
             username: username.to_string(),
+            token_in_keyring,
         });
         self.last_username = username.to_string();
-        self.save();
+        self.save_to(path);
     }
 
     pub fn clear_auth(&mut self) {
-        self.auth = None;
-        self.save();
+        self.clear_auth_at(&Self::path(), &KeyringStore);
+    }
+
+    fn clear_auth_at(&mut self, path: &Path, store: &dyn SecretStore) {
+        if let Some(previous) = self.auth.take() {
+            if previous.token_in_keyring {
+                store.delete(&previous.user_id);
+            }
+        }
+        self.save_to(path);
     }
 }
 
@@ -724,5 +906,242 @@ mod tests {
             assert!(!setting.label_key().is_empty());
             assert!(!setting.description_key().is_empty());
         }
+    }
+
+    #[derive(Default)]
+    struct FakeStore {
+        entries: std::sync::Mutex<std::collections::HashMap<String, String>>,
+        available: std::sync::atomic::AtomicBool,
+        fail_load: std::sync::atomic::AtomicBool,
+    }
+
+    impl FakeStore {
+        fn available() -> Self {
+            let store = Self::default();
+            store
+                .available
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            store
+        }
+
+        fn stored(&self, account: &str) -> Option<String> {
+            self.entries.lock().unwrap().get(account).cloned()
+        }
+    }
+
+    impl SecretStore for FakeStore {
+        fn store(&self, account: &str, token: &str) -> bool {
+            if !self.available.load(std::sync::atomic::Ordering::SeqCst) {
+                return false;
+            }
+            self.entries
+                .lock()
+                .unwrap()
+                .insert(account.to_string(), token.to_string());
+            true
+        }
+
+        fn load(&self, account: &str) -> Option<String> {
+            if !self.available.load(std::sync::atomic::Ordering::SeqCst)
+                || self.fail_load.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return None;
+            }
+            self.entries.lock().unwrap().get(account).cloned()
+        }
+
+        fn delete(&self, account: &str) {
+            if !self.available.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            self.entries.lock().unwrap().remove(account);
+        }
+    }
+
+    struct TempPrefs(PathBuf);
+
+    impl TempPrefs {
+        fn new(name: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "resonitex-prefs-test-{}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                name
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir.join("prefs.json"))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn text(&self) -> String {
+            std::fs::read_to_string(&self.0).unwrap()
+        }
+    }
+
+    impl Drop for TempPrefs {
+        fn drop(&mut self) {
+            if let Some(parent) = self.0.parent() {
+                let _ = std::fs::remove_dir_all(parent);
+            }
+        }
+    }
+
+    #[test]
+    fn keyring_auth_round_trips_without_plaintext_token_on_disk() {
+        let temp = TempPrefs::new("keyring-roundtrip");
+        let store = FakeStore::available();
+        let mut prefs = Prefs::default();
+        prefs.set_auth_at(temp.path(), &store, "user-1", "secret-token", "Alice");
+
+        assert_eq!(store.stored("user-1").as_deref(), Some("secret-token"));
+        let disk = temp.text();
+        assert!(!disk.contains("secret-token"));
+        let json: serde_json::Value = serde_json::from_str(&disk).unwrap();
+        assert_eq!(json["auth"]["token"], "");
+        assert_eq!(json["auth"]["user_id"], "user-1");
+        assert_eq!(json["auth"]["username"], "Alice");
+
+        let mut loaded = Prefs::load_from(temp.path(), &store);
+        let auth = loaded.resolved_auth().unwrap();
+        assert_eq!(auth.token, "secret-token");
+        assert_eq!(auth.user_id, "user-1");
+        assert_eq!(auth.username, "Alice");
+        assert!(auth.token_in_keyring);
+
+        loaded.clear_auth_at(temp.path(), &store);
+        assert!(store.stored("user-1").is_none());
+        let reloaded = Prefs::load_from(temp.path(), &store);
+        assert!(reloaded.auth.is_none());
+        assert!(reloaded.resolved_auth().is_none());
+    }
+
+    #[test]
+    fn keyring_failure_falls_back_to_plaintext_and_retries_migration() {
+        let temp = TempPrefs::new("keyring-fallback");
+        let unavailable = FakeStore::default();
+        let mut prefs = Prefs::default();
+        prefs.set_auth_at(temp.path(), &unavailable, "user-1", "secret-token", "Alice");
+
+        assert!(unavailable.stored("user-1").is_none());
+        assert!(temp.text().contains("secret-token"));
+
+        let loaded = Prefs::load_from(temp.path(), &unavailable);
+        let auth = loaded.resolved_auth().unwrap();
+        assert_eq!(auth.token, "secret-token");
+        assert!(!auth.token_in_keyring);
+        // A failed migration attempt leaves the plaintext fallback in place.
+        assert!(temp.text().contains("secret-token"));
+
+        let working = FakeStore::available();
+        let migrated = Prefs::load_from(temp.path(), &working);
+        let auth = migrated.resolved_auth().unwrap();
+        assert_eq!(auth.token, "secret-token");
+        assert!(auth.token_in_keyring);
+        assert_eq!(working.stored("user-1").as_deref(), Some("secret-token"));
+        assert!(!temp.text().contains("secret-token"));
+        let json: serde_json::Value = serde_json::from_str(&temp.text()).unwrap();
+        assert_eq!(json["auth"]["token"], "");
+    }
+
+    #[test]
+    fn legacy_plaintext_prefs_migrate_to_keyring_on_load() {
+        let temp = TempPrefs::new("legacy-migration");
+        std::fs::write(
+            temp.path(),
+            r#"{
+              "machine_id": "m",
+              "auth": {"user_id": "u1", "token": "legacy-secret", "username": "Old"},
+              "last_username": "Old",
+              "theme": "nord"
+            }"#,
+        )
+        .unwrap();
+        let store = FakeStore::available();
+        let prefs = Prefs::load_from(temp.path(), &store);
+        assert_eq!(prefs.theme_id(), "nord");
+        let auth = prefs.resolved_auth().unwrap();
+        assert_eq!(auth.token, "legacy-secret");
+        assert_eq!(auth.username, "Old");
+        assert!(auth.token_in_keyring);
+        assert_eq!(store.stored("u1").as_deref(), Some("legacy-secret"));
+
+        let disk = temp.text();
+        assert!(!disk.contains("legacy-secret"));
+        let json: serde_json::Value = serde_json::from_str(&disk).unwrap();
+        assert_eq!(json["auth"]["token"], "");
+        assert_eq!(json["theme"], "nord");
+
+        let reloaded = Prefs::load_from(temp.path(), &store);
+        assert_eq!(reloaded.resolved_auth().unwrap().token, "legacy-secret");
+    }
+
+    #[test]
+    fn unavailable_keyring_leaves_session_signed_out_until_token_returns() {
+        let temp = TempPrefs::new("keyring-unavailable");
+        std::fs::write(
+            temp.path(),
+            r#"{
+              "machine_id": "m",
+              "auth": {"user_id": "u1", "token": "", "username": "Alice"}
+            }"#,
+        )
+        .unwrap();
+        let store = FakeStore::available();
+        let prefs = Prefs::load_from(temp.path(), &store);
+        assert!(prefs.resolved_auth().is_none());
+        assert_eq!(prefs.auth.as_ref().unwrap().user_id, "u1");
+        assert_eq!(prefs.auth.as_ref().unwrap().username, "Alice");
+        assert!(!temp.text().contains("keyring-secret"));
+
+        assert!(store.store("u1", "keyring-secret"));
+        let prefs = Prefs::load_from(temp.path(), &store);
+        assert_eq!(prefs.resolved_auth().unwrap().token, "keyring-secret");
+    }
+
+    #[test]
+    fn replacing_or_clearing_account_removes_keyring_token() {
+        let temp = TempPrefs::new("keyring-switch");
+        let store = FakeStore::available();
+        let mut prefs = Prefs::default();
+        prefs.set_auth_at(temp.path(), &store, "u1", "token-1", "Alice");
+        assert_eq!(store.stored("u1").as_deref(), Some("token-1"));
+
+        prefs.set_auth_at(temp.path(), &store, "u2", "token-2", "Bob");
+        assert!(store.stored("u1").is_none());
+        assert_eq!(store.stored("u2").as_deref(), Some("token-2"));
+        let disk = temp.text();
+        assert!(!disk.contains("token-1"));
+        assert!(!disk.contains("token-2"));
+        assert_eq!(prefs.auth.as_ref().unwrap().user_id, "u2");
+
+        prefs.clear_auth_at(temp.path(), &store);
+        assert!(store.stored("u2").is_none());
+    }
+
+    #[test]
+    fn keyring_backed_auth_keeps_compatible_token_field() {
+        let auth = StoredAuth {
+            user_id: "u".into(),
+            token: "secret".into(),
+            username: "n".into(),
+            token_in_keyring: true,
+        };
+        let json: serde_json::Value = serde_json::to_value(&auth).unwrap();
+        assert_eq!(json["token"], "");
+        assert_eq!(json["user_id"], "u");
+        assert_eq!(json["username"], "n");
+
+        let legacy: StoredAuth =
+            serde_json::from_str(r#"{"user_id":"u","token":"t","username":"n"}"#).unwrap();
+        assert_eq!(legacy.token, "t");
+        assert!(!legacy.token_in_keyring);
+        let minimal: StoredAuth = serde_json::from_str(r#"{"user_id":"u"}"#).unwrap();
+        assert_eq!(minimal.token, "");
+        assert_eq!(minimal.username, "");
     }
 }

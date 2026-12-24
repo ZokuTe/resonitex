@@ -57,15 +57,27 @@ through `wl_shm`, and on X11 through `softbuffer`. The UI is described in
 
 Resonitex signs in through `POST /userSessions` with Resonite's own credentials
 (username or email). If the account has two-factor authentication enabled, the
-code is sent in the `TOTP` header. The token is stored in:
+code is sent in the `TOTP` header.
+
+The session token is kept in the operating system credential store through the
+`keyring` crate (Keychain on macOS, Credential Manager on Windows, Secret
+Service on Linux and other Unix systems), under the service name
+`com.resonitex.Resonitex` and the account's user id. `prefs.json` stores only
+the account metadata (user id, username) and small preferences:
 
 ```text
 $XDG_CONFIG_HOME/resonitex/prefs.json     # ~/.config/resonitex/prefs.json
 ```
 
-with mode `0600` inside a `0700` directory. It is a plain file, not a keyring
-entry; treat it like a password. Signing out revokes the token through the API
-and removes it locally.
+The `auth.token` field remains in `prefs.json` for format compatibility: it is
+an empty string while the keyring holds the secret. If the keyring is
+unavailable or rejects the token, Resonitex falls back to writing the token
+into `prefs.json` (mode `0600` inside a `0700` directory). On startup, any
+plaintext token — including one written by an older version — is migrated into
+the keyring as soon as it succeeds, and the JSON field is cleared. If a
+keyring-backed token cannot be read, the app starts signed out while retaining
+the account metadata for a later attempt. Signing out revokes the token through
+the API and removes the local keyring or fallback copy.
 
 ### Custom themes
 

@@ -18,6 +18,7 @@ chrono.workspace = true
 cpui.workspace = true
 cpui-desktop.workspace = true
 hex.workspace = true
+keyring = "4.2.0"
 notify = "9.0.1"
 notify-rust = "4.19.1"
 open = "5.4.5"

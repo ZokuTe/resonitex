@@ -1105,22 +1105,18 @@ impl Root {
 
     pub fn new(backend: Backend) -> Self {
         let prefs = backend.prefs.clone();
-        let me_id = prefs
-            .auth
-            .as_ref()
-            .map(|a| a.user_id.clone())
-            .unwrap_or_default();
-        let store = prefs
-            .auth
+        let auth = prefs.resolved_auth().cloned();
+        let me_id = auth.as_ref().map(|a| a.user_id.clone()).unwrap_or_default();
+        let store = auth
             .as_ref()
             .and_then(|a| Store::open(user_db_path(&a.user_id)).ok());
-        let screen = if prefs.auth.is_some() {
+        let screen = if auth.is_some() {
             Screen::Main
         } else {
             Screen::Login
         };
         let mut root = Self::with_backend(backend, store, me_id, screen);
-        if let Some(auth) = prefs.auth.clone() {
+        if let Some(auth) = auth {
             root.conn = ConnState::Connecting;
             root.net.send(Command::Resume { auth });
         }
