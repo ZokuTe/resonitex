@@ -3787,7 +3787,7 @@ dependencies = [
 
 [[package]]
 name = "resonite-api"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "chrono",
  "futures-util",
@@ -3805,7 +3805,7 @@ dependencies = [
 
 [[package]]
 name = "resonite-mod"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "futures-util",
  "hex",
@@ -3822,7 +3822,7 @@ dependencies = [
 
 [[package]]
 name = "resonitex"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "anyhow",
  "async-channel",

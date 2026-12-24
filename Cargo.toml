@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/resonite-api", "crates/resonite-mod", "crates/resonitex"]
 
 [workspace.package]
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 edition = "2024"
 license = "MIT"
 
