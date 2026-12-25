@@ -446,17 +446,47 @@ pub fn store_path() -> PathBuf {
     crate::store::data_dir().join("mods.db")
 }
 
+fn select_cache_base(
+    xdg: Option<PathBuf>,
+    home: Option<PathBuf>,
+    platform_fallback: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(xdg) = xdg.filter(|path| path.is_absolute()) {
+        return xdg;
+    }
+    if let Some(home) = home.filter(|path| path.is_absolute()) {
+        return home.join(".cache");
+    }
+    if let Some(fallback) = platform_fallback.filter(|path| path.is_absolute()) {
+        return fallback;
+    }
+    PathBuf::from(".")
+}
+
 pub fn cache_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("RESONITEX_CACHE_DIR") {
+    if let Some(dir) = std::env::var_os("RESONITEX_CACHE_DIR").filter(|dir| !dir.is_empty()) {
         return PathBuf::from(dir);
     }
-    std::env::var("XDG_CACHE_HOME")
+    let xdg = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    #[cfg(windows)]
+    let platform_fallback = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-            PathBuf::from(home).join(".cache")
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
         })
-        .join("resonitex")
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join(".cache"))
+        });
+    #[cfg(not(windows))]
+    let platform_fallback = None;
+    select_cache_base(xdg, home, platform_fallback).join("resonitex")
 }
 
 /// Fictional data used by `--demo`; no filesystem, network, or store access.
@@ -746,5 +776,47 @@ mod tests {
             prereq_state(&prereq_mod(Some("0.0.0-unknown"), "5.0.5")),
             Some(PrereqState::Unknown { .. })
         ));
+    }
+
+    #[test]
+    fn cache_base_prefers_absolute_xdg_then_home_then_fallback() {
+        let root = std::env::temp_dir().join("resonitex-mods-cache-base");
+        let xdg = root.join("xdg");
+        let home = root.join("home");
+        let fallback = root.join("fallback");
+
+        assert_eq!(
+            select_cache_base(
+                Some(xdg.clone()),
+                Some(home.clone()),
+                Some(fallback.clone())
+            ),
+            xdg
+        );
+        assert_eq!(
+            select_cache_base(None, Some(home.clone()), Some(fallback.clone())),
+            home.join(".cache")
+        );
+        assert_eq!(
+            select_cache_base(None, None, Some(fallback.clone())),
+            fallback
+        );
+        assert_eq!(select_cache_base(None, None, None), PathBuf::from("."));
+        assert_eq!(
+            select_cache_base(
+                Some(PathBuf::from("")),
+                Some(PathBuf::from("relative")),
+                Some(PathBuf::from("fallback"))
+            ),
+            PathBuf::from(".")
+        );
+        assert_eq!(
+            select_cache_base(Some(PathBuf::from("xdg")), Some(home.clone()), None),
+            home.join(".cache")
+        );
+        assert_eq!(
+            select_cache_base(None, Some(PathBuf::from("home")), Some(fallback.clone())),
+            fallback
+        );
     }
 }

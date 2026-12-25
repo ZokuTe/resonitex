@@ -1305,17 +1305,42 @@ fn from_millis(ms: i64) -> Option<DateTime<Utc>> {
     Utc.timestamp_millis_opt(ms).single()
 }
 
+pub(crate) fn select_data_base(
+    xdg: Option<PathBuf>,
+    home: Option<PathBuf>,
+    platform_fallback: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(xdg) = xdg.filter(|path| path.is_absolute()) {
+        return xdg;
+    }
+    if let Some(home) = home.filter(|path| path.is_absolute()) {
+        return home.join(".local/share");
+    }
+    if let Some(fallback) = platform_fallback.filter(|path| path.is_absolute()) {
+        return fallback;
+    }
+    PathBuf::from(".")
+}
+
 pub fn data_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("RESONITEX_DATA_DIR") {
+    if let Some(dir) = std::env::var_os("RESONITEX_DATA_DIR").filter(|dir| !dir.is_empty()) {
         return PathBuf::from(dir);
     }
-    std::env::var("XDG_DATA_HOME")
+    let xdg = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    #[cfg(windows)]
+    let platform_fallback = std::env::var_os("APPDATA")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-            PathBuf::from(home).join(".local/share")
-        })
-        .join("resonitex")
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join(".local/share"))
+        });
+    #[cfg(not(windows))]
+    let platform_fallback = None;
+    select_data_base(xdg, home, platform_fallback).join("resonitex")
 }
 
 /// One database per account, so notes and history never mix between users.
@@ -1986,5 +2011,47 @@ mod thread_summary_tests {
         );
         drop(store);
         cleanup_db(&path);
+    }
+
+    #[test]
+    fn data_base_prefers_absolute_xdg_then_home_then_fallback() {
+        let root = std::env::temp_dir().join("resonitex-store-data-base");
+        let xdg = root.join("xdg");
+        let home = root.join("home");
+        let fallback = root.join("fallback");
+
+        assert_eq!(
+            select_data_base(
+                Some(xdg.clone()),
+                Some(home.clone()),
+                Some(fallback.clone())
+            ),
+            xdg
+        );
+        assert_eq!(
+            select_data_base(None, Some(home.clone()), Some(fallback.clone())),
+            home.join(".local/share")
+        );
+        assert_eq!(
+            select_data_base(None, None, Some(fallback.clone())),
+            fallback
+        );
+        assert_eq!(select_data_base(None, None, None), PathBuf::from("."));
+        assert_eq!(
+            select_data_base(
+                Some(PathBuf::from("")),
+                Some(PathBuf::from("relative")),
+                Some(PathBuf::from("fallback"))
+            ),
+            PathBuf::from(".")
+        );
+        assert_eq!(
+            select_data_base(Some(PathBuf::from("xdg")), Some(home.clone()), None),
+            home.join(".local/share")
+        );
+        assert_eq!(
+            select_data_base(None, Some(PathBuf::from("home")), Some(fallback.clone())),
+            fallback
+        );
     }
 }
