@@ -1,43 +1,67 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use semver::Version;
 use sha2::{Digest, Sha256};
 use tracing::{debug, error, trace};
 
 use crate::error::{Error, Result};
 use crate::models::{Mod, ModArtifact, ModIndex, ModVersion, unknown_version};
 
+#[derive(Debug, Clone, Default)]
+pub struct Discovery {
+    pub installed: BTreeMap<String, Version>,
+    pub unknown_artifacts: HashMap<String, Vec<ModArtifact>>,
+    pub unrecognized: ModIndex,
+}
+
 /// Find installed mods under a Resonite directory.
 ///
 /// 1. Match artifact paths and SHA-256 checksums (exact content).
 /// 2. Scan `rml_mods` and `rml_libs` filenames, keeping unrecognized files as
 ///    first-class mods so they remain visible and removable.
-pub fn discover_mods(base_path: &Path, index: &ModIndex) -> Result<ModIndex> {
+pub fn discover_mods(base_path: &Path, index: &ModIndex) -> Result<Discovery> {
     if !base_path.is_dir() {
         return Err(Error::MissingBase(base_path.to_path_buf()));
     }
     let mut checksums = HashMap::new();
-    let mut discovered = mods_by_checksum_with_cache(base_path, index, &mut checksums)?;
-    let by_name = mods_by_filename_with_cache(base_path, index, Some(&discovered), &mut checksums)?;
-    discovered.extend(by_name);
-    Ok(discovered)
+    let mut installed = BTreeMap::new();
+    checksum_pass(base_path, index, &mut checksums, &mut installed)?;
+    let mut matched_names = matched_names_for_installed(index, &installed);
+    let mut unknown_artifacts = HashMap::new();
+    let mut unrecognized = ModIndex::new();
+    filename_pass(
+        base_path,
+        index,
+        &mut checksums,
+        &mut matched_names,
+        &mut installed,
+        &mut unknown_artifacts,
+        &mut unrecognized,
+    )?;
+    Ok(Discovery {
+        installed,
+        unknown_artifacts,
+        unrecognized,
+    })
 }
 
 pub fn mods_by_checksum(base_path: &Path, index: &ModIndex) -> Result<ModIndex> {
     let mut checksums = HashMap::new();
-    mods_by_checksum_with_cache(base_path, index, &mut checksums)
+    let mut installed = BTreeMap::new();
+    checksum_pass(base_path, index, &mut checksums, &mut installed)?;
+    Ok(installed_mods(index, &installed))
 }
 
-fn mods_by_checksum_with_cache(
+fn checksum_pass(
     base_path: &Path,
     index: &ModIndex,
     checksums: &mut HashMap<PathBuf, String>,
-) -> Result<ModIndex> {
-    let mut discovered = ModIndex::new();
-
+    installed: &mut BTreeMap<String, Version>,
+) -> Result<()> {
     'mods: for (id, rmod) in index {
         for (semver, version) in rmod.versions.iter().rev() {
             trace!(%id, %semver, "checking installed mod version");
@@ -78,14 +102,12 @@ fn mods_by_checksum_with_cache(
             }
             if matches {
                 debug!(%id, %semver, "discovered installed mod by checksum");
-                let mut found = rmod.clone();
-                found.installed_version = Some(semver.clone());
-                discovered.insert(id.clone(), found);
+                installed.insert(id.clone(), semver.clone());
                 continue 'mods;
             }
         }
     }
-    Ok(discovered)
+    Ok(())
 }
 
 pub fn mods_by_filename(
@@ -94,30 +116,109 @@ pub fn mods_by_filename(
     already_discovered: Option<&ModIndex>,
 ) -> Result<ModIndex> {
     let mut checksums = HashMap::new();
-    mods_by_filename_with_cache(base_path, index, already_discovered, &mut checksums)
+    let mut matched_names = already_discovered
+        .map(matched_names_from_mods)
+        .unwrap_or_default();
+    let mut installed = BTreeMap::new();
+    let mut unknown_artifacts = HashMap::new();
+    let mut unrecognized = ModIndex::new();
+    filename_pass(
+        base_path,
+        index,
+        &mut checksums,
+        &mut matched_names,
+        &mut installed,
+        &mut unknown_artifacts,
+        &mut unrecognized,
+    )?;
+    let mut result = installed_mods(index, &installed);
+    for (id, artifacts) in unknown_artifacts {
+        if let Some(rmod) = result.get_mut(&id) {
+            merge_unknown_artifacts(rmod, artifacts);
+        }
+    }
+    result.extend(unrecognized);
+    Ok(result)
 }
 
-fn mods_by_filename_with_cache(
-    base_path: &Path,
+fn matched_names_for_installed(
     index: &ModIndex,
-    already_discovered: Option<&ModIndex>,
-    checksums: &mut HashMap<PathBuf, String>,
-) -> Result<ModIndex> {
-    let mut discovered = ModIndex::new();
-    let mut matched_names: HashSet<OsString> = HashSet::new();
-    if let Some(already) = already_discovered {
-        for rmod in already.values() {
-            let Some(version) = rmod.installed_version_data() else {
-                continue;
-            };
-            for artifact in &version.artifacts {
-                if let Ok(name) = artifact.usable_filename() {
-                    matched_names.insert(OsString::from(name));
-                }
+    installed: &BTreeMap<String, Version>,
+) -> HashSet<OsString> {
+    let mut matched_names = HashSet::new();
+    for (id, version) in installed {
+        let Some(version_data) = index.get(id).and_then(|rmod| rmod.versions.get(version)) else {
+            continue;
+        };
+        for artifact in &version_data.artifacts {
+            if let Ok(name) = artifact.usable_filename() {
+                matched_names.insert(OsString::from(name));
             }
         }
     }
+    matched_names
+}
 
+fn matched_names_from_mods(mods: &ModIndex) -> HashSet<OsString> {
+    let mut matched_names = HashSet::new();
+    for rmod in mods.values() {
+        let Some(version) = rmod.installed_version_data() else {
+            continue;
+        };
+        for artifact in &version.artifacts {
+            if let Ok(name) = artifact.usable_filename() {
+                matched_names.insert(OsString::from(name));
+            }
+        }
+    }
+    matched_names
+}
+
+fn installed_mods(index: &ModIndex, installed: &BTreeMap<String, Version>) -> ModIndex {
+    let mut mods = ModIndex::new();
+    for (id, version) in installed {
+        if let Some(rmod) = index.get(id) {
+            let mut found = rmod.clone();
+            found.installed_version = Some(version.clone());
+            mods.insert(id.clone(), found);
+        }
+    }
+    mods
+}
+
+fn merge_unknown_artifacts(rmod: &mut Mod, artifacts: Vec<ModArtifact>) {
+    let unknown = unknown_version();
+    if !rmod.versions.contains_key(&unknown) {
+        rmod.versions.insert(
+            unknown.clone(),
+            ModVersion::new_unrecognized_with_artifacts(Vec::new()),
+        );
+    }
+    let entry = rmod
+        .versions
+        .get_mut(&unknown)
+        .expect("unknown version inserted");
+    for artifact in artifacts {
+        if !entry
+            .artifacts
+            .iter()
+            .any(|existing| existing.url == artifact.url)
+        {
+            entry.artifacts.push(artifact);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filename_pass(
+    base_path: &Path,
+    index: &ModIndex,
+    checksums: &mut HashMap<PathBuf, String>,
+    matched_names: &mut HashSet<OsString>,
+    installed: &mut BTreeMap<String, Version>,
+    unknown_artifacts: &mut HashMap<String, Vec<ModArtifact>>,
+    unrecognized: &mut ModIndex,
+) -> Result<()> {
     for dirname in ["rml_mods", "rml_libs"] {
         let path = base_path.join(dirname);
         let entries = match fs::read_dir(&path) {
@@ -162,34 +263,28 @@ fn mods_by_filename_with_cache(
             let artifact = ModArtifact::new_unrecognized(filename, dirname, &sha256);
 
             if let Some(known) = find_known_mod(index, &filename_os) {
-                let mut rmod = known.clone();
+                let id = known.id.clone();
                 let unknown = unknown_version();
-                let entry = rmod
-                    .versions
-                    .entry(unknown.clone())
-                    .or_insert_with(|| ModVersion::new_unrecognized_with_artifacts(Vec::new()));
-                if !entry
-                    .artifacts
+                installed.insert(id.clone(), unknown);
+                let artifacts = unknown_artifacts.entry(id.clone()).or_default();
+                if !artifacts
                     .iter()
                     .any(|existing| existing.url == artifact.url)
                 {
-                    entry.artifacts.push(artifact);
+                    artifacts.push(artifact);
                 }
-                rmod.installed_version = Some(unknown);
-                debug!(id = %rmod.id, filename, "discovered known mod by filename");
-                let id = rmod.id.clone();
-                discovered.insert(id, rmod);
+                debug!(id = %id, filename, "discovered known mod by filename");
                 matched_names.insert(filename_os);
             } else {
                 let rmod = Mod::new_unrecognized(filename, dirname, &sha256);
                 debug!(id = %rmod.id, filename, "discovered unrecognized mod");
                 let id = rmod.id.clone();
-                discovered.insert(id, rmod);
+                unrecognized.insert(id, rmod);
                 matched_names.insert(filename_os);
             }
         }
     }
-    Ok(discovered)
+    Ok(())
 }
 
 fn find_known_mod<'a>(index: &'a ModIndex, filename: &OsString) -> Option<&'a Mod> {
@@ -301,8 +396,6 @@ mod tests {
         index
     }
 
-    use std::collections::BTreeMap;
-
     #[test]
     fn modified_unrecognized_file_uses_the_new_checksum() {
         let base = temp_dir("modified-unrecognized");
@@ -315,7 +408,9 @@ mod tests {
         let mut index = ModIndex::new();
         index.insert(old.id.clone(), old);
         let found = discover_mods(&base, &index).unwrap();
-        let entry = found.values().next().unwrap();
+        assert!(found.installed.is_empty());
+        assert!(found.unknown_artifacts.is_empty());
+        let entry = found.unrecognized.values().next().unwrap();
         assert_eq!(entry.id, index.values().next().unwrap().id);
         let artifact = &entry.latest_version().unwrap().artifacts[0];
         assert_eq!(artifact.sha256, new_hash);
@@ -327,11 +422,12 @@ mod tests {
         let base = temp_dir("checksum");
         let index = index_with_file(&base, b"hello mod");
         let found = discover_mods(&base, &index).unwrap();
-        let rmod = found.get("com.example.mod").unwrap();
         assert_eq!(
-            rmod.installed_version.as_ref().unwrap().to_string(),
+            found.installed.get("com.example.mod").unwrap().to_string(),
             "1.0.0"
         );
+        assert!(found.unknown_artifacts.is_empty());
+        assert!(found.unrecognized.is_empty());
         let _ = fs::remove_dir_all(base);
     }
 
@@ -342,8 +438,10 @@ mod tests {
         fs::create_dir_all(&mods_dir).unwrap();
         fs::write(mods_dir.join("Mystery.dll"), b"mystery").unwrap();
         let found = discover_mods(&base, &ModIndex::new()).unwrap();
-        assert_eq!(found.len(), 1);
-        let rmod = found.values().next().unwrap();
+        assert!(found.installed.is_empty());
+        assert!(found.unknown_artifacts.is_empty());
+        assert_eq!(found.unrecognized.len(), 1);
+        let rmod = found.unrecognized.values().next().unwrap();
         assert!(rmod.is_unrecognized());
         assert_eq!(rmod.category, "Unrecognized");
         assert_eq!(
@@ -361,12 +459,87 @@ mod tests {
         let index = index_with_file(&base, b"different content");
         fs::write(base.join("rml_mods/Example.dll"), b"replaced content").unwrap();
         let found = discover_mods(&base, &index).unwrap();
-        let rmod = found.get("com.example.mod").unwrap();
         assert_eq!(
-            rmod.installed_version.as_ref().unwrap().to_string(),
+            found.installed.get("com.example.mod").unwrap().to_string(),
             "0.0.0-unknown"
         );
-        assert_eq!(rmod.latest_version().unwrap().semver.to_string(), "1.0.0");
+        let artifacts = found.unknown_artifacts.get("com.example.mod").unwrap();
+        assert_eq!(artifacts.len(), 1);
+        assert_eq!(artifacts[0].filename.as_deref(), Some("Example.dll"));
+        assert_eq!(
+            artifacts[0].sha256,
+            hash_file_sync(&base.join("rml_mods/Example.dll")).unwrap()
+        );
+        assert!(found.unrecognized.is_empty());
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn known_filename_collects_unknown_artifacts_without_duplicates() {
+        let base = temp_dir("known-multi");
+        let mods_dir = base.join("rml_mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(mods_dir.join("One.dll"), b"one").unwrap();
+        fs::write(mods_dir.join("Two.dll"), b"two").unwrap();
+        let semver = Version::parse("1.0.0").unwrap();
+        let version = ModVersion {
+            semver: semver.clone(),
+            artifacts: vec![
+                test_artifact("https://example.com/One.dll", &"0".repeat(64), "One.dll"),
+                test_artifact("https://example.com/Two.dll", &"0".repeat(64), "Two.dll"),
+            ],
+            ..Default::default()
+        };
+        let mut rmod = Mod {
+            id: "com.example.multi".into(),
+            name: "Multi".into(),
+            versions: BTreeMap::new(),
+            ..Default::default()
+        };
+        rmod.versions.insert(semver, version);
+        let mut index = ModIndex::new();
+        index.insert(rmod.id.clone(), rmod);
+        let found = discover_mods(&base, &index).unwrap();
+        assert_eq!(
+            found
+                .installed
+                .get("com.example.multi")
+                .unwrap()
+                .to_string(),
+            "0.0.0-unknown"
+        );
+        let artifacts = found.unknown_artifacts.get("com.example.multi").unwrap();
+        let mut names: Vec<&str> = artifacts
+            .iter()
+            .filter_map(|artifact| artifact.filename.as_deref())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["One.dll", "Two.dll"]);
+        assert!(found.unrecognized.is_empty());
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn mixed_known_and_unrecognized_filenames_are_classified() {
+        let base = temp_dir("mixed");
+        let index = index_with_file(&base, b"different content");
+        fs::write(base.join("rml_mods/Example.dll"), b"replaced content").unwrap();
+        fs::write(base.join("rml_mods/Mystery.dll"), b"mystery").unwrap();
+        let found = discover_mods(&base, &index).unwrap();
+        assert_eq!(
+            found.installed.get("com.example.mod").unwrap().to_string(),
+            "0.0.0-unknown"
+        );
+        assert_eq!(found.unknown_artifacts.len(), 1);
+        assert_eq!(found.unrecognized.len(), 1);
+        let unrecognized = found.unrecognized.values().next().unwrap();
+        assert!(unrecognized.is_unrecognized());
+        assert_eq!(
+            unrecognized.latest_version().unwrap().artifacts[0]
+                .filename
+                .as_deref(),
+            Some("Mystery.dll")
+        );
         let _ = fs::remove_dir_all(base);
     }
 

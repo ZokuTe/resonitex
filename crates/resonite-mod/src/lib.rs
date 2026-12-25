@@ -12,8 +12,9 @@ pub mod models;
 pub mod paths;
 pub mod store;
 
+pub use discover::Discovery;
 pub use error::{Error, Result};
-pub use manager::{InstallProgress, LoadedMods, ModManager};
+pub use manager::{DiscoveryOutcome, InstallProgress, LoadedMods, ModManager};
 pub use manifest::{MANIFEST_URL, ManifestClient, ManifestConfig, ManifestData};
 pub use models::{
     Mod, ModArtifact, ModAuthor, ModIndex, ModVersion, UNKNOWN_VERSION_TEXT,

@@ -12,10 +12,10 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
 
-use crate::discover::discover_mods;
+use crate::discover::{Discovery, discover_mods};
 use crate::error::{Error, Result};
 use crate::manifest::{self, ManifestClient, ManifestConfig};
-use crate::models::{Mod, ModArtifact, ModIndex, ModVersion};
+use crate::models::{Mod, ModArtifact, ModIndex, ModVersion, unknown_version};
 use crate::store::ModStore;
 
 /// Emit progress at most once per this many downloaded bytes.
@@ -32,8 +32,22 @@ pub(crate) const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoadedMods {
     pub mods: ModIndex,
-    /// Unrecognized records that were replaced by known mods during the merge.
-    pub removed: Vec<Mod>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscoveryOutcome {
+    pub count: usize,
+    pub loaded: LoadedMods,
+}
+
+impl DiscoveryOutcome {
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,10 +204,11 @@ impl ModManager {
         // touch JSON/SQLite and are moved off the async worker in one hop.
         run_blocking(move || {
             let data = client.parse(&json)?;
+            drop(json);
             let mut mods = manifest::load_manifest(data);
             let stored = store.load_all()?;
-            let removed = merge_stored_into(&store, &mut mods, stored)?;
-            Ok(LoadedMods { mods, removed })
+            let _removed = merge_stored_into(&store, &mut mods, stored)?;
+            Ok(LoadedMods { mods })
         })
         .await
     }
@@ -353,10 +368,10 @@ impl ModManager {
         Ok(())
     }
 
-    pub async fn discover(&self) -> Result<ModIndex> {
-        let (discovered, _) = self.sync_discovered().await?;
-        info!(count = discovered.len(), "discovered installed mods");
-        Ok(discovered)
+    pub async fn discover(&self) -> Result<DiscoveryOutcome> {
+        let outcome = self.sync_discovered().await?;
+        info!(count = outcome.count, "discovered installed mods");
+        Ok(outcome)
     }
 
     /// Scan the Resonite folders, save any installed/unrecognized mods, and
@@ -364,11 +379,11 @@ impl ModManager {
     /// external add/delete/rename operations are reflected without a manual
     /// refresh.
     pub async fn sync(&self) -> Result<LoadedMods> {
-        let (_, loaded) = self.sync_discovered().await?;
-        Ok(loaded)
+        let outcome = self.sync_discovered().await?;
+        Ok(outcome.loaded)
     }
 
-    async fn sync_discovered(&self) -> Result<(ModIndex, LoadedMods)> {
+    async fn sync_discovered(&self) -> Result<DiscoveryOutcome> {
         let base = self.require_base().await?.to_path_buf();
         let client = ManifestClient::new(self.manifest.clone(), self.http.clone());
         let json = client.retrieve().await?;
@@ -379,21 +394,24 @@ impl ModManager {
         // reconciliation writes are one contained blocking section.
         run_blocking(move || {
             let data = client.parse(&json)?;
+            drop(json);
             let mut mods = manifest::load_manifest(data);
             let stored = store.load_all()?;
-            let mut removed = merge_stored_into(&store, &mut mods, stored)?;
-            let scan_index = mods.clone();
-            let discovered = discover_mods(&base, &scan_index)?;
-            let stale_removed = reconcile_discovered_into(&store, &mut mods, &discovered)?;
-            removed.extend(stale_removed);
-            Ok((discovered, LoadedMods { mods, removed }))
+            let _removed = merge_stored_into(&store, &mut mods, stored)?;
+            let discovery = discover_mods(&base, &mods)?;
+            let count = discovery.installed.len() + discovery.unrecognized.len();
+            let _stale_removed = reconcile_discovered_into(&store, &mut mods, discovery)?;
+            Ok(DiscoveryOutcome {
+                count,
+                loaded: LoadedMods { mods },
+            })
         })
         .await
     }
 
     #[cfg(test)]
-    fn reconcile_discovered(&self, mods: &mut ModIndex, discovered: &ModIndex) -> Result<Vec<Mod>> {
-        reconcile_discovered_into(&self.store, mods, discovered)
+    fn reconcile_discovered(&self, mods: &mut ModIndex, discovery: Discovery) -> Result<Vec<Mod>> {
+        reconcile_discovered_into(&self.store, mods, discovery)
     }
 
     pub async fn hash_file(path: impl AsRef<Path> + Send + 'static) -> Result<String> {
@@ -896,21 +914,93 @@ fn merge_stored_into(
 fn reconcile_discovered_into(
     store: &ModStore,
     mods: &mut ModIndex,
-    discovered: &ModIndex,
+    discovery: Discovery,
 ) -> Result<Vec<Mod>> {
+    let Discovery {
+        installed,
+        unknown_artifacts,
+        unrecognized,
+    } = discovery;
+    let discovered_ids: HashSet<String> = installed
+        .keys()
+        .chain(unrecognized.keys())
+        .cloned()
+        .collect();
+    let unknown = unknown_version();
+    let mut changed_ids = HashSet::new();
+
+    for (id, artifacts) in unknown_artifacts {
+        let Some(rmod) = mods.get_mut(&id) else {
+            continue;
+        };
+        let mut changed = false;
+        if !rmod.versions.contains_key(&unknown) {
+            rmod.versions.insert(
+                unknown.clone(),
+                ModVersion::new_unrecognized_with_artifacts(Vec::new()),
+            );
+            changed = true;
+        }
+        let entry = rmod
+            .versions
+            .get_mut(&unknown)
+            .expect("unknown version inserted");
+        for artifact in artifacts {
+            if !entry
+                .artifacts
+                .iter()
+                .any(|existing| existing.url == artifact.url)
+            {
+                entry.artifacts.push(artifact);
+                changed = true;
+            }
+        }
+        if changed {
+            changed_ids.insert(id);
+        }
+    }
+
+    for (id, version) in installed {
+        let Some(rmod) = mods.get_mut(&id) else {
+            continue;
+        };
+        let mut changed = false;
+        if version == unknown && !rmod.versions.contains_key(&unknown) {
+            rmod.versions.insert(
+                unknown.clone(),
+                ModVersion::new_unrecognized_with_artifacts(Vec::new()),
+            );
+            changed = true;
+        }
+        if rmod.installed_version.as_ref() != Some(&version) {
+            rmod.installed_version = Some(version);
+            changed = true;
+        }
+        if changed {
+            changed_ids.insert(id);
+        }
+    }
+
     let mut upserts = Vec::new();
-    for (id, rmod) in discovered {
-        if mods.get(id) != Some(rmod) {
+    for (id, rmod) in unrecognized {
+        let changed = mods.get(&id) != Some(&rmod);
+        if changed {
+            upserts.push(rmod.clone());
+            changed_ids.remove(&id);
+            mods.insert(id, rmod);
+        }
+    }
+    for id in changed_ids {
+        if let Some(rmod) = mods.get(&id) {
             upserts.push(rmod.clone());
         }
-        mods.insert(id.clone(), rmod.clone());
     }
 
     let mut removed = Vec::new();
     let mut deletes = Vec::new();
     let stale_unrecognized: Vec<String> = mods
         .values()
-        .filter(|rmod| rmod.is_unrecognized() && !discovered.contains_key(&rmod.id))
+        .filter(|rmod| rmod.is_unrecognized() && !discovered_ids.contains(&rmod.id))
         .map(|rmod| rmod.id.clone())
         .collect();
     for id in stale_unrecognized {
@@ -928,7 +1018,7 @@ fn reconcile_discovered_into(
         .filter(|rmod| {
             !rmod.is_unrecognized()
                 && rmod.installed_version.is_some()
-                && !discovered.contains_key(&rmod.id)
+                && !discovered_ids.contains(&rmod.id)
         })
         .map(|rmod| rmod.id.clone())
         .collect();
@@ -1059,7 +1149,6 @@ mod tests {
     use super::*;
     use crate::manifest::ManifestConfig;
     use crate::models::ModAuthor;
-    use std::collections::BTreeMap;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -1239,10 +1328,8 @@ mod tests {
         let mut mods = ModIndex::new();
         mods.insert(unrecognized.id.clone(), unrecognized.clone());
         mods.insert(known.id.clone(), known.clone());
-        let discovered = ModIndex::new();
-        let removed = manager
-            .reconcile_discovered(&mut mods, &discovered)
-            .unwrap();
+        let discovered = Discovery::default();
+        let removed = manager.reconcile_discovered(&mut mods, discovered).unwrap();
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].id, unrecognized.id);
         assert!(!mods.contains_key(&unrecognized.id));
@@ -1795,16 +1882,42 @@ mod tests {
         );
         let semver = Version::parse("1.0.0").unwrap();
         let mut rmod = one_artifact_mod("https://example.com/Example.dll", b"body");
-        rmod.installed_version = Some(semver);
+        rmod.installed_version = Some(semver.clone());
         rmod.active = true;
-        let mut discovered = ModIndex::new();
-        discovered.insert(rmod.id.clone(), rmod.clone());
         let mut mods = ModIndex::new();
+        mods.insert(rmod.id.clone(), rmod.clone());
+        let mut installed = BTreeMap::new();
+        installed.insert(rmod.id.clone(), semver.clone());
+        let discovery = Discovery {
+            installed,
+            unknown_artifacts: HashMap::new(),
+            unrecognized: ModIndex::new(),
+        };
 
         let before = manager.store().total_changes();
         assert!(
             manager
-                .reconcile_discovered(&mut mods, &discovered)
+                .reconcile_discovered(&mut mods, discovery)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(manager.store().total_changes(), before);
+        assert_eq!(manager.store().get(&rmod.id).unwrap(), None);
+
+        let mut uninstalled = rmod.clone();
+        uninstalled.installed_version = None;
+        let mut mods = ModIndex::new();
+        mods.insert(uninstalled.id.clone(), uninstalled);
+        let mut installed = BTreeMap::new();
+        installed.insert(rmod.id.clone(), semver);
+        let discovery = Discovery {
+            installed,
+            unknown_artifacts: HashMap::new(),
+            unrecognized: ModIndex::new(),
+        };
+        assert!(
+            manager
+                .reconcile_discovered(&mut mods, discovery)
                 .unwrap()
                 .is_empty()
         );
@@ -1812,9 +1925,16 @@ mod tests {
         assert!(after_first > before);
         assert_eq!(manager.store().get(&rmod.id).unwrap().unwrap(), rmod);
 
+        let mut installed = BTreeMap::new();
+        installed.insert(rmod.id.clone(), Version::parse("1.0.0").unwrap());
+        let discovery = Discovery {
+            installed,
+            unknown_artifacts: HashMap::new(),
+            unrecognized: ModIndex::new(),
+        };
         assert!(
             manager
-                .reconcile_discovered(&mut mods, &discovered)
+                .reconcile_discovered(&mut mods, discovery)
                 .unwrap()
                 .is_empty()
         );
@@ -1822,16 +1942,72 @@ mod tests {
 
         let mut changed = rmod.clone();
         changed.active = false;
-        let mut changed_discovered = ModIndex::new();
-        changed_discovered.insert(changed.id.clone(), changed.clone());
+        let mut changed_mods = ModIndex::new();
+        changed_mods.insert(changed.id.clone(), changed.clone());
+        let mut installed = BTreeMap::new();
+        installed.insert(changed.id.clone(), Version::parse("1.0.0").unwrap());
+        let discovery = Discovery {
+            installed,
+            unknown_artifacts: HashMap::new(),
+            unrecognized: ModIndex::new(),
+        };
         assert!(
             manager
-                .reconcile_discovered(&mut mods, &changed_discovered)
+                .reconcile_discovered(&mut changed_mods, discovery)
                 .unwrap()
                 .is_empty()
         );
-        assert!(manager.store().total_changes() > after_first);
-        assert_eq!(manager.store().get(&rmod.id).unwrap().unwrap(), changed);
+        assert_eq!(manager.store().total_changes(), after_first);
+        assert_eq!(manager.store().get(&rmod.id).unwrap().unwrap(), rmod);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn reconcile_applies_unknown_artifacts_and_moves_unrecognized() {
+        let base = temp_base("reconcile-unknown");
+        let manager = ModManager::new(
+            &base,
+            ModStore::open_in_memory().unwrap(),
+            reqwest::Client::new(),
+            ManifestConfig::default(),
+        );
+        let mut known = one_artifact_mod("https://example.com/Example.dll", b"body");
+        let mut mods = ModIndex::new();
+        mods.insert(known.id.clone(), known.clone());
+        let artifact = ModArtifact::new_unrecognized("Example.dll", "rml_mods", &"b".repeat(64));
+        let unrecognized = Mod::new_unrecognized("Extra.dll", "rml_mods", &"c".repeat(64));
+        let mut installed = BTreeMap::new();
+        installed.insert(known.id.clone(), unknown_version());
+        let mut unknown_artifacts = HashMap::new();
+        unknown_artifacts.insert(known.id.clone(), vec![artifact.clone()]);
+        let mut unrecognized_map = ModIndex::new();
+        unrecognized_map.insert(unrecognized.id.clone(), unrecognized.clone());
+
+        let before = manager.store().total_changes();
+        let removed = manager
+            .reconcile_discovered(
+                &mut mods,
+                Discovery {
+                    installed,
+                    unknown_artifacts,
+                    unrecognized: unrecognized_map,
+                },
+            )
+            .unwrap();
+        assert!(removed.is_empty());
+        assert!(manager.store().total_changes() > before);
+        known.installed_version = Some(unknown_version());
+        known.versions.insert(
+            unknown_version(),
+            ModVersion::new_unrecognized_with_artifacts(vec![artifact]),
+        );
+        assert_eq!(mods.get(&known.id).unwrap(), &known);
+        assert_eq!(mods.get(&unrecognized.id).unwrap(), &unrecognized);
+        assert_eq!(manager.store().get(&known.id).unwrap().unwrap(), known);
+        assert_eq!(
+            manager.store().get(&unrecognized.id).unwrap().unwrap(),
+            unrecognized
+        );
         let _ = std::fs::remove_dir_all(base);
     }
 
