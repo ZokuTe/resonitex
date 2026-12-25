@@ -237,16 +237,13 @@ fn stable_id(peer_id: &str) -> u32 {
 
 fn normalize_avatar_url(raw: &str) -> Option<String> {
     let url = resonite_api::models::asset_url(raw)?;
-    let parsed = reqwest::Url::parse(&url).ok()?;
-    if parsed.scheme() != "https"
-        || !matches!(
-            parsed.host_str(),
-            Some("assets.resonite.com") | Some("thumbnails.resonite.com")
-        )
-    {
-        return None;
-    }
-    Some(parsed.to_string())
+    let normalized = crate::media::validated_media_url(&url)?;
+    let parsed = reqwest::Url::parse(&normalized).ok()?;
+    matches!(
+        parsed.host_str(),
+        Some("assets.resonite.com") | Some("thumbnails.resonite.com")
+    )
+    .then_some(normalized)
 }
 
 fn avatar_file_name(normalized_url: &str) -> String {
@@ -302,7 +299,11 @@ impl AvatarCache {
     }
 
     fn prefetch(&self, raw: &str) {
+        if self.failed_at(raw, Instant::now()) {
+            return;
+        }
         let Some(url) = normalize_avatar_url(raw) else {
+            mark_failure(&mut lock(&self.failed), raw, Instant::now());
             return;
         };
         let path = self.dir.join(avatar_file_name(&url));
@@ -397,7 +398,12 @@ fn avatar_worker(
         );
     }
     prune_avatar_cache(&dir);
-    while let Ok(url) = rx.recv() {
+    while let Ok(raw_url) = rx.recv() {
+        let Some(url) = normalize_avatar_url(&raw_url) else {
+            mark_failure(&mut lock(&failed), &raw_url, Instant::now());
+            lock(&queued).remove(&raw_url);
+            continue;
+        };
         let final_path = dir.join(avatar_file_name(&url));
         let fetched = if final_path.is_file() {
             true
@@ -412,6 +418,7 @@ fn avatar_worker(
                 mark_failure(&mut failures, &url, Instant::now());
             }
         }
+        lock(&queued).remove(&raw_url);
         lock(&queued).remove(&url);
     }
 }
@@ -421,6 +428,7 @@ fn blocking_client(cell: &OnceLock<reqwest::blocking::Client>) -> &reqwest::bloc
         reqwest::blocking::Client::builder()
             .user_agent(concat!("Resonitex/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(5))
+            .redirect(crate::media::media_redirect_policy())
             .build()
             .unwrap_or_else(|error| {
                 tracing::warn!(%error, "failed to build notification HTTP client");
@@ -449,7 +457,8 @@ fn fetch_avatar(
     client: &OnceLock<reqwest::blocking::Client>,
     url: &str,
 ) -> Option<PathBuf> {
-    let response = blocking_client(client).get(url).send().ok()?;
+    let fetch_url = normalize_avatar_url(url)?;
+    let response = blocking_client(client).get(&fetch_url).send().ok()?;
     if !response.status().is_success() {
         return None;
     }
@@ -469,7 +478,7 @@ fn fetch_avatar(
     limits.max_alloc = Some(AVATAR_MAX_ALLOC);
     reader.limits(limits);
     let image = reader.decode().ok()?.to_rgba8();
-    save_avatar_atomic(dir, &avatar_file_name(url), &image)
+    save_avatar_atomic(dir, &avatar_file_name(&fetch_url), &image)
 }
 
 fn save_avatar_atomic(dir: &Path, name: &str, image: &image::RgbaImage) -> Option<PathBuf> {
@@ -634,32 +643,147 @@ mod tests {
         assert_eq!(leftovers, 0);
     }
 
+    fn hash64() -> String {
+        "0123456789abcdef".repeat(4)
+    }
+
     #[test]
     fn avatar_urls_are_normalized_and_restricted_to_asset_hosts() {
+        let hash = hash64();
         assert_eq!(
-            normalize_avatar_url("resdb:///abc.webp"),
-            Some("https://assets.resonite.com/abc".into())
+            normalize_avatar_url(&format!("resdb:///{hash}.webp")),
+            Some(format!("https://assets.resonite.com/{hash}"))
+        );
+        assert_eq!(
+            normalize_avatar_url(&format!(
+                "https://assets.resonite.com/{}",
+                hash.to_uppercase()
+            )),
+            Some(format!("https://assets.resonite.com/{hash}"))
+        );
+        assert_eq!(
+            normalize_avatar_url(&format!("https://assets.resonite.com/{hash}?download=1")),
+            Some(format!("https://assets.resonite.com/{hash}"))
         );
         assert_eq!(
             normalize_avatar_url("https://thumbnails.resonite.com/thumb.png"),
             Some("https://thumbnails.resonite.com/thumb.png".into())
         );
-        assert!(normalize_avatar_url("http://assets.resonite.com/abc").is_none());
-        assert!(normalize_avatar_url("https://evil.example/avatar.png").is_none());
+        for url in [
+            "http://assets.resonite.com/abc".to_string(),
+            format!("http://assets.resonite.com/{hash}"),
+            format!("https://assets.resonite.com/{}", &hash[1..]),
+            "https://assets.resonite.com/abc".to_string(),
+            format!("https://assets.resonite.com/{hash}/extra"),
+            format!("https://user:pass@assets.resonite.com/{hash}"),
+            format!("https://assets.resonite.com:8443/{hash}"),
+            "https://evil.example/avatar.png".to_string(),
+            "https://localhost/avatar.png".to_string(),
+            "https://127.0.0.1/avatar.png".to_string(),
+            "https://cdn.discordapp.com/avatars/1/abc.png".to_string(),
+        ] {
+            assert!(normalize_avatar_url(&url).is_none(), "{url}");
+        }
 
         let temp = TempDir::new("invalid-prefetch");
         let cache = AvatarCache::new_at(temp.path().to_path_buf());
         cache.prefetch("https://evil.example/avatar.png");
         assert!(lock(&cache.prefetch_tx).is_none());
         assert!(lock(&cache.queued).is_empty());
+        assert!(lock(&cache.failed).contains_key("https://evil.example/avatar.png"));
+        // A marked invalid URL stays in the negative cache without spawning a worker.
+        cache.prefetch("https://evil.example/avatar.png");
+        assert!(lock(&cache.prefetch_tx).is_none());
+        assert!(lock(&cache.queued).is_empty());
+    }
+
+    #[test]
+    fn avatar_redirect_targets_use_media_allow_list() {
+        let hash = hash64();
+        for url in [
+            format!("https://assets.resonite.com/{hash}"),
+            "https://thumbnails.resonite.com/thumb/abc.png".to_string(),
+            "https://cdn.discordapp.com/avatars/1/abc.png".to_string(),
+            "https://media.discordapp.net/attachments/1/2/abc.png".to_string(),
+        ] {
+            let parsed = reqwest::Url::parse(&url).expect("valid redirect url");
+            assert!(crate::media::redirect_allowed(&parsed), "{url}");
+        }
+        for url in [
+            format!("http://assets.resonite.com/{hash}"),
+            format!("https://assets.resonite.com/{}", &hash[1..]),
+            format!("https://assets.resonite.com/{hash}/extra"),
+            format!("https://user:pass@assets.resonite.com/{hash}"),
+            format!("https://assets.resonite.com:8443/{hash}"),
+            "https://evil.example/avatar.png".to_string(),
+            "https://localhost/avatar.png".to_string(),
+            "https://127.0.0.1/avatar.png".to_string(),
+            "https://[::1]/avatar.png".to_string(),
+            "https://169.254.169.254/latest/meta-data/".to_string(),
+        ] {
+            let parsed = reqwest::Url::parse(&url).expect("valid redirect url");
+            assert!(!crate::media::redirect_allowed(&parsed), "{url}");
+        }
+    }
+
+    #[test]
+    fn fetch_avatar_rejects_invalid_urls_before_creating_a_client() {
+        let temp = TempDir::new("fetch-invalid");
+        let client = OnceLock::new();
+        let hash = hash64();
+        for url in [
+            format!("http://assets.resonite.com/{hash}"),
+            format!("https://assets.resonite.com/{}", &hash[1..]),
+            format!("https://assets.resonite.com/{hash}/extra"),
+            format!("https://user:pass@assets.resonite.com/{hash}"),
+            format!("https://assets.resonite.com:8443/{hash}"),
+            "https://evil.example/avatar.png".to_string(),
+            "https://localhost/avatar.png".to_string(),
+            "https://127.0.0.1/avatar.png".to_string(),
+            "https://cdn.discordapp.com/avatars/1/abc.png".to_string(),
+            "resdb:///abc.webp".to_string(),
+        ] {
+            assert!(fetch_avatar(temp.path(), &client, &url).is_none(), "{url}");
+            assert!(
+                client.get().is_none(),
+                "invalid URL {url} initialized the HTTP client"
+            );
+        }
+        assert!(std::fs::read_dir(temp.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn avatar_worker_marks_invalid_urls_failed_without_fetching() {
+        let temp = TempDir::new("worker-invalid");
+        let dir = temp.path().to_path_buf();
+        let client = Arc::new(OnceLock::new());
+        let failed = Arc::new(Mutex::new(HashMap::new()));
+        let queued = Arc::new(Mutex::new(HashSet::new()));
+        let (tx, rx) = mpsc::sync_channel(4);
+        let worker = {
+            let dir = dir.clone();
+            let client = client.clone();
+            let failed = failed.clone();
+            let queued = queued.clone();
+            thread::spawn(move || avatar_worker(dir, client, failed, queued, rx))
+        };
+        let invalid = "https://evil.example/avatar.png".to_string();
+        tx.send(invalid.clone()).unwrap();
+        drop(tx);
+        worker.join().expect("avatar worker joins");
+        assert!(lock(&failed).contains_key(&invalid));
+        assert!(lock(&queued).is_empty());
+        assert!(client.get().is_none());
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
     }
 
     #[test]
     fn negative_cache_skips_until_expiry() {
         let temp = TempDir::new("negative-cache");
         let cache = AvatarCache::new_at(temp.path().to_path_buf());
-        let url = normalize_avatar_url("resdb:///abc.webp").unwrap();
-        assert_eq!(url, "https://assets.resonite.com/abc");
+        let raw = format!("resdb:///{}.webp", hash64());
+        let url = normalize_avatar_url(&raw).unwrap();
+        assert_eq!(url, format!("https://assets.resonite.com/{}", hash64()));
         let now = Instant::now();
         cache.mark_failed_at(&url, now);
         assert!(cache.failed_at(&url, now + AVATAR_FAILED_TTL - Duration::from_millis(1)));
@@ -667,7 +791,7 @@ mod tests {
 
         // A fresh failure prevents prefetch from spawning the worker.
         cache.mark_failed_at(&url, Instant::now());
-        cache.prefetch("resdb:///abc.webp");
+        cache.prefetch(&raw);
         assert!(lock(&cache.prefetch_tx).is_none());
         assert!(lock(&cache.queued).is_empty());
     }
@@ -720,14 +844,17 @@ mod tests {
     fn cached_path_only_returns_regular_files() {
         let temp = TempDir::new("cached-path");
         let cache = AvatarCache::new_at(temp.path().to_path_buf());
-        let url = "https://assets.resonite.com/abc";
-        let path = temp.path().join(avatar_file_name(url));
+        let url = format!("https://assets.resonite.com/{}", hash64());
+        let path = temp.path().join(avatar_file_name(&url));
         std::fs::create_dir(&path).unwrap();
-        assert!(cache.cached_path(url).is_none());
+        assert!(cache.cached_path(&url).is_none());
 
-        let file_url = "https://assets.resonite.com/def";
-        let file_path = temp.path().join(avatar_file_name(file_url));
+        let file_url = format!(
+            "https://assets.resonite.com/{}",
+            "fedcba9876543210".repeat(4)
+        );
+        let file_path = temp.path().join(avatar_file_name(&file_url));
         std::fs::write(&file_path, b"placeholder").unwrap();
-        assert_eq!(cache.cached_path(file_url), Some(file_path));
+        assert_eq!(cache.cached_path(&file_url), Some(file_path));
     }
 }
