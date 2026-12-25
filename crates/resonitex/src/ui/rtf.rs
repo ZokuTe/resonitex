@@ -12,9 +12,12 @@ use std::sync::Arc;
 use cpui::{Color, FontWeight, Response, Ui};
 
 const MAX_ACTIVE_DEPTH: usize = 64;
-const MAX_CACHE_BYTES: usize = 512 * 1024;
-const MAX_CACHE_ENTRIES: usize = 1024;
-const MAX_ENTRY_BYTES: usize = 256 * 1024;
+const MAX_CACHE_BYTES: usize = 192 * 1024;
+const MAX_CACHE_ENTRIES: usize = 256;
+const MAX_ENTRY_BYTES: usize = 192 * 1024;
+/// Fixed allowance per cached entry for the map entry, key/value `Arc`
+/// headers, and span bookkeeping that the capacity checks don't observe.
+const ENTRY_OVERHEAD_BYTES: usize = 64;
 
 #[derive(Default)]
 struct CacheSlot {
@@ -49,7 +52,9 @@ impl CacheSlot {
 }
 
 fn cache_entry_bytes(key: &str, document: &RtfDocument) -> usize {
-    key.len() + document_bytes(document)
+    key.len()
+        .saturating_add(document_bytes(document))
+        .saturating_add(ENTRY_OVERHEAD_BYTES)
 }
 
 fn document_bytes(document: &RtfDocument) -> usize {
@@ -70,6 +75,14 @@ thread_local! {
     /// parsed only once instead of once per frame.
     static RTF_CACHE: RefCell<[CacheSlot; 6]> =
         RefCell::new(std::array::from_fn(|_| CacheSlot::default()));
+}
+
+/// Drops every cached document and releases the maps' backing allocations.
+#[allow(dead_code)] // Wired in by the cache-invalidation integration.
+pub(crate) fn clear_caches() {
+    let _ = RTF_CACHE.try_with(|cache| {
+        *cache.borrow_mut() = std::array::from_fn(|_| CacheSlot::default());
+    });
 }
 
 fn cache_slot(mode: RtfMode, truncate: bool) -> usize {
@@ -1140,6 +1153,7 @@ mod tests {
             text: "a".repeat(MAX_ENTRY_BYTES + 1),
             ..RtfDocument::default()
         });
+        assert!(cache_entry_bytes("big", &document) > MAX_ENTRY_BYTES);
         assert!(!slot.insert(Arc::from("big"), document));
         assert!(slot.get("big").is_none());
         assert!(slot.current.is_empty());
@@ -1161,36 +1175,134 @@ mod tests {
         assert_eq!(slot.previous.len(), MAX_CACHE_ENTRIES);
         assert!(slot.get("next").is_some());
         assert!(slot.get("k0").is_some());
-        assert!(slot.get("k999").is_some());
+        assert!(slot.get(&format!("k{}", MAX_CACHE_ENTRIES - 1)).is_some());
 
         let mut slot = CacheSlot::default();
-        let entry_bytes = (MAX_CACHE_BYTES / 5).saturating_sub(1024);
+        let fit_count = 5usize;
+        assert!(fit_count <= MAX_CACHE_ENTRIES);
+        let per_entry_budget = MAX_CACHE_BYTES / fit_count;
+        let fixed_bytes = cache_entry_bytes("b0", &RtfDocument::default());
+        let margin = per_entry_budget / 8;
+        let text_len = per_entry_budget
+            .checked_sub(fixed_bytes + margin)
+            .expect("byte cap large enough for entries");
+        assert!(fixed_bytes + text_len <= MAX_ENTRY_BYTES);
         let make_document = || {
+            let mut text = String::with_capacity(text_len);
+            text.extend(std::iter::repeat('a').take(text_len));
             Arc::new(RtfDocument {
-                text: "a".repeat(entry_bytes),
+                text,
                 ..RtfDocument::default()
             })
         };
-        for index in 0..5 {
+        for index in 0..fit_count {
             let key: Arc<str> = Arc::from(format!("b{index}"));
             assert!(slot.insert(key, make_document()));
         }
-        assert_eq!(slot.current.len(), 5);
+        assert_eq!(slot.current.len(), fit_count);
         assert!(slot.previous.is_empty());
+        assert!(slot.current_bytes <= MAX_CACHE_BYTES);
 
         assert!(slot.insert(Arc::from("b5"), make_document()));
         assert_eq!(slot.current.len(), 1);
-        assert_eq!(slot.previous.len(), 5);
+        assert_eq!(slot.previous.len(), fit_count);
+        assert!(slot.current_bytes <= MAX_CACHE_BYTES);
         assert!(slot.get("b0").is_some());
         assert!(slot.get("b5").is_some());
     }
 
     #[test]
+    fn rotation_respects_tightened_limits() {
+        assert_eq!(MAX_CACHE_BYTES, 192 * 1024);
+        assert_eq!(MAX_ENTRY_BYTES, 192 * 1024);
+        assert_eq!(MAX_CACHE_ENTRIES, 256);
+        assert_eq!(6 * 2 * MAX_CACHE_BYTES, 2_359_296);
+
+        let mut slot = CacheSlot::default();
+        for index in 0..MAX_CACHE_ENTRIES {
+            assert!(slot.insert(
+                Arc::from(format!("e{index}")),
+                Arc::new(RtfDocument::default())
+            ));
+        }
+        assert_eq!(slot.current.len(), MAX_CACHE_ENTRIES);
+        assert!(slot.previous.is_empty());
+        assert!(slot.insert(Arc::from("trigger"), Arc::new(RtfDocument::default())));
+        assert_eq!(slot.current.len(), 1);
+        assert_eq!(slot.previous.len(), MAX_CACHE_ENTRIES);
+        assert!(slot.current_bytes <= MAX_CACHE_BYTES);
+    }
+
+    #[test]
+    fn clear_caches_empties_maps_and_releases_capacity() {
+        clear_caches();
+        let slot = cache_slot(RtfMode::Plain, false);
+        RTF_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            for index in 0..MAX_CACHE_ENTRIES {
+                cache[slot].insert(
+                    Arc::from(format!("clear-{index}")),
+                    Arc::new(RtfDocument::default()),
+                );
+            }
+            cache[slot].insert(Arc::from("clear-trigger"), Arc::new(RtfDocument::default()));
+            assert_eq!(cache[slot].current.len(), 1);
+            assert_eq!(cache[slot].previous.len(), MAX_CACHE_ENTRIES);
+            assert!(cache[slot].current_bytes > 0);
+            assert!(cache[slot].current.capacity() > 0);
+            assert!(cache[slot].previous.capacity() > 0);
+        });
+
+        clear_caches();
+
+        RTF_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            for slot in cache.iter() {
+                assert!(slot.current.is_empty());
+                assert!(slot.previous.is_empty());
+                assert_eq!(slot.current_bytes, 0);
+                assert_eq!(slot.current.capacity(), 0);
+                assert_eq!(slot.previous.capacity(), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn after_clear_same_document_is_parsed_and_cached_anew() {
+        clear_caches();
+        let text = "<b>clear</b> then cache";
+        let slot = cache_slot(RtfMode::Emphasis, false);
+        let first = cached_document(text, RtfMode::Emphasis, false);
+        RTF_CACHE.with(|cache| {
+            let cached = cache.borrow()[slot].get(text).expect("document cached");
+            assert!(Arc::ptr_eq(&first, &cached));
+        });
+
+        clear_caches();
+        RTF_CACHE.with(|cache| {
+            assert!(cache.borrow()[slot].get(text).is_none());
+        });
+
+        let second = cached_document(text, RtfMode::Emphasis, false);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(second.spans.len(), first.spans.len());
+        assert_eq!(second.spans[0].text, first.spans[0].text);
+        RTF_CACHE.with(|cache| {
+            let cached = cache.borrow()[slot]
+                .get(text)
+                .expect("document cached anew");
+            assert!(Arc::ptr_eq(&second, &cached));
+        });
+    }
+
+    #[test]
     fn cached_document_does_not_cache_oversized_documents() {
+        clear_caches();
         let text = "a".repeat(MAX_ENTRY_BYTES + 1024);
         let document = cached_document(&text, RtfMode::Plain, false);
         assert_eq!(document.text.len(), text.len());
         assert!(document.spans.is_empty());
+        assert!(cache_entry_bytes(&text, &document) > MAX_ENTRY_BYTES);
         let slot = cache_slot(RtfMode::Plain, false);
         RTF_CACHE.with(|cache| {
             let cache = cache.borrow();
