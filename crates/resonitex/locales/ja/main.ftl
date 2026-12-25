@@ -231,6 +231,8 @@ notice-removed = { $name } を削除しました。
 notice-refreshing = 連絡先を更新しています…
 notice-history-cleared = ローカルのメッセージ履歴を消去しました。
 notice-debug-build = デバッグビルド
+notice-store-unavailable = ローカルデータベースを開けませんでした。このセッションのメッセージとメモは保存されません。
+notice-store-quarantined = ローカルデータベースが破損していたため別に保存し、新しいデータベースを作成しました。
 
 error-network = Resonite に接続できません。ネットワークを確認して再試行してください。
 error-decode = このビルドでは読み取れない応答が返されました。再試行してください。
@@ -238,6 +240,8 @@ error-http = Resonite が HTTP { $status } を返しました。
 error-http-body = Resonite が HTTP { $status } を返しました: { $body }
 error-hub = Resonite がリクエストを拒否しました。再試行してください。
 error-not-signed-in = サインインしていません。
+error-store-save = ローカルデータベースに保存できませんでした。
+error-store-clear = ローカルデータベースを消去できませんでした。
 
 time-yesterday = 昨日
 time-just-now = たった今

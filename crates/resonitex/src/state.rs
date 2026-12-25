@@ -1107,15 +1107,28 @@ impl Root {
         let prefs = backend.prefs.clone();
         let auth = prefs.resolved_auth().cloned();
         let me_id = auth.as_ref().map(|a| a.user_id.clone()).unwrap_or_default();
-        let store = auth
-            .as_ref()
-            .and_then(|a| Store::open(user_db_path(&a.user_id)).ok());
+        let (store, quarantined, unavailable) = match auth.as_ref() {
+            Some(auth) => {
+                let mut report = Store::open_recovering(&user_db_path(&auth.user_id));
+                let store = report.store.take();
+                let unavailable = store.is_none();
+                (store, report.quarantined, unavailable)
+            }
+            None => (None, false, false),
+        };
         let screen = if auth.is_some() {
             Screen::Main
         } else {
             Screen::Login
         };
         let mut root = Self::with_backend(backend, store, me_id, screen);
+        if quarantined {
+            let text = root.l10n.text("notice-store-quarantined");
+            root.notify_error(text);
+        } else if unavailable {
+            let text = root.l10n.text("notice-store-unavailable");
+            root.notify_error(text);
+        }
         if let Some(auth) = auth {
             root.conn = ConnState::Connecting;
             root.net.send(Command::Resume { auth });
@@ -1455,7 +1468,9 @@ impl Root {
                 let peer = first.peer_id.clone();
                 self.selected_peer = Some(peer);
                 self.reload_thread();
-                self.mark_selected_read();
+                if self.mark_selected_read() {
+                    self.refresh_threads();
+                }
             }
             self.events = self
                 .store
@@ -1992,7 +2007,19 @@ impl Root {
                 self.login_error = None;
                 self.reset_login_form();
                 self.prefs.set_auth(&user_id, &token, &username);
-                self.store = Store::open(user_db_path(&user_id)).ok();
+                let mut report = Store::open_recovering(&user_db_path(&user_id));
+                self.store = report.store.take();
+                let store_problem = if report.quarantined {
+                    let text = self.l10n.text("notice-store-quarantined");
+                    self.notify_error(text);
+                    true
+                } else if self.store.is_none() {
+                    let text = self.l10n.text("notice-store-unavailable");
+                    self.notify_error(text);
+                    true
+                } else {
+                    false
+                };
                 self.me_id = user_id;
                 self.reset_data();
                 self.screen = Screen::Main;
@@ -2015,7 +2042,9 @@ impl Root {
                 if self.page == Page::Mods && !self.mods_loaded {
                     self.reload_mods(false);
                 }
-                self.notify_info(self.l10n.text("notice-signed-in"));
+                if !store_problem {
+                    self.notify_info(self.l10n.text("notice-signed-in"));
+                }
             }
             net::Event::LoginFailed(error) => {
                 self.login_busy = false;
@@ -3278,7 +3307,9 @@ impl Root {
         self.note_editing = false;
         self.ensure_person(&peer);
         self.reload_thread();
-        self.mark_selected_read();
+        if self.mark_selected_read() {
+            self.refresh_threads();
+        }
         self.thread_loading = !self.fetched_threads.contains(&peer);
         if !self.fetched_threads.contains(&peer) {
             self.fetched_threads.insert(peer.clone());
@@ -3309,20 +3340,20 @@ impl Root {
         self.thread_messages = Arc::new(store.messages_between(&peer, MESSAGE_LIMIT));
     }
 
-    pub(crate) fn mark_selected_read(&mut self) {
+    pub(crate) fn mark_selected_read(&mut self) -> bool {
         if self.page != Page::Chats {
-            return;
+            return false;
         }
         let (Some(peer), Some(store)) = (self.selected_peer.clone(), &self.store) else {
-            return;
+            return false;
         };
         let ids = store.unread_ids_from(&peer, &self.me_id);
         if ids.is_empty() {
-            return;
+            return false;
         }
         store.mark_read(&ids);
         self.net.send(Command::MarkRead { peer_id: peer, ids });
-        self.refresh_threads();
+        true
     }
 
     fn stash_composer_draft(&mut self) {
@@ -5016,7 +5047,12 @@ impl Root {
         };
         let text = self.note_input.trim().to_string();
         if let Some(store) = &self.store {
-            store.set_meta_fields(&peer, Some(&text), None, None);
+            if let Err(error) = store.set_meta_fields(&peer, Some(&text), None, None) {
+                tracing::warn!(%error, "could not save note");
+                let message = self.l10n.text("error-store-save");
+                self.notify_error(message);
+                return;
+            }
         }
         if let Some(person) = self.people.get_mut(&peer) {
             person.meta.note = text;
@@ -5047,44 +5083,70 @@ impl Root {
         if tag.is_empty() {
             return;
         }
-        if let Some(person) = self.people.get_mut(&peer) {
-            if !person
-                .meta
-                .tags
-                .iter()
-                .any(|t| t.eq_ignore_ascii_case(&tag))
-            {
-                person.meta.tags.push(tag);
-                self.people_revision = self.people_revision.wrapping_add(1);
-                let tags = person.meta.tags.clone();
-                if let Some(store) = &self.store {
-                    store.set_meta_fields(&peer, None, Some(&tags), None);
-                }
+        let Some(mut tags) = self
+            .people
+            .get(&peer)
+            .map(|person| person.meta.tags.clone())
+        else {
+            self.tag_input.clear();
+            return;
+        };
+        if tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
+            self.tag_input.clear();
+            return;
+        }
+        tags.push(tag);
+        if let Some(store) = &self.store {
+            if let Err(error) = store.set_meta_fields(&peer, None, Some(&tags), None) {
+                tracing::warn!(%error, "could not add tag");
+                let message = self.l10n.text("error-store-save");
+                self.notify_error(message);
+                return;
             }
         }
+        if let Some(person) = self.people.get_mut(&peer) {
+            person.meta.tags = tags;
+        }
+        self.people_revision = self.people_revision.wrapping_add(1);
         self.tag_input.clear();
     }
 
     pub(crate) fn remove_tag(&mut self, peer: &str, tag: &str) {
-        if let Some(person) = self.people.get_mut(peer) {
-            person.meta.tags.retain(|t| t != tag);
-            self.people_revision = self.people_revision.wrapping_add(1);
-            let tags = person.meta.tags.clone();
-            if let Some(store) = &self.store {
-                store.set_meta_fields(peer, None, Some(&tags), None);
+        let Some(mut tags) = self.people.get(peer).map(|person| person.meta.tags.clone()) else {
+            return;
+        };
+        tags.retain(|t| t != tag);
+        if let Some(store) = &self.store {
+            if let Err(error) = store.set_meta_fields(peer, None, Some(&tags), None) {
+                tracing::warn!(%error, "could not remove tag");
+                let message = self.l10n.text("error-store-save");
+                self.notify_error(message);
+                return;
             }
         }
+        if let Some(person) = self.people.get_mut(peer) {
+            person.meta.tags = tags;
+        }
+        self.people_revision = self.people_revision.wrapping_add(1);
     }
 
     pub(crate) fn toggle_pin(&mut self, peer: &str) {
-        if let Some(person) = self.people.get_mut(peer) {
-            person.meta.pinned = !person.meta.pinned;
-            self.people_revision = self.people_revision.wrapping_add(1);
-            let pinned = person.meta.pinned;
-            if let Some(store) = &self.store {
-                store.set_meta_fields(peer, None, None, Some(pinned));
+        let Some(pinned) = self.people.get(peer).map(|person| !person.meta.pinned) else {
+            self.refresh_threads();
+            return;
+        };
+        if let Some(store) = &self.store {
+            if let Err(error) = store.set_meta_fields(peer, None, None, Some(pinned)) {
+                tracing::warn!(%error, "could not toggle pinned contact");
+                let message = self.l10n.text("error-store-save");
+                self.notify_error(message);
+                return;
             }
         }
+        if let Some(person) = self.people.get_mut(peer) {
+            person.meta.pinned = pinned;
+        }
+        self.people_revision = self.people_revision.wrapping_add(1);
         self.refresh_threads();
     }
 
@@ -5470,7 +5532,9 @@ impl Root {
         if page == Page::Contacts {
             self.ensure_contact_selection();
         } else if page == Page::Chats {
-            self.mark_selected_read();
+            if self.mark_selected_read() {
+                self.refresh_threads();
+            }
         }
         self.user_menu_open = false;
         self.prefs.last_page = Some(
@@ -6060,14 +6124,47 @@ impl Root {
     }
 
     pub(crate) fn clear_history(&mut self) {
+        let store_path = self
+            .store
+            .as_ref()
+            .and_then(|store| store.path().map(PathBuf::from));
         if let Some(store) = &self.store {
-            store.clear_history();
+            if let Err(error) = store.clear_history() {
+                tracing::warn!(%error, "could not clear store history");
+                let message = self.l10n.text("error-store-clear");
+                self.notify_error(message);
+                return;
+            }
         }
         self.thread_messages = Arc::new(Vec::new());
         self.events.clear();
         self.message_count = None;
         self.refresh_threads();
         self.notify_info(self.l10n.text("notice-history-cleared"));
+        if let Some(path) = store_path {
+            if self.demo {
+                if let Err(error) = Store::compact_database(&path) {
+                    tracing::warn!(%error, path = %path.display(), "store compaction failed");
+                }
+            } else {
+                let runtime = self.runtime.clone();
+                runtime.spawn(async move {
+                    let log_path = path.clone();
+                    match tokio::task::spawn_blocking(move || Store::compact_database(&path)).await
+                    {
+                        Ok(Ok(())) => {
+                            tracing::debug!(path = %log_path.display(), "compacted store database")
+                        }
+                        Ok(Err(error)) => tracing::warn!(
+                            %error,
+                            path = %log_path.display(),
+                            "store compaction failed"
+                        ),
+                        Err(error) => tracing::warn!(%error, "store compaction task failed"),
+                    }
+                });
+            }
+        }
     }
 
     pub(crate) fn logout_stored(&mut self) {

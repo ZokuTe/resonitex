@@ -231,6 +231,8 @@ notice-removed = 已移除 { $name }。
 notice-refreshing = 正在刷新联系人…
 notice-history-cleared = 本地消息历史已清空。
 notice-debug-build = 调试版本
+notice-store-unavailable = 无法打开本地数据库，本次会话中的消息和备注将不会保存。
+notice-store-quarantined = 本地数据库已损坏并已另存备份，已创建新的数据库。
 
 error-network = 无法连接 Resonite。请检查网络后重试。
 error-decode = Resonite 返回了此版本无法读取的响应，请重试。
@@ -238,6 +240,8 @@ error-http = Resonite 返回 HTTP { $status }。
 error-http-body = Resonite 返回 HTTP { $status }：{ $body }
 error-hub = Resonite 拒绝了请求，请重试。
 error-not-signed-in = 你尚未登录。
+error-store-save = 无法保存到本地数据库。
+error-store-clear = 无法清空本地数据库。
 
 time-yesterday = 昨天
 time-just-now = 刚刚

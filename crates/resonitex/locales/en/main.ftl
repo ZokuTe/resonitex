@@ -308,6 +308,8 @@ notice-removed = Removed { $name }.
 notice-refreshing = Refreshing contacts…
 notice-history-cleared = Local message history cleared.
 notice-debug-build = Debug build
+notice-store-unavailable = Local database could not be opened. Messages and notes won't be saved this session.
+notice-store-quarantined = The local database was damaged and moved aside. A fresh database was created.
 
 # Errors
 error-network = Could not reach Resonite. Check your connection and try again.
@@ -316,6 +318,8 @@ error-http = Resonite returned HTTP { $status }.
 error-http-body = Resonite returned HTTP { $status }: { $body }
 error-hub = Resonite rejected the request. Try again.
 error-not-signed-in = You are not signed in.
+error-store-save = Could not save to the local database.
+error-store-clear = Could not clear the local database.
 
 # Date and time
 time-yesterday = Yesterday
