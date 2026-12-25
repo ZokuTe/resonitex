@@ -18,6 +18,7 @@ const DATATREE_VERSION: &str = "2026.8.7.887";
 const FILE_OBJECT_TEMPLATE: &str = include_str!("../assets/resonite/file-object.json");
 const IMAGE_OBJECT_TEMPLATE: &str = include_str!("../assets/resonite/image-object.json");
 pub const DELETE_CONFIRMATION: &str = "DELETE";
+pub const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
 const FILE_THUMBNAIL_URI: &str =
     "resdb:///8ed80703e48c3d1556093927b67298f3d5e10315e9f782ec56fc49d6366f09b7.webp";
 
@@ -60,7 +61,7 @@ pub fn prepare_upload(
     mime_type: &str,
     data: Vec<u8>,
 ) -> Result<InventoryUpload, String> {
-    if data.len() > 25 * 1024 * 1024 {
+    if data.len() > MAX_UPLOAD_BYTES {
         return Err("Files larger than 25 MiB are not supported.".into());
     }
     let filename = clean_filename(filename)?;
@@ -882,5 +883,19 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn prepare_upload_rejects_one_byte_over_the_limit() {
+        let error = prepare_upload(
+            "U-me",
+            "m",
+            "Inventory",
+            "huge.txt",
+            "text/plain",
+            vec![0; MAX_UPLOAD_BYTES + 1],
+        )
+        .expect_err("oversized upload");
+        assert_eq!(error, "Files larger than 25 MiB are not supported.");
     }
 }

@@ -18,6 +18,7 @@ use resonite_api::models::{
 use resonite_api::status::{StatusFeed, SteamNewsItem};
 use resonite_api::{Auth, Client, Error as ApiError, Hub, HubEvent};
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::prefs::StoredAuth;
@@ -580,29 +581,25 @@ impl Actor {
                 id,
                 at,
             } => {
-                if !self.hub_connected {
-                    self.emit(Event::SendFailed { id });
-                    return;
-                }
                 let Some(me) = self.me.clone() else {
                     self.emit(Event::SendFailed { id });
                     return;
                 };
-                if let Some(hub) = &self.hub {
-                    let payload = json!({
-                        "id": id,
-                        "ownerId": me,
-                        "senderId": me,
-                        "recipientId": peer_id,
-                        "messageType": "Text",
-                        "content": body,
-                        "sendTime": at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                        "lastUpdateTime": at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                    });
-                    if !hub.send("SendMessage", vec![payload]) {
-                        self.emit(Event::SendFailed { id });
-                    }
-                } else {
+                let Some(hub) = self.hub.clone() else {
+                    self.emit(Event::SendFailed { id });
+                    return;
+                };
+                let payload = json!({
+                    "id": id,
+                    "ownerId": me,
+                    "senderId": me,
+                    "recipientId": peer_id,
+                    "messageType": "Text",
+                    "content": body,
+                    "sendTime": at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    "lastUpdateTime": at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                });
+                if !hub.send_confirmed("SendMessage", vec![payload]).await {
                     self.emit(Event::SendFailed { id });
                 }
             }
@@ -627,15 +624,8 @@ impl Actor {
                 });
                 let diffs = match self.client.preprocess_record(&upload.record).await {
                     Ok(diffs) => diffs,
-                    Err(error) if is_auth_error(&error) => {
-                        self.clear_session();
-                        return;
-                    }
                     Err(error) => {
-                        self.emit(Event::MediaFailed {
-                            id,
-                            error: error.to_string(),
-                        });
+                        self.fail_media(&id, error);
                         return;
                     }
                 };
@@ -656,14 +646,7 @@ impl Actor {
                         total,
                     });
                     if let Err(error) = self.client.upload_asset(&asset.hash, &asset.data).await {
-                        if is_auth_error(&error) {
-                            self.clear_session();
-                        } else {
-                            self.emit(Event::MediaFailed {
-                                id,
-                                error: error.to_string(),
-                            });
-                        }
+                        self.fail_media(&id, error);
                         return;
                     }
                 }
@@ -673,14 +656,7 @@ impl Actor {
                     total,
                 });
                 if let Err(error) = self.client.save_record(&upload.record).await {
-                    if is_auth_error(&error) {
-                        self.clear_session();
-                    } else {
-                        self.emit(Event::MediaFailed {
-                            id,
-                            error: error.to_string(),
-                        });
-                    }
+                    self.fail_media(&id, error);
                     return;
                 }
                 let thumbnail = upload
@@ -719,11 +695,11 @@ impl Actor {
                     "sendTime": at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                     "lastUpdateTime": at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 });
-                if self
-                    .hub
-                    .as_ref()
-                    .is_some_and(|hub| hub.send("SendMessage", vec![payload]))
-                {
+                let sent = match self.hub.clone() {
+                    Some(hub) => hub.send_confirmed("SendMessage", vec![payload]).await,
+                    None => false,
+                };
+                if sent {
                     self.emit(Event::MediaSent { id, thumbnail });
                 } else {
                     self.emit(Event::MediaFailed {
@@ -741,12 +717,13 @@ impl Actor {
                     "ids": ids,
                     "readTime": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 });
-                let sent = self.hub_connected
-                    && self
-                        .hub
-                        .as_ref()
-                        .map(|hub| hub.send("MarkMessagesRead", vec![payload.clone()]))
-                        .unwrap_or(false);
+                let sent = match self.hub.clone() {
+                    Some(hub) => {
+                        hub.send_confirmed("MarkMessagesRead", vec![payload.clone()])
+                            .await
+                    }
+                    None => false,
+                };
                 if !sent {
                     self.pending_reads.push(payload);
                 }
@@ -913,35 +890,14 @@ impl Actor {
                 Err(error) if is_auth_error(&error) => self.clear_session(),
                 Err(error) => self.emit(Event::WorldsFailed { seq, error }),
             },
-            Command::LoadGroupWorlds { seq } => match self.client.memberships().await {
-                Ok(memberships) => {
-                    let mut records: Vec<Record> = Vec::new();
-                    for group in memberships.iter().take(24) {
-                        let search = WorldSearch {
-                            count: 40,
-                            owner_id: Some(group.id.clone()),
-                            ..WorldSearch::default()
-                        };
-                        if let Ok(response) = self.client.search_worlds(&search).await {
-                            for record in response.records {
-                                if !records.iter().any(|seen| seen.id == record.id) {
-                                    records.push(record);
-                                }
-                            }
-                        }
-                    }
-                    records.sort_by(|a, b| {
-                        b.last_modification_time
-                            .cmp(&a.last_modification_time)
-                            .then_with(|| a.name.cmp(&b.name))
-                    });
-                    self.emit(Event::Worlds {
-                        seq,
-                        records,
-                        has_more_results: false,
-                        append: false,
-                    });
-                }
+            Command::LoadGroupWorlds { seq } => match fetch_group_worlds(self.client.clone()).await
+            {
+                Ok(records) => self.emit(Event::Worlds {
+                    seq,
+                    records,
+                    has_more_results: false,
+                    append: false,
+                }),
                 Err(error) if is_auth_error(&error) => self.clear_session(),
                 Err(error) => self.emit(Event::WorldsFailed { seq, error }),
             },
@@ -963,28 +919,9 @@ impl Actor {
                 Err(error) => self.emit(Event::SessionDetailFailed { seq, error }),
             },
             Command::LoadServerStatus { seq } => {
-                let platform = self.client.platform().await.ok();
-                let stats = self.client.online_stats().await.ok();
-                let feed = self.client.status_feed().await.ok();
-                let news = self.client.steam_news().await.unwrap_or_default();
-                if platform.is_none() && stats.is_none() && feed.is_none() && news.is_empty() {
-                    self.emit(Event::ServerStatusFailed {
-                        seq,
-                        error: ApiError::Local(
-                            "Resonite platform, stats and status page are unreachable".into(),
-                        ),
-                    });
-                } else {
-                    self.emit(Event::ServerStatus {
-                        seq,
-                        status: ServerStatusData {
-                            platform,
-                            stats,
-                            feed,
-                            news,
-                            fetched_at: Utc::now(),
-                        },
-                    });
+                match fetch_server_status(self.client.clone()).await {
+                    Ok(status) => self.emit(Event::ServerStatus { seq, status }),
+                    Err(error) => self.emit(Event::ServerStatusFailed { seq, error }),
                 }
             }
             Command::Ping => {
@@ -1037,6 +974,19 @@ impl Actor {
         }
         self.connect_hub();
         self.refresh_stats().await;
+    }
+
+    /// Mark the media message failed before clearing an expired session so the
+    /// store can close out the pending row while it still exists.
+    fn fail_media(&mut self, id: &str, error: ApiError) {
+        let auth = is_auth_error(&error);
+        self.emit(Event::MediaFailed {
+            id: id.to_string(),
+            error: error.to_string(),
+        });
+        if auth {
+            self.clear_session();
+        }
     }
 
     fn clear_session(&mut self) {
@@ -1129,7 +1079,11 @@ impl Actor {
             }
             HubEvent::Disconnected(reason) => {
                 self.hub_connected = false;
-                self.emit(Event::HubDisconnected(reason));
+                if is_auth_reason(&reason) {
+                    self.clear_session();
+                } else {
+                    self.emit(Event::HubDisconnected(reason));
+                }
             }
             HubEvent::Reconnecting { in_secs, .. } => {
                 self.hub_connected = false;
@@ -1188,45 +1142,66 @@ impl Actor {
     }
 
     async fn open_inventory_link(&mut self, owner: String, target: String) {
-        if target.starts_with("R-") {
-            match self.client.record_for(&owner, &target).await {
-                Ok(record) => {
-                    if record.is_link() {
-                        if let Some(uri) = record.asset_uri.as_deref() {
-                            if let Some((next_owner, next_target)) = parse_resrec(uri) {
-                                return Box::pin(self.open_inventory_link(next_owner, next_target))
-                                    .await;
+        let mut guard = LinkGuard::new();
+        let mut owner = owner;
+        let mut target = target;
+        loop {
+            if target.starts_with("R-") {
+                if let Err(message) = guard.begin(&owner, &target) {
+                    self.emit(Event::InventoryFailed {
+                        path: target,
+                        error: ApiError::Local(message),
+                    });
+                    return;
+                }
+                match self.client.record_for(&owner, &target).await {
+                    Ok(record) => {
+                        if record.is_link() {
+                            if let Some(uri) = record.asset_uri.as_deref() {
+                                if let Some((next_owner, next_target)) = parse_resrec(uri) {
+                                    owner = next_owner;
+                                    target = next_target;
+                                    continue;
+                                }
                             }
                         }
+                        let parent = record.path.unwrap_or_default();
+                        let path = if parent.is_empty() {
+                            record.name.clone()
+                        } else {
+                            format!("{parent}\\{}", record.name)
+                        };
+                        self.emit(Event::InventoryLink {
+                            owner,
+                            owner_name: record.owner_name.unwrap_or_default(),
+                            path,
+                            label: record.name,
+                        });
+                        return;
                     }
-                    let parent = record.path.unwrap_or_default();
-                    let path = if parent.is_empty() {
-                        record.name.clone()
-                    } else {
-                        format!("{parent}\\{}", record.name)
-                    };
-                    self.emit(Event::InventoryLink {
-                        owner,
-                        owner_name: record.owner_name.unwrap_or_default(),
-                        path,
-                        label: record.name,
-                    });
+                    Err(error) if is_auth_error(&error) => {
+                        self.clear_session();
+                        return;
+                    }
+                    Err(error) => {
+                        self.emit(Event::InventoryFailed {
+                            path: target,
+                            error,
+                        });
+                        return;
+                    }
                 }
-                Err(error) if is_auth_error(&error) => self.clear_session(),
-                Err(error) => self.emit(Event::InventoryFailed {
-                    path: target,
-                    error,
-                }),
+            } else {
+                let path = target.replace('/', "\\");
+                let label = path.rsplit('\\').next().unwrap_or(&path).to_string();
+                self.emit(Event::InventoryLink {
+                    owner,
+                    owner_name: String::new(),
+                    path,
+                    label,
+                });
+                return;
             }
-        } else {
-            let path = target.replace('/', "\\");
-            let label = path.rsplit('\\').next().unwrap_or(&path).to_string();
-            self.emit(Event::InventoryLink {
-                owner,
-                owner_name: String::new(),
-                path,
-                label,
-            });
         }
     }
 
@@ -1300,7 +1275,23 @@ impl Actor {
             done: 0,
             total: 1,
         });
-        let data = match tokio::fs::read(&local).await {
+        if let Ok(metadata) = tokio::fs::metadata(&local).await {
+            if metadata.len() > crate::inventory::MAX_UPLOAD_BYTES as u64 {
+                self.emit(Event::InventoryFailed {
+                    path,
+                    error: ApiError::Local(UPLOAD_TOO_LARGE.into()),
+                });
+                return;
+            }
+        }
+        let data = match read_bounded(&local).await {
+            Ok(data) if data.len() > crate::inventory::MAX_UPLOAD_BYTES => {
+                self.emit(Event::InventoryFailed {
+                    path,
+                    error: ApiError::Local(UPLOAD_TOO_LARGE.into()),
+                });
+                return;
+            }
             Ok(data) => data,
             Err(error) => {
                 self.emit(Event::InventoryFailed {
@@ -1311,17 +1302,38 @@ impl Actor {
             }
         };
         let mime = crate::inventory::mime_for(&filename);
-        let upload =
-            match crate::inventory::prepare_upload(&me, &self.uid, &path, &filename, mime, data) {
-                Ok(upload) => upload,
-                Err(detail) => {
-                    self.emit(Event::InventoryFailed {
-                        path,
-                        error: ApiError::Local(detail),
-                    });
-                    return;
-                }
-            };
+        let prepare_me = me;
+        let prepare_uid = self.uid.clone();
+        let prepare_path = path.clone();
+        let prepare_filename = filename.clone();
+        let upload = tokio::task::spawn_blocking(move || {
+            crate::inventory::prepare_upload(
+                &prepare_me,
+                &prepare_uid,
+                &prepare_path,
+                &prepare_filename,
+                mime,
+                data,
+            )
+        })
+        .await;
+        let upload = match upload {
+            Ok(Ok(upload)) => upload,
+            Ok(Err(detail)) => {
+                self.emit(Event::InventoryFailed {
+                    path,
+                    error: ApiError::Local(detail),
+                });
+                return;
+            }
+            Err(error) => {
+                self.emit(Event::InventoryFailed {
+                    path,
+                    error: ApiError::Local(format!("Could not prepare {filename}: {error}")),
+                });
+                return;
+            }
+        };
 
         let _ = self.events.send(Event::InventoryProgress {
             path: path.clone(),
@@ -1454,17 +1466,163 @@ pub(crate) fn parse_resrec(uri: &str) -> Option<(String, String)> {
     Some((owner.to_string(), target))
 }
 
+const MAX_INVENTORY_LINK_DEPTH: usize = 16;
+const UPLOAD_TOO_LARGE: &str = "Files larger than 25 MiB are not supported.";
+const GROUP_WORLDS_LIMIT: usize = 24;
+const GROUP_WORLDS_CONCURRENCY: usize = 6;
+
+async fn fetch_server_status(client: Client) -> Result<ServerStatusData, ApiError> {
+    let (platform, stats, feed, news) = tokio::join!(
+        client.platform(),
+        client.online_stats(),
+        client.status_feed(),
+        client.steam_news(),
+    );
+    build_server_status(
+        platform.ok(),
+        stats.ok(),
+        feed.ok(),
+        news.unwrap_or_default(),
+    )
+}
+
+fn build_server_status(
+    platform: Option<PlatformInfo>,
+    stats: Option<OnlineStats>,
+    feed: Option<StatusFeed>,
+    news: Vec<SteamNewsItem>,
+) -> Result<ServerStatusData, ApiError> {
+    if platform.is_none() && stats.is_none() && feed.is_none() && news.is_empty() {
+        return Err(ApiError::Local(
+            "Resonite platform, stats and status page are unreachable".into(),
+        ));
+    }
+    Ok(ServerStatusData {
+        platform,
+        stats,
+        feed,
+        news,
+        fetched_at: Utc::now(),
+    })
+}
+
+async fn fetch_group_worlds(client: Client) -> Result<Vec<Record>, ApiError> {
+    let memberships = client.memberships().await?;
+    let groups: Vec<String> = memberships
+        .into_iter()
+        .take(GROUP_WORLDS_LIMIT)
+        .map(|group| group.id)
+        .collect();
+    let mut results: Vec<Option<Vec<Record>>> = (0..groups.len()).map(|_| None).collect();
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut next = 0;
+    while next < groups.len() || !tasks.is_empty() {
+        while next < groups.len() && tasks.len() < GROUP_WORLDS_CONCURRENCY {
+            let index = next;
+            let owner = groups[next].clone();
+            let client = client.clone();
+            tasks.spawn(async move {
+                let search = WorldSearch {
+                    count: 40,
+                    owner_id: Some(owner),
+                    ..WorldSearch::default()
+                };
+                (index, client.search_worlds(&search).await)
+            });
+            next += 1;
+        }
+        match tasks.join_next().await {
+            Some(Ok((index, Ok(response)))) => {
+                results[index] = Some(response.records);
+            }
+            Some(Ok((index, Err(error)))) => {
+                if is_auth_error(&error) {
+                    tasks.abort_all();
+                    return Err(error);
+                }
+                tracing::warn!(%error, group = index, "could not load group worlds");
+            }
+            Some(Err(error)) => {
+                tracing::warn!(%error, "group worlds task failed");
+            }
+            None => break,
+        }
+    }
+    Ok(merge_group_worlds(
+        results.into_iter().flatten().flatten().collect(),
+    ))
+}
+
+fn merge_group_worlds(records: Vec<Record>) -> Vec<Record> {
+    let mut seen = HashSet::new();
+    let mut merged: Vec<Record> = records
+        .into_iter()
+        .filter(|record| seen.insert(record.id.clone()))
+        .collect();
+    merged.sort_by(|a, b| {
+        b.last_modification_time
+            .cmp(&a.last_modification_time)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    merged
+}
+
+async fn read_bounded(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    let file = tokio::fs::File::open(path).await?;
+    let mut reader = file.take(crate::inventory::MAX_UPLOAD_BYTES as u64 + 1);
+    let mut data = Vec::new();
+    reader.read_to_end(&mut data).await?;
+    Ok(data)
+}
+
+struct LinkGuard {
+    visited: HashSet<(String, String)>,
+    depth: usize,
+}
+
+impl LinkGuard {
+    fn new() -> Self {
+        Self {
+            visited: HashSet::new(),
+            depth: 0,
+        }
+    }
+
+    fn begin(&mut self, owner: &str, target: &str) -> Result<(), String> {
+        if self.depth >= MAX_INVENTORY_LINK_DEPTH {
+            return Err("Inventory link chain is too deep.".into());
+        }
+        let key = (owner.to_string(), target.to_string());
+        if !self.visited.insert(key) {
+            return Err("Inventory link chain loops back on itself.".into());
+        }
+        self.depth += 1;
+        Ok(())
+    }
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn percent_decode(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let Ok(hex) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
-                out.push(hex);
-                index += 3;
-                continue;
-            }
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
+                (hex_nibble(bytes[index + 1]), hex_nibble(bytes[index + 2]))
+        {
+            out.push((high << 4) | low);
+            index += 3;
+            continue;
         }
         out.push(bytes[index]);
         index += 1;
@@ -1472,9 +1630,151 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+pub(crate) fn is_auth_reason(reason: &str) -> bool {
+    resonite_api::hub::is_auth_refusal(reason)
+}
+
 pub(crate) fn is_auth_error(error: &ApiError) -> bool {
     match error {
         ApiError::Api { status, .. } => *status == 401 || *status == 403,
+        ApiError::Hub(message) => is_auth_reason(message),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decode_keeps_invalid_escapes_literal() {
+        assert_eq!(percent_decode("%aé"), "%aé");
+        assert_eq!(percent_decode("%€"), "%€");
+        assert_eq!(percent_decode("%"), "%");
+        assert_eq!(percent_decode("%G0"), "%G0");
+        assert_eq!(percent_decode("%a"), "%a");
+        assert_eq!(percent_decode("%2"), "%2");
+    }
+
+    #[test]
+    fn percent_decode_decodes_valid_byte_escapes() {
+        assert_eq!(percent_decode("%2F"), "/");
+        assert_eq!(percent_decode("%C3%A9"), "é");
+        assert_eq!(percent_decode("a%20b"), "a b");
+        assert_eq!(percent_decode("%2f%41"), "/A");
+    }
+
+    #[test]
+    fn parse_resrec_decodes_target_path() {
+        assert_eq!(
+            parse_resrec("resrec:///U-1/R-2"),
+            Some(("U-1".to_string(), "R-2".to_string()))
+        );
+        assert_eq!(
+            parse_resrec("resrec:///U-1/Inventory%2FShared%20Folder"),
+            Some(("U-1".to_string(), "Inventory\\Shared Folder".to_string()))
+        );
+        assert_eq!(parse_resrec("https://example.com/not-a-rec"), None);
+        assert_eq!(parse_resrec("resrec:///U-1"), None);
+        assert_eq!(parse_resrec("resrec:////R-2"), None);
+    }
+
+    #[test]
+    fn link_guard_rejects_self_and_longer_cycles() {
+        let mut guard = LinkGuard::new();
+        assert!(guard.begin("U-1", "R-1").is_ok());
+        assert!(guard.begin("U-1", "R-1").is_err());
+
+        let mut guard = LinkGuard::new();
+        assert!(guard.begin("U-1", "R-1").is_ok());
+        assert!(guard.begin("U-2", "R-2").is_ok());
+        assert!(guard.begin("U-1", "R-1").is_err());
+    }
+
+    #[test]
+    fn link_guard_rejects_seventeenth_link() {
+        let mut guard = LinkGuard::new();
+        for index in 0..MAX_INVENTORY_LINK_DEPTH {
+            assert!(guard.begin("U-1", &format!("R-{index}")).is_ok());
+        }
+        assert!(guard.begin("U-1", "R-16").is_err());
+    }
+
+    fn world_record(id: &str, name: &str, modified: &str) -> Record {
+        serde_json::from_value(json!({
+            "id": id,
+            "name": name,
+            "recordType": "world",
+            "lastModificationTime": modified,
+        }))
+        .expect("world record")
+    }
+
+    #[test]
+    fn merge_group_worlds_dedupes_and_sorts_by_time_then_name() {
+        let merged = merge_group_worlds(vec![
+            world_record("R-1", "Zeta", "2026-01-02T00:00:00Z"),
+            world_record("R-2", "Beta", "2026-01-03T00:00:00Z"),
+            world_record("R-3", "Alpha", "2026-01-03T00:00:00Z"),
+            world_record("R-1", "Duplicate", "2026-01-04T00:00:00Z"),
+            world_record("R-4", "Beta", "2026-01-03T00:00:00Z"),
+        ]);
+        let ids_and_names: Vec<(&str, &str)> = merged
+            .iter()
+            .map(|record| (record.id.as_str(), record.name.as_str()))
+            .collect();
+        assert_eq!(
+            ids_and_names,
+            vec![
+                ("R-3", "Alpha"),
+                ("R-2", "Beta"),
+                ("R-4", "Beta"),
+                ("R-1", "Zeta"),
+            ]
+        );
+    }
+
+    #[test]
+    fn build_server_status_rejects_all_missing() {
+        let error =
+            build_server_status(None, None, None, Vec::new()).expect_err("no upstream responded");
+        assert!(error.to_string().contains("unreachable"));
+    }
+
+    #[test]
+    fn build_server_status_accepts_partial_data() {
+        let stats = OnlineStats {
+            users: 3,
+            sessions: 2,
+            ..OnlineStats::default()
+        };
+        let status =
+            build_server_status(None, Some(stats), None, Vec::new()).expect("stats are enough");
+        assert_eq!(status.stats.as_ref().map(|stats| stats.users), Some(3));
+        assert!(status.platform.is_none());
+        assert!(status.feed.is_none());
+        assert!(status.news.is_empty());
+
+        let news = vec![SteamNewsItem {
+            gid: "1".into(),
+            title: "Update".into(),
+            ..SteamNewsItem::default()
+        }];
+        let status = build_server_status(None, None, None, news).expect("news is enough");
+        assert_eq!(status.news.len(), 1);
+        assert_eq!(status.news[0].title, "Update");
+    }
+
+    #[test]
+    fn hub_errors_classify_auth_refusals() {
+        assert!(is_auth_error(&ApiError::Hub(
+            "hub refused the connection: 401 Unauthorized".into()
+        )));
+        assert!(is_auth_error(&ApiError::Hub("403 forbidden".into())));
+        assert!(!is_auth_error(&ApiError::Hub(
+            "connection timed out".into()
+        )));
+        assert!(is_auth_reason("Unauthorized"));
+        assert!(!is_auth_reason("server closed the connection"));
     }
 }

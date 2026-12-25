@@ -945,6 +945,8 @@ pub struct Root {
     asset_image_retry_at: HashMap<String, std::time::Instant>,
     pub(crate) audio: AudioState,
     pub(crate) media_progress: Option<MediaProgressView>,
+    pub(crate) media_pending_id: Option<String>,
+    media_deadline: Option<std::time::Instant>,
     pub(crate) voice_recorder: Option<crate::voice::VoiceRecorder>,
 
     pub(crate) mods: ModsHandle,
@@ -1305,6 +1307,8 @@ impl Root {
             asset_image_retry_at: HashMap::new(),
             audio: AudioState::default(),
             media_progress: None,
+            media_pending_id: None,
+            media_deadline: None,
             voice_recorder: None,
             update: crate::update::UpdateState::default(),
             status_data: None,
@@ -1985,12 +1989,27 @@ impl Root {
                 self.asset_image_retry_at.remove(&url);
             }
             UiEvent::MediaTimeout(id) => {
+                let active = self.media_pending_id.as_deref() == Some(id.as_str());
+                if active
+                    && self
+                        .media_deadline
+                        .is_some_and(|deadline| std::time::Instant::now() < deadline)
+                {
+                    return;
+                }
                 let failed = self
                     .store
                     .as_ref()
                     .map(|store| store.mark_failed_if_pending(&id))
                     .unwrap_or(false);
-                if failed {
+                if active {
+                    self.media_pending_id = None;
+                    self.media_deadline = None;
+                    self.media_progress = None;
+                    self.reload_thread();
+                    self.refresh_threads();
+                } else if failed && self.media_pending_id.is_none() {
+                    self.media_deadline = None;
                     self.media_progress = None;
                     self.reload_thread();
                     self.refresh_threads();
@@ -2319,7 +2338,7 @@ impl Root {
                 }
             }
             net::Event::HubDisconnected(reason) => {
-                if reason.contains("401") || reason.contains("403") {
+                if net::is_auth_reason(&reason) {
                     self.on_net(net::Event::LoggedOut);
                     return;
                 }
@@ -2352,17 +2371,26 @@ impl Root {
             }
             net::Event::MediaProgress { stage, done, total } => {
                 self.media_progress = Some(MediaProgressView { stage, done, total });
+                if let Some(id) = self.media_pending_id.clone() {
+                    self.media_deadline =
+                        Some(std::time::Instant::now() + Duration::from_secs(120));
+                    self.spawn_media_timeout(id);
+                }
             }
             net::Event::MediaFailed { id, error } => {
                 tracing::warn!(%error, %id, "media message failed");
                 if let Some(store) = &self.store {
                     store.mark_delivery(&id, Delivery::Failed);
                 }
+                self.media_pending_id = None;
+                self.media_deadline = None;
                 self.media_progress = None;
                 self.reload_thread();
                 self.notify_error(self.l10n.text("media-failed"));
             }
             net::Event::MediaSent { id, thumbnail } => {
+                self.media_pending_id = None;
+                self.media_deadline = None;
                 self.media_progress = None;
                 if let Some(store) = &self.store {
                     store.mark_delivery(&id, Delivery::Sent);
@@ -2495,7 +2523,7 @@ impl Root {
                         self.window_active,
                     );
                 }
-                if path == self.inventory_path {
+                if path == self.inventory_path || path.starts_with("R-") {
                     self.inventory_loading = false;
                     self.inventory_error = Some(text.clone());
                     self.notify_error(text);
@@ -2789,6 +2817,9 @@ impl Root {
         self.inventory_storage = None;
         self.inventory_upload = None;
         self.audio = AudioState::default();
+        self.media_progress = None;
+        self.media_pending_id = None;
+        self.media_deadline = None;
         self.status_data = None;
         self.status_loading = false;
         self.status_error = None;
@@ -3669,6 +3700,8 @@ impl Root {
             done: 0,
             total: 1,
         });
+        self.media_pending_id = Some(id.clone());
+        self.media_deadline = Some(std::time::Instant::now() + Duration::from_secs(120));
         self.net.send(Command::SendMedia {
             peer_id,
             id: id.clone(),
@@ -6760,6 +6793,162 @@ mod inventory_navigation_tests {
         link_event(&mut root, "U-Share", "Inventory\\SharedRoot", "SharedRoot");
         link_event(&mut root, "U-Share", "Inventory\\SharedRoot", "SharedRoot");
         assert_eq!(labels(&root), vec!["Inventory", "SharedRoot"]);
+    }
+}
+
+#[cfg(test)]
+mod media_state_tests {
+    use super::*;
+
+    fn demo_root() -> (Root, tokio::runtime::Runtime) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let (raw_tx, raw_rx) = async_channel::unbounded::<UiEvent>();
+        let (net_tx, _net_rx) = tokio::sync::mpsc::unbounded_channel();
+        let net = Net::spawn(&handle, "U-test".into(), net_tx).expect("net");
+        let mods = ModsHandle::new(handle.clone(), raw_tx.clone(), true);
+        let backend = Backend {
+            runtime: handle,
+            net,
+            mods,
+            tx: raw_tx,
+            rx: Some(raw_rx),
+            prefs: Prefs::default(),
+            demo: true,
+            wake: Arc::new(Mutex::new(None)),
+            session_cache: Arc::new(SessionCache::new()),
+        };
+        (Root::demo(backend), runtime)
+    }
+
+    fn progress() -> Option<MediaProgressView> {
+        Some(MediaProgressView {
+            stage: UploadStage::Uploading,
+            done: 1,
+            total: 2,
+        })
+    }
+
+    #[test]
+    fn reset_data_clears_media_progress_and_pending() {
+        let (mut root, _runtime) = demo_root();
+        root.media_progress = progress();
+        root.media_pending_id = Some("MSG-1".into());
+        root.media_deadline = Some(std::time::Instant::now() + Duration::from_secs(120));
+        root.reset_data();
+        assert!(root.media_progress.is_none());
+        assert!(root.media_pending_id.is_none());
+        assert!(root.media_deadline.is_none());
+    }
+
+    #[test]
+    fn timeout_for_pending_media_clears_progress_without_store() {
+        let (mut root, _runtime) = demo_root();
+        root.store = None;
+        root.media_pending_id = Some("MSG-1".into());
+        root.media_progress = progress();
+        root.media_deadline = Some(std::time::Instant::now() - Duration::from_secs(1));
+        root.on_ui_event(UiEvent::MediaTimeout("MSG-1".into()));
+        assert!(root.media_pending_id.is_none());
+        assert!(root.media_progress.is_none());
+        assert!(root.media_deadline.is_none());
+    }
+
+    #[test]
+    fn timeout_for_active_message_marks_it_failed() {
+        let (mut root, _runtime) = demo_root();
+        let id = "MSG-active";
+        let me = root.me_id.clone();
+        root.store.as_ref().expect("store").insert_outgoing_kind(
+            &me,
+            "U-peer",
+            "body",
+            id,
+            Utc::now(),
+            Delivery::Pending,
+            "Object",
+        );
+        root.media_pending_id = Some(id.into());
+        root.media_progress = progress();
+        root.media_deadline = Some(std::time::Instant::now() - Duration::from_secs(1));
+        root.on_ui_event(UiEvent::MediaTimeout(id.into()));
+        assert!(root.media_pending_id.is_none());
+        assert!(root.media_progress.is_none());
+        let messages = root
+            .store
+            .as_ref()
+            .expect("store")
+            .messages_between("U-peer", 10);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].delivery, Delivery::Failed);
+    }
+
+    #[test]
+    fn mismatched_timeout_does_not_clear_newer_active_progress() {
+        let (mut root, _runtime) = demo_root();
+        let me = root.me_id.clone();
+        root.store.as_ref().expect("store").insert_outgoing_kind(
+            &me,
+            "U-peer",
+            "old",
+            "MSG-old",
+            Utc::now(),
+            Delivery::Pending,
+            "Object",
+        );
+        root.media_pending_id = Some("MSG-new".into());
+        root.media_progress = progress();
+        root.media_deadline = Some(std::time::Instant::now() + Duration::from_secs(120));
+        root.on_ui_event(UiEvent::MediaTimeout("MSG-old".into()));
+        assert_eq!(root.media_pending_id.as_deref(), Some("MSG-new"));
+        assert!(root.media_progress.is_some());
+        assert!(root.media_deadline.is_some());
+    }
+
+    #[test]
+    fn renewed_deadline_suppresses_stale_timeout() {
+        let (mut root, _runtime) = demo_root();
+        root.media_pending_id = Some("MSG-1".into());
+        root.media_progress = progress();
+        root.media_deadline = Some(std::time::Instant::now() + Duration::from_secs(120));
+        root.on_ui_event(UiEvent::MediaTimeout("MSG-1".into()));
+        assert_eq!(root.media_pending_id.as_deref(), Some("MSG-1"));
+        assert!(root.media_progress.is_some());
+    }
+
+    #[test]
+    fn media_progress_renews_the_active_deadline() {
+        let (mut root, _runtime) = demo_root();
+        root.media_pending_id = Some("MSG-1".into());
+        root.media_deadline = Some(std::time::Instant::now() - Duration::from_secs(1));
+        root.on_net(net::Event::MediaProgress {
+            stage: UploadStage::Uploading,
+            done: 1,
+            total: 2,
+        });
+        assert!(
+            root.media_deadline
+                .is_some_and(|deadline| deadline > std::time::Instant::now())
+        );
+        assert!(root.media_progress.is_some());
+    }
+
+    #[test]
+    fn inventory_link_failure_clears_inventory_loading() {
+        let (mut root, _runtime) = demo_root();
+        root.inventory_loading = true;
+        root.inventory_error = None;
+        root.on_net(net::Event::InventoryFailed {
+            path: "R-123".into(),
+            error: ApiError::Local("link loop".into()),
+        });
+        assert!(!root.inventory_loading);
+        assert_eq!(root.inventory_error.as_deref(), Some("link loop"));
+        assert!(root.inventory_upload.is_none());
     }
 }
 
