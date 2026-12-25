@@ -146,7 +146,8 @@ pub async fn fetch_asset_image(url: &str) -> Option<(Vec<u8>, &'static str)> {
 }
 
 pub async fn fetch_avatar_image(url: &str) -> Option<(Vec<u8>, &'static str)> {
-    fetch_image(url, url).await
+    let fetch_url = image_fetch_url(url)?;
+    fetch_image(&fetch_url, url).await
 }
 
 pub async fn fetch_audio(url: &str) -> Option<Vec<u8>> {
@@ -193,29 +194,79 @@ pub fn image_client() -> &'static reqwest::Client {
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(20))
             .pool_max_idle_per_host(16)
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 3 {
+                    attempt.error("too many redirects")
+                } else if redirect_allowed(attempt.url()) {
+                    attempt.follow()
+                } else {
+                    attempt.error("redirect target is not allowed")
+                }
+            }))
             .build()
-            .unwrap_or_default()
+            .expect("image client configuration is valid")
     })
 }
 
-fn image_fetch_url(url: &str) -> Option<String> {
+fn is_asset_hash(value: &str) -> bool {
+    value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MediaHost {
+    Assets,
+    Thumbnails,
+    DiscordCdn,
+    DiscordMedia,
+}
+
+impl MediaHost {
+    fn from_host(host: &str) -> Option<Self> {
+        match host {
+            "assets.resonite.com" => Some(Self::Assets),
+            "thumbnails.resonite.com" => Some(Self::Thumbnails),
+            "cdn.discordapp.com" => Some(Self::DiscordCdn),
+            "media.discordapp.net" => Some(Self::DiscordMedia),
+            _ => None,
+        }
+    }
+}
+
+/// Validates a fetchable image/audio URL and returns the canonical URL to
+/// request. Only https URLs on the known media hosts are accepted; asset
+/// URLs are normalized to `https://assets.resonite.com/<64-hex-hash>`.
+fn media_url(url: &str) -> Option<reqwest::Url> {
     let parsed = reqwest::Url::parse(url).ok()?;
-    if parsed.scheme() != "https" {
+    if parsed.scheme() != "https"
+        || parsed.port_or_known_default() != Some(443)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
         return None;
     }
-    match parsed.host_str()? {
-        "assets.resonite.com" => {
-            let hash = parsed.path().trim_start_matches('/').split('/').next()?;
-            if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
-                Some(format!("https://assets.resonite.com/{hash}"))
-            } else {
-                None
+    match MediaHost::from_host(parsed.host_str()?)? {
+        MediaHost::Assets => {
+            let segment = parsed.path().strip_prefix('/')?;
+            if segment.contains('/') || !is_asset_hash(segment) {
+                return None;
             }
+            let normalized = format!(
+                "https://assets.resonite.com/{}",
+                segment.to_ascii_lowercase()
+            );
+            reqwest::Url::parse(&normalized).ok()
         }
-        "thumbnails.resonite.com" => Some(parsed.to_string()),
-        "cdn.discordapp.com" | "media.discordapp.net" => Some(parsed.to_string()),
-        _ => None,
+        MediaHost::Thumbnails | MediaHost::DiscordCdn | MediaHost::DiscordMedia => Some(parsed),
     }
+}
+
+fn image_fetch_url(url: &str) -> Option<String> {
+    media_url(url).map(|url| url.to_string())
+}
+
+/// Redirects must land on the same https media allow-list as direct fetches.
+fn redirect_allowed(url: &reqwest::Url) -> bool {
+    media_url(url.as_str()).is_some()
 }
 
 pub fn decode_bitmap(format: &str, bytes: &[u8], max_side: u32) -> Option<Bitmap> {
@@ -356,5 +407,140 @@ mod tests {
         assert!(decode_bitmap("bmp", &bmp, 512).is_none());
         assert!(decode_bitmap("unknown", RED_PNG, 512).is_none());
         assert!(decode_bitmap("png", RED_PNG, 512).is_some());
+    }
+
+    fn hash64() -> String {
+        "0123456789abcdef".repeat(4)
+    }
+
+    #[test]
+    fn image_fetch_url_accepts_known_https_media_hosts() {
+        let hash = hash64();
+        assert_eq!(
+            image_fetch_url(&format!("https://assets.resonite.com/{hash}")),
+            Some(format!("https://assets.resonite.com/{hash}"))
+        );
+        assert_eq!(
+            image_fetch_url(&format!(
+                "https://assets.resonite.com/{}",
+                hash.to_uppercase()
+            )),
+            Some(format!("https://assets.resonite.com/{hash}"))
+        );
+        assert_eq!(
+            image_fetch_url(&format!("https://assets.resonite.com/{hash}?download=1")),
+            Some(format!("https://assets.resonite.com/{hash}"))
+        );
+        assert_eq!(
+            image_fetch_url(&format!("https://assets.resonite.com:443/{hash}")),
+            Some(format!("https://assets.resonite.com/{hash}"))
+        );
+        for url in [
+            "https://thumbnails.resonite.com/thumb/abc.webp",
+            "https://cdn.discordapp.com/avatars/1/abc.png?size=128",
+            "https://media.discordapp.net/attachments/1/2/abc.png",
+        ] {
+            assert_eq!(image_fetch_url(url), Some(url.to_string()), "{url}");
+        }
+    }
+
+    #[test]
+    fn image_fetch_url_rejects_non_https_unknown_hosts_and_local_targets() {
+        let hash = hash64();
+        for url in [
+            format!("http://assets.resonite.com/{hash}"),
+            "http://thumbnails.resonite.com/thumb/abc.webp".to_string(),
+            format!("https://assets.resonite.com.evil.test/{hash}"),
+            format!("https://localhost/{hash}"),
+            format!("https://127.0.0.1/{hash}"),
+            format!("https://[::1]/{hash}"),
+            format!("https://10.0.0.1/{hash}"),
+            format!("https://192.168.1.10/{hash}"),
+            format!("https://169.254.169.254/latest/meta-data/{hash}"),
+            "https://example.com/avatar.png".to_string(),
+            format!("https://user:pass@assets.resonite.com/{hash}"),
+            format!("https://assets.resonite.com@evil.test/{hash}"),
+            format!("https://assets.resonite.com:8443/{hash}"),
+            "https://thumbnails.resonite.com:8080/thumb/abc.webp".to_string(),
+            String::new(),
+            "/relative/avatar.png".to_string(),
+            format!("resdb:///{hash}.webp"),
+            "https://".to_string(),
+        ] {
+            assert_eq!(image_fetch_url(&url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn image_fetch_url_rejects_invalid_asset_hashes_and_paths() {
+        let hash = hash64();
+        for url in [
+            "https://assets.resonite.com/".to_string(),
+            "https://assets.resonite.com/abc".to_string(),
+            format!("https://assets.resonite.com/{}", &hash[1..]),
+            format!("https://assets.resonite.com/{}g", &hash[1..]),
+            format!("https://assets.resonite.com/{hash}.webp"),
+            format!("https://assets.resonite.com/{hash}/extra"),
+            format!("https://assets.resonite.com/{hash}/"),
+            "https://assets.resonite.com/thumb/abc".to_string(),
+        ] {
+            assert_eq!(image_fetch_url(&url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn redirect_allowed_shares_the_media_allow_list() {
+        let hash = hash64();
+        for url in [
+            format!("https://assets.resonite.com/{hash}"),
+            "https://thumbnails.resonite.com/thumb/abc.webp".to_string(),
+            "https://cdn.discordapp.com/avatars/1/abc.png?size=128".to_string(),
+            "https://media.discordapp.net/attachments/1/2/abc.png".to_string(),
+        ] {
+            let parsed = reqwest::Url::parse(&url).expect("valid redirect url");
+            assert!(redirect_allowed(&parsed), "{url}");
+        }
+        for url in [
+            format!("http://assets.resonite.com/{hash}"),
+            "https://example.com/avatar.png".to_string(),
+            "https://localhost/avatar.png".to_string(),
+            "https://127.0.0.1/avatar.png".to_string(),
+            "https://[::1]/avatar.png".to_string(),
+            "https://10.0.0.1/avatar.png".to_string(),
+            format!("https://user:pass@assets.resonite.com/{hash}"),
+            format!("https://assets.resonite.com:8443/{hash}"),
+            format!("https://assets.resonite.com/{}", &hash[1..]),
+            format!("https://assets.resonite.com/{hash}.webp"),
+            format!("https://assets.resonite.com/{hash}/extra"),
+            "https://thumbnails.resonite.com:8080/thumb/abc.webp".to_string(),
+        ] {
+            let parsed = reqwest::Url::parse(&url).expect("valid redirect url");
+            assert!(!redirect_allowed(&parsed), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_helpers_reject_disallowed_urls_before_network() {
+        let hash = hash64();
+        assert!(
+            fetch_avatar_image(&format!("http://assets.resonite.com/{hash}"))
+                .await
+                .is_none()
+        );
+        assert!(
+            fetch_avatar_image("https://127.0.0.1/avatar.png")
+                .await
+                .is_none()
+        );
+        assert!(
+            fetch_asset_image("https://example.com/asset.png")
+                .await
+                .is_none()
+        );
+        assert!(
+            fetch_asset_image(&format!("https://assets.resonite.com/abc"))
+                .await
+                .is_none()
+        );
     }
 }
