@@ -4,16 +4,24 @@
 //! (1080 × 1080 view box) into vector operations, so the mark stays sharp at
 //! any size and picks up the active theme's foreground colour.
 
+use std::cell::RefCell;
 use std::f32::consts::TAU;
+use std::time::Duration;
 
 use cpui::{FillRule, MotionEffect, Path, Ui};
 
 /// Seconds for one full wave around the six petals.
 const WAVE_PERIOD: f32 = 1.25;
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const LOGO_PATH_SIZES: usize = 8;
 /// View box centre for the converted path coordinates.
 const CENTRE: f32 = 540.0;
 const VIEW_BOX: f32 = 1080.0;
 const PETALS: usize = 6;
+
+fn wave_seconds(elapsed: Duration) -> f32 {
+    (elapsed.as_secs_f64() % f64::from(WAVE_PERIOD)) as f32
+}
 
 /// Draws an animated logomark whose unrotated side is `size` logical pixels.
 /// The canvas itself is square with a side equal to the image diagonal, so
@@ -21,15 +29,12 @@ const PETALS: usize = 6;
 /// repainting only while the mark is visible.
 pub fn loading_logo(ui: &mut Ui<'_>, size: f32) {
     let animate = ui.theme().motion_enabled(MotionEffect::Feedback);
-    let seconds = if animate {
-        ui.elapsed().as_secs_f32()
-    } else {
-        0.0
-    };
-    loading_logo_at(ui, size, seconds);
-    if animate {
-        ui.request_repaint();
+    if !animate {
+        loading_logo_at(ui, size, 0.0);
+        return;
     }
+    loading_logo_at(ui, size, wave_seconds(ui.elapsed()));
+    ui.request_repaint_after(FRAME_INTERVAL);
 }
 
 /// Same as [`loading_logo`] with an explicit animation clock, for tests and
@@ -37,42 +42,74 @@ pub fn loading_logo(ui: &mut Ui<'_>, size: f32) {
 pub(crate) fn loading_logo_at(ui: &mut Ui<'_>, size: f32, seconds: f32) {
     let color = ui.theme().foreground;
     let canvas = size.max(1.0);
+    let phase = (seconds / WAVE_PERIOD).fract() * TAU;
+    with_logo_paths(canvas, |paths| {
+        ui.canvas(canvas, canvas).paint(move |painter| {
+            for index in 0..PETALS {
+                let offset = index as f32 / PETALS as f32 * TAU;
+                let wave = 0.5 + 0.5 * (phase - offset).cos();
+                let alpha = 0.18 + 0.82 * wave.powf(1.35);
+                painter.fill_path(&paths[index], FillRule::NonZero, color.alpha(alpha));
+            }
+        });
+    });
+}
+
+fn logo_path(canvas: f32, ops: &[LogoOp]) -> Path {
     // A small margin keeps the antialiased edge of the path off the canvas border.
     let scale = canvas * 0.96 / VIEW_BOX;
     let half = canvas * 0.5;
-    let phase = (seconds / WAVE_PERIOD).fract() * TAU;
-    ui.canvas(canvas, canvas).paint(move |painter| {
-        for (index, subpath) in LOGOMARK.iter().enumerate() {
-            let offset = index as f32 / PETALS as f32 * TAU;
-            let wave = 0.5 + 0.5 * (phase - offset).cos();
-            let alpha = 0.18 + 0.82 * wave.powf(1.35);
-            let mut path = Path::new();
-            for op in *subpath {
-                match *op {
-                    LogoOp::Move(x, y) => {
-                        path.move_to(half + (x - CENTRE) * scale, half + (y - CENTRE) * scale);
-                    }
-                    LogoOp::Line(x, y) => {
-                        path.line_to(half + (x - CENTRE) * scale, half + (y - CENTRE) * scale);
-                    }
-                    LogoOp::Cubic(x1, y1, x2, y2, x, y) => {
-                        path.cubic_to(
-                            half + (x1 - CENTRE) * scale,
-                            half + (y1 - CENTRE) * scale,
-                            half + (x2 - CENTRE) * scale,
-                            half + (y2 - CENTRE) * scale,
-                            half + (x - CENTRE) * scale,
-                            half + (y - CENTRE) * scale,
-                        );
-                    }
-                    LogoOp::Close => {
-                        path.close();
-                    }
-                }
+    let mut path = Path::new();
+    for op in ops {
+        match *op {
+            LogoOp::Move(x, y) => {
+                path.move_to(half + (x - CENTRE) * scale, half + (y - CENTRE) * scale);
             }
-            painter.fill_path(&path, FillRule::NonZero, color.alpha(alpha));
+            LogoOp::Line(x, y) => {
+                path.line_to(half + (x - CENTRE) * scale, half + (y - CENTRE) * scale);
+            }
+            LogoOp::Cubic(x1, y1, x2, y2, x, y) => {
+                path.cubic_to(
+                    half + (x1 - CENTRE) * scale,
+                    half + (y1 - CENTRE) * scale,
+                    half + (x2 - CENTRE) * scale,
+                    half + (y2 - CENTRE) * scale,
+                    half + (x - CENTRE) * scale,
+                    half + (y - CENTRE) * scale,
+                );
+            }
+            LogoOp::Close => {
+                path.close();
+            }
         }
-    });
+    }
+    path
+}
+
+fn logo_paths(canvas: f32) -> [Path; PETALS] {
+    std::array::from_fn(|index| logo_path(canvas, LOGOMARK[index]))
+}
+
+thread_local! {
+    static LOGO_PATHS: RefCell<Vec<(u32, [Path; PETALS])>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_logo_paths<R>(canvas: f32, render: impl FnOnce(&[Path; PETALS]) -> R) -> R {
+    let key = canvas.to_bits();
+    LOGO_PATHS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let index = match cache.iter().position(|(stored, _)| *stored == key) {
+            Some(index) => index,
+            None => {
+                if cache.len() >= LOGO_PATH_SIZES {
+                    cache.remove(0);
+                }
+                cache.push((key, logo_paths(canvas)));
+                cache.len() - 1
+            }
+        };
+        render(&cache[index].1)
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -266,5 +303,96 @@ mod tests {
             assert_eq!(snapshot.pixels[y * width], background);
             assert_eq!(snapshot.pixels[y * width + width - 1], background);
         }
+    }
+
+    #[test]
+    fn wave_clock_wraps_with_subsecond_precision() {
+        let day = Duration::from_secs(24 * 60 * 60);
+        let far = day * 200 + Duration::from_millis(250);
+        assert!((wave_seconds(far) - 0.25).abs() < 1e-4);
+        let wrapped = wave_seconds(Duration::from_millis(1875));
+        assert!((wrapped - 0.625).abs() < 1e-4);
+        assert!((wave_seconds(Duration::from_millis(1250)) - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn logo_path_cache_is_bounded_and_evicts_oldest() {
+        LOGO_PATHS.with(|cache| cache.borrow_mut().clear());
+        for index in 0..LOGO_PATH_SIZES + 4 {
+            let canvas = 40.0 + index as f32;
+            with_logo_paths(canvas, |paths| assert_eq!(paths.len(), PETALS));
+        }
+        LOGO_PATHS.with(|cache| {
+            let cache = cache.borrow();
+            assert_eq!(cache.len(), LOGO_PATH_SIZES);
+            assert_eq!(
+                cache.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+                (4..LOGO_PATH_SIZES + 4)
+                    .map(|index| (40.0 + index as f32).to_bits())
+                    .collect::<Vec<_>>()
+            );
+        });
+    }
+
+    struct FrameLogger {
+        seconds: f32,
+    }
+
+    impl cpui::App for FrameLogger {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            loading_logo_at(ui, 64.0, self.seconds);
+        }
+    }
+
+    fn render_loading(seconds: f32) -> Option<Vec<u32>> {
+        let mut target = cpui::Offscreen::new(64.0, 64.0, 1.0).ok()?;
+        let mut ctx = cpui::Context::new(cpui::Theme::dark());
+        let mut app = FrameLogger { seconds };
+        ctx.frame(&mut target, &mut app);
+        Some(target.snapshot().pixels.clone())
+    }
+
+    #[test]
+    fn cached_logo_paths_render_identical_frames() {
+        LOGO_PATHS.with(|cache| cache.borrow_mut().clear());
+        let Some(first) = render_loading(0.25) else {
+            return;
+        };
+        let second = render_loading(0.25).expect("offscreen target");
+        assert_eq!(first, second);
+        let other = render_loading(0.75).expect("offscreen target");
+        assert_ne!(first, other);
+        LOGO_PATHS.with(|cache| cache.borrow_mut().clear());
+        let rebuilt = render_loading(0.25).expect("offscreen target");
+        assert_eq!(first, rebuilt);
+    }
+
+    struct LogoApp;
+
+    impl cpui::App for LogoApp {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            loading_logo(ui, 64.0);
+        }
+    }
+
+    #[test]
+    fn loading_logo_schedules_frames_without_busy_repaint() {
+        let harness = cpui_test::Harness::with(cpui_test::Setup::new().motion(true), LogoApp);
+        let output = harness.output();
+        assert!(!output.repaint);
+        let wake = output.wake.expect("animated logo schedules a wake");
+        let delay = wake.saturating_duration_since(harness.now());
+        assert!(
+            delay >= Duration::from_millis(15) && delay <= Duration::from_millis(17),
+            "unexpected wake delay: {delay:?}"
+        );
+    }
+
+    #[test]
+    fn loading_logo_does_not_schedule_frames_when_motion_is_disabled() {
+        let harness = cpui_test::Harness::with(cpui_test::Setup::new(), LogoApp);
+        let output = harness.output();
+        assert!(!output.repaint);
+        assert!(output.wake.is_none());
     }
 }
