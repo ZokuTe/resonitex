@@ -14,6 +14,36 @@ use cpui::Bitmap;
 use crate::session_cache::SessionCache;
 use crate::store::Store;
 
+const MAX_IMAGE_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_AUDIO_RESPONSE_BYTES: usize = 25 * 1024 * 1024;
+
+fn append_limited(buf: &mut Vec<u8>, chunk: &[u8], limit: usize) -> bool {
+    let Some(new_len) = buf.len().checked_add(chunk.len()) else {
+        return false;
+    };
+    if new_len > limit {
+        return false;
+    }
+    buf.extend_from_slice(chunk);
+    true
+}
+
+async fn read_limited_body(mut response: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if !append_limited(&mut body, &chunk, limit) {
+            return None;
+        }
+    }
+    Some(body)
+}
+
 #[derive(Clone)]
 pub struct AssetEntry {
     pub original: Bitmap,
@@ -137,7 +167,7 @@ pub async fn fetch_audio(url: &str) -> Option<Vec<u8>> {
     if !response.status().is_success() {
         return None;
     }
-    Some(response.bytes().await.ok()?.to_vec())
+    read_limited_body(response, MAX_AUDIO_RESPONSE_BYTES).await
 }
 
 async fn fetch_image(fetch_url: &str, original_url: &str) -> Option<(Vec<u8>, &'static str)> {
@@ -150,7 +180,7 @@ async fn fetch_image(fetch_url: &str, original_url: &str) -> Option<(Vec<u8>, &'
     if !response.status().is_success() {
         return None;
     }
-    let bytes = response.bytes().await.ok()?.to_vec();
+    let bytes = read_limited_body(response, MAX_IMAGE_RESPONSE_BYTES).await?;
     let format = detect_format(&bytes, original_url)?;
     Some((bytes, format))
 }
@@ -189,12 +219,14 @@ fn image_fetch_url(url: &str) -> Option<String> {
 }
 
 pub fn decode_bitmap(format: &str, bytes: &[u8], max_side: u32) -> Option<Bitmap> {
-    if !matches!(format, "png" | "jpeg" | "webp" | "gif") {
-        return None;
-    }
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
+    let image_format = match format {
+        "png" => image::ImageFormat::Png,
+        "jpeg" => image::ImageFormat::Jpeg,
+        "gif" => image::ImageFormat::Gif,
+        "webp" => image::ImageFormat::WebP,
+        _ => return None,
+    };
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), image_format);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(12_000);
     limits.max_image_height = Some(12_000);
@@ -288,5 +320,41 @@ mod tests {
         );
         assert_eq!(detect_format(b"nope", "https://x/a.png"), Some("png"));
         assert_eq!(detect_format(b"nope", "https://x/a.bin"), None);
+    }
+
+    #[test]
+    fn append_limited_enforces_limit_and_leaves_buffer_unchanged() {
+        let mut buf = Vec::new();
+        assert!(append_limited(&mut buf, b"abc", 5));
+        assert!(append_limited(&mut buf, b"de", 5));
+        assert_eq!(buf, b"abcde");
+        assert!(!append_limited(&mut buf, b"f", 5));
+        assert_eq!(buf, b"abcde");
+        assert!(!append_limited(&mut buf, b"toolong", 5));
+        assert_eq!(buf, b"abcde");
+    }
+
+    fn bmp_bytes() -> Vec<u8> {
+        let mut out = Vec::new();
+        let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]));
+        image::codecs::bmp::BmpEncoder::new(&mut out)
+            .encode(
+                image.as_raw(),
+                image.width(),
+                image.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .expect("encode bmp");
+        out
+    }
+
+    #[test]
+    fn decode_bitmap_enforces_format_allow_list() {
+        let bmp = bmp_bytes();
+        assert!(decode_bitmap("png", &bmp, 512).is_none());
+        assert!(decode_bitmap("webp", RED_PNG, 512).is_none());
+        assert!(decode_bitmap("bmp", &bmp, 512).is_none());
+        assert!(decode_bitmap("unknown", RED_PNG, 512).is_none());
+        assert!(decode_bitmap("png", RED_PNG, 512).is_some());
     }
 }

@@ -98,6 +98,20 @@ pub fn contain_bitmap(bitmap: &Bitmap, aspect: f32) -> Bitmap {
     let scale = (inner_w / width as f32).min(inner_h / height as f32);
     let draw_w = ((width as f32 * scale).round() as u32).clamp(1, canvas_w);
     let draw_h = ((height as f32 * scale).round() as u32).clamp(1, canvas_h);
+    let x0 = (canvas_w - draw_w) / 2;
+    let y0 = (canvas_h - draw_h) / 2;
+    if draw_w == width && draw_h == height {
+        let rgba = bitmap.rgba();
+        let mut canvas = vec![0u8; canvas_w as usize * canvas_h as usize * 4];
+        let row_len = width as usize * 4;
+        for y in 0..height {
+            let source_start = y as usize * row_len;
+            let dest_start = ((y0 + y) as usize * canvas_w as usize + x0 as usize) * 4;
+            canvas[dest_start..dest_start + row_len]
+                .copy_from_slice(&rgba[source_start..source_start + row_len]);
+        }
+        return Bitmap::from_rgba(canvas_w, canvas_h, canvas).unwrap_or_else(|| bitmap.clone());
+    }
     let Some(source) = image::RgbaImage::from_raw(width, height, bitmap.rgba().to_vec()) else {
         return bitmap.clone();
     };
@@ -108,12 +122,7 @@ pub fn contain_bitmap(bitmap: &Bitmap, aspect: f32) -> Bitmap {
         image::imageops::FilterType::CatmullRom,
     );
     let mut canvas = image::RgbaImage::new(canvas_w, canvas_h);
-    image::imageops::overlay(
-        &mut canvas,
-        &resized,
-        i64::from((canvas_w - draw_w) / 2),
-        i64::from((canvas_h - draw_h) / 2),
-    );
+    image::imageops::overlay(&mut canvas, &resized, i64::from(x0), i64::from(y0));
     Bitmap::from_rgba(canvas_w, canvas_h, canvas.into_raw()).unwrap_or_else(|| bitmap.clone())
 }
 
@@ -470,5 +479,18 @@ mod card_media_tests {
             (drawn_w / drawn_h - 1.0).abs() < 0.03,
             "square content stretched: {drawn_w} x {drawn_h}"
         );
+    }
+
+    #[test]
+    fn contain_bitmap_fast_path_preserves_native_pixels() {
+        let source = Bitmap::from_rgba(1, 1, vec![255, 0, 0, 255]).expect("one pixel red bitmap");
+        let contained = contain_bitmap(&source, CARD_MEDIA_ASPECT);
+        let (w, h) = contained.size();
+        let rgba = contained.rgba();
+        assert!(w > 0 && h > 0);
+        assert_eq!(&rgba[0..4], &[255, 0, 0, 255]);
+        for i in 4..rgba.len() {
+            assert_eq!(rgba[i], 0, "pixel byte {i} should be transparent");
+        }
     }
 }
