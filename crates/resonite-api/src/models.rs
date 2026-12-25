@@ -475,11 +475,21 @@ impl Session {
 pub struct WorldSearch {
     #[serde(default)]
     pub required_tags: Vec<String>,
+    #[serde(default)]
+    pub optional_tags: Vec<String>,
+    #[serde(default)]
+    pub excluded_tags: Vec<String>,
     pub sort_direction: String,
     pub sort_by: String,
     pub count: u32,
     pub offset: u32,
     pub record_type: String,
+    #[serde(default)]
+    pub private: bool,
+    #[serde(default)]
+    pub only_featured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitted_to: Option<String>,
     #[serde(default, rename = "byOwner", skip_serializing_if = "Option::is_none")]
     pub owner_id: Option<String>,
 }
@@ -488,11 +498,16 @@ impl Default for WorldSearch {
     fn default() -> Self {
         Self {
             required_tags: Vec::new(),
+            optional_tags: Vec::new(),
+            excluded_tags: Vec::new(),
             sort_direction: "Descending".into(),
             sort_by: "LastUpdateDate".into(),
             count: 20,
             offset: 0,
             record_type: "world".into(),
+            private: false,
+            only_featured: false,
+            submitted_to: None,
             owner_id: None,
         }
     }
@@ -1324,5 +1339,27 @@ mod worlds_and_sessions {
         assert_eq!(wire["offset"], 120);
         assert_eq!(wire["byOwner"], "U-me");
         assert!(wire.get("ownerId").is_none());
+        assert_eq!(wire["onlyFeatured"], false);
+        assert_eq!(wire["private"], false);
+        assert!(wire.get("submittedTo").is_none());
+    }
+
+    #[test]
+    fn featured_world_search_uses_the_public_only_featured_shape() {
+        let search = WorldSearch {
+            only_featured: true,
+            submitted_to: Some("G-Resonite".into()),
+            sort_by: "FirstPublishTime".into(),
+            optional_tags: vec!["cozy".into()],
+            ..WorldSearch::default()
+        };
+        let wire = serde_json::to_value(&search).unwrap();
+        assert_eq!(wire["onlyFeatured"], true);
+        assert_eq!(wire["private"], false);
+        assert_eq!(wire["submittedTo"], "G-Resonite");
+        assert_eq!(wire["sortBy"], "FirstPublishTime");
+        assert_eq!(wire["optionalTags"], serde_json::json!(["cozy"]));
+        assert_eq!(wire["requiredTags"], serde_json::json!([]));
+        assert_eq!(wire["excludedTags"], serde_json::json!([]));
     }
 }

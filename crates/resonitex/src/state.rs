@@ -5324,23 +5324,7 @@ impl Root {
     }
 
     fn world_search_request(&self, offset: u32) -> WorldSearch {
-        let query = self.world_search.trim().to_string();
-        let mut tags = Vec::new();
-        if let Some(tag) = self.world_category.tag() {
-            tags.push(tag.to_string());
-        }
-        if !query.is_empty() {
-            tags.push(query.to_lowercase());
-        }
-        WorldSearch {
-            required_tags: tags,
-            sort_direction: "Descending".into(),
-            sort_by: self.world_category.sort().into(),
-            count: WORLD_PAGE_SIZE,
-            offset,
-            record_type: "world".into(),
-            owner_id: None,
-        }
+        build_world_search(self.world_category, &self.world_search, offset)
     }
 
     fn load_sessions(&mut self, clear: bool) {
@@ -8969,6 +8953,59 @@ impl Root {
     }
 }
 
+fn build_world_search(category: WorldCategory, query: &str, offset: u32) -> WorldSearch {
+    let query = query.trim();
+    let mut required_tags = Vec::new();
+    let mut optional_tags = Vec::new();
+    let mut excluded_tags = Vec::new();
+    let mut only_featured = false;
+    let mut submitted_to = None;
+    let mut sort_by = category.sort().to_string();
+    if category == WorldCategory::Featured {
+        // The featured list is curated through `onlyFeatured` on the
+        // Resonite search endpoint (the undocumented request used by
+        // go.resonite.com), not a `featured` tag.
+        only_featured = true;
+        submitted_to = Some("G-Resonite".to_string());
+        sort_by = "FirstPublishTime".to_string();
+        for term in query.split_whitespace() {
+            let term = term.to_lowercase();
+            if let Some(tag) = term.strip_prefix('+') {
+                if !tag.is_empty() {
+                    required_tags.push(tag.to_string());
+                }
+            } else if let Some(tag) = term.strip_prefix('-') {
+                if !tag.is_empty() {
+                    excluded_tags.push(tag.to_string());
+                }
+            } else {
+                optional_tags.push(term);
+            }
+        }
+    } else {
+        if let Some(tag) = category.tag() {
+            required_tags.push(tag.to_string());
+        }
+        if !query.is_empty() {
+            required_tags.push(query.to_lowercase());
+        }
+    }
+    WorldSearch {
+        required_tags,
+        optional_tags,
+        excluded_tags,
+        sort_direction: "Descending".into(),
+        sort_by,
+        count: WORLD_PAGE_SIZE,
+        offset,
+        record_type: "world".into(),
+        private: false,
+        only_featured,
+        submitted_to,
+        owner_id: None,
+    }
+}
+
 #[cfg(test)]
 mod worlds_tests {
     use super::*;
@@ -9039,6 +9076,38 @@ mod worlds_tests {
         let by_tag = filter_and_sort_my_worlds(records, "COZY");
         assert_eq!(by_tag.len(), 1);
         assert_eq!(by_tag[0].id, "R-home");
+    }
+    #[test]
+    fn featured_world_search_uses_only_featured_not_a_tag() {
+        let search = build_world_search(WorldCategory::Featured, "", 0);
+        let wire = serde_json::to_value(&search).unwrap();
+        assert_eq!(wire["onlyFeatured"], true);
+        assert_eq!(wire["private"], false);
+        assert_eq!(wire["submittedTo"], "G-Resonite");
+        assert_eq!(wire["sortBy"], "FirstPublishTime");
+        assert_eq!(wire["sortDirection"], "Descending");
+        assert_eq!(wire["recordType"], "world");
+        assert_eq!(wire["requiredTags"], serde_json::json!([]));
+        assert_eq!(wire["optionalTags"], serde_json::json!([]));
+        assert_eq!(wire["excludedTags"], serde_json::json!([]));
+
+        let query = build_world_search(WorldCategory::Featured, " cozy -noise +mushroom ", 20);
+        let wire = serde_json::to_value(&query).unwrap();
+        assert_eq!(wire["onlyFeatured"], true);
+        assert_eq!(wire["offset"], 20);
+        assert_eq!(wire["optionalTags"], serde_json::json!(["cozy"]));
+        assert_eq!(wire["excludedTags"], serde_json::json!(["noise"]));
+        assert_eq!(wire["requiredTags"], serde_json::json!(["mushroom"]));
+    }
+
+    #[test]
+    fn non_featured_world_search_keeps_tag_filters() {
+        let search = build_world_search(WorldCategory::Social, "cozy", 60);
+        let wire = serde_json::to_value(&search).unwrap();
+        assert_eq!(wire["onlyFeatured"], false);
+        assert_eq!(wire.get("submittedTo"), None);
+        assert_eq!(wire["requiredTags"], serde_json::json!(["social", "cozy"]));
+        assert_eq!(wire["sortBy"], "LastUpdateDate");
     }
 }
 
