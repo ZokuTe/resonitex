@@ -9,7 +9,7 @@ use cpui::{Bitmap, Color, Ui, Waker};
 use resonite_api::Error as ApiError;
 use resonite_api::models::{
     Contact, ContactStatus, Message, MessageType, OnlineStatus, Record, RecordKind, Session,
-    SessionQuery, SessionType, Status, StorageQuota, User, WorldSearch,
+    SessionInvite, SessionQuery, SessionType, Status, StorageQuota, User, WorldSearch,
 };
 use resonite_api::session_hash;
 
@@ -568,6 +568,75 @@ impl Person {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct InvitePayload {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub meta: String,
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum MessagePayload {
+    Other,
+    Invite(Option<InvitePayload>),
+    Sound(Option<Record>),
+    Object(Option<Record>),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ThreadMessages {
+    pub messages: Vec<StoredMessage>,
+    pub payloads: Vec<MessagePayload>,
+}
+
+impl ThreadMessages {
+    pub fn new(messages: Vec<StoredMessage>) -> Self {
+        let payloads = messages
+            .iter()
+            .map(|message| match message.kind() {
+                MessageKind::Invite => MessagePayload::Invite(parse_invite_payload(&message.body)),
+                MessageKind::Sound => MessagePayload::Sound(parse_record(&message.body)),
+                MessageKind::Object => MessagePayload::Object(parse_record(&message.body)),
+                _ => MessagePayload::Other,
+            })
+            .collect();
+        Self { messages, payloads }
+    }
+}
+
+fn parse_invite_payload(body: &str) -> Option<InvitePayload> {
+    let invite: SessionInvite = serde_json::from_str(body).ok()?;
+    let mut meta = String::new();
+    if let Some(host) = &invite.host_username {
+        meta.push('@');
+        meta.push_str(host);
+    }
+    if let Some(users) = invite.active_users {
+        if !meta.is_empty() {
+            meta.push_str(" · ");
+        }
+        use std::fmt::Write as _;
+        let _ = write!(meta, "{}/{}", users, invite.max_users.unwrap_or(0));
+    }
+    if let Some(level) = &invite.access_level {
+        if !meta.is_empty() {
+            meta.push_str(" · ");
+        }
+        meta.push_str(level);
+    }
+    Some(InvitePayload {
+        name: invite.name,
+        description: invite.description,
+        meta,
+        url: invite
+            .session_urls
+            .into_iter()
+            .next()
+            .filter(|url| !url.is_empty()),
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct ThreadView {
     pub peer_id: String,
@@ -794,6 +863,7 @@ pub struct AudioState {
     pub paused: bool,
     pub duration: Option<Duration>,
     pub error: Option<String>,
+    pub error_id: Option<String>,
     worker: Option<std::sync::mpsc::Sender<AudioCommand>>,
 }
 
@@ -917,6 +987,8 @@ pub struct Root {
     pub(crate) threads_revision: u64,
     pub(crate) thread_view_key: Option<(String, u64)>,
     pub(crate) thread_view_rows: Arc<Vec<ThreadView>>,
+    pub(crate) page_labels: Option<Arc<crate::views::PageLabels>>,
+    pub(crate) badge_cache: crate::views::BadgeCache,
     pub(crate) people_revision: u64,
     pub(crate) contact_view_key: Option<(String, u64, u64)>,
     pub(crate) contact_view_rows: Arc<Vec<crate::views::contacts::ContactListRow>>,
@@ -1037,7 +1109,7 @@ pub struct Root {
     pub(crate) selected_peer: Option<String>,
     composer_drafts: HashMap<String, String>,
     pub(crate) page_contact: Option<String>,
-    pub(crate) thread_messages: Arc<Vec<StoredMessage>>,
+    pub(crate) thread_messages: Arc<ThreadMessages>,
     pub(crate) thread_loading: bool,
     pub(crate) fetched_threads: HashSet<String>,
     pub(crate) detail_open: bool,
@@ -1236,7 +1308,7 @@ impl Root {
             selected_peer: None,
             composer_drafts: HashMap::new(),
             page_contact: None,
-            thread_messages: Arc::new(Vec::new()),
+            thread_messages: Arc::new(ThreadMessages::default()),
             thread_loading: false,
             fetched_threads: HashSet::new(),
             detail_open: true,
@@ -1281,6 +1353,8 @@ impl Root {
             threads_revision: 0,
             thread_view_key: None,
             thread_view_rows: Arc::new(Vec::new()),
+            page_labels: None,
+            badge_cache: crate::views::BadgeCache::default(),
             people_revision: 0,
             contact_view_key: None,
             contact_view_rows: Arc::new(Vec::new()),
@@ -1850,19 +1924,32 @@ impl Root {
                 let Some(worker) = &self.audio.worker else {
                     self.audio.loading = None;
                     self.audio.error = Some("Audio output unavailable.".into());
+                    self.audio.error_id = Some(id);
                     return;
                 };
-                if worker.send(AudioCommand::Play { id, url, bytes }).is_err() {
+                if worker
+                    .send(AudioCommand::Play {
+                        id: id.clone(),
+                        url,
+                        bytes,
+                    })
+                    .is_err()
+                {
                     self.audio.loading = None;
                     self.audio.error = Some("Audio output unavailable.".into());
+                    self.audio.error_id = Some(id);
                 }
             }
             UiEvent::AudioStarted { id, duration } => {
+                if self.audio.loading.as_deref() != Some(id.as_str()) {
+                    return;
+                }
                 self.audio.loading = None;
                 self.audio.playing = Some(id);
                 self.audio.paused = false;
                 self.audio.duration = duration;
                 self.audio.error = None;
+                self.audio.error_id = None;
             }
             UiEvent::AudioEnded { id } => {
                 if self.audio.playing.as_deref() == Some(id.as_str()) {
@@ -1872,15 +1959,21 @@ impl Root {
                 }
             }
             UiEvent::AudioFailed { id, error } => {
-                if self.audio.loading.as_deref() == Some(id.as_str()) {
+                let loading = self.audio.loading.as_deref() == Some(id.as_str());
+                let playing = self.audio.playing.as_deref() == Some(id.as_str());
+                if !loading && !playing {
+                    return;
+                }
+                if loading {
                     self.audio.loading = None;
                 }
-                if self.audio.playing.as_deref() == Some(id.as_str()) {
+                if playing {
                     self.audio.playing = None;
                     self.audio.paused = false;
                     self.audio.duration = None;
                 }
                 self.audio.error = Some(error.clone());
+                self.audio.error_id = Some(id);
                 self.notify_error(error);
             }
             UiEvent::PanoramaSource {
@@ -2754,7 +2847,7 @@ impl Root {
         self.live_statuses.clear();
         self.threads.clear();
         self.threads_revision = self.threads_revision.wrapping_add(1);
-        self.thread_messages = Arc::new(Vec::new());
+        self.thread_messages = Arc::new(ThreadMessages::default());
         self.selected_peer = None;
         self.page_contact = None;
         self.fetched_threads.clear();
@@ -3349,14 +3442,16 @@ impl Root {
 
     pub(crate) fn reload_thread(&mut self) {
         let Some(peer) = self.selected_peer.clone() else {
-            self.thread_messages = Arc::new(Vec::new());
+            self.thread_messages = Arc::new(ThreadMessages::default());
             return;
         };
         let Some(store) = &self.store else {
-            self.thread_messages = Arc::new(Vec::new());
+            self.thread_messages = Arc::new(ThreadMessages::default());
             return;
         };
-        self.thread_messages = Arc::new(store.messages_between(&peer, MESSAGE_LIMIT));
+        self.thread_messages = Arc::new(ThreadMessages::new(
+            store.messages_between(&peer, MESSAGE_LIMIT),
+        ));
     }
 
     pub(crate) fn mark_selected_read(&mut self) -> bool {
@@ -3400,6 +3495,9 @@ impl Root {
     }
 
     pub(crate) fn send_current(&mut self) {
+        if self.voice_recorder.is_some() {
+            return;
+        }
         let Some(peer) = self.selected_peer.clone() else {
             return;
         };
@@ -4940,6 +5038,9 @@ impl Root {
             }
             return;
         }
+        if self.audio.loading.as_deref() == Some(id) {
+            return;
+        }
         let Some(record) = parse_record(body) else {
             self.notify_error(self.l10n.text("message-audio-unavailable"));
             return;
@@ -4956,6 +5057,7 @@ impl Root {
         self.audio.paused = false;
         self.audio.duration = None;
         self.audio.error = None;
+        self.audio.error_id = None;
         if let Some(worker) = &self.audio.worker {
             let _ = worker.send(AudioCommand::Stop);
         }
@@ -5249,6 +5351,16 @@ impl Root {
     pub(crate) fn ensure_person_avatar(&mut self, person: &Person) {
         if let Some(url) = person.icon_url.as_deref() {
             self.ensure_avatar(&person.id, url);
+        }
+    }
+
+    pub(crate) fn ensure_person_avatar_by_id(&mut self, user_id: &str) {
+        let url = self
+            .people
+            .get(user_id)
+            .and_then(|person| person.icon_url.clone());
+        if let Some(url) = url {
+            self.ensure_avatar(user_id, &url);
         }
     }
 
@@ -6000,6 +6112,7 @@ impl Root {
         self.prefs.save();
         let language = choice.unwrap_or_else(Language::detect);
         self.l10n = Localizer::new(language);
+        self.page_labels = None;
         crate::tray::set_labels(
             self.tray.as_ref(),
             &self.l10n.text("tray-show"),
@@ -6155,7 +6268,7 @@ impl Root {
                 return;
             }
         }
-        self.thread_messages = Arc::new(Vec::new());
+        self.thread_messages = Arc::new(ThreadMessages::default());
         self.events.clear();
         self.message_count = None;
         self.refresh_threads();
@@ -6916,6 +7029,55 @@ mod cpui_harness_tests {
         }
     }
     #[test]
+    fn audio_error_is_shown_inline_and_not_reused_for_other_messages() {
+        let (mut harness, _runtime) =
+            demo_harness(Setup::new().size(1280.0, 1000.0), Page::Chats, None);
+        harness.app.audio.error = Some("speaker unavailable".into());
+        harness.app.audio.error_id = Some("MSG-demo-17".into());
+        harness.frame();
+        assert!(
+            harness
+                .all(Role::Label)
+                .iter()
+                .any(|label| label.name() == Some("speaker unavailable")),
+            "the active sound message should show its inline error"
+        );
+        harness.app.audio.error_id = Some("MSG-demo-05".into());
+        harness.frame();
+        assert!(
+            harness
+                .all(Role::Label)
+                .iter()
+                .all(|label| label.name() != Some("speaker unavailable")),
+            "a stale audio error must not leak into another message"
+        );
+    }
+
+    #[test]
+    fn toggle_audio_message_ignores_requests_while_the_same_clip_is_loading() {
+        let (mut harness, _runtime) =
+            demo_harness(Setup::new().size(1280.0, 1000.0), Page::Chats, None);
+        harness.frame();
+        let body = harness
+            .app
+            .thread_messages
+            .messages
+            .iter()
+            .find(|message| message.id == "MSG-demo-17")
+            .expect("demo sound message")
+            .body
+            .clone();
+        harness.app.audio.loading = Some("MSG-demo-17".into());
+        harness.app.audio.error = Some("existing error".into());
+        harness.app.audio.error_id = Some("MSG-demo-05".into());
+        harness.app.toggle_audio_message("MSG-demo-17", &body);
+        assert_eq!(harness.app.audio.loading.as_deref(), Some("MSG-demo-17"));
+        assert_eq!(harness.app.audio.error.as_deref(), Some("existing error"));
+        assert_eq!(harness.app.audio.error_id.as_deref(), Some("MSG-demo-05"));
+        assert!(harness.app.banner.is_none());
+    }
+
+    #[test]
     fn login_page_has_accessible_form_controls() {
         let (mut harness, _runtime) =
             demo_harness(Setup::new().size(1160.0, 680.0), Page::Chats, None);
@@ -6944,5 +7106,77 @@ mod cpui_harness_tests {
                 "login page shows an unnamed button"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod thread_messages_tests {
+    use super::*;
+
+    fn stored(id: &str, kind: &str, body: &str) -> StoredMessage {
+        StoredMessage {
+            id: id.into(),
+            sender_id: "U-peer".into(),
+            kind: kind.into(),
+            body: body.into(),
+            sent_at: Utc::now(),
+            read_at: None,
+            delivery: Delivery::Sent,
+        }
+    }
+
+    #[test]
+    fn parses_invite_sound_and_object_payloads_and_caches_failures() {
+        let invite_json = serde_json::json!({
+            "name": "Driftwood Station",
+            "description": "A quiet platform",
+            "hostUsername": "aster",
+            "activeUsers": 4,
+            "maxUsers": 32,
+            "accessLevel": "Anyone",
+            "sessionUrls": ["lnl-nat://demo/session"]
+        });
+        let sound_json = serde_json::json!({
+            "id": "R-sound",
+            "name": "Voice memo",
+            "recordType": "audio"
+        });
+        let object_json = serde_json::json!({
+            "id": "R-object",
+            "name": "Nox plush",
+            "recordType": "object"
+        });
+        let messages = vec![
+            stored("m-invite", "SessionInvite", &invite_json.to_string()),
+            stored("m-invite-bad", "SessionInvite", "{not json"),
+            stored("m-sound", "Sound", &sound_json.to_string()),
+            stored("m-sound-bad", "Sound", "{"),
+            stored("m-object", "Object", &object_json.to_string()),
+            stored("m-object-bad", "Object", "{"),
+            stored("m-text", "Text", "hello"),
+        ];
+        let thread = ThreadMessages::new(messages);
+        assert_eq!(thread.payloads.len(), 7);
+        match &thread.payloads[0] {
+            MessagePayload::Invite(Some(invite)) => {
+                assert_eq!(invite.name.as_deref(), Some("Driftwood Station"));
+                assert_eq!(invite.description.as_deref(), Some("A quiet platform"));
+                assert_eq!(invite.meta, "@aster · 4/32 · Anyone");
+                assert_eq!(invite.url.as_deref(), Some("lnl-nat://demo/session"));
+            }
+            other => panic!("expected parsed invite, got {other:?}"),
+        }
+        assert!(matches!(&thread.payloads[1], MessagePayload::Invite(None)));
+        match &thread.payloads[2] {
+            MessagePayload::Sound(Some(record)) => assert_eq!(record.name, "Voice memo"),
+            other => panic!("expected parsed sound, got {other:?}"),
+        }
+        assert!(matches!(&thread.payloads[3], MessagePayload::Sound(None)));
+        match &thread.payloads[4] {
+            MessagePayload::Object(Some(record)) => assert_eq!(record.name, "Nox plush"),
+            other => panic!("expected parsed object, got {other:?}"),
+        }
+        assert!(matches!(&thread.payloads[5], MessagePayload::Object(None)));
+        assert!(matches!(&thread.payloads[6], MessagePayload::Other));
     }
 }

@@ -1,8 +1,10 @@
+use std::borrow::Cow;
+
+use chrono::Local;
 use cpui::{FontWeight, Style, Ui};
-use resonite_api::models::SessionInvite;
 
 use crate::format;
-use crate::state::{Person, Root, parse_record};
+use crate::state::{MessagePayload, Root, parse_record};
 use crate::store::{Delivery, MessageKind, StoredMessage};
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
@@ -49,6 +51,7 @@ impl Root {
                 });
             } else {
                 let len = threads.len();
+                let now = Local::now();
                 ui.column()
                     .w_fill()
                     .h_fill()
@@ -61,7 +64,6 @@ impl Root {
                             .fill()
                             .show(|ui, index| {
                                 let thread = &threads[index];
-                                let person = self.people.get(&thread.peer_id).cloned();
                                 let is_active = active.as_deref() == Some(thread.peer_id.as_str());
                                 let t = ui.theme();
                                 let selected_bg = t.accent.alpha(0.13);
@@ -77,8 +79,8 @@ impl Root {
                                     .when(is_active, move |c| c.bg(selected_bg))
                                     .hover(move |s| s.bg(hover_bg))
                                     .children_with_response(|ui| {
-                                        if let Some(person) = &person {
-                                            self.ensure_person_avatar(person);
+                                        self.ensure_person_avatar_by_id(&thread.peer_id);
+                                        if let Some(person) = self.people.get(&thread.peer_id) {
                                             avatar(ui, &self.avatars, person, 36.0, true);
                                         }
                                         ui.column().w_fill().gap(2).children(|ui| {
@@ -96,8 +98,9 @@ impl Root {
                                                         .truncate(true),
                                                     );
                                                     ui.spacer();
-                                                    let time =
-                                                        format::list_time(thread.at, &self.l10n);
+                                                    let time = format::list_time_at(
+                                                        thread.at, &now, &self.l10n,
+                                                    );
                                                     ui.text(time).text_size(10.5).muted();
                                                 },
                                             );
@@ -139,7 +142,11 @@ impl Root {
     }
 
     pub(crate) fn render_chats(&mut self, ui: &mut Ui<'_>) {
-        let Some(person) = self.selected_person().cloned() else {
+        let Some(peer) = self
+            .selected_peer
+            .clone()
+            .filter(|id| self.people.contains_key(id))
+        else {
             let t = ui.theme();
             ui.container(pane_style(&t).w_fill()).children(|ui| {
                 ui.empty(self.l10n.text("chats-none-selected"))
@@ -149,34 +156,46 @@ impl Root {
             return;
         };
         let show_detail = self.detail_open && ui.available_width() >= 720.0;
-        self.ensure_person_avatar(&person);
+        self.ensure_person_avatar_by_id(&peer);
         let t = ui.theme();
         ui.row().fill().gap(6).children(|ui| {
             ui.container(pane_style(&t).w_fill().min_w(0))
                 .children(|ui| {
-                    self.render_chat_header(ui, &person);
+                    self.render_chat_header(ui, &peer);
                     ui.separator();
-                    self.render_messages(ui, &person);
+                    self.render_messages(ui, &peer);
                     self.render_composer(ui);
                 });
             if show_detail {
+                let person = self.people.get(&peer).cloned();
                 ui.container(pane_style(&t).w(300)).children(|ui| {
                     ui.scroll().fill().children(|ui| {
-                        self.render_person_panel(ui, &person, false);
+                        if let Some(person) = &person {
+                            self.render_person_panel(ui, person, false);
+                        }
                     });
                 });
             }
         });
     }
 
-    fn render_chat_header(&mut self, ui: &mut Ui<'_>, person: &Person) {
-        let status = plain_text(&person.status_line(&self.l10n));
-        let pinned = person.meta.pinned;
-        let peer = person.id.clone();
-        let display_name = plain_text(&person.display_name);
-        let presence = person.presence.clone();
+    fn render_chat_header(&mut self, ui: &mut Ui<'_>, peer: &str) {
+        self.ensure_person_avatar_by_id(peer);
+        let (status, pinned, display_name, presence_color) = match self.people.get(peer) {
+            Some(person) => (
+                plain_text(&person.status_line(&self.l10n)),
+                person.meta.pinned,
+                plain_text(&person.display_name),
+                theme::presence_color(person.presence.as_ref()),
+            ),
+            None => (
+                String::new(),
+                false,
+                String::new(),
+                theme::presence_color(None),
+            ),
+        };
         let detail_open = self.detail_open;
-        self.ensure_person_avatar(person);
 
         ui.row()
             .w_fill()
@@ -185,7 +204,9 @@ impl Root {
             .gap(10)
             .items_center()
             .children(|ui| {
-                avatar(ui, &self.avatars, person, 36.0, true);
+                if let Some(person) = self.people.get(peer) {
+                    avatar(ui, &self.avatars, person, 36.0, true);
+                }
                 ui.column().w_fill().min_w(0).gap(1).children(|ui| {
                     ui.row().w_fill().gap(6).items_center().children(|ui| {
                         ui.text(display_name)
@@ -202,8 +223,9 @@ impl Root {
                         .gap(5)
                         .items_center()
                         .children(|ui| {
-                            let color = theme::presence_color(presence.as_ref());
-                            ui.container(Style::default().w(6).h(6).rounded(999.0).bg(color));
+                            ui.container(
+                                Style::default().w(6).h(6).rounded(999.0).bg(presence_color),
+                            );
                             ui.text(status).text_sm().muted().truncate();
                         });
                 });
@@ -216,7 +238,7 @@ impl Root {
                         self.l10n.text("common-pin")
                     },
                 ) {
-                    self.toggle_pin(&peer);
+                    self.toggle_pin(peer);
                 }
                 if icon_button(ui, "panel", &self.l10n.text("contacts-details")) {
                     self.detail_open = !detail_open;
@@ -224,35 +246,30 @@ impl Root {
             });
     }
 
-    fn render_messages(&mut self, ui: &mut Ui<'_>, person: &Person) {
-        let messages = self.thread_messages.clone();
+    fn render_messages(&mut self, ui: &mut Ui<'_>, peer: &str) {
+        let thread = self.thread_messages.clone();
         let me = self.me_id.clone();
-        self.ensure_person_avatar(person);
+        self.ensure_person_avatar_by_id(peer);
 
-        for message in messages.iter() {
-            if matches!(message.kind(), MessageKind::Object | MessageKind::Sound) {
-                if let Some(record) = parse_record(&message.body) {
-                    if let Some(url) = record.image_url().or_else(|| record.thumbnail_url()) {
-                        self.ensure_asset_image(&url);
-                    }
-                }
-            }
-        }
-
-        if messages.is_empty() {
-            let text = self.l10n.text_with(
-                "chats-no-messages",
-                &[("name", person.display_name.as_str())],
-            );
+        if thread.messages.is_empty() {
+            let text = {
+                let name = self
+                    .people
+                    .get(peer)
+                    .map(|person| plain_text(&person.display_name))
+                    .unwrap_or_default();
+                self.l10n
+                    .text_with("chats-no-messages", &[("name", name.as_str())])
+            };
             ui.empty(text)
                 .icon(cpui::IconName::MessageSquare)
                 .description(self.l10n.text("chats-send-first"));
             return;
         }
 
-        let last_outgoing = messages.iter().rposition(|m| m.is_outgoing(&me));
+        let last_outgoing = thread.messages.iter().rposition(|m| m.is_outgoing(&me));
         let pane = self.chat_pane_width(ui);
-        let len = messages.len();
+        let len = thread.messages.len();
         ui.row()
             .w_fill()
             .h_fill()
@@ -271,20 +288,20 @@ impl Root {
                             .fill()
                             .stick_to_end()
                             .show(|ui, index| {
-                                let message = &messages[index];
+                                let message = &thread.messages[index];
+                                let payload =
+                                    thread.payloads.get(index).unwrap_or(&MessagePayload::Other);
                                 let outgoing = message.is_outgoing(&me);
-                                let previous = index.checked_sub(1).map(|i| &messages[i]);
+                                let previous = index.checked_sub(1).map(|i| &thread.messages[i]);
+                                let day = format::day_key(message.sent_at);
+                                let prev_day = previous.map(|prev| format::day_key(prev.sent_at));
                                 let grouped = previous.is_some_and(|prev| {
                                     prev.sender_id == message.sender_id
                                         && (message.sent_at - prev.sent_at).num_seconds().abs()
                                             < 300
-                                        && format::day_key(prev.sent_at)
-                                            == format::day_key(message.sent_at)
+                                        && prev_day == Some(day)
                                 });
-                                let new_day = previous.is_none_or(|prev| {
-                                    format::day_key(prev.sent_at)
-                                        != format::day_key(message.sent_at)
-                                });
+                                let new_day = prev_day != Some(day);
                                 ui.column().w_fill().children(|ui| {
                                     if new_day {
                                         let label = format::day_label(message.sent_at, &self.l10n);
@@ -293,7 +310,8 @@ impl Root {
                                     self.render_message_ui(
                                         ui,
                                         message,
-                                        person,
+                                        payload,
+                                        peer,
                                         outgoing,
                                         grouped,
                                         Some(index) == last_outgoing,
@@ -317,7 +335,8 @@ impl Root {
         &mut self,
         ui: &mut Ui<'_>,
         message: &StoredMessage,
-        person: &Person,
+        payload: &MessagePayload,
+        peer: &str,
         outgoing: bool,
         grouped: bool,
         show_receipt: bool,
@@ -333,7 +352,7 @@ impl Root {
                     ui.spacer();
                 } else if grouped {
                     ui.container(Style::default().w(28).h(1));
-                } else {
+                } else if let Some(person) = self.people.get(peer) {
                     avatar(ui, &self.avatars, person, 28.0, false);
                 }
                 let card_bg = t.surface;
@@ -356,7 +375,11 @@ impl Root {
                             .muted()
                             .children(|ui| {
                                 if !outgoing {
-                                    let name = plain_text(&person.display_name);
+                                    let name = self
+                                        .people
+                                        .get(peer)
+                                        .map(|person| plain_text(&person.display_name))
+                                        .unwrap_or_default();
                                     ui.text(name).text_size(10.5).muted();
                                 }
                                 ui.text(format::clock(message.sent_at))
@@ -400,16 +423,31 @@ impl Root {
                             self.render_invite_bubble(
                                 ui,
                                 &message.body,
+                                payload,
                                 card_bg,
                                 card_border,
                                 max_col,
                             );
                         }
                         MessageKind::Sound => {
-                            self.render_sound_bubble(ui, message, card_bg, card_border, max_col);
+                            self.render_sound_bubble(
+                                ui,
+                                message,
+                                payload,
+                                card_bg,
+                                card_border,
+                                max_col,
+                            );
                         }
                         MessageKind::Object => {
-                            self.render_object_bubble(ui, message, card_bg, card_border, max_col);
+                            self.render_object_bubble(
+                                ui,
+                                message,
+                                payload,
+                                card_bg,
+                                card_border,
+                                max_col,
+                            );
                         }
                         MessageKind::InviteRequest => {
                             meta_bubble(
@@ -473,12 +511,12 @@ impl Root {
         &mut self,
         ui: &mut Ui<'_>,
         body: &str,
+        payload: &MessagePayload,
         bg: cpui::Color,
         border: cpui::Color,
         max_w: f32,
     ) {
-        let invite: Option<SessionInvite> = serde_json::from_str(body).ok();
-        let Some(invite) = invite else {
+        let MessagePayload::Invite(Some(invite)) = payload else {
             ui.container(Style::column().p(10).rounded(12.0).bg(bg).border(1, border))
                 .children(|ui| {
                     rtf_label(
@@ -491,27 +529,13 @@ impl Root {
                 });
             return;
         };
-        let name = invite
-            .name
-            .unwrap_or_else(|| self.l10n.text("message-session-invite"));
-        let mut meta = String::new();
-        if let Some(host) = &invite.host_username {
-            meta.push_str(&format!("@{host}"));
-        }
-        if let Some(users) = invite.active_users {
-            if !meta.is_empty() {
-                meta.push_str(" · ");
-            }
-            meta.push_str(&format!("{}/{}", users, invite.max_users.unwrap_or(0)));
-        }
-        if let Some(level) = &invite.access_level {
-            if !meta.is_empty() {
-                meta.push_str(" · ");
-            }
-            meta.push_str(level);
-        }
-        let url = invite.session_urls.first().cloned().unwrap_or_default();
-        let description = invite.description.clone().unwrap_or_default();
+        let name = match invite.name.as_deref() {
+            Some(name) => Cow::Borrowed(name),
+            None => Cow::Owned(self.l10n.text("message-session-invite")),
+        };
+        let description = invite.description.as_deref().unwrap_or("");
+        let meta = invite.meta.as_str();
+        let url = invite.url.as_deref();
         ui.container(
             Style::column()
                 .max_w(max_w.min(326.0))
@@ -535,27 +559,28 @@ impl Root {
                 });
             rtf_label(
                 ui,
-                &name,
+                name.as_ref(),
                 RtfOptions::new(13.5, 19.0, theme::TEXT).weight(FontWeight::SEMIBOLD),
             );
             if !description.is_empty() {
                 rtf_label(
                     ui,
-                    &description,
+                    description,
                     RtfOptions::new(theme::FS_SMALL, 18.0, theme::TEXT_DIM).emphasis(),
                 );
             }
             if !meta.is_empty() {
                 ui.text(meta).text_size(10.5).muted();
             }
-            if !url.is_empty()
+            if let Some(url) = url
+                && !url.is_empty()
                 && ui
                     .button(self.l10n.text("message-copy-session-link"))
                     .link()
                     .small()
                     .clicked()
             {
-                self.copy_to_clipboard(url.clone());
+                self.copy_to_clipboard(url.to_string());
             }
         });
     }
@@ -564,23 +589,34 @@ impl Root {
         &mut self,
         ui: &mut Ui<'_>,
         message: &StoredMessage,
+        payload: &MessagePayload,
         bg: cpui::Color,
         border: cpui::Color,
         max_w: f32,
     ) {
-        let record = parse_record(&message.body);
+        let fallback;
+        let record = match payload {
+            MessagePayload::Sound(Some(record)) => Some(record),
+            MessagePayload::Sound(None) => None,
+            _ => {
+                fallback = parse_record(&message.body);
+                fallback.as_ref()
+            }
+        };
         let title = record
-            .as_ref()
-            .map(|r| r.name.clone())
+            .map(|record| record.name.as_str())
             .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| self.l10n.text("message-voice"));
+            .map(Cow::Borrowed)
+            .unwrap_or_else(|| Cow::Owned(self.l10n.text("message-voice")));
         let playing = self.audio.playing.as_deref() == Some(message.id.as_str());
         let loading = self.audio.loading.as_deref() == Some(message.id.as_str());
         let paused = playing && self.audio.paused;
         let duration = playing.then_some(self.audio.duration).flatten();
-        let error = self.audio.error.clone().filter(|_| playing);
-        let id = message.id.clone();
-        let body = message.body.clone();
+        let error = if self.audio.error_id.as_deref() == Some(message.id.as_str()) {
+            self.audio.error.clone()
+        } else {
+            None
+        };
         ui.container(
             Style::row()
                 .max_w(max_w)
@@ -604,9 +640,10 @@ impl Root {
                 .ghost()
                 .small()
                 .icon(crate::ui::widgets::map_icon(label))
+                .disabled(loading)
                 .clicked()
             {
-                self.toggle_audio_message(&id, &body);
+                self.toggle_audio_message(&message.id, &message.body);
             }
             let wave_color = if playing {
                 ui.theme().accent
@@ -641,23 +678,41 @@ impl Root {
         &mut self,
         ui: &mut Ui<'_>,
         message: &StoredMessage,
+        payload: &MessagePayload,
         bg: cpui::Color,
         border: cpui::Color,
         max_w: f32,
     ) {
-        let Some(record) = parse_record(&message.body) else {
-            meta_bubble(ui, "package", &self.l10n.text("message-item"), bg, border);
-            return;
+        let fallback;
+        let record = match payload {
+            MessagePayload::Object(Some(record)) => record,
+            MessagePayload::Object(None) => {
+                meta_bubble(ui, "package", &self.l10n.text("message-item"), bg, border);
+                return;
+            }
+            _ => match parse_record(&message.body) {
+                Some(parsed) => {
+                    fallback = parsed;
+                    &fallback
+                }
+                None => {
+                    meta_bubble(ui, "package", &self.l10n.text("message-item"), bg, border);
+                    return;
+                }
+            },
         };
-        let title = record.name.clone();
+        let title = record.name.as_str();
         let kind = crate::views::inventory::record_type_label(&self.l10n, record.kind());
-        let size = crate::views::inventory::record_size(&record, &self.l10n);
+        let size = crate::views::inventory::record_size(record, &self.l10n);
         let meta = if size == "—" {
             kind
         } else {
             format!("{kind} · {size}")
         };
         let thumbnail_url = record.image_url().or_else(|| record.thumbnail_url());
+        if let Some(url) = &thumbnail_url {
+            self.ensure_asset_image(url);
+        }
         let image = thumbnail_url
             .as_ref()
             .and_then(|url| self.asset_images.get(url))
@@ -711,12 +766,12 @@ impl Root {
                 } else {
                     rtf_label(
                         ui,
-                        &title,
+                        title,
                         RtfOptions::new(theme::FS_SMALL, 18.0, theme::TEXT).message(),
                     );
                 }
                 ui.row().w_fill().items_center().gap(6).children(|ui| {
-                    ui.text(meta.clone()).text_size(10.5).muted().truncate();
+                    ui.text(meta).text_size(10.5).muted().truncate();
                     ui.spacer();
                     if let Some(url) = &url {
                         let copy_label = self.l10n.text("common-copy-id");
@@ -810,7 +865,7 @@ impl Root {
                     if input_changed {
                         self.sync_composer_draft();
                     }
-                    if input_submitted {
+                    if input_submitted && can_send {
                         self.send_current();
                     }
                     ui.row()

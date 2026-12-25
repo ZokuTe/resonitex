@@ -2,18 +2,27 @@ use chrono::{DateTime, Datelike, Local, Timelike, Utc};
 
 use crate::i18n::{Language, Localizer};
 
-pub fn clock(at: DateTime<Utc>) -> String {
-    let local = at.with_timezone(&Local);
+fn clock_local(local: DateTime<Local>) -> String {
     format!("{:02}:{:02}", local.hour(), local.minute())
 }
 
-pub fn list_time(at: DateTime<Utc>, l10n: &Localizer) -> String {
+fn full_date_local(local: DateTime<Local>, l10n: &Localizer) -> String {
+    match l10n.language() {
+        Language::En => local.format("%-d %B %Y").to_string(),
+        Language::Zh | Language::Ja => local.format("%Y年%-m月%-d日").to_string(),
+    }
+}
+
+pub fn clock(at: DateTime<Utc>) -> String {
+    clock_local(at.with_timezone(&Local))
+}
+
+pub fn list_time_at(at: DateTime<Utc>, now: &DateTime<Local>, l10n: &Localizer) -> String {
     let local = at.with_timezone(&Local);
-    let now = Local::now();
     let today = now.date_naive();
     let day = local.date_naive();
     if day == today {
-        return clock(at);
+        return clock_local(local);
     }
     if (today - day).num_days() == 1 {
         return l10n.text("time-yesterday");
@@ -27,8 +36,12 @@ pub fn list_time(at: DateTime<Utc>, l10n: &Localizer) -> String {
             Language::Zh | Language::Ja => local.format("%-m月%-d日").to_string(),
         }
     } else {
-        full_date(at, l10n)
+        full_date_local(local, l10n)
     }
+}
+
+pub fn list_time(at: DateTime<Utc>, l10n: &Localizer) -> String {
+    list_time_at(at, &Local::now(), l10n)
 }
 
 pub fn day_label(at: DateTime<Utc>, l10n: &Localizer) -> String {
@@ -41,7 +54,7 @@ pub fn day_label(at: DateTime<Utc>, l10n: &Localizer) -> String {
     } else if (today - day).num_days() == 1 {
         l10n.text("time-yesterday")
     } else {
-        full_date(at, l10n)
+        full_date_local(local, l10n)
     }
 }
 
@@ -70,11 +83,7 @@ pub fn ago(at: DateTime<Utc>, l10n: &Localizer) -> String {
 }
 
 pub fn full_date(at: DateTime<Utc>, l10n: &Localizer) -> String {
-    let local = at.with_timezone(&Local);
-    match l10n.language() {
-        Language::En => local.format("%-d %B %Y").to_string(),
-        Language::Zh | Language::Ja => local.format("%Y年%-m月%-d日").to_string(),
-    }
+    full_date_local(at.with_timezone(&Local), l10n)
 }
 
 fn weekday_short(weekday: chrono::Weekday, l10n: &Localizer) -> String {
@@ -120,5 +129,42 @@ pub fn bytes(bytes: u64) -> String {
         format!("{value:.1} {}", UNITS[unit])
     } else {
         format!("{value:.2} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{Datelike, Duration, TimeZone};
+
+    use super::*;
+
+    #[test]
+    fn list_time_at_uses_the_provided_now() {
+        let l10n = Localizer::new(Language::En);
+        let now_local = Local
+            .with_ymd_and_hms(2026, 6, 15, 12, 0, 0)
+            .single()
+            .expect("fixed local time");
+        let today = now_local.with_timezone(&Utc);
+        assert_eq!(list_time_at(today, &now_local, &l10n), "12:00");
+
+        let yesterday = (now_local - Duration::days(1)).with_timezone(&Utc);
+        assert_eq!(
+            list_time_at(yesterday, &now_local, &l10n),
+            l10n.text("time-yesterday")
+        );
+
+        let three_days = (now_local - Duration::days(3)).with_timezone(&Utc);
+        let local = three_days.with_timezone(&Local);
+        assert_eq!(
+            list_time_at(three_days, &now_local, &l10n),
+            weekday_short(local.weekday(), &l10n)
+        );
+
+        let earlier_this_year = (now_local - Duration::days(40)).with_timezone(&Utc);
+        assert_eq!(list_time_at(earlier_this_year, &now_local, &l10n), "6 May");
+
+        let last_year = (now_local - Duration::days(400)).with_timezone(&Utc);
+        assert_eq!(list_time_at(last_year, &now_local, &l10n), "11 May 2025");
     }
 }
