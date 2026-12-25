@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use cpui::{
@@ -6,10 +7,65 @@ use cpui::{
 };
 use resonite_api::models::OnlineStatus;
 
-use crate::prefs::CloseAction;
+use crate::i18n::{Language, Localizer};
+use crate::prefs::{CloseAction, FriendOnlineThreshold};
 use crate::state::{BannerTone, ConnState, Dialog, FileDialogRequest, Page, Root, UiEvent};
 use crate::theme;
 use crate::ui::widgets::{avatar, icon_button, map_icon, pane_style};
+
+const PAGE_KEYS: [&str; 9] = [
+    "chats-title",
+    "nav-worlds",
+    "discover-title",
+    "mods-title",
+    "nav-status",
+    "nav-inventory",
+    "contacts-title",
+    "activity-title",
+    "settings-title",
+];
+
+fn page_index(page: Page) -> usize {
+    match page {
+        Page::Chats => 0,
+        Page::Worlds => 1,
+        Page::Discover => 2,
+        Page::Mods => 3,
+        Page::Status => 4,
+        Page::Inventory => 5,
+        Page::Contacts => 6,
+        Page::Activity => 7,
+        Page::Settings => 8,
+    }
+}
+
+pub(crate) struct PageLabels {
+    language: Language,
+    labels: [String; 9],
+}
+
+impl PageLabels {
+    fn new(l10n: &Localizer) -> Self {
+        Self {
+            language: l10n.language(),
+            labels: std::array::from_fn(|index| l10n.text(PAGE_KEYS[index])),
+        }
+    }
+
+    fn get(&self, page: Page) -> &str {
+        &self.labels[page_index(page)]
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct BadgeCache {
+    unread_revision: Option<u64>,
+    unread_total: u32,
+    mods_revision: Option<u64>,
+    mods_alerts: u32,
+    friends_key: Option<(u64, FriendOnlineThreshold)>,
+    friends_online: usize,
+}
 
 mod activity;
 mod chats;
@@ -304,12 +360,12 @@ impl Root {
         }
     }
 
-    fn render_status_bar(&self, ui: &mut Ui<'_>) {
+    fn render_status_bar(&mut self, ui: &mut Ui<'_>) {
+        const VERSION: &str = concat!("Resonitex ", env!("CARGO_PKG_VERSION"));
         let t = ui.theme();
         let muted = t.muted_foreground;
         if self.screen == crate::state::Screen::Login {
             let status = self.l10n.text("login-status");
-            let version = format!("Resonitex {}", env!("CARGO_PKG_VERSION"));
             ui.row()
                 .w_fill()
                 .h(26)
@@ -321,16 +377,15 @@ impl Root {
                         .text_size(11.0)
                         .text_color(muted);
                     ui.spacer();
-                    ui.text(version).text_size(11.0).text_color(muted);
+                    ui.text(VERSION).text_size(11.0).text_color(muted);
                 });
             return;
         }
         let conn_text = self.conn.label(&self.l10n);
         let online = self.online_status_text(self.online_status);
         let dot = self.status_dot_color();
-        let version = format!("Resonitex {}", env!("CARGO_PKG_VERSION"));
         let username = self.me.as_ref().map(|user| format!("@{}", user.username));
-        let friends_count = self.online_friend_count().to_string();
+        let friends_count = self.cached_online_friend_count().to_string();
         let friends_text = self.l10n.text_with(
             "status-online-friends",
             &[("count", friends_count.as_str())],
@@ -367,7 +422,7 @@ impl Root {
                     ui.text(details).text_size(11.0).text_color(muted);
                     ui.progress(Some(fraction as f64)).w(72);
                 }
-                ui.text(version).text_size(11.0).text_color(muted);
+                ui.text(VERSION).text_size(11.0).text_color(muted);
             });
     }
 
@@ -431,7 +486,7 @@ impl Root {
         );
         let sidebar_width = 52.0 + (184.0 - 52.0) * expansion;
         let t = ui.theme();
-        let page_title = self.page_label(page);
+        let labels = self.page_labels_arc();
         let mut outer = Style::column().fill().bg(frame_bg);
         if !system_decorations {
             outer = outer.border(1, t.border);
@@ -508,7 +563,7 @@ impl Root {
                                 if icon_button(ui, "panel", self.l10n.text("rail-collapse")) {
                                     self.toggle_sidebar();
                                 }
-                                ui.text(page_title.clone())
+                                ui.text(labels.get(page))
                                     .text_size(12.5)
                                     .font_medium()
                                     .muted()
@@ -583,20 +638,30 @@ impl Root {
             Page::Activity,
             Page::Status,
         ];
+        let labels = self.page_labels_arc();
+        let chats_badge = self.cached_unread_total();
+        let mods_badge = self.cached_mods_alert_count();
         ui.column().fill().p(8).pt(6).gap(2).children(|ui| {
             self.render_account_footer(ui, show_text, text_opacity);
             ui.column().w_fill().gap(2).children(|ui| {
                 for page in pages {
-                    let label = self.page_label(page);
                     let badge = if page == Page::Chats {
-                        self.unread_total()
+                        chats_badge
                     } else if page == Page::Mods {
-                        self.mods_prereq_alert_count()
+                        mods_badge
                     } else {
                         0
                     };
                     let active = selected == page;
-                    if self.nav_item(ui, page, label, badge, active, show_text, text_opacity) {
+                    if self.nav_item(
+                        ui,
+                        page,
+                        labels.get(page),
+                        badge,
+                        active,
+                        show_text,
+                        text_opacity,
+                    ) {
                         selected = page;
                     }
                 }
@@ -606,11 +671,10 @@ impl Root {
                 ui.separator();
             });
             let active = selected == Page::Settings;
-            let label = self.l10n.text("settings-title");
             if self.nav_item(
                 ui,
                 Page::Settings,
-                label,
+                labels.get(Page::Settings),
                 0,
                 active,
                 show_text,
@@ -628,7 +692,7 @@ impl Root {
         &self,
         ui: &mut Ui<'_>,
         page: Page,
-        label: String,
+        label: &str,
         badge: u32,
         active: bool,
         show_text: bool,
@@ -680,7 +744,7 @@ impl Root {
                 ui.container(Style::default().opacity(text_opacity))
                     .children(|ui| {
                         ui.row().w_fill().gap(6).items_center().children(|ui| {
-                            ui.text(label.clone())
+                            ui.text(label)
                                 .text_sm()
                                 .text_color(text_color)
                                 .when(active, |el| el.font_medium())
@@ -715,17 +779,22 @@ impl Root {
         if let Some(person) = &person {
             self.ensure_person_avatar(person);
         }
-        let name = person
-            .as_ref()
-            .map(|p| crate::ui::rtf::plain_text(&p.display_name))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.l10n.text("common-signed-in"));
-        let status = if matches!(self.conn, ConnState::Connected | ConnState::Demo) {
-            self.online_status_text(self.online_status)
-        } else {
-            self.conn.label(&self.l10n)
-        };
         let dot = self.status_dot_color();
+        let (name, status) = if show_text {
+            let name = person
+                .as_ref()
+                .map(|p| crate::ui::rtf::plain_text(&p.display_name))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| self.l10n.text("common-signed-in"));
+            let status = if matches!(self.conn, ConnState::Connected | ConnState::Demo) {
+                self.online_status_text(self.online_status)
+            } else {
+                self.conn.label(&self.l10n)
+            };
+            (name, status)
+        } else {
+            (String::new(), String::new())
+        };
         let hover_bg = t.muted;
         let row = if show_text {
             ui.row()
@@ -784,10 +853,10 @@ impl Root {
                 ui.container(Style::default().opacity(text_opacity))
                     .children(|ui| {
                         ui.column().w_fill().gap(0).children(|ui| {
-                            ui.text(name.clone()).text_sm().font_medium().truncate();
+                            ui.text(name).text_sm().font_medium().truncate();
                             ui.row().gap(5).items_center().children(|ui| {
                                 ui.container(Style::default().w(5).h(5).rounded(999.0).bg(dot));
-                                ui.text(status.clone()).text_size(10.0).muted().truncate();
+                                ui.text(status).text_size(10.0).muted().truncate();
                             });
                         });
                     });
@@ -848,18 +917,40 @@ impl Root {
         theme::online_status_color(status, status.is_online())
     }
 
-    fn page_label(&self, page: Page) -> String {
-        self.l10n.text(match page {
-            Page::Chats => "chats-title",
-            Page::Worlds => "nav-worlds",
-            Page::Discover => "discover-title",
-            Page::Mods => "mods-title",
-            Page::Status => "nav-status",
-            Page::Inventory => "nav-inventory",
-            Page::Contacts => "contacts-title",
-            Page::Activity => "activity-title",
-            Page::Settings => "settings-title",
-        })
+    fn page_labels_arc(&mut self) -> Arc<PageLabels> {
+        if let Some(labels) = &self.page_labels
+            && labels.language == self.l10n.language()
+        {
+            return labels.clone();
+        }
+        let labels = Arc::new(PageLabels::new(&self.l10n));
+        self.page_labels = Some(labels.clone());
+        labels
+    }
+
+    pub(crate) fn cached_unread_total(&mut self) -> u32 {
+        if self.badge_cache.unread_revision != Some(self.threads_revision) {
+            self.badge_cache.unread_total = self.unread_total();
+            self.badge_cache.unread_revision = Some(self.threads_revision);
+        }
+        self.badge_cache.unread_total
+    }
+
+    pub(crate) fn cached_mods_alert_count(&mut self) -> u32 {
+        if self.badge_cache.mods_revision != Some(self.mods_revision) {
+            self.badge_cache.mods_alerts = self.mods_prereq_alert_count();
+            self.badge_cache.mods_revision = Some(self.mods_revision);
+        }
+        self.badge_cache.mods_alerts
+    }
+
+    pub(crate) fn cached_online_friend_count(&mut self) -> usize {
+        let key = (self.people_revision, self.prefs.friend_online_threshold());
+        if self.badge_cache.friends_key != Some(key) {
+            self.badge_cache.friends_online = self.online_friend_count();
+            self.badge_cache.friends_key = Some(key);
+        }
+        self.badge_cache.friends_online
     }
 
     fn dialog_key(&self) -> Option<&'static str> {
@@ -912,15 +1003,19 @@ impl Root {
                                     ui.spinner().size(18);
                                 });
                             }
-                            for user in self.add_results.clone() {
-                                let name = user.display_name().to_string();
-                                let username = user.username.clone();
-                                if ui
-                                    .button(format_args!("{name} ({username})"))
-                                    .w_fill()
-                                    .clicked()
-                                {
-                                    self.contact_action(&user.id, crate::net::ContactAction::Add);
+                            for index in 0..self.add_results.len() {
+                                let label = {
+                                    let Some(user) = self.add_results.get(index) else {
+                                        continue;
+                                    };
+                                    format!("{} ({})", user.display_name(), user.username)
+                                };
+                                if ui.button(label).w_fill().clicked() {
+                                    let id =
+                                        self.add_results.get(index).map(|user| user.id.clone());
+                                    if let Some(id) = id {
+                                        self.contact_action(&id, crate::net::ContactAction::Add);
+                                    }
                                 }
                             }
                             ui.row().w_fill().justify_end().gap(8).children(|ui| {
@@ -1021,35 +1116,38 @@ impl Root {
                     ui.dialog(key)
                         .title(self.l10n.text("inventory-delete-title"))
                         .children(|ui| {
-                            let is_folder = self
-                                .inventory_records
-                                .iter()
-                                .find(|r| r.id == id)
-                                .is_some_and(resonite_api::models::Record::is_directory);
-                            let name = self
-                                .inventory_records
-                                .iter()
-                                .find(|r| r.id == id)
-                                .map(|r| crate::ui::rtf::plain_text(&r.name))
-                                .unwrap_or_else(|| id.clone());
+                            let (is_folder, name) =
+                                match self.inventory_records.iter().find(|r| r.id == id) {
+                                    Some(record)
+                                        if resonite_api::models::Record::is_directory(record) =>
+                                    {
+                                        (true, None)
+                                    }
+                                    Some(record) => {
+                                        (false, Some(crate::ui::rtf::plain_text(&record.name)))
+                                    }
+                                    None => (false, Some(id.clone())),
+                                };
                             if is_folder {
                                 ui.text(self.l10n.text("inventory-delete-folder-body"))
                                     .muted()
                                     .text_sm();
                                 let delete_label = self.l10n.text("placeholder-delete-confirm");
                                 ui.text_input(&mut self.delete_confirm)
-                                    .placeholder(delete_label.clone())
-                                    .aria_label(delete_label)
+                                    .placeholder(delete_label.as_str())
+                                    .aria_label(delete_label.as_str())
                                     .autofocus();
                             } else {
-                                let body = self
-                                    .l10n
-                                    .text_with("inventory-delete-body", &[("name", name.as_str())]);
+                                let body = self.l10n.text_with(
+                                    "inventory-delete-body",
+                                    &[("name", name.as_deref().unwrap_or(id.as_str()))],
+                                );
                                 ui.text(body).muted().text_sm();
                             }
-                            let typed = self.delete_confirm.trim().to_string();
                             let can_delete = !is_folder
-                                || typed
+                                || self
+                                    .delete_confirm
+                                    .trim()
                                     .eq_ignore_ascii_case(crate::inventory::DELETE_CONFIRMATION);
                             ui.row().w_fill().justify_end().gap(8).children(|ui| {
                                 if ui.button(self.l10n.text("common-cancel")).clicked() {
@@ -1073,16 +1171,16 @@ impl Root {
             }
             Dialog::GameMigration => {
                 if ui.is_dialog_open(key) {
-                    let options = self.game_options();
-                    let data = options.data_path.clone();
-                    let cache = options.cache_path.clone();
                     let phrase = self.l10n.text("game-migration-confirm-phrase");
                     ui.dialog(key)
                         .title(self.l10n.text("game-migration-dialog-title"))
                         .children(|ui| {
                             let body = self.l10n.text_with(
                                 "game-migration-dialog-body",
-                                &[("data", data.as_str()), ("cache", cache.as_str())],
+                                &[
+                                    ("data", self.game_data_path.trim()),
+                                    ("cache", self.game_cache_path.trim()),
+                                ],
                             );
                             ui.text(body).text_sm();
                             let hint = self.l10n.text_with(
@@ -1092,8 +1190,8 @@ impl Root {
                             ui.text(hint).muted().text_sm();
                             let phrase_label = self.l10n.text("game-migration-confirm-phrase");
                             ui.text_input(&mut self.game_migration_phrase)
-                                .placeholder(phrase_label.clone())
-                                .aria_label(phrase_label)
+                                .placeholder(phrase_label.as_str())
+                                .aria_label(phrase_label.as_str())
                                 .autofocus();
                             if self.game_migration.running {
                                 let label = self.game_migration.label.clone();
