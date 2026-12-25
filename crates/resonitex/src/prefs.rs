@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 /// Service name under which the session token is stored in the system keyring.
 const KEYRING_SERVICE: &str = "com.resonitex.Resonitex";
 
+fn default_true() -> bool {
+    true
+}
+
 /// Small abstraction over the platform credential store so fallback and
 /// migration behaviour can be tested without touching a real keyring.
 trait SecretStore {
@@ -508,7 +512,7 @@ impl NotificationPrefs {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Prefs {
     #[serde(default)]
     pub machine_id: String,
@@ -577,6 +581,47 @@ pub struct Prefs {
     /// automatically when RML is present in the Resonite folder.
     #[serde(default)]
     pub mods_rml_launch: Option<bool>,
+    /// Whether changes are written to `prefs.json` and the system keyring.
+    /// Demo sessions keep everything in memory.
+    #[serde(skip, default = "default_true")]
+    persist: bool,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            machine_id: String::new(),
+            auth: None,
+            last_username: String::new(),
+            last_page: None,
+            language: None,
+            inventory_view: None,
+            world_category: None,
+            notifications: NotificationPrefs::default(),
+            sidebar_expanded: None,
+            split_list_width: None,
+            settings_tab: None,
+            accent: None,
+            appearance: None,
+            online_status: None,
+            friend_online_threshold: None,
+            theme: None,
+            window_opacity: None,
+            panel_opacity: None,
+            close_action: CloseAction::default(),
+            window_frame: None,
+            check_updates_on_startup: None,
+            game_launch: crate::game::LaunchOptions::default(),
+            event_favorites: Vec::new(),
+            activity_tab: None,
+            mods_path: None,
+            mods_manifest_url: None,
+            mods_show_deprecated: false,
+            mods_auto_discovered: false,
+            mods_rml_launch: None,
+            persist: true,
+        }
+    }
 }
 
 fn select_config_base(
@@ -695,6 +740,15 @@ fn write_prefs_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 impl Prefs {
+    /// Preferences for a `--demo` session: nothing is saved and the system
+    /// keyring is never touched.
+    pub fn for_demo() -> Self {
+        Self {
+            persist: false,
+            ..Self::default()
+        }
+    }
+
     pub fn auto_check_updates(&self) -> bool {
         self.check_updates_on_startup.unwrap_or(true)
     }
@@ -824,10 +878,16 @@ impl Prefs {
     }
 
     pub fn save(&self) {
+        if !self.persist {
+            return;
+        }
         self.save_to(&Self::path());
     }
 
     fn save_to(&self, path: &Path) {
+        if !self.persist {
+            return;
+        }
         let text = match serde_json::to_string_pretty(self) {
             Ok(text) => text,
             Err(error) => {
@@ -852,6 +912,17 @@ impl Prefs {
         token: &str,
         username: &str,
     ) {
+        if !self.persist {
+            self.auth = Some(StoredAuth {
+                user_id: user_id.to_string(),
+                token: token.to_string(),
+                username: username.to_string(),
+                token_in_keyring: false,
+            });
+            self.last_username = username.to_string();
+            self.save_to(path);
+            return;
+        }
         let mut deleted_user = None;
         if let Some(previous) = self.auth.take() {
             store.delete(&previous.user_id);
@@ -876,7 +947,9 @@ impl Prefs {
     }
 
     fn clear_auth_at(&mut self, path: &Path, store: &dyn SecretStore) {
-        if let Some(previous) = self.auth.take() {
+        if let Some(previous) = self.auth.take()
+            && self.persist
+        {
             store.delete(&previous.user_id);
         }
         self.save_to(path);
@@ -1481,5 +1554,39 @@ mod tests {
         prefs.clear_auth_at(temp.path(), &store);
         assert!(store.stored("u1").is_none());
         assert!(prefs.auth.is_none());
+    }
+
+    #[test]
+    fn demo_prefs_are_memory_only_and_never_touch_the_keyring() {
+        let temp = TempPrefs::new("demo-persist");
+        let store = FakeStore::available();
+        store.insert("u1", "existing-token");
+        let mut prefs = Prefs::for_demo();
+        assert!(!prefs.persist);
+        assert!(prefs.auth.is_none());
+        assert!(prefs.machine_id.is_empty());
+
+        prefs.machine_id = "demo".into();
+        prefs.save_to(temp.path());
+        assert!(!temp.path().exists());
+
+        prefs.set_auth_at(temp.path(), &store, "u1", "demo-token", "Demo");
+        assert_eq!(store.stored("u1").as_deref(), Some("existing-token"));
+        assert!(!temp.path().exists());
+        assert_eq!(prefs.auth.as_ref().unwrap().token, "demo-token");
+
+        prefs.clear_auth_at(temp.path(), &store);
+        assert_eq!(store.stored("u1").as_deref(), Some("existing-token"));
+        assert!(prefs.auth.is_none());
+        assert!(!temp.path().exists());
+    }
+
+    #[test]
+    fn regular_prefs_persist_by_default_and_hide_the_flag_on_disk() {
+        let prefs: Prefs = serde_json::from_str("{}").unwrap();
+        assert!(prefs.persist);
+        assert!(Prefs::default().persist);
+        let encoded = serde_json::to_string(&Prefs::default()).unwrap();
+        assert!(!encoded.contains("persist"));
     }
 }

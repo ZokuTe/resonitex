@@ -5566,6 +5566,12 @@ impl Root {
     }
 
     pub(crate) fn load_community_events(&mut self) {
+        if self.demo {
+            self.community_events = Arc::new(crate::demo::community_events());
+            self.community_events_loading = false;
+            self.community_events_error = None;
+            return;
+        }
         if self.community_events_loading {
             return;
         }
@@ -6873,6 +6879,67 @@ mod inventory_navigation_tests {
         link_event(&mut root, "U-Share", "Inventory\\SharedRoot", "SharedRoot");
         link_event(&mut root, "U-Share", "Inventory\\SharedRoot", "SharedRoot");
         assert_eq!(labels(&root), vec!["Inventory", "SharedRoot"]);
+    }
+}
+
+#[cfg(test)]
+mod demo_isolation_tests {
+    use super::*;
+
+    fn demo_root() -> (Root, tokio::runtime::Runtime) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let (raw_tx, raw_rx) = async_channel::unbounded::<UiEvent>();
+        let mods = ModsHandle::new(handle.clone(), raw_tx.clone(), true);
+        let backend = Backend {
+            runtime: handle,
+            net: Net::offline(),
+            mods,
+            tx: raw_tx,
+            rx: Some(raw_rx),
+            prefs: Prefs::for_demo(),
+            demo: true,
+            wake: Arc::new(Mutex::new(None)),
+            session_cache: Arc::new(SessionCache::new()),
+        };
+        (Root::demo(backend), runtime)
+    }
+
+    #[test]
+    fn demo_community_events_load_without_spawning_a_fetch() {
+        let (mut root, _runtime) = demo_root();
+        root.load_community_events();
+        assert!(!root.community_events_loading);
+        assert!(root.community_events_error.is_none());
+        assert!((3..=4).contains(&root.community_events.len()));
+        assert!(
+            root.community_events
+                .iter()
+                .all(|event| event.id.starts_with("demo-event-"))
+        );
+        assert!(
+            root.community_events
+                .iter()
+                .all(|event| event.web_url().is_none() && event.image_url().is_none())
+        );
+    }
+
+    #[test]
+    fn demo_discover_has_no_remote_thumbnails_to_fetch() {
+        let (mut root, _runtime) = demo_root();
+        root.reload_discover();
+        assert!(!root.discover_loading);
+        assert!(!root.discover_items.is_empty());
+        assert!(
+            root.discover_items
+                .iter()
+                .all(|item| item.thumbnail.is_none())
+        );
+        assert!(root.asset_image_pending.is_empty());
     }
 }
 

@@ -89,10 +89,15 @@ fn main() -> anyhow::Result<()> {
 
     // Network, image fetching and mod tasks share this runtime. Keep a few
     // workers available instead of two so one busy task cannot stall everyone;
-    // blocking file/SQLite/decode work is moved to `spawn_blocking`.
-    let worker_threads = std::thread::available_parallelism()
-        .map(|count| count.get().clamp(2, 8))
-        .unwrap_or(4);
+    // blocking file/SQLite/decode work is moved to `spawn_blocking`. Demo
+    // sessions keep a single worker since they do not fetch anything.
+    let worker_threads = if demo {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|count| count.get().clamp(2, 8))
+            .unwrap_or(4)
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(worker_threads)
         .thread_name("resonitex-worker")
@@ -101,23 +106,33 @@ fn main() -> anyhow::Result<()> {
         .expect("tokio runtime");
     let runtime_handle = runtime.handle().clone();
 
-    let prefs = Prefs::load();
+    let prefs = if demo {
+        Prefs::for_demo()
+    } else {
+        Prefs::load()
+    };
 
     let uid = resonite_api::device_uid(&prefs.machine_id);
     let (ui_tx, ui_rx) = async_channel::unbounded::<UiEvent>();
     let (raw_tx, raw_rx) = async_channel::unbounded::<UiEvent>();
     let wake: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
-    let (net_tx, mut net_rx) = tokio::sync::mpsc::unbounded_channel();
-    let net = net::Net::spawn(&runtime_handle, uid, net_tx)?;
+    let (net, net_rx) = if demo {
+        (net::Net::offline(), None)
+    } else {
+        let (net_tx, net_rx) = tokio::sync::mpsc::unbounded_channel();
+        (net::Net::spawn(&runtime_handle, uid, net_tx)?, Some(net_rx))
+    };
     let mods = mods::ModsHandle::new(runtime_handle.clone(), raw_tx.clone(), demo);
-    let net_forward = raw_tx.clone();
-    runtime_handle.spawn(async move {
-        while let Some(event) = net_rx.recv().await {
-            if net_forward.send(UiEvent::Net(event)).await.is_err() {
-                break;
+    if let Some(mut net_rx) = net_rx {
+        let net_forward = raw_tx.clone();
+        runtime_handle.spawn(async move {
+            while let Some(event) = net_rx.recv().await {
+                if net_forward.send(UiEvent::Net(event)).await.is_err() {
+                    break;
+                }
             }
-        }
-    });
+        });
+    }
 
     // Every background event goes through a single forwarding task so the
     // CPUI app is woken exactly once per delivered event.
@@ -159,6 +174,7 @@ fn main() -> anyhow::Result<()> {
     root.start();
 
     let result = cpui::run(main_window_options(&root.prefs), root);
+    runtime.shutdown_timeout(Duration::from_millis(1000));
     session_cache.clear();
     let _ = session_cache::wait_for_pending_cleanup(Duration::from_secs(2));
     result?;
