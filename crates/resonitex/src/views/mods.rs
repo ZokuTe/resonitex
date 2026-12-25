@@ -20,6 +20,7 @@ impl Root {
                 match result {
                     Ok(loaded) => {
                         self.mods_map = loaded.mods;
+                        self.invalidate_game_derived();
                         self.mods_revision = self.mods_revision.wrapping_add(1);
                         self.mods_error = None;
                         self.mods_loaded = true;
@@ -77,6 +78,7 @@ impl Root {
                 match result {
                     Ok(loaded) => {
                         self.mods_map = loaded.mods;
+                        self.invalidate_game_derived();
                         self.mods_revision = self.mods_revision.wrapping_add(1);
                         self.mods_loaded = true;
                         self.mods_error = None;
@@ -173,6 +175,7 @@ impl Root {
     pub(crate) fn load_demo_mods(&mut self) {
         self.mods.watch_folder(None, true);
         self.mods_map = crate::mods::demo_mods();
+        self.invalidate_game_derived();
         self.mods_revision = self.mods_revision.wrapping_add(1);
         self.mods_loaded = true;
         self.mods_loading = false;
@@ -441,22 +444,25 @@ impl Root {
         self.game.game_dir.clone()
     }
 
-    pub(crate) fn rml_installed(&self) -> bool {
-        if let Some(base) = self.mods_effective_path() {
-            if base
-                .join("Libraries")
+    pub(crate) fn rml_installed(&mut self) -> bool {
+        if let Some(cached) = self.rml_installed_cache {
+            return cached;
+        }
+        let installed = (if let Some(base) = self.mods_effective_path() {
+            base.join("Libraries")
                 .join("ResoniteModLoader.dll")
                 .is_file()
-            {
-                return true;
-            }
-        }
-        self.mods_map
+        } else {
+            false
+        }) || self
+            .mods_map
             .get(RML_MOD_ID)
-            .is_some_and(|rmod| rmod.is_installed())
+            .is_some_and(|rmod| rmod.is_installed());
+        self.rml_installed_cache = Some(installed);
+        installed
     }
 
-    pub(crate) fn rml_launch_enabled(&self) -> bool {
+    pub(crate) fn rml_launch_enabled(&mut self) -> bool {
         self.prefs
             .mods_rml_launch
             .unwrap_or_else(|| self.rml_installed())
@@ -511,10 +517,12 @@ impl Root {
     pub(crate) fn detect_mods_path(&mut self) {
         let previous = self.prefs.mods_path.clone();
         self.game.refresh();
+        self.invalidate_game_derived();
         if let Some(path) = self.game.game_dir.clone() {
             self.prefs.mods_path = None;
             self.prefs.mods_auto_discovered = false;
             self.prefs.save();
+            self.invalidate_game_derived();
             self.notify_info(self.l10n.text_with(
                 "mods-path-detected",
                 &[("path", path.display().to_string().as_str())],
@@ -525,6 +533,7 @@ impl Root {
             }
         } else {
             self.prefs.mods_path = previous;
+            self.invalidate_game_derived();
             self.notify_error(self.l10n.text("mods-path-not-detected"));
         }
     }
@@ -533,6 +542,7 @@ impl Root {
         self.prefs.mods_path = None;
         self.prefs.mods_auto_discovered = false;
         self.prefs.save();
+        self.invalidate_game_derived();
         self.mods_loaded = false;
         if self.page == Page::Mods {
             self.reload_mods(false);

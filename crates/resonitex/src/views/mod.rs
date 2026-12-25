@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpui::{
     App, AppControl, CursorIcon, FileDialog, FileDialogOutcome, Locale, Motion, Style, Ui, Window,
@@ -110,10 +110,14 @@ impl App for Root {
         }
 
         let focused = ui.window_focused();
-        if focused && !self.window_active {
+        let was_active = self.window_active;
+        if focused && !was_active {
             self.mark_selected_read();
         }
         self.window_active = focused;
+        if was_active && !focused {
+            self.flush_game_options();
+        }
 
         self.tick(ui);
         if ui.action(crate::AppCommand::Refresh) {
@@ -149,6 +153,9 @@ impl App for Root {
         }
         if let Some(text) = self.pending_clipboard.take() {
             ui.copy_text(text);
+        }
+        if let Some(due) = self.pending_game_save() {
+            ui.request_repaint_after(due.saturating_duration_since(Instant::now()));
         }
     }
 
@@ -197,6 +204,7 @@ impl App for Root {
                     self.focus_window_requested = true;
                 }
                 crate::tray::TrayCommand::Quit => {
+                    self.flush_game_options();
                     self.session_cache.clear();
                     app.quit();
                     return;
@@ -217,7 +225,11 @@ impl App for Root {
         }
 
         if !app.windows().contains(&CpuiWindow::MAIN) {
+            let was_active = self.window_active;
             self.window_active = false;
+            if was_active {
+                self.flush_game_options();
+            }
             if self.update_calls == 1 || showing {
                 // The initial window (or one reopened from the tray) is
                 // requested from this update and appears after it returns.
@@ -226,10 +238,12 @@ impl App for Root {
                     app.open_window(CpuiWindow::MAIN, crate::main_window_options(&self.prefs));
                 }
             } else if self.prefs.close_action != CloseAction::Tray || self.tray.is_none() {
+                self.flush_game_options();
                 self.session_cache.clear();
                 app.quit();
             } else {
                 if !self.window_hidden {
+                    self.flush_game_options();
                     self.suspend_media_caches();
                 }
                 self.window_hidden = true;
@@ -238,16 +252,22 @@ impl App for Root {
             let visible = app.is_window_visible(CpuiWindow::MAIN)
                 && !app.is_window_minimized(CpuiWindow::MAIN);
             if !visible && !self.window_hidden {
+                self.flush_game_options();
                 self.suspend_media_caches();
             }
             self.window_hidden = !visible;
             if !visible {
+                let was_active = self.window_active;
                 self.window_active = false;
+                if was_active {
+                    self.flush_game_options();
+                }
             }
         }
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
+        self.flush_game_options();
         true
     }
 }

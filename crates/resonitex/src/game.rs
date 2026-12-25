@@ -61,6 +61,41 @@ pub struct LaunchOptions {
 }
 
 impl LaunchOptions {
+    /// The boolean launch flags in command-line order.
+    pub fn flags(&self) -> [bool; 10] {
+        [
+            self.screen,
+            self.invisible,
+            self.verbose,
+            self.skip_intro,
+            self.no_ui,
+            self.kiosk,
+            self.force_no_voice,
+            self.force_lan_only,
+            self.disable_platform_interfaces,
+            self.no_auto_load_home,
+        ]
+    }
+
+    /// Replaces the boolean launch flags from [`Self::flags`] order.
+    pub fn set_flags(&mut self, flags: [bool; 10]) {
+        [
+            &mut self.screen,
+            &mut self.invisible,
+            &mut self.verbose,
+            &mut self.skip_intro,
+            &mut self.no_ui,
+            &mut self.kiosk,
+            &mut self.force_no_voice,
+            &mut self.force_lan_only,
+            &mut self.disable_platform_interfaces,
+            &mut self.no_auto_load_home,
+        ]
+        .into_iter()
+        .zip(flags)
+        .for_each(|(slot, value)| *slot = value);
+    }
+
     pub fn arguments(&self) -> Vec<String> {
         let mut arguments = Vec::new();
         for (enabled, flag) in [

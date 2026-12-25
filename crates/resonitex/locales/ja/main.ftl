@@ -853,3 +853,8 @@ login-status = 未サインイン
 login-password-placeholder = パスワードを入力
 login-use-password = パスワードのみ使用
 login-heading = Resonitex にサインイン
+
+# Settings persistence and appearance fallbacks
+game-save-failed = ゲーム設定を保存できませんでした: { $error }
+appearance-palette-fallback = 選択したテーマが見つからないか無効なため、Flexoki に戻しました。
+appearance-palette-open-folder-failed = テーマフォルダーを作成できませんでした: { $error }

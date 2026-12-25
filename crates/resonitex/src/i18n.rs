@@ -3,6 +3,7 @@
 //! Every visible string lives in `locales/<language>/main.ftl`. The bundle is
 //! rebuilt when the language changes, so rendering can stay a pure read.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use fluent_bundle::{FluentArgs, FluentBundle, FluentResource};
@@ -125,6 +126,7 @@ pub struct Localizer {
     language: Language,
     bundle: FluentBundle<FluentResource>,
     fallback: FluentBundle<FluentResource>,
+    text_cache: RefCell<HashMap<String, String>>,
 }
 
 impl Localizer {
@@ -133,6 +135,7 @@ impl Localizer {
             language,
             bundle: make_bundle(language),
             fallback: make_bundle(Language::En),
+            text_cache: RefCell::new(HashMap::new()),
         }
     }
 
@@ -141,7 +144,14 @@ impl Localizer {
     }
 
     pub fn text(&self, key: &str) -> String {
-        self.format(key, None)
+        if let Some(value) = self.text_cache.borrow().get(key).cloned() {
+            return value;
+        }
+        let value = self.format(key, None);
+        self.text_cache
+            .borrow_mut()
+            .insert(key.to_string(), value.clone());
+        value
     }
 
     pub fn text_with(&self, key: &str, args: &[(&str, &str)]) -> String {
@@ -371,6 +381,31 @@ mod tests {
                     .contains("Test")
             );
         }
+    }
+
+    #[test]
+    fn text_caches_translations_without_caching_formatted_arguments() {
+        let l10n = Localizer::new(Language::En);
+        assert_eq!(l10n.text_cache.borrow().len(), 0);
+        assert_eq!(l10n.text("app-name"), "Resonitex");
+        assert_eq!(l10n.text_cache.borrow().len(), 1);
+        assert_eq!(l10n.text("app-name"), "Resonitex");
+        assert_eq!(l10n.text_cache.borrow().len(), 1);
+
+        assert_eq!(l10n.text("definitely-missing"), "definitely-missing");
+        assert_eq!(l10n.text("definitely-missing"), "definitely-missing");
+        assert_eq!(l10n.text_cache.borrow().len(), 2);
+
+        let before = l10n.text_cache.borrow().len();
+        assert_eq!(
+            l10n.text_with("contacts-request-banner", &[("name", "Mika")]),
+            "Mika sent you a contact request."
+        );
+        assert_eq!(
+            l10n.text_with("contacts-request-banner", &[("name", "Ana")]),
+            "Ana sent you a contact request."
+        );
+        assert_eq!(l10n.text_cache.borrow().len(), before);
     }
 
     #[test]
