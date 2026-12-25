@@ -11,19 +11,18 @@ use crate::ui::widgets::{
 
 impl Root {
     pub(crate) fn render_discover(&mut self, ui: &mut Ui<'_>) {
-        let selected = self.discover_selected.as_ref().and_then(|key| {
-            self.discover_items
-                .iter()
-                .find(|item| &item.key() == key)
-                .cloned()
-        });
+        let items = self.discover_items.clone();
+        let selected_index = self
+            .discover_selected
+            .as_deref()
+            .and_then(|key| items.iter().position(|item| item.matches_key(key)));
         let compact = ui.available_width() < 1080.0;
         let t = ui.theme();
         ui.container(pane_frame_style(&t)).children(|ui| {
-            if compact && selected.is_some() {
+            if compact && let Some(index) = selected_index {
                 ui.container(pane_style(&t).w_fill().min_w(0))
                     .children(|ui| {
-                        self.render_discover_detail(ui, selected.as_ref().unwrap());
+                        self.render_discover_detail(ui, &items[index]);
                     });
                 return;
             }
@@ -56,8 +55,6 @@ impl Root {
                             .icon(cpui::IconName::Compass)
                             .description(self.l10n.text("discover-empty-body"));
                     } else {
-                        let selected_key = self.discover_selected.clone();
-                        let items = self.discover_items.clone();
                         let inner = (ui.available_width() - 36.0).max(220.0);
                         let columns = (((inner + 12.0) / (220.0 + 12.0)).floor() as usize).max(1);
                         let rows = items.len().div_ceil(columns);
@@ -76,11 +73,14 @@ impl Root {
                                                     .w_fill()
                                                     .gap(12)
                                                     .children(|ui| {
-                                                        for item in &items[start..end] {
+                                                        for (offset, item) in
+                                                            items[start..end].iter().enumerate()
+                                                        {
                                                             self.render_discover_card(
                                                                 ui,
                                                                 item,
-                                                                selected_key.as_deref(),
+                                                                selected_index
+                                                                    == Some(start + offset),
                                                             );
                                                         }
                                                     });
@@ -91,9 +91,11 @@ impl Root {
                             });
                     }
                 });
-            if selected.is_some() && !compact {
+            if let Some(index) = selected_index
+                && !compact
+            {
                 ui.container(pane_style(&t).w(360)).children(|ui| {
-                    self.render_discover_detail(ui, selected.as_ref().unwrap());
+                    self.render_discover_detail(ui, &items[index]);
                 });
             }
         });
@@ -191,14 +193,7 @@ impl Root {
         });
     }
 
-    fn render_discover_card(
-        &mut self,
-        ui: &mut Ui<'_>,
-        item: &DiscoverItem,
-        selected: Option<&str>,
-    ) {
-        let key = item.key();
-        let active = selected == Some(key.as_str());
+    fn render_discover_card(&mut self, ui: &mut Ui<'_>, item: &DiscoverItem, active: bool) {
         if let Some(url) = item.thumbnail.as_ref() {
             self.ensure_asset_image(url);
         }
@@ -219,7 +214,6 @@ impl Root {
         let owner = plain_text(&item.owner_name);
         let category = category_label(&self.l10n, item.category());
         let source = item_source_label(&self.l10n, item);
-        let click_key = key.clone();
         let t = ui.theme();
         let card = card_shell(ui, active, |ui| {
             card_media_state(ui, image.as_ref(), loading, |ui| {
@@ -253,11 +247,14 @@ impl Root {
                 });
         });
         if card.clicked() {
-            self.select_discover(click_key);
+            self.select_discover(item.key());
         }
     }
 
     fn render_discover_detail(&mut self, ui: &mut Ui<'_>, item: &DiscoverItem) {
+        if let Some(url) = item.thumbnail.as_ref() {
+            self.ensure_asset_image(url);
+        }
         let image = item
             .thumbnail
             .as_ref()
