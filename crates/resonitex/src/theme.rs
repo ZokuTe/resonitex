@@ -119,7 +119,8 @@ pub const OVERLAY: u32 = BLACK;
 
 // Functional inventory colours: owned folders use Flexoki yellow, shared and
 // other folders and links use blue, and public shared folders carry a cyan
-// corner mark.
+// corner mark. Tokens that collide with legacy colour constants use dedicated
+// sentinel values so `resolved_color` can tell them apart.
 pub const FOLDER_OWN_BG: u32 = 0x241e08;
 pub const FOLDER_OWN_BORDER: u32 = 0x503d02;
 pub const FOLDER_OWN_HOVER: u32 = 0x3a2d04;
@@ -127,17 +128,17 @@ pub const FOLDER_OWN_FG: u32 = YELLOW_400;
 pub const FOLDER_OTHER_BG: u32 = 0x101a24;
 pub const FOLDER_OTHER_BORDER: u32 = 0x133051;
 pub const FOLDER_OTHER_HOVER: u32 = 0x12253b;
-pub const FOLDER_OTHER_FG: u32 = BLUE_400;
+pub const FOLDER_OTHER_FG: u32 = 0xffff_ff01;
 pub const FOLDER_OWN_BG_LIGHT: u32 = 0xfaeec6;
 pub const FOLDER_OWN_BORDER_LIGHT: u32 = 0xf1d67e;
 pub const FOLDER_OWN_HOVER_LIGHT: u32 = 0xf6e2a0;
-pub const FOLDER_OWN_FG_LIGHT: u32 = YELLOW_600;
+pub const FOLDER_OWN_FG_LIGHT: u32 = 0xffff_ff02;
 pub const FOLDER_OTHER_BG_LIGHT: u32 = 0xe1eceb;
 pub const FOLDER_OTHER_BORDER_LIGHT: u32 = 0xabcfe2;
 pub const FOLDER_OTHER_HOVER_LIGHT: u32 = 0xc6dde8;
 pub const FOLDER_OTHER_FG_LIGHT: u32 = BLUE_600;
 pub const FOLDER_LABEL_DARK: u32 = BASE_100;
-pub const FOLDER_OWN_LABEL_LIGHT: u32 = 0x503d02;
+pub const FOLDER_OWN_LABEL_LIGHT: u32 = 0xffff_ff03;
 pub const FOLDER_OTHER_LABEL_LIGHT: u32 = BLUE_700;
 pub const SHARED_MARK: u32 = CYAN_400;
 pub const SHARED_MARK_LIGHT: u32 = CYAN_600;
@@ -337,6 +338,8 @@ pub struct ThemeDef {
     pub name: String,
     pub dark: Palette,
     pub light: Palette,
+    dark_folders: FolderColors,
+    light_folders: FolderColors,
 }
 
 /// A theme entry shown in the settings picker.
@@ -1012,11 +1015,15 @@ const BUILTINS: &[BuiltinTheme] = &[
 ];
 
 fn builtin_def(theme: &BuiltinTheme) -> ThemeDef {
+    let dark = theme.dark;
+    let light = theme.light;
     ThemeDef {
         id: theme.id.to_string(),
         name: theme.name.to_string(),
-        dark: theme.dark,
-        light: theme.light,
+        dark,
+        light,
+        dark_folders: folder_colors(&dark, true),
+        light_folders: folder_colors(&light, false),
     }
 }
 
@@ -1048,6 +1055,28 @@ fn config_dir() -> PathBuf {
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn valid_theme_stem(stem: &str) -> bool {
+    !stem.is_empty()
+        && stem != "."
+        && stem != ".."
+        && !stem.chars().any(|c| matches!(c, '/' | '\\' | '\0' | ':'))
+}
+
+fn custom_theme_path(stem: &str, themes_dir: &Path, config_dir: &Path) -> Option<PathBuf> {
+    if !valid_theme_stem(stem) {
+        return None;
+    }
+    let themes_path = themes_dir.join(format!("{stem}.json"));
+    if themes_path.exists() {
+        return Some(themes_path);
+    }
+    let config_path = config_dir.join(format!("{stem}.theme.json"));
+    if config_path.exists() {
+        return Some(config_path);
+    }
+    None
 }
 
 fn custom_theme_paths() -> BTreeMap<String, PathBuf> {
@@ -1177,8 +1206,20 @@ impl PaletteFile {
 }
 
 fn load_custom_theme(stem: &str, path: &Path) -> Option<ThemeDef> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let file: ThemeFile = serde_json::from_str(&text).ok()?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "could not read custom theme");
+            return None;
+        }
+    };
+    let file: ThemeFile = match serde_json::from_str(&text) {
+        Ok(file) => file,
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "could not parse custom theme");
+            return None;
+        }
+    };
     let dark = file
         .dark
         .as_ref()
@@ -1191,13 +1232,18 @@ fn load_custom_theme(stem: &str, path: &Path) -> Option<ThemeDef> {
         (Some(dark), Some(light)) => (dark, light),
         (Some(dark), None) => (dark, dark),
         (None, Some(light)) => (light, light),
-        (None, None) => return None,
+        (None, None) => {
+            tracing::warn!(path = %path.display(), "custom theme has no valid palette");
+            return None;
+        }
     };
     Some(ThemeDef {
         id: format!("custom:{stem}"),
         name: file.name.unwrap_or_else(|| stem.to_string()),
         dark,
         light,
+        dark_folders: folder_colors(&dark, true),
+        light_folders: folder_colors(&light, false),
     })
 }
 
@@ -1230,7 +1276,7 @@ pub fn find_theme(id: &str) -> Option<ThemeDef> {
         return Some(builtin_def(theme));
     }
     let stem = id.strip_prefix("custom:")?;
-    let path = custom_theme_paths().remove(stem)?;
+    let path = custom_theme_path(stem, &themes_dir(), &config_dir())?;
     load_custom_theme(stem, &path)
 }
 
@@ -1459,7 +1505,7 @@ pub fn rail() -> u32 {
     active_theme().dark.frame(true)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct FolderColors {
     own_bg: u32,
     own_border: u32,
@@ -1503,12 +1549,9 @@ fn folder_colors(palette: &Palette, dark: bool) -> FolderColors {
     }
 }
 
-/// Resolves the legacy Flexoki token constants to the active palette.
-pub fn c(hex: u32) -> Color {
-    let def = active_theme();
-    let dark = current_dark();
-    let palette = if dark { &def.dark } else { &def.light };
-    let resolved = match hex {
+fn resolved_color(theme: &ThemeDef, dark: bool, hex: u32) -> u32 {
+    let palette = if dark { &theme.dark } else { &theme.light };
+    match hex {
         TEXT => palette.foreground,
         TEXT_DIM => mix_hex(palette.foreground, palette.background, 0.18),
         TEXT_MUTED => palette.muted_foreground,
@@ -1517,30 +1560,34 @@ pub fn c(hex: u32) -> Color {
         GREEN => palette.green,
         YELLOW => palette.yellow,
         BLUE => palette.blue,
-        SHARED_MARK => def.dark.cyan,
-        SHARED_MARK_LIGHT => def.light.cyan,
-        FOLDER_OWN_BG => folder_colors(&def.dark, true).own_bg,
-        FOLDER_OWN_BORDER => folder_colors(&def.dark, true).own_border,
-        FOLDER_OWN_HOVER => folder_colors(&def.dark, true).own_hover,
-        FOLDER_OWN_FG => folder_colors(&def.dark, true).own_fg,
-        FOLDER_OTHER_BG => folder_colors(&def.dark, true).other_bg,
-        FOLDER_OTHER_BORDER => folder_colors(&def.dark, true).other_border,
-        FOLDER_OTHER_HOVER => folder_colors(&def.dark, true).other_hover,
-        FOLDER_OTHER_FG => folder_colors(&def.dark, true).other_fg,
-        FOLDER_OWN_BG_LIGHT => folder_colors(&def.light, false).own_bg,
-        FOLDER_OWN_BORDER_LIGHT => folder_colors(&def.light, false).own_border,
-        FOLDER_OWN_HOVER_LIGHT => folder_colors(&def.light, false).own_hover,
-        FOLDER_OWN_FG_LIGHT => folder_colors(&def.light, false).own_fg,
-        FOLDER_OTHER_BG_LIGHT => folder_colors(&def.light, false).other_bg,
-        FOLDER_OTHER_BORDER_LIGHT => folder_colors(&def.light, false).other_border,
-        FOLDER_OTHER_HOVER_LIGHT => folder_colors(&def.light, false).other_hover,
-        FOLDER_OTHER_FG_LIGHT => folder_colors(&def.light, false).other_fg,
-        FOLDER_LABEL_DARK => folder_colors(&def.dark, true).label,
-        FOLDER_OWN_LABEL_LIGHT => folder_colors(&def.light, false).own_label,
-        FOLDER_OTHER_LABEL_LIGHT => folder_colors(&def.light, false).other_label,
+        SHARED_MARK => theme.dark.cyan,
+        SHARED_MARK_LIGHT => theme.light.cyan,
+        FOLDER_OWN_BG => theme.dark_folders.own_bg,
+        FOLDER_OWN_BORDER => theme.dark_folders.own_border,
+        FOLDER_OWN_HOVER => theme.dark_folders.own_hover,
+        FOLDER_OWN_FG => theme.dark_folders.own_fg,
+        FOLDER_OTHER_BG => theme.dark_folders.other_bg,
+        FOLDER_OTHER_BORDER => theme.dark_folders.other_border,
+        FOLDER_OTHER_HOVER => theme.dark_folders.other_hover,
+        FOLDER_OTHER_FG => theme.dark_folders.other_fg,
+        FOLDER_OWN_BG_LIGHT => theme.light_folders.own_bg,
+        FOLDER_OWN_BORDER_LIGHT => theme.light_folders.own_border,
+        FOLDER_OWN_HOVER_LIGHT => theme.light_folders.own_hover,
+        FOLDER_OWN_FG_LIGHT => theme.light_folders.own_fg,
+        FOLDER_OTHER_BG_LIGHT => theme.light_folders.other_bg,
+        FOLDER_OTHER_BORDER_LIGHT => theme.light_folders.other_border,
+        FOLDER_OTHER_HOVER_LIGHT => theme.light_folders.other_hover,
+        FOLDER_OTHER_FG_LIGHT => theme.light_folders.other_fg,
+        FOLDER_LABEL_DARK => theme.dark_folders.label,
+        FOLDER_OWN_LABEL_LIGHT => theme.light_folders.own_label,
+        FOLDER_OTHER_LABEL_LIGHT => theme.light_folders.other_label,
         _ => hex,
-    };
-    Color::hex(resolved)
+    }
+}
+
+/// Resolves the legacy Flexoki token constants to the active palette.
+pub fn c(hex: u32) -> Color {
+    Color::hex(resolved_color(&active_theme(), current_dark(), hex))
 }
 
 /// Flexoki tone for an online status: gray offline, red busy, yellow away,
@@ -1679,5 +1726,120 @@ mod tests {
                 .and_then(|p| p.resolve(&FLEXOKI_DARK))
                 .is_none()
         );
+    }
+
+    struct TempThemeDirs {
+        root: PathBuf,
+        themes: PathBuf,
+        config: PathBuf,
+    }
+
+    impl TempThemeDirs {
+        fn new(name: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "resonitex-theme-test-{}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                name
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            let themes = root.join("themes");
+            let config = root.join("config");
+            std::fs::create_dir_all(&themes).unwrap();
+            std::fs::create_dir_all(&config).unwrap();
+            Self {
+                root,
+                themes,
+                config,
+            }
+        }
+    }
+
+    impl Drop for TempThemeDirs {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn custom_theme_path_prefers_themes_dir_and_validates_stems() {
+        let dirs = TempThemeDirs::new("lookup");
+        let split = dirs.themes.join("split.json");
+        let split_config = dirs.config.join("split.theme.json");
+        std::fs::write(&split, "{}").unwrap();
+        std::fs::write(&split_config, "{}").unwrap();
+        let only_config = dirs.config.join("config-only.theme.json");
+        std::fs::write(&only_config, "{}").unwrap();
+
+        assert_eq!(
+            custom_theme_path("split", &dirs.themes, &dirs.config),
+            Some(split.clone())
+        );
+        assert_eq!(
+            custom_theme_path("config-only", &dirs.themes, &dirs.config),
+            Some(only_config)
+        );
+        assert_eq!(
+            custom_theme_path("missing", &dirs.themes, &dirs.config),
+            None
+        );
+
+        std::fs::remove_file(&split).unwrap();
+        assert_eq!(
+            custom_theme_path("split", &dirs.themes, &dirs.config),
+            Some(split_config)
+        );
+
+        for invalid in ["", ".", "..", "../x", "a/b", "a\\b", "C:foo"] {
+            assert!(!valid_theme_stem(invalid), "{invalid:?} should be invalid");
+            assert_eq!(
+                custom_theme_path(invalid, &dirs.themes, &dirs.config),
+                None,
+                "{invalid:?} should not resolve"
+            );
+        }
+        assert!(!valid_theme_stem("a\0b"));
+        assert!(valid_theme_stem("my-theme_1"));
+    }
+
+    #[test]
+    fn resolved_folder_tokens_use_cached_folder_colors() {
+        let def = flexoki_def();
+        let dark_folders = folder_colors(&def.dark, true);
+        let light_folders = folder_colors(&def.light, false);
+        let cases = [
+            (FOLDER_OWN_BG, dark_folders.own_bg),
+            (FOLDER_OWN_BORDER, dark_folders.own_border),
+            (FOLDER_OWN_HOVER, dark_folders.own_hover),
+            (FOLDER_OWN_FG, dark_folders.own_fg),
+            (FOLDER_OTHER_BG, dark_folders.other_bg),
+            (FOLDER_OTHER_BORDER, dark_folders.other_border),
+            (FOLDER_OTHER_HOVER, dark_folders.other_hover),
+            (FOLDER_OTHER_FG, dark_folders.other_fg),
+            (FOLDER_OWN_BG_LIGHT, light_folders.own_bg),
+            (FOLDER_OWN_BORDER_LIGHT, light_folders.own_border),
+            (FOLDER_OWN_HOVER_LIGHT, light_folders.own_hover),
+            (FOLDER_OWN_FG_LIGHT, light_folders.own_fg),
+            (FOLDER_OTHER_BG_LIGHT, light_folders.other_bg),
+            (FOLDER_OTHER_BORDER_LIGHT, light_folders.other_border),
+            (FOLDER_OTHER_HOVER_LIGHT, light_folders.other_hover),
+            (FOLDER_OTHER_FG_LIGHT, light_folders.other_fg),
+            (FOLDER_LABEL_DARK, dark_folders.label),
+            (FOLDER_OWN_LABEL_LIGHT, light_folders.own_label),
+            (FOLDER_OTHER_LABEL_LIGHT, light_folders.other_label),
+        ];
+        assert_eq!(cases.len(), 19);
+        for dark in [false, true] {
+            for (token, expected) in cases {
+                assert_eq!(
+                    resolved_color(&def, dark, token),
+                    expected,
+                    "token {token:#x} dark={dark}"
+                );
+            }
+        }
+        assert_eq!(resolved_color(&def, true, TEXT), def.dark.foreground);
+        assert_eq!(resolved_color(&def, false, TEXT), def.light.foreground);
     }
 }

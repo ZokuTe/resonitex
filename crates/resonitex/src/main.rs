@@ -33,8 +33,7 @@ use cpui::{FontSpec, Keymap, Options, Waker};
 use prefs::Prefs;
 use state::{Backend, Root, UiEvent};
 
-pub(crate) fn main_window_options() -> Options {
-    let prefs = Prefs::load();
+pub(crate) fn main_window_options(prefs: &Prefs) -> Options {
     theme::set_theme(prefs.theme_id());
     let (light, dark) = theme::cpui_themes();
     let appearance = theme::appearance_from_code(prefs.appearance.as_deref());
@@ -158,7 +157,7 @@ fn main() -> Result<(), cpui::Error> {
     }
     root.start();
 
-    let result = cpui::run(main_window_options(), root);
+    let result = cpui::run(main_window_options(&root.prefs), root);
     session_cache.clear();
     result
 }

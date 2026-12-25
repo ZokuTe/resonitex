@@ -156,7 +156,7 @@ impl App for Root {
                 app.focus_window_with_token(CpuiWindow::MAIN, activation_token.as_deref());
             } else {
                 self.dialog_shown = None;
-                app.open_window(CpuiWindow::MAIN, crate::main_window_options());
+                app.open_window(CpuiWindow::MAIN, crate::main_window_options(&self.prefs));
             }
         }
 
@@ -167,7 +167,7 @@ impl App for Root {
                 // requested from this update and appears after it returns.
                 self.window_hidden = false;
                 if self.update_calls == 1 {
-                    app.open_window(CpuiWindow::MAIN, crate::main_window_options());
+                    app.open_window(CpuiWindow::MAIN, crate::main_window_options(&self.prefs));
                 }
             } else if self.prefs.close_action != CloseAction::Tray || self.tray.is_none() {
                 self.session_cache.clear();

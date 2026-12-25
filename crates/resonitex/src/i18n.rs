@@ -63,6 +63,7 @@ impl Language {
             .replace('_', "-");
         let primary = tag.split('-').next().unwrap_or("en").to_ascii_lowercase();
         match primary.as_str() {
+            "c" | "posix" => return Self::En,
             "zh" => return Self::Zh,
             "ja" => return Self::Ja,
             "en" => return Self::En,
@@ -90,14 +91,12 @@ impl Language {
 
     /// Honour the desktop locale, then fall back to English.
     pub fn detect() -> Self {
-        let raw = ["LC_ALL", "LC_MESSAGES", "LANG"]
-            .iter()
-            .filter_map(|key| std::env::var(key).ok())
-            .find(|value| {
-                let primary = value.split(['.', '@']).next().unwrap_or_default();
-                !primary.is_empty() && primary != "C" && primary != "POSIX"
-            });
-        let raw = raw.or_else(sys_locale::get_locale);
+        detect_from(|key| std::env::var(key).ok(), sys_locale::get_locale())
+    }
+
+    #[cfg(test)]
+    fn detect_from(lookup: impl Fn(&str) -> Option<String>, system: Option<String>) -> Self {
+        let raw = locale_override(&lookup).or(system);
         Self::from_locale(raw.as_deref().unwrap_or("en"))
     }
 
@@ -108,6 +107,18 @@ impl Language {
             Self::Ja => include_str!("../locales/ja/main.ftl"),
         }
     }
+}
+
+fn locale_override(lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+    ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(|key| lookup(key))
+        .find(|value| !value.is_empty())
+}
+
+fn detect_from(lookup: impl Fn(&str) -> Option<String>, system: Option<String>) -> Language {
+    let raw = locale_override(&lookup).or(system);
+    Language::from_locale(raw.as_deref().unwrap_or("en"))
 }
 
 pub struct Localizer {
@@ -246,7 +257,81 @@ mod tests {
         assert_eq!(Language::from_locale("ja_JP.UTF-8"), Language::Ja);
         assert_eq!(Language::from_locale("en_GB.UTF-8"), Language::En);
         assert_eq!(Language::from_locale("de_DE.UTF-8"), Language::En);
+        assert_eq!(Language::from_locale("C"), Language::En);
+        assert_eq!(Language::from_locale("POSIX"), Language::En);
         assert_eq!(Language::from_locale("C.UTF-8"), Language::En);
+        assert_eq!(Language::from_locale("POSIX.UTF-8"), Language::En);
+    }
+
+    fn lookup_from<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            pairs
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).to_string())
+        }
+    }
+
+    #[test]
+    fn locale_override_uses_first_non_empty_variable() {
+        let env = [
+            ("LC_ALL", ""),
+            ("LC_MESSAGES", "ja_JP.UTF-8"),
+            ("LANG", "zh_CN.UTF-8"),
+        ];
+        assert_eq!(
+            locale_override(lookup_from(&env)).as_deref(),
+            Some("ja_JP.UTF-8")
+        );
+        let env = [("LC_ALL", ""), ("LC_MESSAGES", ""), ("LANG", "zh_CN.UTF-8")];
+        assert_eq!(
+            locale_override(lookup_from(&env)).as_deref(),
+            Some("zh_CN.UTF-8")
+        );
+        let env: [(&str, &str); 0] = [];
+        assert_eq!(locale_override(lookup_from(&env)), None);
+    }
+
+    #[test]
+    fn locale_precedence_and_c_locale_fall_back() {
+        let system = Some("ja_JP.UTF-8".to_string());
+
+        let env = [("LC_ALL", "C"), ("LANG", "zh_CN")];
+        assert_eq!(
+            Language::detect_from(lookup_from(&env), system.clone()),
+            Language::En
+        );
+
+        let env = [("LC_ALL", ""), ("LANG", "zh_CN")];
+        assert_eq!(
+            Language::detect_from(lookup_from(&env), system.clone()),
+            Language::Zh
+        );
+
+        let env = [("LC_MESSAGES", "C"), ("LANG", "ja_JP.UTF-8")];
+        assert_eq!(
+            Language::detect_from(lookup_from(&env), system.clone()),
+            Language::En
+        );
+
+        let env = [("LC_ALL", ""), ("LC_MESSAGES", ""), ("LANG", "ja_JP")];
+        assert_eq!(
+            Language::detect_from(lookup_from(&env), system.clone()),
+            Language::Ja
+        );
+
+        let env = [("LC_ALL", ""), ("LC_MESSAGES", ""), ("LANG", "")];
+        assert_eq!(
+            Language::detect_from(lookup_from(&env), system),
+            Language::Ja
+        );
+
+        let env: [(&str, &str); 0] = [];
+        assert_eq!(
+            Language::detect_from(lookup_from(&env), Some("zh_CN".to_string())),
+            Language::Zh
+        );
+        assert_eq!(Language::detect_from(lookup_from(&env), None), Language::En);
     }
 
     #[test]

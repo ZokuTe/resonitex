@@ -3,7 +3,6 @@
 //! Kept outside the per-account database so the app can find out who was signed
 //! in before opening that account's data.
 
-#[cfg(unix)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -580,6 +579,121 @@ pub struct Prefs {
     pub mods_rml_launch: Option<bool>,
 }
 
+fn select_config_base(
+    xdg: Option<PathBuf>,
+    home: Option<PathBuf>,
+    platform_fallback: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(xdg) = xdg.filter(|path| path.is_absolute()) {
+        return xdg;
+    }
+    if let Some(home) = home.filter(|path| path.is_absolute()) {
+        return home.join(".config");
+    }
+    if let Some(fallback) = platform_fallback.filter(|path| path.is_absolute()) {
+        return fallback;
+    }
+    PathBuf::from(".")
+}
+
+fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_default();
+    name.push(suffix);
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+fn temp_prefs_path(path: &Path) -> PathBuf {
+    sibling_with_suffix(path, ".tmp")
+}
+
+fn next_corrupt_path(path: &Path) -> PathBuf {
+    let base = sibling_with_suffix(path, ".corrupt");
+    if !base.exists() {
+        return base;
+    }
+    for index in 1u32.. {
+        let mut numbered = base.as_os_str().to_os_string();
+        numbered.push(format!(".{index}"));
+        let candidate = PathBuf::from(numbered);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!("corrupt backup suffix space exhausted")
+}
+
+fn preserve_corrupt(path: &Path) -> bool {
+    let backup = next_corrupt_path(path);
+    match std::fs::rename(path, &backup) {
+        Ok(()) => {
+            tracing::warn!(
+                path = %path.display(),
+                backup = %backup.display(),
+                "moved corrupt preferences aside"
+            );
+            true
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                path = %path.display(),
+                backup = %backup.display(),
+                "could not preserve corrupt preferences; leaving file untouched"
+            );
+            false
+        }
+    }
+}
+
+fn write_prefs_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    if parent != Path::new(".") {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let tmp = temp_prefs_path(path);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    if let Err(error) = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    drop(file);
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    #[cfg(unix)]
+    if parent != Path::new(".") {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
 impl Prefs {
     pub fn auto_check_updates(&self) -> bool {
         self.check_updates_on_startup.unwrap_or(true)
@@ -622,13 +736,21 @@ impl Prefs {
     }
 
     pub fn path() -> PathBuf {
-        let base = std::env::var("XDG_CONFIG_HOME")
+        let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        #[cfg(windows)]
+        let platform_fallback = std::env::var_os("USERPROFILE")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| {
-                let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-                PathBuf::from(home).join(".config")
+            .filter(|path| path.is_absolute())
+            .map(|path| path.join(".config"))
+            .or_else(|| {
+                std::env::var_os("APPDATA")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
             });
-        base.join("resonitex/prefs.json")
+        #[cfg(not(windows))]
+        let platform_fallback = None;
+        select_config_base(xdg, home, platform_fallback).join("resonitex/prefs.json")
     }
 
     pub fn load() -> Self {
@@ -636,11 +758,41 @@ impl Prefs {
     }
 
     fn load_from(path: &Path, store: &dyn SecretStore) -> Self {
-        let mut prefs: Self = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
         let mut dirty = false;
+        let mut may_save = true;
+        let mut prefs: Self = match std::fs::read_to_string(path) {
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(prefs) => prefs,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        path = %path.display(),
+                        "could not parse preferences; preserving corrupt file"
+                    );
+                    may_save = preserve_corrupt(path);
+                    Self::default()
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                tracing::warn!(
+                    %error,
+                    path = %path.display(),
+                    "preferences are not valid UTF-8; preserving corrupt file"
+                );
+                may_save = preserve_corrupt(path);
+                Self::default()
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    path = %path.display(),
+                    "could not read preferences; using defaults without overwriting"
+                );
+                may_save = false;
+                Self::default()
+            }
+        };
         if prefs.machine_id.is_empty() {
             prefs.machine_id = uuid::Uuid::new_v4().to_string();
             dirty = true;
@@ -658,7 +810,7 @@ impl Prefs {
                 dirty = true;
             }
         }
-        if dirty {
+        if dirty && may_save {
             prefs.save_to(path);
         }
         prefs
@@ -676,35 +828,15 @@ impl Prefs {
     }
 
     fn save_to(&self, path: &Path) {
-        let Some(parent) = path.parent() else {
-            return;
-        };
-        let _ = std::fs::create_dir_all(parent);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
-
-        let Ok(text) = serde_json::to_string_pretty(self) else {
-            return;
-        };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let tmp = path.with_extension("json.tmp");
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true).mode(0o600);
-            if let Ok(mut file) = options.open(&tmp) {
-                if file.write_all(text.as_bytes()).is_ok() {
-                    let _ = file.sync_all();
-                    let _ = std::fs::rename(&tmp, path);
-                }
+        let text = match serde_json::to_string_pretty(self) {
+            Ok(text) => text,
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "could not serialize preferences");
+                return;
             }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = std::fs::write(path, text);
+        };
+        if let Err(error) = write_prefs_atomic(path, &text) {
+            tracing::warn!(%error, path = %path.display(), "could not write preferences");
         }
     }
 
@@ -720,12 +852,15 @@ impl Prefs {
         token: &str,
         username: &str,
     ) {
+        let mut deleted_user = None;
         if let Some(previous) = self.auth.take() {
-            if previous.token_in_keyring && previous.user_id != user_id {
-                store.delete(&previous.user_id);
-            }
+            store.delete(&previous.user_id);
+            deleted_user = Some(previous.user_id);
         }
         let token_in_keyring = store.store(user_id, token);
+        if !token_in_keyring && deleted_user.as_deref() != Some(user_id) {
+            store.delete(user_id);
+        }
         self.auth = Some(StoredAuth {
             user_id: user_id.to_string(),
             token: token.to_string(),
@@ -742,9 +877,7 @@ impl Prefs {
 
     fn clear_auth_at(&mut self, path: &Path, store: &dyn SecretStore) {
         if let Some(previous) = self.auth.take() {
-            if previous.token_in_keyring {
-                store.delete(&previous.user_id);
-            }
+            store.delete(&previous.user_id);
         }
         self.save_to(path);
     }
@@ -913,6 +1046,7 @@ mod tests {
         entries: std::sync::Mutex<std::collections::HashMap<String, String>>,
         available: std::sync::atomic::AtomicBool,
         fail_load: std::sync::atomic::AtomicBool,
+        fail_store: std::sync::atomic::AtomicBool,
     }
 
     impl FakeStore {
@@ -927,11 +1061,20 @@ mod tests {
         fn stored(&self, account: &str) -> Option<String> {
             self.entries.lock().unwrap().get(account).cloned()
         }
+
+        fn insert(&self, account: &str, token: &str) {
+            self.entries
+                .lock()
+                .unwrap()
+                .insert(account.to_string(), token.to_string());
+        }
     }
 
     impl SecretStore for FakeStore {
         fn store(&self, account: &str, token: &str) -> bool {
-            if !self.available.load(std::sync::atomic::Ordering::SeqCst) {
+            if !self.available.load(std::sync::atomic::Ordering::SeqCst)
+                || self.fail_store.load(std::sync::atomic::Ordering::SeqCst)
+            {
                 return false;
             }
             self.entries
@@ -1143,5 +1286,200 @@ mod tests {
         let minimal: StoredAuth = serde_json::from_str(r#"{"user_id":"u"}"#).unwrap();
         assert_eq!(minimal.token, "");
         assert_eq!(minimal.username, "");
+    }
+
+    #[test]
+    fn config_base_prefers_absolute_xdg_then_home_then_fallback() {
+        let temp = TempPrefs::new("config-base");
+        let base = temp.path().parent().unwrap().to_path_buf();
+        let xdg = base.join("xdg");
+        let home = base.join("home");
+        let fallback = base.join("fallback");
+
+        assert_eq!(
+            select_config_base(
+                Some(xdg.clone()),
+                Some(home.clone()),
+                Some(fallback.clone())
+            ),
+            xdg
+        );
+        assert_eq!(
+            select_config_base(None, Some(home.clone()), Some(fallback.clone())),
+            home.join(".config")
+        );
+        assert_eq!(
+            select_config_base(None, None, Some(fallback.clone())),
+            fallback
+        );
+        assert_eq!(select_config_base(None, None, None), PathBuf::from("."));
+        assert_eq!(
+            select_config_base(
+                Some(PathBuf::from("xdg")),
+                Some(PathBuf::from("home")),
+                Some(PathBuf::from("fallback"))
+            ),
+            PathBuf::from(".")
+        );
+        assert_eq!(
+            select_config_base(Some(PathBuf::from("xdg")), Some(home.clone()), None),
+            home.join(".config")
+        );
+        assert_eq!(
+            select_config_base(None, Some(PathBuf::from("home")), Some(fallback.clone())),
+            fallback
+        );
+    }
+
+    #[test]
+    fn atomic_save_replaces_file_and_leaves_no_temp() {
+        let temp = TempPrefs::new("atomic-save");
+        let mut prefs = Prefs::default();
+        prefs.machine_id = "machine-1".into();
+        prefs.save_to(temp.path());
+
+        let json: serde_json::Value = serde_json::from_str(&temp.text()).unwrap();
+        assert_eq!(json["machine_id"], "machine-1");
+        assert!(!temp_prefs_path(temp.path()).exists());
+        assert_eq!(
+            temp_prefs_path(temp.path()),
+            temp.path().parent().unwrap().join("prefs.json.tmp")
+        );
+    }
+
+    #[test]
+    fn corrupt_json_is_preserved_and_replaced_with_defaults() {
+        let temp = TempPrefs::new("corrupt-json");
+        let corrupt = r#"{"machine_id":"m","theme":"#;
+        std::fs::write(temp.path(), corrupt).unwrap();
+
+        let prefs = Prefs::load_from(temp.path(), &FakeStore::available());
+        let backup = sibling_with_suffix(temp.path(), ".corrupt");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), corrupt);
+        assert!(!prefs.machine_id.is_empty());
+        assert_ne!(prefs.machine_id, "m");
+        let json: serde_json::Value = serde_json::from_str(&temp.text()).unwrap();
+        assert_eq!(json["machine_id"], prefs.machine_id.as_str());
+        assert!(json["theme"].is_null());
+
+        // A second corrupt file does not overwrite the preserved copy.
+        let second = r#"{"machine_id":"m2","theme":"#;
+        std::fs::write(temp.path(), second).unwrap();
+        let reloaded = Prefs::load_from(temp.path(), &FakeStore::available());
+        assert_ne!(reloaded.machine_id, "m");
+        let numbered = sibling_with_suffix(temp.path(), ".corrupt.1");
+        assert_eq!(std::fs::read_to_string(&numbered).unwrap(), second);
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), corrupt);
+    }
+
+    #[test]
+    fn type_mismatch_is_treated_as_corrupt_prefs() {
+        let temp = TempPrefs::new("corrupt-type");
+        std::fs::write(temp.path(), r#"{"theme":5}"#).unwrap();
+        let prefs = Prefs::load_from(temp.path(), &FakeStore::available());
+        assert_eq!(prefs.theme_id(), "flexoki");
+        assert!(!prefs.machine_id.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(sibling_with_suffix(temp.path(), ".corrupt")).unwrap(),
+            r#"{"theme":5}"#
+        );
+        let json: serde_json::Value = serde_json::from_str(&temp.text()).unwrap();
+        assert!(json["theme"].is_null());
+    }
+
+    #[test]
+    fn invalid_utf8_prefs_are_preserved_as_corrupt() {
+        let temp = TempPrefs::new("corrupt-utf8");
+        let corrupt = [0xff, 0xfe, b'{', b'}'];
+        std::fs::write(temp.path(), corrupt).unwrap();
+
+        let prefs = Prefs::load_from(temp.path(), &FakeStore::available());
+        assert!(!prefs.machine_id.is_empty());
+        assert_eq!(
+            std::fs::read(sibling_with_suffix(temp.path(), ".corrupt")).unwrap(),
+            corrupt
+        );
+        let json: serde_json::Value = serde_json::from_str(&temp.text()).unwrap();
+        assert_eq!(json["machine_id"], prefs.machine_id.as_str());
+    }
+
+    #[test]
+    fn directory_prefs_path_is_left_untouched() {
+        let temp = TempPrefs::new("prefs-dir");
+        std::fs::create_dir(temp.path()).unwrap();
+        std::fs::write(temp.path().join("marker"), "keep").unwrap();
+
+        let prefs = Prefs::load_from(temp.path(), &FakeStore::available());
+        assert!(!prefs.machine_id.is_empty());
+        assert!(temp.path().is_dir());
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("marker")).unwrap(),
+            "keep"
+        );
+        assert!(!sibling_with_suffix(temp.path(), ".corrupt").exists());
+        assert!(!temp_prefs_path(temp.path()).exists());
+    }
+
+    #[test]
+    fn missing_prefs_file_initializes_defaults() {
+        let temp = TempPrefs::new("missing-prefs");
+        let prefs = Prefs::load_from(temp.path(), &FakeStore::available());
+        assert!(!prefs.machine_id.is_empty());
+        assert!(temp.path().is_file());
+        let reloaded = Prefs::load_from(temp.path(), &FakeStore::available());
+        assert_eq!(reloaded.machine_id, prefs.machine_id);
+    }
+
+    #[test]
+    fn failed_store_removes_stale_token_for_same_account() {
+        let temp = TempPrefs::new("same-account-stale");
+        let store = FakeStore::available();
+        store.insert("u1", "stale-token");
+        store
+            .fail_store
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let mut prefs = Prefs::default();
+        prefs.set_auth_at(temp.path(), &store, "u1", "plain-token", "Alice");
+        assert!(store.stored("u1").is_none());
+        assert!(!prefs.auth.as_ref().unwrap().token_in_keyring);
+        assert_eq!(prefs.auth.as_ref().unwrap().token, "plain-token");
+        assert!(temp.text().contains("plain-token"));
+    }
+
+    #[test]
+    fn replacing_same_account_with_failed_store_removes_stale_token() {
+        let temp = TempPrefs::new("same-account-replace");
+        let store = FakeStore::available();
+        let mut prefs = Prefs::default();
+        prefs.set_auth_at(temp.path(), &store, "u1", "token-1", "Alice");
+        assert_eq!(store.stored("u1").as_deref(), Some("token-1"));
+
+        store
+            .fail_store
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        prefs.set_auth_at(temp.path(), &store, "u1", "token-2", "Alice");
+        assert!(store.stored("u1").is_none());
+        assert!(!prefs.auth.as_ref().unwrap().token_in_keyring);
+        assert!(temp.text().contains("token-2"));
+    }
+
+    #[test]
+    fn clearing_plaintext_auth_removes_stale_keyring_token() {
+        let temp = TempPrefs::new("clear-plaintext-stale");
+        let store = FakeStore::available();
+        store.insert("u1", "stale-token");
+        let mut prefs = Prefs {
+            auth: Some(StoredAuth {
+                user_id: "u1".into(),
+                token: "plain-token".into(),
+                username: "Alice".into(),
+                token_in_keyring: false,
+            }),
+            ..Prefs::default()
+        };
+        prefs.clear_auth_at(temp.path(), &store);
+        assert!(store.stored("u1").is_none());
+        assert!(prefs.auth.is_none());
     }
 }
