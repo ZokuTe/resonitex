@@ -7952,6 +7952,22 @@ mod cpui_harness_tests {
     }
 
     #[test]
+    fn inventory_details_table_fills_available_height() {
+        let (mut harness, _runtime) =
+            demo_harness(Setup::new().size(1280.0, 720.0), Page::Inventory, None);
+        harness.app.inventory_selected = None;
+        harness.app.inventory_view = InventoryView::Details;
+        harness.frame();
+        let tables = harness.all(Role::Table);
+        let table = tables.first().expect("details view has a table");
+        assert!(
+            table.rect().h > 300.0,
+            "details table should fill the pane instead of its 240px default, got {}",
+            table.rect().h
+        );
+    }
+
+    #[test]
     fn inventory_breadcrumb_is_native_navigation_and_clickable() {
         let (mut harness, _runtime) =
             demo_harness(Setup::new().size(1280.0, 720.0), Page::Inventory, None);

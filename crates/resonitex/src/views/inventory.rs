@@ -678,7 +678,7 @@ impl Root {
     fn render_details_list(&mut self, ui: &mut Ui<'_>, records: &[Record]) {
         let selected = self.inventory_selected.clone();
         ui.scroll().fill().children(|ui| {
-            ui.column().w_fill().p(14).children(|ui| {
+            ui.column().fill().p(14).children(|ui| {
                 let name_label = self.l10n.text("inventory-name");
                 let type_label = self.l10n.text("inventory-type");
                 let modified_label = self.l10n.text("inventory-modified");
@@ -696,6 +696,7 @@ impl Root {
                 let double_record = std::cell::RefCell::new(None);
                 let response = ui
                     .table(&columns, records.len())
+                    .h_fill()
                     .selected(&mut selected_index)
                     .show(|row, index| {
                         let record = &records[index];
