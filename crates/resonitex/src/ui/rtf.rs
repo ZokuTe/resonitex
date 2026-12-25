@@ -11,12 +11,65 @@ use std::sync::Arc;
 
 use cpui::{Color, FontWeight, Response, Ui};
 
+const MAX_ACTIVE_DEPTH: usize = 64;
+const MAX_CACHE_BYTES: usize = 1024 * 1024;
+const MAX_CACHE_ENTRIES: usize = 1024;
+const MAX_ENTRY_BYTES: usize = 256 * 1024;
+
+#[derive(Default)]
+struct CacheSlot {
+    current: HashMap<Arc<str>, Arc<RtfDocument>>,
+    previous: HashMap<Arc<str>, Arc<RtfDocument>>,
+    current_bytes: usize,
+}
+
+impl CacheSlot {
+    fn get(&self, key: &str) -> Option<Arc<RtfDocument>> {
+        self.current
+            .get(key)
+            .or_else(|| self.previous.get(key))
+            .cloned()
+    }
+
+    fn insert(&mut self, key: Arc<str>, document: Arc<RtfDocument>) -> bool {
+        let entry_bytes = cache_entry_bytes(&key, &document);
+        if entry_bytes > MAX_ENTRY_BYTES {
+            return false;
+        }
+        if self.current.len() >= MAX_CACHE_ENTRIES
+            || self.current_bytes.saturating_add(entry_bytes) > MAX_CACHE_BYTES
+        {
+            self.previous = std::mem::take(&mut self.current);
+            self.current_bytes = 0;
+        }
+        self.current_bytes = self.current_bytes.saturating_add(entry_bytes);
+        self.current.insert(key, document);
+        true
+    }
+}
+
+fn cache_entry_bytes(key: &str, document: &RtfDocument) -> usize {
+    key.len() + document_bytes(document)
+}
+
+fn document_bytes(document: &RtfDocument) -> usize {
+    let mut bytes = std::mem::size_of::<RtfDocument>() + document.text.capacity();
+    bytes += document.spans.capacity() * std::mem::size_of::<RtfSpan>();
+    for span in &document.spans {
+        bytes += span.text.capacity();
+        if let Some(font) = &span.style.font {
+            bytes += font.len();
+        }
+    }
+    bytes
+}
+
 thread_local! {
     /// Parsed and prepared documents, keyed by source markup and prepared mode.
     /// Rendering is a pure read, so the same visible messages and names are
     /// parsed only once instead of once per frame.
-    static RTF_CACHE: RefCell<[HashMap<String, Arc<RtfDocument>>; 6]> =
-        RefCell::new(std::array::from_fn(|_| HashMap::new()));
+    static RTF_CACHE: RefCell<[CacheSlot; 6]> =
+        RefCell::new(std::array::from_fn(|_| CacheSlot::default()));
 }
 
 fn cache_slot(mode: RtfMode, truncate: bool) -> usize {
@@ -30,15 +83,19 @@ fn cache_slot(mode: RtfMode, truncate: bool) -> usize {
 
 fn cached_document(text: &str, mode: RtfMode, truncate: bool) -> Arc<RtfDocument> {
     let slot = cache_slot(mode, truncate);
-    if let Some(document) = RTF_CACHE.with(|cache| cache.borrow()[slot].get(text).cloned()) {
+    if let Some(document) = RTF_CACHE.with(|cache| cache.borrow()[slot].get(text)) {
         return document;
     }
-    let mut document = parse_rtf(text);
+    let mut document = parse_rtf_for(text, mode == RtfMode::Plain);
     match mode {
         RtfMode::Plain => {
             if truncate {
                 document.text = document.text.replace('\n', " ");
             }
+            document.spans.clear();
+            document.align = None;
+            document.size = None;
+            document.line_height = None;
         }
         RtfMode::Emphasis => sanitize_emphasis(&mut document),
         RtfMode::Message => sanitize_message(&mut document),
@@ -47,21 +104,13 @@ fn cached_document(text: &str, mode: RtfMode, truncate: bool) -> Arc<RtfDocument
         for span in &mut document.spans {
             span.text = span.text.replace('\n', " ");
         }
-        document.text = document
-            .spans
-            .iter()
-            .map(|span| span.text.as_str())
-            .collect();
     }
     let document = Arc::new(document);
-    RTF_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let map = &mut cache[slot];
-        if map.len() >= 2048 {
-            map.clear();
-        }
-        map.insert(text.to_string(), document.clone());
-    });
+    if cache_entry_bytes(text, &document) <= MAX_ENTRY_BYTES {
+        RTF_CACHE.with(|cache| {
+            cache.borrow_mut()[slot].insert(Arc::from(text), document.clone());
+        });
+    }
     document
 }
 
@@ -282,7 +331,7 @@ struct Style {
     color: Option<u32>,
     background: Option<u32>,
     alpha: u8,
-    font: Option<String>,
+    font: Option<Arc<str>>,
     size: Option<RtfSize>,
     line_height: Option<f32>,
     align: Option<RtfAlign>,
@@ -332,7 +381,7 @@ enum Tag {
     Color(u32),
     Alpha(u8),
     Mark(u32),
-    Font(String),
+    Font(Arc<str>),
     Size(RtfSize),
     LineHeight(f32),
     Align(RtfAlign),
@@ -381,13 +430,22 @@ impl Tag {
 }
 
 fn parse_rtf(input: &str) -> RtfDocument {
+    parse_rtf_for(input, true)
+}
+
+fn parse_rtf_for(input: &str, collect_text: bool) -> RtfDocument {
     let mut document = RtfDocument::default();
     let mut active: Vec<Tag> = Vec::new();
     let mut index = 0;
+    let last_gt = input.rfind('>');
 
     while index < input.len() {
         let rest = &input[index..];
         if rest.starts_with('<') {
+            if last_gt.map_or(true, |last| last < index) {
+                push_text(&mut document, &active, &input[index..]);
+                break;
+            }
             let Some(end) = find_tag_end(rest) else {
                 push_text(&mut document, &active, "<");
                 index += 1;
@@ -403,6 +461,11 @@ fn parse_rtf(input: &str) -> RtfDocument {
 
             if !closing && name == "noparse" {
                 index = handle_noparse(input, content_start, parameter, &mut document, &active);
+                continue;
+            }
+            if closing && name == "noparse" {
+                push_text(&mut document, &active, &rest[..=end]);
+                index = content_start;
                 continue;
             }
 
@@ -421,15 +484,28 @@ fn parse_rtf(input: &str) -> RtfDocument {
         }
     }
 
-    document.text = document
-        .spans
-        .iter()
-        .map(|span| span.text.as_str())
-        .collect();
+    if collect_text {
+        document.text = document
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect();
+    }
     document.align = uniform(&document.spans, |style| style.align);
     document.size = uniform(&document.spans, |style| style.size);
     document.line_height = uniform(&document.spans, |style| style.line_height);
     document
+}
+
+const CLOSING_NOPARSE: &str = "</noparse>";
+
+fn find_closing_noparse(content: &str) -> Option<usize> {
+    content.match_indices('<').find_map(|(index, _)| {
+        content
+            .get(index..index + CLOSING_NOPARSE.len())
+            .filter(|candidate| candidate.eq_ignore_ascii_case(CLOSING_NOPARSE))
+            .map(|_| index)
+    })
 }
 
 fn handle_noparse(
@@ -447,12 +523,19 @@ fn handle_noparse(
         let literal: String = content.chars().take(count).collect();
         let consumed = literal.len();
         push_text(document, active, &literal);
-        return content_start + consumed;
+        let mut next = content_start + consumed;
+        let rest = &input[next..];
+        if rest
+            .get(..CLOSING_NOPARSE.len())
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(CLOSING_NOPARSE))
+        {
+            next += CLOSING_NOPARSE.len();
+        }
+        return next;
     }
-    let lower = content.to_ascii_lowercase();
-    if let Some(position) = lower.find("</noparse>") {
+    if let Some(position) = find_closing_noparse(content) {
         push_text(document, active, &content[..position]);
-        content_start + position + "</noparse>".len()
+        content_start + position + CLOSING_NOPARSE.len()
     } else {
         push_text(document, active, content);
         input.len()
@@ -496,7 +579,9 @@ fn handle_tag(
         return;
     }
     if let Some(tag) = tag {
-        active.push(tag);
+        if active.len() < MAX_ACTIVE_DEPTH {
+            active.push(tag);
+        }
     }
 }
 
@@ -528,7 +613,7 @@ fn tag_for(name: &str, parameter: Option<&str>) -> Option<(TagKind, Option<Tag>)
             let font = parameter
                 .filter(|value| value.parse::<usize>().is_err())
                 .filter(|value| !value.is_empty())
-                .map(str::to_string);
+                .map(Arc::<str>::from);
             (TagKind::Font, font.map(Tag::Font))
         }
         "size" => (TagKind::Size, parameter.and_then(parse_size).map(Tag::Size)),
@@ -581,7 +666,7 @@ fn style_for(active: &[Tag]) -> Style {
             Tag::Color(value) => style.color = Some(*value),
             Tag::Alpha(value) => style.alpha = *value,
             Tag::Mark(value) => style.background = Some(*value),
-            Tag::Font(value) => style.font = Some(value.clone()),
+            Tag::Font(value) => style.font = Some(Arc::clone(value)),
             Tag::Size(value) => style.size = Some(*value),
             Tag::LineHeight(value) => style.line_height = Some(*value),
             Tag::Align(value) => style.align = Some(*value),
@@ -725,31 +810,28 @@ fn parse_color(value: &str, default_alpha: u8) -> Option<u32> {
 
 fn parse_hex_color(hex: &str, default_alpha: u8) -> Option<u32> {
     let hex = hex.trim();
-    match hex.len() {
+    if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    match bytes.len() {
         3 | 4 => {
-            let digits = hex
-                .char_indices()
-                .map(|(index, character)| {
-                    u8::from_str_radix(&character.to_string(), 16)
-                        .ok()
-                        .map(|value| (index, value * 17))
-                })
-                .collect::<Option<Vec<_>>>()?;
-            let red = u32::from(digits.first()?.1);
-            let green = u32::from(digits.get(1)?.1);
-            let blue = u32::from(digits.get(2)?.1);
-            let alpha = digits
-                .get(3)
-                .map(|(_, value)| u32::from(*value))
-                .unwrap_or(u32::from(default_alpha));
+            let red = u32::from(hex_nibble(bytes[0])? * 17);
+            let green = u32::from(hex_nibble(bytes[1])? * 17);
+            let blue = u32::from(hex_nibble(bytes[2])? * 17);
+            let alpha = if bytes.len() == 4 {
+                u32::from(hex_nibble(bytes[3])? * 17)
+            } else {
+                u32::from(default_alpha)
+            };
             Some((red << 24) | (green << 16) | (blue << 8) | alpha)
         }
         6 | 8 => {
-            let red = u32::from_str_radix(&hex[0..2], 16).ok()?;
-            let green = u32::from_str_radix(&hex[2..4], 16).ok()?;
-            let blue = u32::from_str_radix(&hex[4..6], 16).ok()?;
-            let alpha = if hex.len() == 8 {
-                u32::from_str_radix(&hex[6..8], 16).ok()?
+            let red = hex_byte(bytes[0], bytes[1])?;
+            let green = hex_byte(bytes[2], bytes[3])?;
+            let blue = hex_byte(bytes[4], bytes[5])?;
+            let alpha = if bytes.len() == 8 {
+                hex_byte(bytes[6], bytes[7])?
             } else {
                 u32::from(default_alpha)
             };
@@ -757,6 +839,19 @@ fn parse_hex_color(hex: &str, default_alpha: u8) -> Option<u32> {
         }
         _ => None,
     }
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn hex_byte(high: u8, low: u8) -> Option<u32> {
+    Some(u32::from(hex_nibble(high)?) << 4 | u32::from(hex_nibble(low)?))
 }
 
 fn named_color(name: &str, default_alpha: u8) -> Option<u32> {
@@ -940,5 +1035,162 @@ mod tests {
             plain_text("<b>hello</b> <color=red>world</color>"),
             "hello world"
         );
+    }
+
+    #[test]
+    fn hex_color_rejects_non_ascii_without_panicking() {
+        assert_eq!(parse_hex_color("abc", 255), Some(0xaabbccff));
+        assert_eq!(parse_hex_color("abcd", 255), Some(0xaabbccdd));
+        assert_eq!(parse_hex_color("aabbcc", 255), Some(0xaabbccff));
+        assert_eq!(parse_hex_color("aabbccdd", 255), Some(0xaabbccdd));
+        assert_eq!(parse_hex_color("aéaé", 255), None);
+        assert_eq!(parse_hex_color("aéaaaaa", 255), None);
+
+        assert_eq!(doc("<color=#aéaé>x</color>").text, "x");
+        assert_eq!(doc("<alpha=#aéaé>x</alpha>").text, "x");
+        assert_eq!(doc("<mark=#aéaé>x</mark>").text, "x");
+        assert_eq!(doc("<color=#aéaaaaa>x</color>").text, "x");
+        assert_eq!(doc("<alpha=#aéaaaaa>x</alpha>").text, "x");
+        assert_eq!(doc("<mark=#aéaaaaa>x</mark>").text, "x");
+    }
+
+    #[test]
+    fn noparse_is_ascii_case_insensitive_and_literal() {
+        assert_eq!(doc("<NoParse><b>x</b></NoParse>").text, "<b>x</b>");
+        assert_eq!(doc("<noparse>a</noparse>b</noparse>").text, "ab</noparse>");
+        assert_eq!(doc("<noparse>é</NOPARSE>").text, "é");
+        assert_eq!(doc("<NoParse><b>x</b>").text, "<b>x</b>");
+    }
+
+    #[test]
+    fn many_unterminated_angle_brackets_are_literal() {
+        let input = format!("{}tail", "<".repeat(10_000));
+        let parsed = doc(&input);
+        assert_eq!(parsed.text, input);
+        assert_eq!(parsed.spans.len(), 1);
+        assert_eq!(doc("<'><b>x</b>").text, "<'>x");
+    }
+
+    #[test]
+    fn nesting_depth_is_bounded() {
+        let input = format!("{}x", "<b>".repeat(10_000));
+        let parsed = doc(&input);
+        assert_eq!(parsed.text, "x");
+        assert_eq!(parsed.spans.len(), 1);
+        assert!(parsed.spans[0].style.bold);
+
+        let input = format!("{}<color=#00ff00>x", "<color=#ff0000>".repeat(64));
+        let parsed = doc(&input);
+        assert_eq!(parsed.text, "x");
+        assert_eq!(parsed.spans[0].style.color, Some(0xff0000ff));
+    }
+
+    #[test]
+    fn cached_plain_documents_keep_only_text() {
+        let plain = cached_document("a<b>b</b><br>c", RtfMode::Plain, false);
+        assert_eq!(plain.text, "ab\nc");
+        assert!(plain.spans.is_empty());
+        assert_eq!(plain.align, None);
+        assert_eq!(plain.size, None);
+        assert_eq!(plain.line_height, None);
+    }
+
+    #[test]
+    fn cached_rich_documents_omit_full_text() {
+        for mode in [RtfMode::Emphasis, RtfMode::Message] {
+            let rich = cached_document(
+                "<size=150%><align=center><b>hi</b></align></size>",
+                mode,
+                false,
+            );
+            assert!(rich.text.is_empty());
+            assert_eq!(rich.spans.len(), 1);
+            assert_eq!(rich.spans[0].text, "hi");
+            if mode == RtfMode::Emphasis {
+                assert_eq!(rich.size, None);
+            } else {
+                assert_eq!(rich.size, Some(RtfSize::Percent(150.0)));
+            }
+        }
+
+        let truncated = cached_document("a<br>b", RtfMode::Emphasis, true);
+        assert!(truncated.text.is_empty());
+        assert_eq!(truncated.spans.len(), 1);
+        assert_eq!(truncated.spans[0].text, "a b");
+
+        let truncated = cached_document("a<br>b", RtfMode::Message, true);
+        assert!(truncated.text.is_empty());
+        assert_eq!(truncated.spans.len(), 1);
+        assert_eq!(truncated.spans[0].text, "a b");
+
+        let truncated = cached_document("a<br>b", RtfMode::Plain, true);
+        assert_eq!(truncated.text, "a b");
+        assert!(truncated.spans.is_empty());
+    }
+
+    #[test]
+    fn cache_slot_skips_oversized_entries() {
+        let mut slot = CacheSlot::default();
+        let document = Arc::new(RtfDocument {
+            text: "a".repeat(MAX_ENTRY_BYTES + 1),
+            ..RtfDocument::default()
+        });
+        assert!(!slot.insert(Arc::from("big"), document));
+        assert!(slot.get("big").is_none());
+        assert!(slot.current.is_empty());
+        assert_eq!(slot.current_bytes, 0);
+    }
+
+    #[test]
+    fn cache_slot_rotates_on_entry_and_byte_caps() {
+        let mut slot = CacheSlot::default();
+        for index in 0..MAX_CACHE_ENTRIES {
+            let key: Arc<str> = Arc::from(format!("k{index}"));
+            assert!(slot.insert(key, Arc::new(RtfDocument::default())));
+        }
+        assert_eq!(slot.current.len(), MAX_CACHE_ENTRIES);
+        assert!(slot.previous.is_empty());
+
+        assert!(slot.insert(Arc::from("next"), Arc::new(RtfDocument::default())));
+        assert_eq!(slot.current.len(), 1);
+        assert_eq!(slot.previous.len(), MAX_CACHE_ENTRIES);
+        assert!(slot.get("next").is_some());
+        assert!(slot.get("k0").is_some());
+        assert!(slot.get("k999").is_some());
+
+        let mut slot = CacheSlot::default();
+        let make_document = || {
+            Arc::new(RtfDocument {
+                text: "a".repeat(190_000),
+                ..RtfDocument::default()
+            })
+        };
+        for index in 0..5 {
+            let key: Arc<str> = Arc::from(format!("b{index}"));
+            assert!(slot.insert(key, make_document()));
+        }
+        assert_eq!(slot.current.len(), 5);
+        assert!(slot.previous.is_empty());
+
+        assert!(slot.insert(Arc::from("b5"), make_document()));
+        assert_eq!(slot.current.len(), 1);
+        assert_eq!(slot.previous.len(), 5);
+        assert!(slot.get("b0").is_some());
+        assert!(slot.get("b5").is_some());
+    }
+
+    #[test]
+    fn cached_document_does_not_cache_oversized_documents() {
+        let text = "a".repeat(MAX_ENTRY_BYTES + 1024);
+        let document = cached_document(&text, RtfMode::Plain, false);
+        assert_eq!(document.text.len(), text.len());
+        assert!(document.spans.is_empty());
+        let slot = cache_slot(RtfMode::Plain, false);
+        RTF_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            assert!(cache[slot].get(&text).is_none());
+            assert!(cache[slot].current.is_empty());
+            assert!(cache[slot].previous.is_empty());
+        });
     }
 }
