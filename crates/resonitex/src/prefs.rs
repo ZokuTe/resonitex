@@ -651,6 +651,20 @@ fn preserve_corrupt(path: &Path) -> bool {
     }
 }
 
+enum PrefsSaveError {
+    Serialize(serde_json::Error),
+    Write(std::io::Error),
+}
+
+impl std::fmt::Display for PrefsSaveError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Serialize(error) => write!(formatter, "could not serialize preferences: {error}"),
+            Self::Write(error) => write!(formatter, "could not write preferences: {error}"),
+        }
+    }
+}
+
 fn write_prefs_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -660,7 +674,7 @@ fn write_prefs_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     #[cfg(unix)]
     if parent != Path::new(".") {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
     }
 
     let tmp = temp_prefs_path(path);
@@ -687,9 +701,8 @@ fn write_prefs_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     }
     #[cfg(unix)]
     if parent != Path::new(".") {
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
+        let dir = std::fs::File::open(parent)?;
+        dir.sync_all()?;
     }
     Ok(())
 }
@@ -827,16 +840,28 @@ impl Prefs {
         self.save_to(&Self::path());
     }
 
+    /// Atomically persists the preferences and reports any serialization or
+    /// filesystem error to the caller.
+    pub fn try_save(&self) -> Result<(), String> {
+        self.try_save_to(&Self::path())
+            .map_err(|error| error.to_string())
+    }
+
+    fn try_save_to(&self, path: &Path) -> Result<(), PrefsSaveError> {
+        let text = serde_json::to_string_pretty(self).map_err(PrefsSaveError::Serialize)?;
+        write_prefs_atomic(path, &text).map_err(PrefsSaveError::Write)
+    }
+
     fn save_to(&self, path: &Path) {
-        let text = match serde_json::to_string_pretty(self) {
-            Ok(text) => text,
-            Err(error) => {
-                tracing::warn!(%error, path = %path.display(), "could not serialize preferences");
-                return;
+        if let Err(error) = self.try_save_to(path) {
+            match error {
+                PrefsSaveError::Serialize(error) => {
+                    tracing::warn!(%error, path = %path.display(), "could not serialize preferences");
+                }
+                PrefsSaveError::Write(error) => {
+                    tracing::warn!(%error, path = %path.display(), "could not write preferences");
+                }
             }
-        };
-        if let Err(error) = write_prefs_atomic(path, &text) {
-            tracing::warn!(%error, path = %path.display(), "could not write preferences");
         }
     }
 
@@ -1345,6 +1370,19 @@ mod tests {
             temp_prefs_path(temp.path()),
             temp.path().parent().unwrap().join("prefs.json.tmp")
         );
+    }
+
+    #[test]
+    fn try_save_reports_write_errors() {
+        let temp = TempPrefs::new("try-save");
+        let prefs = Prefs::default();
+        assert!(prefs.try_save_to(temp.path()).is_ok());
+        assert!(temp.path().is_file());
+
+        // A directory in place of the target file cannot be replaced by rename.
+        let target = temp.path().parent().unwrap().join("blocked");
+        std::fs::create_dir_all(&target).unwrap();
+        assert!(prefs.try_save_to(&target).is_err());
     }
 
     #[test]

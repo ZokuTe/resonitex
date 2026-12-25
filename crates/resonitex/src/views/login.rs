@@ -11,18 +11,9 @@ impl Root {
         let error_field = self.login_error_field;
         let show_totp = self.show_totp;
         let show_password = self.show_password;
-        let app_name = self.l10n.text("app-name");
-        let tagline = self.l10n.text("app-tagline");
         let title = self.l10n.text("login-heading");
         let subtitle = self.l10n.text("login-subtitle");
-        let intro = self.l10n.text("login-intro");
         let disclaimer = self.l10n.text("app-disclaimer");
-        let features = [
-            ("chat", self.l10n.text("login-feature-messages")),
-            ("users", self.l10n.text("login-feature-contacts")),
-            ("inbox", self.l10n.text("login-feature-inventory")),
-            ("package", self.l10n.text("login-feature-mods")),
-        ];
         let username_error = error
             .clone()
             .filter(|_| error_field == Some(LoginField::Username));
@@ -48,6 +39,15 @@ impl Root {
 
         ui.row().fill().min_h(0).gap(6).children(|ui| {
             if !compact {
+                let app_name = self.l10n.text("app-name");
+                let tagline = self.l10n.text("app-tagline");
+                let intro = self.l10n.text("login-intro");
+                let features = [
+                    ("chat", self.l10n.text("login-feature-messages")),
+                    ("users", self.l10n.text("login-feature-contacts")),
+                    ("inbox", self.l10n.text("login-feature-inventory")),
+                    ("package", self.l10n.text("login-feature-mods")),
+                ];
                 ui.container(pane_style(&t).w(360)).children(|ui| {
                     ui.scroll().fill().children(|ui| {
                         ui.column()
@@ -58,16 +58,22 @@ impl Root {
                             .gap(16)
                             .children(|ui| {
                                 ui.column().w_fill().gap(4).children(|ui| {
-                                    ui.text(app_name.clone()).text_size(21.0).font_semibold();
-                                    ui.text(tagline).text_size(12.5).text_color(secondary);
+                                    ui.text(app_name.as_str()).text_size(21.0).font_semibold();
+                                    ui.text(tagline.as_str())
+                                        .text_size(12.5)
+                                        .text_color(secondary);
                                 });
                                 ui.separator();
-                                ui.text(intro).text_size(12.5).text_color(secondary);
+                                ui.text(intro.as_str())
+                                    .text_size(12.5)
+                                    .text_color(secondary);
                                 ui.column().w_fill().gap(9).children(|ui| {
                                     for (icon_name, label) in features {
                                         ui.row().items_center().gap(8).children(|ui| {
                                             icon(ui, icon_name, 14.0, t.accent);
-                                            ui.text(label).text_size(12.2).text_color(t.foreground);
+                                            ui.text(label.as_str())
+                                                .text_size(12.2)
+                                                .text_color(t.foreground);
                                         });
                                     }
                                 });
@@ -89,8 +95,8 @@ impl Root {
                                 .gap(18)
                                 .children(|ui| {
                                     ui.column().w_fill().gap(4).children(|ui| {
-                                        ui.text(title.clone()).text_size(24.0).font_semibold();
-                                        ui.text(subtitle.clone())
+                                        ui.text(title.as_str()).text_size(24.0).font_semibold();
+                                        ui.text(subtitle.as_str())
                                             .text_size(12.5)
                                             .text_color(secondary);
                                     });

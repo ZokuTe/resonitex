@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
 use chrono::{DateTime, Utc};
@@ -733,6 +733,50 @@ pub struct GameMigration {
     pub error: Option<String>,
 }
 
+pub(crate) const GAME_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+
+/// Debounced persistence state for the Game settings tab.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PendingGameSave {
+    pub(crate) dirty: bool,
+    pub(crate) due: Option<Instant>,
+    pub(crate) error_shown: bool,
+}
+
+impl PendingGameSave {
+    pub(crate) fn mark(&mut self, now: Instant) {
+        self.dirty = true;
+        self.due = Some(now + GAME_SAVE_DEBOUNCE);
+    }
+
+    pub(crate) fn take_due(&mut self, now: Instant) -> bool {
+        if self.dirty && self.due.is_some_and(|due| now >= due) {
+            self.due = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn succeeded(&mut self) {
+        self.dirty = false;
+        self.due = None;
+        self.error_shown = false;
+    }
+
+    /// Records a failed save; returns true when the failure banner should be
+    /// shown for this failure streak.
+    pub(crate) fn failed(&mut self) -> bool {
+        self.due = None;
+        if self.error_shown {
+            false
+        } else {
+            self.error_shown = true;
+            true
+        }
+    }
+}
+
 pub struct Backend {
     pub runtime: tokio::runtime::Handle,
     pub net: Net,
@@ -855,6 +899,9 @@ pub struct Root {
     pub(crate) settings_tab: SettingsTab,
     pub(crate) game: crate::game::GameInfo,
     pub(crate) game_launch: crate::game::LaunchOptions,
+    pub(crate) game_save: PendingGameSave,
+    pub(crate) rml_installed_cache: Option<bool>,
+    pub(crate) game_command_cache: Option<String>,
     pub(crate) game_data_path: String,
     pub(crate) game_cache_path: String,
     pub(crate) game_logs_path: String,
@@ -907,6 +954,7 @@ pub struct Root {
     pub(crate) single_instance: Option<cpui_desktop::SingleInstance>,
     pub(crate) applied_theme_key: Option<(Option<String>, Option<String>, Option<String>)>,
     pub(crate) theme_choices: Vec<theme::ThemeChoice>,
+    pub(crate) theme_options: Vec<(String, String)>,
     pub(crate) window_opacity_dirty: bool,
     pub(crate) panel_opacity_dirty: bool,
     pub(crate) file_dialog_request: Option<FileDialogRequest>,
@@ -1145,6 +1193,10 @@ impl Root {
             theme::set_accent(theme::Accent::from_code(accent));
         }
         let theme_choices = theme::available_theme_choices();
+        let theme_options = theme_choices
+            .iter()
+            .map(|choice| (choice.id.clone(), choice.name.clone()))
+            .collect();
         let language = prefs
             .language
             .as_deref()
@@ -1203,6 +1255,9 @@ impl Root {
                 .unwrap_or(SettingsTab::Account),
             game,
             game_launch: game_launch.clone(),
+            game_save: PendingGameSave::default(),
+            rml_installed_cache: None,
+            game_command_cache: None,
             game_data_path: game_launch.data_path.clone(),
             game_cache_path: game_launch.cache_path.clone(),
             game_logs_path: game_launch.logs_path.clone(),
@@ -1271,6 +1326,7 @@ impl Root {
             single_instance: None,
             applied_theme_key: None,
             theme_choices,
+            theme_options,
             window_opacity_dirty: false,
             panel_opacity_dirty: false,
             file_dialog_request: None,
@@ -1547,7 +1603,10 @@ impl Root {
     /// Runs periodic UI work (banner expiry, audio completion, recording clock)
     /// and asks CPUI to wake again when it still has something to do.
     pub(crate) fn tick(&mut self, ui: &mut Ui<'_>) {
-        let now = std::time::Instant::now();
+        let now = Instant::now();
+        if self.game_save.take_due(now) {
+            self.flush_game_options();
+        }
         let panorama_moving = self.tick_panorama_inertia(now);
         let mut active = false;
         if let Some(deadline) = self.banner_deadline {
@@ -1646,6 +1705,7 @@ impl Root {
                     self.prefs.mods_path = Some(path.display().to_string());
                     self.prefs.mods_auto_discovered = false;
                     self.prefs.save();
+                    self.invalidate_game_derived();
                     self.mods_loaded = false;
                     self.reload_mods(false);
                 }
@@ -1917,7 +1977,8 @@ impl Root {
                     crate::game::GamePathField::Cache => self.game_cache_path = text,
                     crate::game::GamePathField::Logs => self.game_logs_path = text,
                 }
-                self.save_game_options();
+                self.mark_game_options_changed();
+                self.flush_game_options();
             }
             UiEvent::GameMigrationProgress {
                 label,
@@ -1934,6 +1995,7 @@ impl Root {
                 data_to,
                 cache_to,
             } => {
+                self.invalidate_game_derived();
                 self.game_migration.running = false;
                 match result {
                     Ok(report) => {
@@ -1947,13 +2009,14 @@ impl Root {
                         self.game.data_dir = Some(data_to);
                         self.game.cache_dir = Some(cache_to);
                         self.game_migration_confirm = false;
-                        self.save_game_options();
                         let files = report.files.to_string();
                         let bytes = format::bytes(report.bytes);
                         self.notify_info(self.l10n.text_with(
                             "game-migration-done",
                             &[("files", files.as_str()), ("bytes", bytes.as_str())],
                         ));
+                        self.mark_game_options_changed();
+                        self.flush_game_options();
                     }
                     Err(error) => {
                         self.game_migration.error = Some(error.clone());
@@ -5527,6 +5590,9 @@ impl Root {
     }
 
     pub(crate) fn set_page(&mut self, page: Page) {
+        if self.page == Page::Settings && page != Page::Settings {
+            self.flush_game_options();
+        }
         if self.page != page {
             self.evict_media_caches();
         }
@@ -5625,6 +5691,9 @@ impl Root {
     }
 
     pub(crate) fn set_settings_tab(&mut self, tab: SettingsTab) {
+        if self.settings_tab == SettingsTab::Game && tab != SettingsTab::Game {
+            self.flush_game_options();
+        }
         self.settings_tab = tab;
         self.prefs.settings_tab = Some(tab.code().to_string());
         self.prefs.save();
@@ -5796,15 +5865,51 @@ impl Root {
             self.prefs.theme = Some(id.to_string());
             self.prefs.save();
             crate::tray::set_accent(self.tray.as_ref());
+        } else {
+            self.prefs.theme = None;
+            if let Err(error) = self.prefs.try_save() {
+                tracing::warn!(%error, "could not save preferences after theme fallback");
+            }
+            self.rebuild_theme_choices();
+            self.applied_theme_key = None;
+            self.notify_error(self.l10n.text("appearance-palette-fallback"));
+            crate::tray::set_accent(self.tray.as_ref());
         }
     }
 
+    fn rebuild_theme_choices(&mut self) {
+        let choices = theme::available_theme_choices();
+        self.theme_options = choices
+            .iter()
+            .map(|choice| (choice.id.clone(), choice.name.clone()))
+            .collect();
+        self.theme_choices = choices;
+    }
+
     pub(crate) fn refresh_theme_choices(&mut self) {
+        let choices = theme::available_theme_choices();
         let active = theme::active_theme_id();
-        if !theme::set_theme(&active) {
-            self.prefs.theme = None;
+        let requested = self.prefs.theme_id().to_string();
+        let active_missing = !choices.iter().any(|choice| choice.id == active);
+        let requested_missing = !choices.iter().any(|choice| choice.id == requested);
+        if active_missing || requested_missing {
+            theme::set_theme("flexoki");
+            if self.prefs.theme.is_some() {
+                self.prefs.theme = None;
+                if let Err(error) = self.prefs.try_save() {
+                    tracing::warn!(%error, "could not save preferences after theme fallback");
+                }
+            }
+            self.notify_error(self.l10n.text("appearance-palette-fallback"));
+            crate::tray::set_accent(self.tray.as_ref());
+        } else {
+            theme::set_theme(&active);
         }
-        self.theme_choices = theme::available_theme_choices();
+        self.theme_options = choices
+            .iter()
+            .map(|choice| (choice.id.clone(), choice.name.clone()))
+            .collect();
+        self.theme_choices = choices;
         self.applied_theme_key = None;
     }
 
@@ -5819,6 +5924,9 @@ impl Root {
     }
 
     pub(crate) fn refresh_game_info(&mut self) {
+        if self.game_save.dirty {
+            self.flush_game_options();
+        }
         self.game.refresh();
         let fallback = self.l10n.text("game-path-placeholder");
         let data = self
@@ -5840,9 +5948,28 @@ impl Root {
             .map(|path| path.display().to_string())
             .unwrap_or(fallback);
         let _ = (data, cache, logs);
+        self.invalidate_game_derived();
     }
 
-    pub(crate) fn game_options(&self) -> crate::game::LaunchOptions {
+    pub(crate) fn invalidate_game_derived(&mut self) {
+        self.rml_installed_cache = None;
+        self.game_command_cache = None;
+    }
+
+    pub(crate) fn mark_game_options_changed(&mut self) {
+        self.invalidate_game_derived();
+        self.game_save.mark(Instant::now());
+    }
+
+    pub(crate) fn pending_game_save(&self) -> Option<Instant> {
+        if self.game_save.dirty {
+            self.game_save.due
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn game_options(&mut self) -> crate::game::LaunchOptions {
         let mut options = self.game_launch.clone();
         options.data_path = self.game_data_path.trim().to_string();
         options.cache_path = self.game_cache_path.trim().to_string();
@@ -5860,20 +5987,56 @@ impl Root {
         options
     }
 
-    pub(crate) fn save_game_options(&mut self) {
+    pub(crate) fn sync_game_options_into_prefs(&mut self) {
         self.game_launch = self.game_options();
         self.prefs.game_launch = self.game_launch.clone();
-        self.prefs.save();
+    }
+
+    pub(crate) fn finish_game_save(&mut self, result: Result<(), String>) {
+        match result {
+            Ok(()) => self.game_save.succeeded(),
+            Err(error) => {
+                tracing::warn!(%error, "could not save game options");
+                if self.game_save.failed() {
+                    let text = self
+                        .l10n
+                        .text_with("game-save-failed", &[("error", error.as_str())]);
+                    self.notify_error(text);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn flush_game_options_using<F>(&mut self, save: F)
+    where
+        F: FnOnce(&Prefs) -> Result<(), String>,
+    {
+        if !self.game_save.dirty {
+            return;
+        }
+        self.sync_game_options_into_prefs();
+        let result = save(&self.prefs);
+        self.finish_game_save(result);
+    }
+
+    pub(crate) fn flush_game_options(&mut self) {
+        self.flush_game_options_using(|prefs| prefs.try_save());
     }
 
     pub(crate) fn set_rml_launch(&mut self, enabled: bool) {
         self.prefs.mods_rml_launch = Some(enabled);
-        self.prefs.save();
-        self.save_game_options();
+        self.mark_game_options_changed();
+        self.flush_game_options();
     }
 
-    pub(crate) fn game_command(&self) -> String {
-        self.game.launch_command(&self.game_options())
+    pub(crate) fn game_command(&mut self) -> String {
+        if let Some(cached) = &self.game_command_cache {
+            return cached.clone();
+        }
+        let options = self.game_options();
+        let command = self.game.launch_command(&options);
+        self.game_command_cache = Some(command.clone());
+        command
     }
 
     pub(crate) fn pick_game_folder(&mut self, field: crate::game::GamePathField) {
@@ -6927,5 +7090,171 @@ mod cpui_harness_tests {
                 "login page shows an unnamed button"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod game_save_tests {
+    use super::*;
+
+    fn demo_root() -> (Root, tokio::runtime::Runtime) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let (raw_tx, raw_rx) = async_channel::unbounded::<UiEvent>();
+        let (net_tx, _net_rx) = tokio::sync::mpsc::unbounded_channel();
+        let net = Net::spawn(&handle, "U-test".into(), net_tx).expect("net");
+        let mods = ModsHandle::new(handle.clone(), raw_tx.clone(), true);
+        let backend = Backend {
+            runtime: handle,
+            net,
+            mods,
+            tx: raw_tx,
+            rx: Some(raw_rx),
+            prefs: Prefs::default(),
+            demo: true,
+            wake: Arc::new(Mutex::new(None)),
+            session_cache: Arc::new(SessionCache::new()),
+        };
+        (Root::demo(backend), runtime)
+    }
+
+    #[test]
+    fn debounce_mark_resets_deadline_until_due() {
+        let start = Instant::now();
+        let mut pending = PendingGameSave::default();
+        pending.mark(start);
+        assert_eq!(pending.due, Some(start + GAME_SAVE_DEBOUNCE));
+        let later = start + Duration::from_millis(100);
+        pending.mark(later);
+        assert_eq!(pending.due, Some(later + GAME_SAVE_DEBOUNCE));
+        assert!(!pending.take_due(start + Duration::from_millis(450)));
+        assert!(pending.take_due(later + GAME_SAVE_DEBOUNCE));
+        assert_eq!(pending.due, None);
+        assert!(pending.dirty);
+    }
+
+    #[test]
+    fn multiple_marks_trigger_one_save_and_update_prefs() {
+        let (mut root, _runtime) = demo_root();
+        root.game.game_dir = None;
+        root.game_data_path = "  /first  ".into();
+        root.mark_game_options_changed();
+        root.game_data_path = " /second ".into();
+        root.game_extra_args = " -Screen ".into();
+        root.mark_game_options_changed();
+        assert!(root.pending_game_save().is_some());
+
+        let mut saves = 0;
+        root.flush_game_options_using(|prefs| {
+            saves += 1;
+            assert_eq!(prefs.game_launch.data_path, "/second");
+            assert_eq!(prefs.game_launch.extra, "-Screen");
+            Ok(())
+        });
+        assert_eq!(saves, 1);
+        assert!(!root.game_save.dirty);
+        assert_eq!(root.game_save.due, None);
+        assert_eq!(root.prefs.game_launch.data_path, "/second");
+        assert_eq!(root.game_launch.data_path, "/second");
+        assert!(root.pending_game_save().is_none());
+
+        // A clean flush is a no-op.
+        let mut extra_saves = 0;
+        root.flush_game_options_using(|_| {
+            extra_saves += 1;
+            Ok(())
+        });
+        assert_eq!(extra_saves, 0);
+    }
+
+    #[test]
+    fn failed_save_keeps_dirty_and_shows_one_banner_per_streak() {
+        let (mut root, _runtime) = demo_root();
+        root.game.game_dir = None;
+        root.game_data_path = "/bad".into();
+        root.mark_game_options_changed();
+        let before = root.banner_seq;
+
+        root.flush_game_options_using(|_| Err("disk full".into()));
+        assert!(root.game_save.dirty);
+        assert_eq!(root.game_save.due, None);
+        assert!(root.game_save.error_shown);
+        assert_eq!(root.banner_seq, before + 1);
+        let banner = root.banner.as_ref().expect("banner");
+        assert!(banner.text.contains("disk full"));
+        assert_eq!(banner.tone, BannerTone::Error);
+
+        // Another failure in the same streak stays quiet.
+        root.mark_game_options_changed();
+        root.flush_game_options_using(|_| Err("still full".into()));
+        assert!(root.game_save.dirty);
+        assert_eq!(root.banner_seq, before + 1);
+
+        // Success clears dirty and resets the failure streak.
+        root.mark_game_options_changed();
+        root.flush_game_options_using(|_| Ok(()));
+        assert!(!root.game_save.dirty);
+        assert!(!root.game_save.error_shown);
+        assert_eq!(root.banner_seq, before + 1);
+
+        // A later failure shows a fresh banner.
+        root.mark_game_options_changed();
+        root.flush_game_options_using(|_| Err("again".into()));
+        assert!(root.game_save.dirty);
+        assert_eq!(root.banner_seq, before + 2);
+    }
+
+    #[test]
+    fn game_derived_caches_hit_and_invalidate() {
+        let (mut root, _runtime) = demo_root();
+        root.game.game_dir = None;
+        root.game.data_dir = None;
+        root.game.cache_dir = None;
+        root.game.logs_dir = None;
+        root.mods_map = resonite_mod::ModIndex::new();
+        root.prefs.mods_path = None;
+        root.invalidate_game_derived();
+
+        root.game_extra_args = "-A".into();
+        root.mark_game_options_changed();
+        let first = root.game_command();
+        assert!(first.contains("-A"));
+        root.game_extra_args = "-B".into();
+        assert_eq!(root.game_command(), first, "cached command is reused");
+
+        root.mark_game_options_changed();
+        let second = root.game_command();
+        assert!(second.contains("-B"));
+        assert_ne!(second, first);
+
+        // rml_installed caches the filesystem result until invalidated.
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "resonitex-rml-cache-{}-{unique}",
+            std::process::id()
+        ));
+        let libraries = dir.join("Libraries");
+        std::fs::create_dir_all(&libraries).unwrap();
+        root.game.game_dir = Some(dir.clone());
+        root.invalidate_game_derived();
+        assert!(!root.rml_installed());
+        assert_eq!(root.rml_installed_cache, Some(false));
+
+        std::fs::write(libraries.join("ResoniteModLoader.dll"), b"").unwrap();
+        assert!(
+            !root.rml_installed(),
+            "cached result ignores the new file until invalidated"
+        );
+        root.mark_game_options_changed();
+        assert!(root.rml_installed());
+        assert_eq!(root.rml_installed_cache, Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

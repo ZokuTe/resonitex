@@ -853,3 +853,8 @@ login-status = 未登录
 login-password-placeholder = 输入密码
 login-use-password = 仅使用密码
 login-heading = 登录 Resonitex
+
+# Settings persistence and appearance fallbacks
+game-save-failed = 无法保存游戏设置：{ $error }
+appearance-palette-fallback = 所选主题缺失或无效，已切换回 Flexoki。
+appearance-palette-open-folder-failed = 无法创建主题目录：{ $error }

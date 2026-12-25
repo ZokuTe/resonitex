@@ -10,6 +10,150 @@ use crate::ui::widgets::{
     surface_card_style,
 };
 
+#[derive(Clone, Copy)]
+enum GamePathValue {
+    Data,
+    Cache,
+    Logs,
+    Device,
+    Join,
+    Open,
+    CloudProfile,
+}
+
+impl GamePathValue {
+    fn field_mut<'a>(self, root: &'a mut Root) -> &'a mut String {
+        match self {
+            Self::Data => &mut root.game_data_path,
+            Self::Cache => &mut root.game_cache_path,
+            Self::Logs => &mut root.game_logs_path,
+            Self::Device => &mut root.game_device,
+            Self::Join => &mut root.game_join,
+            Self::Open => &mut root.game_open,
+            Self::CloudProfile => &mut root.game_cloud_profile,
+        }
+    }
+
+    fn dir<'a>(self, game: &'a crate::game::GameInfo) -> Option<&'a std::path::PathBuf> {
+        match self {
+            Self::Data => game.data_dir.as_ref(),
+            Self::Cache => game.cache_dir.as_ref(),
+            Self::Logs => game.logs_dir.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn dir_clone(self, game: &crate::game::GameInfo) -> Option<std::path::PathBuf> {
+        self.dir(game).cloned()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GamePathRow {
+    label_key: &'static str,
+    description_key: &'static str,
+    placeholder_key: &'static str,
+    field: Option<GamePathField>,
+    value: GamePathValue,
+}
+
+const GAME_PATH_ROWS: [GamePathRow; 7] = [
+    GamePathRow {
+        label_key: "game-data-path",
+        description_key: "game-data-path-desc",
+        placeholder_key: "game-path-placeholder",
+        field: Some(GamePathField::Data),
+        value: GamePathValue::Data,
+    },
+    GamePathRow {
+        label_key: "game-cache-path",
+        description_key: "game-cache-path-desc",
+        placeholder_key: "game-path-placeholder",
+        field: Some(GamePathField::Cache),
+        value: GamePathValue::Cache,
+    },
+    GamePathRow {
+        label_key: "game-logs-path",
+        description_key: "game-logs-path-desc",
+        placeholder_key: "game-path-placeholder",
+        field: Some(GamePathField::Logs),
+        value: GamePathValue::Logs,
+    },
+    GamePathRow {
+        label_key: "game-device",
+        description_key: "game-device-desc",
+        placeholder_key: "game-device-placeholder",
+        field: None,
+        value: GamePathValue::Device,
+    },
+    GamePathRow {
+        label_key: "game-join",
+        description_key: "game-join-desc",
+        placeholder_key: "game-join-placeholder",
+        field: None,
+        value: GamePathValue::Join,
+    },
+    GamePathRow {
+        label_key: "game-open",
+        description_key: "game-open-desc",
+        placeholder_key: "game-open-placeholder",
+        field: None,
+        value: GamePathValue::Open,
+    },
+    GamePathRow {
+        label_key: "game-cloud-profile",
+        description_key: "game-cloud-desc",
+        placeholder_key: "game-cloud-placeholder",
+        field: None,
+        value: GamePathValue::CloudProfile,
+    },
+];
+
+fn game_path_input(
+    ui: &mut Ui<'_>,
+    root: &mut Root,
+    row: GamePathRow,
+    label: &str,
+    placeholder: &str,
+    fill: bool,
+) -> bool {
+    let value = row.value.field_mut(root);
+    let input = ui
+        .text_input(value)
+        .placeholder(placeholder)
+        .aria_label(label);
+    if fill {
+        input.w_fill().changed()
+    } else {
+        input.changed()
+    }
+}
+
+fn game_path_actions(
+    ui: &mut Ui<'_>,
+    has_kind: bool,
+    has_dir: bool,
+    narrow: bool,
+    choose_label: &str,
+    open_label: &str,
+) -> (bool, bool) {
+    let mut pick = false;
+    let mut open = false;
+    let mut row = ui.row().gap(2).items_center();
+    if narrow {
+        row = row.w(68).justify_end();
+    }
+    row.children(|ui| {
+        if has_kind && icon_button(ui, "folder", choose_label) {
+            pick = true;
+        }
+        if has_dir && icon_button(ui, "external", open_label) {
+            open = true;
+        }
+    });
+    (pick, open)
+}
+
 impl Root {
     pub(crate) fn render_settings(&mut self, ui: &mut Ui<'_>) {
         let tab = self.settings_tab;
@@ -176,27 +320,33 @@ impl Root {
                 ui.text(self.l10n.text("appearance-theme-description"))
                     .text_sm()
                     .muted();
-                let mut current_appearance = self.prefs.appearance.clone();
-                let appearance_options: [(Option<String>, String); 3] = [
-                    (None, self.l10n.text("appearance-theme-system")),
-                    (
-                        Some("light".into()),
-                        self.l10n.text("appearance-theme-light"),
-                    ),
-                    (Some("dark".into()), self.l10n.text("appearance-theme-dark")),
+                let mut current_appearance: Option<&'static str> =
+                    match self.prefs.appearance.as_deref() {
+                        Some("light") => Some("light"),
+                        Some("dark") => Some("dark"),
+                        _ => None,
+                    };
+                let appearance_labels = [
+                    self.l10n.text("appearance-theme-system"),
+                    self.l10n.text("appearance-theme-light"),
+                    self.l10n.text("appearance-theme-dark"),
                 ];
+                let appearance_values: [Option<&'static str>; 3] =
+                    [None, Some("light"), Some("dark")];
                 let appearance_label = self.l10n.text("appearance-theme");
                 if ui
                     .segmented(&mut current_appearance)
                     .small()
-                    .aria_label(appearance_label)
+                    .aria_label(appearance_label.as_str())
                     .children(|group| {
-                        for (code, label) in &appearance_options {
-                            group.item(code.clone(), label.as_str());
+                        for (code, label) in
+                            appearance_values.into_iter().zip(appearance_labels.iter())
+                        {
+                            group.item(code, label.as_str());
                         }
                     })
                 {
-                    self.set_appearance(current_appearance.as_deref());
+                    self.set_appearance(current_appearance);
                 }
                 divider_h(ui);
                 section_label(ui, &self.l10n.text("appearance-palette-group"));
@@ -204,16 +354,11 @@ impl Root {
                     .text_sm()
                     .muted();
                 let mut current_theme = theme::active_theme_id();
-                let theme_options: Vec<(String, String)> = self
-                    .theme_choices
-                    .iter()
-                    .map(|choice| (choice.id.clone(), choice.name.clone()))
-                    .collect();
                 let theme_label = self.l10n.text("appearance-palette-group");
                 if ui
-                    .select(&mut current_theme, &theme_options)
+                    .select(&mut current_theme, &self.theme_options)
                     .w(240)
-                    .aria_label(theme_label)
+                    .aria_label(theme_label.as_str())
                     .changed()
                 {
                     self.set_theme(&current_theme);
@@ -236,8 +381,17 @@ impl Root {
                         .outline()
                         .clicked()
                     {
-                        let _ = std::fs::create_dir_all(&custom_dir);
-                        crate::state::open_external(custom_dir.clone());
+                        match std::fs::create_dir_all(&custom_dir) {
+                            Ok(()) => crate::state::open_external(custom_dir.clone()),
+                            Err(error) => {
+                                let error = error.to_string();
+                                let text = self.l10n.text_with(
+                                    "appearance-palette-open-folder-failed",
+                                    &[("error", error.as_str())],
+                                );
+                                self.notify_error(text);
+                            }
+                        }
                     }
                     if ui
                         .button(self.l10n.text("appearance-palette-reload"))
@@ -252,16 +406,13 @@ impl Root {
                 section_label(ui, &self.l10n.text("appearance-accent-group"));
                 let desc = self.l10n.text("appearance-accent-description");
                 ui.text(desc).text_sm().muted();
-                let current_accent = Accent::from_code(&self.current_accent_code());
-                let accent_labels: Vec<String> = Accent::ALL
-                    .iter()
-                    .map(|accent| self.l10n.text(accent.label_key()))
-                    .collect();
+                let current_accent =
+                    Accent::from_code(self.prefs.accent.as_deref().unwrap_or("purple"));
+                let accent_labels: [String; 6] =
+                    Accent::ALL.map(|accent| self.l10n.text(accent.label_key()));
                 let dark = ui.theme().is_dark();
-                let accent_dots: Vec<cpui::Bitmap> = Accent::ALL
-                    .iter()
-                    .map(|accent| dot_bitmap(cpui::Color::hex(accent.color_for(dark))))
-                    .collect();
+                let accent_dots: [cpui::Bitmap; 6] =
+                    Accent::ALL.map(|accent| dot_bitmap(cpui::Color::hex(accent.color_for(dark))));
                 let mut chosen_accent = None;
                 ui.flow().w_fill().gap(4).children(|ui| {
                     for (index, accent) in Accent::ALL.into_iter().enumerate() {
@@ -290,19 +441,25 @@ impl Root {
                     .muted();
                 let mut current_language =
                     self.prefs.language.as_deref().and_then(Language::from_code);
-                let mut language_options: Vec<(Option<Language>, String)> =
-                    vec![(None, self.l10n.text("settings-language-system"))];
-                for language in Language::ALL {
-                    language_options.push((Some(language), language.native_name().to_string()));
-                }
+                let system_language_label = self.l10n.text("settings-language-system");
                 let language_label = self.l10n.text("settings-language");
                 if ui
                     .segmented(&mut current_language)
                     .small()
-                    .aria_label(language_label)
+                    .aria_label(language_label.as_str())
                     .children(|group| {
-                        for (language, label) in &language_options {
-                            group.item(*language, label.as_str());
+                        let languages = [
+                            None,
+                            Some(Language::En),
+                            Some(Language::Zh),
+                            Some(Language::Ja),
+                        ];
+                        for language in languages {
+                            let label: &str = match language {
+                                Some(language) => language.native_name(),
+                                None => system_language_label.as_str(),
+                            };
+                            group.item(language, label);
                         }
                     })
                 {
@@ -329,17 +486,15 @@ impl Root {
                     .text_sm()
                     .muted();
                 let mut current_close = self.prefs.close_action;
-                let close_options: Vec<(CloseAction, String)> = CloseAction::ALL
-                    .iter()
-                    .map(|action| (*action, self.l10n.text(action.label_key())))
-                    .collect();
+                let close_labels: [String; 2] =
+                    CloseAction::ALL.map(|action| self.l10n.text(action.label_key()));
                 let close_label = self.l10n.text("appearance-close-action");
                 if ui
                     .segmented(&mut current_close)
                     .small()
-                    .aria_label(close_label)
+                    .aria_label(close_label.as_str())
                     .children(|group| {
-                        for (action, label) in &close_options {
+                        for (action, label) in CloseAction::ALL.iter().zip(close_labels.iter()) {
                             group.item(*action, label.as_str());
                         }
                     })
@@ -351,17 +506,15 @@ impl Root {
                     .text_sm()
                     .muted();
                 let mut current_frame = self.prefs.window_frame();
-                let frame_options: Vec<(WindowFrame, String)> = WindowFrame::ALL
-                    .iter()
-                    .map(|frame| (*frame, self.l10n.text(frame.label_key())))
-                    .collect();
+                let frame_labels: [String; 3] =
+                    WindowFrame::ALL.map(|frame| self.l10n.text(frame.label_key()));
                 let frame_label = self.l10n.text("appearance-window-group");
                 if ui
                     .segmented(&mut current_frame)
                     .small()
-                    .aria_label(frame_label)
+                    .aria_label(frame_label.as_str())
                     .children(|group| {
-                        for (frame, label) in &frame_options {
+                        for (frame, label) in WindowFrame::ALL.iter().zip(frame_labels.iter()) {
                             group.item(*frame, label.as_str());
                         }
                     })
@@ -375,11 +528,11 @@ impl Root {
                 let opacity_label = self.l10n.text("appearance-window-opacity");
                 let mut transparency = 1.0 - self.prefs.window_opacity();
                 ui.row().w_fill().gap(10).items_center().children(|ui| {
-                    ui.text(opacity_label.clone()).text_sm();
+                    ui.text(opacity_label.as_str()).text_sm();
                     let changed = ui
                         .slider(&mut transparency, 0.0..=1.0)
                         .step(0.01)
-                        .aria_label(opacity_label)
+                        .aria_label(opacity_label.as_str())
                         .changed();
                     ui.text(format!("{:.0}%", (transparency * 100.0).round()))
                         .text_sm()
@@ -396,11 +549,11 @@ impl Root {
                 let panel_label = self.l10n.text("appearance-panel-opacity");
                 let mut panel_transparency = 1.0 - self.prefs.panel_opacity();
                 ui.row().w_fill().gap(10).items_center().children(|ui| {
-                    ui.text(panel_label.clone()).text_sm();
+                    ui.text(panel_label.as_str()).text_sm();
                     let changed = ui
                         .slider(&mut panel_transparency, 0.0..=1.0)
                         .step(0.01)
-                        .aria_label(panel_label)
+                        .aria_label(panel_label.as_str())
                         .changed();
                     ui.text(format!("{:.0}%", (panel_transparency * 100.0).round()))
                         .text_sm()
@@ -419,18 +572,18 @@ impl Root {
                 .text_sm()
                 .muted();
                 let mut current_threshold = self.prefs.friend_online_threshold();
-                let threshold_options: Vec<(FriendOnlineThreshold, String)> =
-                    FriendOnlineThreshold::ALL
-                        .iter()
-                        .map(|threshold| (*threshold, self.l10n.text(threshold.label_key())))
-                        .collect();
+                let threshold_labels: [String; 4] = FriendOnlineThreshold::ALL
+                    .map(|threshold| self.l10n.text(threshold.label_key()));
                 let threshold_label = self.l10n.text("appearance-friend-online-threshold");
                 if ui
                     .segmented(&mut current_threshold)
                     .small()
-                    .aria_label(threshold_label)
+                    .aria_label(threshold_label.as_str())
                     .children(|group| {
-                        for (threshold, label) in &threshold_options {
+                        for (threshold, label) in FriendOnlineThreshold::ALL
+                            .iter()
+                            .zip(threshold_labels.iter())
+                        {
                             group.item(*threshold, label.as_str());
                         }
                     })
@@ -438,13 +591,6 @@ impl Root {
                     self.set_friend_online_threshold(current_threshold);
                 }
             });
-    }
-
-    fn current_accent_code(&self) -> String {
-        self.prefs
-            .accent
-            .clone()
-            .unwrap_or_else(|| Accent::Purple.code().to_string())
     }
 
     fn settings_notifications(&mut self, ui: &mut Ui<'_>) {
@@ -566,129 +712,71 @@ impl Root {
                     self.refresh_game_info();
                 }
             });
-            let specs = [
-                (
-                    "game-data-path",
-                    "game-data-path-desc",
-                    "game-path-placeholder",
-                    Some(GamePathField::Data),
-                    self.game_data_path.clone(),
-                    self.game.data_dir.clone(),
-                ),
-                (
-                    "game-cache-path",
-                    "game-cache-path-desc",
-                    "game-path-placeholder",
-                    Some(GamePathField::Cache),
-                    self.game_cache_path.clone(),
-                    self.game.cache_dir.clone(),
-                ),
-                (
-                    "game-logs-path",
-                    "game-logs-path-desc",
-                    "game-path-placeholder",
-                    Some(GamePathField::Logs),
-                    self.game_logs_path.clone(),
-                    self.game.logs_dir.clone(),
-                ),
-                (
-                    "game-device",
-                    "game-device-desc",
-                    "game-device-placeholder",
-                    None,
-                    self.game_device.clone(),
-                    None,
-                ),
-                (
-                    "game-join",
-                    "game-join-desc",
-                    "game-join-placeholder",
-                    None,
-                    self.game_join.clone(),
-                    None,
-                ),
-                (
-                    "game-open",
-                    "game-open-desc",
-                    "game-open-placeholder",
-                    None,
-                    self.game_open.clone(),
-                    None,
-                ),
-                (
-                    "game-cloud-profile",
-                    "game-cloud-desc",
-                    "game-cloud-placeholder",
-                    None,
-                    self.game_cloud_profile.clone(),
-                    None,
-                ),
-            ];
-            let labels: Vec<String> = specs.iter().map(|s| self.l10n.text(s.0)).collect();
-            let descriptions: Vec<String> = specs.iter().map(|s| self.l10n.text(s.1)).collect();
-            let placeholders: Vec<String> = specs.iter().map(|s| self.l10n.text(s.2)).collect();
-            let dirs: Vec<Option<std::path::PathBuf>> = specs.iter().map(|s| s.5.clone()).collect();
-            let kinds: Vec<Option<GamePathField>> = specs.iter().map(|s| s.3).collect();
-            let mut values: Vec<String> = specs.iter().map(|s| s.4.clone()).collect();
-            let mut changed = None;
-            let mut pick = None;
-            let mut open_dir = None;
             let card_theme = ui.theme();
             let row_fg = card_theme.foreground;
             // Below this width the label, input, and path actions no longer fit
             // on one line, so each row stacks its input under the description.
             let stacked = ui.available_width() < 500.0;
+            let mut changed = false;
+            let mut pick = None;
+            let mut open_dir = None;
             ui.column()
                 .w_fill()
                 .rounded(10.0)
                 .bg(card_theme.surface)
                 .border(1, card_theme.border)
                 .children(|ui| {
-                    for index in 0..values.len() {
+                    for (index, row) in GAME_PATH_ROWS.iter().enumerate() {
                         if index > 0 {
                             ui.separator();
                         }
+                        let label = self.l10n.text(row.label_key);
+                        let description = self.l10n.text(row.description_key);
+                        let placeholder = self.l10n.text(row.placeholder_key);
+                        let has_kind = row.field.is_some();
+                        let has_dir = row.value.dir(&self.game).is_some();
+                        let choose_label = if has_kind {
+                            self.l10n.text("game-path-choose")
+                        } else {
+                            String::new()
+                        };
+                        let open_label = if has_dir {
+                            self.l10n.text("game-open")
+                        } else {
+                            String::new()
+                        };
+                        let mut row_pick = false;
+                        let mut row_open = false;
                         if stacked {
                             ui.column().w_fill().min_w(0).p(12).gap(6).children(|ui| {
                                 ui.column().w_fill().gap(3).children(|ui| {
-                                    ui.text(labels[index].clone())
-                                        .text_size(12.5)
-                                        .text_color(row_fg);
-                                    ui.text(descriptions[index].clone()).text_size(11.0).muted();
+                                    ui.text(label.as_str()).text_size(12.5).text_color(row_fg);
+                                    ui.text(description.as_str()).text_size(11.0).muted();
                                 });
                                 ui.row().w_fill().gap(6).items_center().children(|ui| {
                                     ui.column().w_fill().min_w(0).children(|ui| {
-                                        if ui
-                                            .text_input(&mut values[index])
-                                            .placeholder(placeholders[index].clone())
-                                            .aria_label(labels[index].clone())
-                                            .w_fill()
-                                            .changed()
-                                        {
-                                            changed = Some(index);
+                                        if game_path_input(
+                                            ui,
+                                            self,
+                                            *row,
+                                            label.as_str(),
+                                            placeholder.as_str(),
+                                            true,
+                                        ) {
+                                            changed = true;
                                         }
                                     });
-                                    if kinds[index].is_some() || dirs[index].is_some() {
-                                        ui.row().gap(2).items_center().children(|ui| {
-                                            if kinds[index].is_some()
-                                                && icon_button(
-                                                    ui,
-                                                    "folder",
-                                                    self.l10n.text("game-path-choose"),
-                                                )
-                                            {
-                                                pick = Some(index);
-                                            }
-                                            if dirs[index].is_some()
-                                                && icon_button(
-                                                    ui,
-                                                    "external",
-                                                    self.l10n.text("game-open"),
-                                                )
-                                            {
-                                                open_dir = Some(index);
-                                            }
-                                        });
+                                    if has_kind || has_dir {
+                                        let (picked, opened) = game_path_actions(
+                                            ui,
+                                            has_kind,
+                                            has_dir,
+                                            false,
+                                            choose_label.as_str(),
+                                            open_label.as_str(),
+                                        );
+                                        row_pick |= picked;
+                                        row_open |= opened;
                                     }
                                 });
                             });
@@ -700,74 +788,53 @@ impl Root {
                                 .items_start()
                                 .children(|ui| {
                                     ui.column().w(196).gap(3).children(|ui| {
-                                        ui.text(labels[index].clone())
-                                            .text_size(12.5)
-                                            .text_color(row_fg);
-                                        ui.text(descriptions[index].clone())
-                                            .text_size(11.0)
-                                            .muted();
+                                        ui.text(label.as_str()).text_size(12.5).text_color(row_fg);
+                                        ui.text(description.as_str()).text_size(11.0).muted();
                                     });
                                     ui.column().w_fill().min_w(0).children(|ui| {
-                                        if ui
-                                            .text_input(&mut values[index])
-                                            .placeholder(placeholders[index].clone())
-                                            .aria_label(labels[index].clone())
-                                            .w_fill()
-                                            .changed()
-                                        {
-                                            changed = Some(index);
+                                        if game_path_input(
+                                            ui,
+                                            self,
+                                            *row,
+                                            label.as_str(),
+                                            placeholder.as_str(),
+                                            true,
+                                        ) {
+                                            changed = true;
                                         }
                                     });
-                                    if kinds[index].is_some() || dirs[index].is_some() {
-                                        ui.row()
-                                            .w(68)
-                                            .justify_end()
-                                            .gap(2)
-                                            .items_center()
-                                            .children(|ui| {
-                                                if kinds[index].is_some()
-                                                    && icon_button(
-                                                        ui,
-                                                        "folder",
-                                                        self.l10n.text("game-path-choose"),
-                                                    )
-                                                {
-                                                    pick = Some(index);
-                                                }
-                                                if dirs[index].is_some()
-                                                    && icon_button(
-                                                        ui,
-                                                        "external",
-                                                        self.l10n.text("game-open"),
-                                                    )
-                                                {
-                                                    open_dir = Some(index);
-                                                }
-                                            });
+                                    if has_kind || has_dir {
+                                        let (picked, opened) = game_path_actions(
+                                            ui,
+                                            has_kind,
+                                            has_dir,
+                                            true,
+                                            choose_label.as_str(),
+                                            open_label.as_str(),
+                                        );
+                                        row_pick |= picked;
+                                        row_open |= opened;
                                     }
                                 });
                         }
+                        if row_pick {
+                            pick = Some(index);
+                        }
+                        if row_open {
+                            open_dir = Some(index);
+                        }
                     }
                 });
-            if let Some(index) = changed {
-                match index {
-                    0 => self.game_data_path = values[index].clone(),
-                    1 => self.game_cache_path = values[index].clone(),
-                    2 => self.game_logs_path = values[index].clone(),
-                    3 => self.game_device = values[index].clone(),
-                    4 => self.game_join = values[index].clone(),
-                    5 => self.game_open = values[index].clone(),
-                    _ => self.game_cloud_profile = values[index].clone(),
-                }
-                self.save_game_options();
+            if changed {
+                self.mark_game_options_changed();
             }
             if let Some(index) = pick {
-                if let Some(field) = kinds[index] {
+                if let Some(field) = GAME_PATH_ROWS[index].field {
                     self.pick_game_folder(field);
                 }
             }
             if let Some(index) = open_dir {
-                if let Some(dir) = dirs[index].clone() {
+                if let Some(dir) = GAME_PATH_ROWS[index].value.dir_clone(&self.game) {
                     crate::state::open_external(dir);
                 }
             }
@@ -834,8 +901,8 @@ impl Root {
 
             divider_h(ui);
             section_label(ui, &self.l10n.text("game-launch-title"));
-            let mut opts = self.game_launch.clone();
-            let before = opts.clone();
+            let mut flags = self.game_launch.flags();
+            let before = flags;
             ui.column()
                 .w_fill()
                 .p(12)
@@ -844,42 +911,46 @@ impl Root {
                 .bg(t.surface)
                 .border(1, t.border)
                 .children(|ui| {
-                    for (label_key, flag) in [
-                        ("game-arg-screen", &mut opts.screen),
-                        ("game-arg-invisible", &mut opts.invisible),
-                        ("game-arg-verbose", &mut opts.verbose),
-                        ("game-arg-skip-intro", &mut opts.skip_intro),
-                        ("game-arg-no-ui", &mut opts.no_ui),
-                        ("game-arg-kiosk", &mut opts.kiosk),
-                        ("game-arg-no-voice", &mut opts.force_no_voice),
-                        ("game-arg-force-lan", &mut opts.force_lan_only),
-                        (
-                            "game-arg-disable-platform",
-                            &mut opts.disable_platform_interfaces,
-                        ),
-                        ("game-arg-no-auto-home", &mut opts.no_auto_load_home),
-                    ] {
-                        crate::ui::widgets::switch_row(ui, self.l10n.text(label_key), flag);
+                    for (index, label_key) in [
+                        "game-arg-screen",
+                        "game-arg-invisible",
+                        "game-arg-verbose",
+                        "game-arg-skip-intro",
+                        "game-arg-no-ui",
+                        "game-arg-kiosk",
+                        "game-arg-no-voice",
+                        "game-arg-force-lan",
+                        "game-arg-disable-platform",
+                        "game-arg-no-auto-home",
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        crate::ui::widgets::switch_row(
+                            ui,
+                            self.l10n.text(label_key),
+                            &mut flags[index],
+                        );
                     }
                 });
-            if before != opts {
-                self.game_launch = opts;
-                self.save_game_options();
+            if flags != before {
+                self.game_launch.set_flags(flags);
+                self.mark_game_options_changed();
             }
             ui.column().w_fill().gap(4).children(|ui| {
                 let extra_label = self.l10n.text("game-extra-args");
-                ui.text(extra_label.clone()).text_sm().muted();
+                ui.text(extra_label.as_str()).text_sm().muted();
                 if ui
                     .text_input(&mut self.game_extra_args)
                     .placeholder(self.l10n.text("placeholder-game-args"))
-                    .aria_label(extra_label)
+                    .aria_label(extra_label.as_str())
                     .changed()
                 {
-                    self.save_game_options();
+                    self.mark_game_options_changed();
                 }
             });
             let command = self.game_command();
-            ui.text(command.clone()).mono().text_size(11.0).muted();
+            ui.text(command.as_str()).mono().text_size(11.0).muted();
             ui.row().gap(8).children(|ui| {
                 if ui
                     .button(self.l10n.text("game-copy-command"))
@@ -894,8 +965,9 @@ impl Root {
             divider_h(ui);
             section_label(ui, &self.l10n.text("game-latest-log"));
             if let Some(log) = &self.game.latest_log {
+                let log_path = log.display().to_string();
                 ui.row().gap(6).items_center().children(|ui| {
-                    ui.text(log.display().to_string()).text_size(10.5).muted();
+                    ui.text(log_path.as_str()).text_size(10.5).muted();
                     ui.spacer();
                     if icon_button(ui, "external", self.l10n.text("game-open")) {
                         crate::state::open_external(log.clone());
@@ -910,7 +982,7 @@ impl Root {
                     .rounded(6.0)
                     .bg(log_bg)
                     .children(|ui| {
-                        ui.text(self.game.log_tail.clone())
+                        ui.text(self.game.log_tail.as_str())
                             .mono()
                             .text_size(10.0)
                             .muted();
@@ -980,7 +1052,7 @@ impl Root {
                     .text_sm()
                     .muted();
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
-                    ui.text(db_path.clone())
+                    ui.text(db_path.as_str())
                         .mono()
                         .text_size(11.0)
                         .muted()

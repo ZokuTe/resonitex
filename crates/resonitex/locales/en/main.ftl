@@ -891,3 +891,8 @@ login-status = Not signed in
 login-password-placeholder = Enter your password
 login-use-password = Use password only
 login-heading = Sign in to Resonitex
+
+# Settings persistence and appearance fallbacks
+game-save-failed = Could not save game settings: { $error }
+appearance-palette-fallback = The selected theme is missing or invalid; switched back to Flexoki.
+appearance-palette-open-folder-failed = Could not create the theme folder: { $error }
