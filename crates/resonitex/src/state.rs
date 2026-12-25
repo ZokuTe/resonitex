@@ -9542,6 +9542,66 @@ mod cpui_harness_tests {
         }
     }
     #[test]
+    fn chat_page_renders_peer_and_own_message_bubbles() {
+        let (mut harness, _runtime) =
+            demo_harness(Setup::new().size(1280.0, 900.0), Page::Chats, None);
+        harness.frame();
+        let labels: Vec<String> = harness
+            .all(Role::Label)
+            .iter()
+            .filter_map(|label| label.name().map(str::to_string))
+            .collect();
+        assert!(
+            labels.iter().any(|label| label.contains("actually worked")),
+            "own message bubble missing; labels: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|label| label.contains("two lamps")),
+            "peer message bubble missing; labels: {labels:?}"
+        );
+    }
+
+    #[test]
+    fn unfocused_visible_window_keeps_content_and_caches() {
+        let (mut harness, _runtime) =
+            demo_harness(Setup::new().size(1280.0, 900.0), Page::Chats, None);
+        harness.app.asset_cache.insert(
+            "https://example.invalid/keep.png",
+            crate::media::AssetVariantEntry {
+                bitmap: Bitmap::from_rgba(1, 1, vec![0u8; 4]).expect("bitmap"),
+                dims: Some((1, 1)),
+                variant: AssetVariant::Original,
+            },
+        );
+        harness.frame();
+        let before = harness.app.thread_messages.messages.len();
+        assert!(before > 0, "demo chat has messages");
+        harness.ctx.set_window_focused(false);
+        harness.frame();
+        harness.advance(Duration::from_secs(30));
+        harness.frame();
+        assert!(harness.app.lifecycle.is_active());
+        assert!(!harness.app.window_hidden);
+        assert!(
+            harness
+                .app
+                .has_asset_image("https://example.invalid/keep.png", AssetVariant::Original)
+        );
+        assert_eq!(harness.app.thread_messages.messages.len(), before);
+        let labels: Vec<String> = harness
+            .all(Role::Label)
+            .iter()
+            .filter_map(|label| label.name().map(str::to_string))
+            .collect();
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.contains("actually worked") || label.contains("two lamps")),
+            "visible unfocused window must keep rendering its content; labels: {labels:?}"
+        );
+    }
+
+    #[test]
     fn audio_error_is_shown_inline_and_not_reused_for_other_messages() {
         let (mut harness, _runtime) =
             demo_harness(Setup::new().size(1280.0, 1000.0), Page::Chats, None);

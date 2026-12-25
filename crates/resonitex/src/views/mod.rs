@@ -104,10 +104,15 @@ impl App for Root {
             self.background.minimize_frame = None;
         }
         self.lifecycle.mark_presented();
+        let showing = !self.background.user_minimized && !self.background.app_minimized;
+        // A visible but unfocused window is not backgrounded: content must
+        // stay on screen until the window is actually minimized, occluded or
+        // hidden to the tray.
+        let lifecycle_focused = focused || showing;
         let input = self.lifecycle_input(
             true,
-            !self.background.user_minimized && !self.background.app_minimized,
-            focused,
+            showing,
+            lifecycle_focused,
             self.background.app_minimized,
         );
         let was_active = self.window_active;
@@ -299,7 +304,10 @@ impl App for Root {
         // drafts, suspends caches and sets window_hidden/window_active=false
         // here, so queued Incoming/Status events in this update see background
         // state, fire notifications, and never start hidden page/ensure work.
-        let input = self.lifecycle_input(has_window, showing, self.window_active, app_minimized);
+        // Plain focus loss on a visible window must not suspend or blank it;
+        // only minimize/occlusion/hiding to tray enters the background.
+        let lifecycle_focused = self.window_active || (has_window && visible) || show_requested;
+        let input = self.lifecycle_input(has_window, showing, lifecycle_focused, app_minimized);
         let action = self.lifecycle.step(input, Instant::now());
         self.apply_lifecycle_action(action);
 
@@ -330,7 +338,7 @@ impl App for Root {
                 let input = self.lifecycle_input(
                     app.windows().contains(&CpuiWindow::MAIN),
                     true,
-                    self.window_active,
+                    true,
                     false,
                 );
                 let action = self.lifecycle.step(input, Instant::now());
