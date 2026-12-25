@@ -16,6 +16,10 @@ use serde::{Deserialize, Serialize};
 const SCHEMA_VERSION: i64 = 1;
 const EVENTS_RETENTION: i64 = 1000;
 const EVENTS_PRUNE_INTERVAL: u64 = 64;
+const STORE_IMAGE_MAX_BYTES: i64 = 96 * 1024 * 1024;
+const STORE_IMAGE_MAX_ROWS: i64 = 1024;
+const STORE_AVATAR_MAX_BYTES: i64 = 16 * 1024 * 1024;
+const STORE_AVATAR_MAX_ROWS: i64 = 1024;
 
 fn warn_store(operation: &str, error: &rusqlite::Error) {
     tracing::warn!(%error, operation, "store operation failed");
@@ -227,6 +231,9 @@ impl Store {
             .inspect_err(|error| warn_store("compact busy_timeout", error))?;
         conn.execute_batch(
             "PRAGMA secure_delete = ON;
+             PRAGMA cache_size = -1024;
+             PRAGMA mmap_size = 0;
+             PRAGMA temp_store = FILE;
              VACUUM;
              PRAGMA wal_checkpoint(TRUNCATE);",
         )
@@ -252,8 +259,17 @@ impl Store {
         if let Err(error) = conn.busy_timeout(Duration::from_secs(5)) {
             warn_store("open_background busy_timeout", &error);
         }
-        if let Err(error) = conn.pragma_update(None, "synchronous", "NORMAL") {
-            warn_store("open_background synchronous", &error);
+        for (pragma, value) in [
+            ("journal_mode", "WAL"),
+            ("synchronous", "NORMAL"),
+            ("cache_size", "-1024"),
+            ("mmap_size", "0"),
+            ("temp_store", "FILE"),
+        ] {
+            if let Err(error) = conn.pragma_update(None, pragma, value) {
+                let operation = format!("open_background {pragma}");
+                warn_store(&operation, &error);
+            }
         }
         Some(Self {
             conn,
@@ -270,6 +286,9 @@ impl Store {
             ("journal_mode", "WAL"),
             ("synchronous", "NORMAL"),
             ("secure_delete", "ON"),
+            ("cache_size", "-1024"),
+            ("mmap_size", "0"),
+            ("temp_store", "FILE"),
         ] {
             if let Err(error) = conn.pragma_update(None, pragma, value) {
                 warn_store(pragma, &error);
@@ -427,6 +446,13 @@ impl Store {
             }
         }
 
+        trim_media_table(&conn, "images", STORE_IMAGE_MAX_ROWS, STORE_IMAGE_MAX_BYTES);
+        trim_media_table(
+            &conn,
+            "avatars",
+            STORE_AVATAR_MAX_ROWS,
+            STORE_AVATAR_MAX_BYTES,
+        );
         prune_events(&conn, EVENTS_RETENTION);
         Ok(Self {
             conn,
@@ -1220,22 +1246,32 @@ impl Store {
 
     pub fn save_image(&self, url: &str, format: &str, bytes: &[u8]) {
         if let Err(error) = self.conn.execute(
-            "INSERT INTO images(url, format, bytes) VALUES(?, ?, ?)
-             ON CONFLICT(url) DO UPDATE SET format = excluded.format, bytes = excluded.bytes",
+            "INSERT OR REPLACE INTO images(url, format, bytes) VALUES(?, ?, ?)",
             params![url, format, bytes],
         ) {
             warn_store("save_image", &error);
         }
+        trim_media_table(
+            &self.conn,
+            "images",
+            STORE_IMAGE_MAX_ROWS,
+            STORE_IMAGE_MAX_BYTES,
+        );
     }
 
     pub fn save_avatar(&self, user_id: &str, url: &str, format: &str, bytes: &[u8]) {
         if let Err(error) = self.conn.execute(
-            "INSERT INTO avatars(user_id, url, format, bytes) VALUES(?, ?, ?, ?)
-             ON CONFLICT(user_id) DO UPDATE SET url = excluded.url, format = excluded.format, bytes = excluded.bytes",
+            "INSERT OR REPLACE INTO avatars(user_id, url, format, bytes) VALUES(?, ?, ?, ?)",
             params![user_id, url, format, bytes],
         ) {
             warn_store("save_avatar", &error);
         }
+        trim_media_table(
+            &self.conn,
+            "avatars",
+            STORE_AVATAR_MAX_ROWS,
+            STORE_AVATAR_MAX_BYTES,
+        );
     }
 
     pub fn clear_history(&self) -> rusqlite::Result<()> {
@@ -1292,6 +1328,55 @@ fn recompute_thread_summary(conn: &Connection, peer_id: &str) -> rusqlite::Resul
         None => {
             conn.execute("DELETE FROM thread_summary WHERE peer_id = ?", [peer_id])?;
         }
+    }
+    Ok(())
+}
+
+fn trim_media_table(conn: &Connection, table: &'static str, max_rows: i64, max_bytes: i64) {
+    match trim_media_table_inner(conn, table, max_rows, max_bytes) {
+        Ok(()) => {}
+        Err(error) => warn_store("trim_media_table", &error),
+    }
+}
+
+fn trim_media_table_inner(
+    conn: &Connection,
+    table: &'static str,
+    max_rows: i64,
+    max_bytes: i64,
+) -> rusqlite::Result<()> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(());
+    }
+    let cutoff = {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT rowid, length(bytes) FROM {table} ORDER BY rowid DESC"
+        ))?;
+        let mut rows =
+            stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
+        let mut kept_rows = 0i64;
+        let mut kept_bytes = 0i64;
+        let mut cutoff = None;
+        for row in rows.by_ref() {
+            let (rowid, bytes) = row?;
+            if kept_rows + 1 > max_rows || kept_bytes.saturating_add(bytes) > max_bytes {
+                cutoff = Some(rowid);
+                break;
+            }
+            kept_rows += 1;
+            kept_bytes += bytes;
+        }
+        cutoff
+    };
+    if let Some(cutoff) = cutoff {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(&format!("DELETE FROM {table} WHERE rowid <= ?1"), [cutoff])?;
+        tx.commit()?;
     }
     Ok(())
 }
@@ -2071,5 +2156,229 @@ mod thread_summary_tests {
             select_data_base(None, Some(PathBuf::from("home")), Some(fallback.clone())),
             fallback
         );
+    }
+}
+
+#[cfg(test)]
+mod media_cache_tests {
+    use super::*;
+
+    fn temp_db(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "resonitex-media-test-{}-{name}-{}.db",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(with_suffix(&path, suffix));
+        }
+        path
+    }
+
+    fn cleanup_db(path: &Path) {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(with_suffix(path, suffix));
+        }
+    }
+
+    fn insert_image(conn: &Connection, url: &str, bytes: &[u8]) {
+        conn.execute(
+            "INSERT INTO images(url, format, bytes) VALUES(?, 'png', ?)",
+            params![url, bytes],
+        )
+        .unwrap();
+    }
+
+    fn image_urls(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT url FROM images ORDER BY rowid DESC")
+            .unwrap();
+        let rows = stmt.query_map([], |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn trim_enforces_row_and_byte_limits() {
+        let store = Store::in_memory().expect("in-memory store");
+        for index in 0..5 {
+            insert_image(&store.conn, &format!("img-{index}"), b"x");
+        }
+        trim_media_table(&store.conn, "images", 3, 1024);
+        assert_eq!(
+            image_urls(&store.conn),
+            vec![
+                "img-4".to_string(),
+                "img-3".to_string(),
+                "img-2".to_string()
+            ]
+        );
+
+        store.conn.execute("DELETE FROM images", []).unwrap();
+        for index in 0..3 {
+            insert_image(&store.conn, &format!("img-{index}"), &[0u8; 10]);
+        }
+        trim_media_table(&store.conn, "images", 10, 25);
+        assert_eq!(
+            image_urls(&store.conn),
+            vec!["img-2".to_string(), "img-1".to_string()]
+        );
+    }
+
+    #[test]
+    fn replace_refreshes_media_recency() {
+        let store = Store::in_memory().expect("in-memory store");
+        store.save_image("img-a", "png", b"old-a");
+        store.save_image("img-b", "png", b"old-b");
+        let rowid = |url: &str| -> i64 {
+            store
+                .conn
+                .query_row("SELECT rowid FROM images WHERE url = ?", [url], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+        assert!(rowid("img-b") > rowid("img-a"));
+
+        store.save_image("img-a", "webp", b"new-a");
+        assert!(rowid("img-a") > rowid("img-b"));
+        assert_eq!(
+            store.cached_image("img-a"),
+            Some(("webp".to_string(), b"new-a".to_vec()))
+        );
+        assert_eq!(
+            store
+                .conn
+                .query_row("SELECT COUNT(*) FROM images", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        trim_media_table(&store.conn, "images", 1, 1024);
+        assert_eq!(image_urls(&store.conn), vec!["img-a".to_string()]);
+
+        store.save_avatar("U-1", "avatar-a", "png", b"old-1");
+        store.save_avatar("U-2", "avatar-b", "png", b"old-2");
+        let avatar_rowid = |user_id: &str| -> i64 {
+            store
+                .conn
+                .query_row(
+                    "SELECT rowid FROM avatars WHERE user_id = ?",
+                    [user_id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert!(avatar_rowid("U-2") > avatar_rowid("U-1"));
+
+        store.save_avatar("U-1", "avatar-a2", "webp", b"new-1");
+        assert!(avatar_rowid("U-1") > avatar_rowid("U-2"));
+        assert_eq!(store.cached_avatar("U-1", "avatar-a"), None);
+        assert_eq!(
+            store.cached_avatar("U-1", "avatar-a2"),
+            Some(("webp".to_string(), b"new-1".to_vec()))
+        );
+        assert_eq!(
+            store
+                .conn
+                .query_row("SELECT COUNT(*) FROM avatars", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn legacy_media_is_trimmed_during_init() {
+        let path = temp_db("legacy-trim");
+        {
+            let conn = Connection::open(&path).expect("legacy database");
+            conn.execute_batch(
+                "CREATE TABLE images (
+                    url TEXT PRIMARY KEY,
+                    format TEXT NOT NULL,
+                    bytes BLOB NOT NULL
+                );
+                CREATE TABLE avatars (
+                    user_id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    format TEXT NOT NULL,
+                    bytes BLOB NOT NULL
+                );",
+            )
+            .unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            for index in 0..(STORE_IMAGE_MAX_ROWS + 6) {
+                tx.execute(
+                    "INSERT INTO images(url, format, bytes) VALUES(?, 'png', ?)",
+                    params![format!("img-{index}"), [1u8]],
+                )
+                .unwrap();
+            }
+            for index in 0..(STORE_AVATAR_MAX_ROWS + 6) {
+                tx.execute(
+                    "INSERT INTO avatars(user_id, url, format, bytes) VALUES(?, ?, 'png', ?)",
+                    params![format!("U-{index}"), format!("avatar-{index}"), [1u8]],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        let store = Store::open(&path).expect("opened store");
+        let newest_image = format!("img-{}", STORE_IMAGE_MAX_ROWS + 5);
+        assert!(store.cached_image(&newest_image).is_some());
+        assert!(store.cached_image("img-0").is_none());
+        let image_count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM images", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(image_count, STORE_IMAGE_MAX_ROWS);
+
+        let newest_avatar = format!("U-{}", STORE_AVATAR_MAX_ROWS + 5);
+        assert!(
+            store
+                .cached_avatar(
+                    &newest_avatar,
+                    &format!("avatar-{}", STORE_AVATAR_MAX_ROWS + 5)
+                )
+                .is_some()
+        );
+        assert!(store.cached_avatar("U-0", "avatar-0").is_none());
+        let avatar_count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM avatars", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(avatar_count, STORE_AVATAR_MAX_ROWS);
+        drop(store);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn connections_use_bounded_page_cache_and_pragmas() {
+        let path = temp_db("pragmas");
+        let store = Store::open(&path).expect("file store");
+        let check = |conn: &Connection| {
+            let pragma_i64 = |name: &str| -> i64 {
+                conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
+                    .unwrap()
+            };
+            let pragma_text = |name: &str| -> String {
+                conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
+                    .unwrap()
+            };
+            assert_eq!(pragma_i64("cache_size"), -1024);
+            assert_eq!(pragma_i64("mmap_size"), 0);
+            assert_eq!(pragma_i64("temp_store"), 1);
+            assert_eq!(pragma_i64("synchronous"), 1);
+            assert_eq!(pragma_i64("busy_timeout"), 5000);
+            assert_eq!(pragma_text("journal_mode").to_ascii_lowercase(), "wal");
+        };
+        check(&store.conn);
+
+        let background = Store::open_background(&path).expect("background connection");
+        check(&background.conn);
+        drop(background);
+        drop(store);
+        cleanup_db(&path);
     }
 }
