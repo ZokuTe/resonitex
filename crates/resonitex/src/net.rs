@@ -4,8 +4,11 @@
 //! receives [`Event`]s, which keeps all blocking or async work off the render
 //! thread and gives one place to reason about reconnects.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::future::Future;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -309,9 +312,103 @@ pub enum UploadStage {
     Saving,
 }
 
+type ApplyFn = Box<dyn FnOnce(&mut Actor) + Send + 'static>;
+
+enum Internal {
+    Event {
+        generation: Option<u64>,
+        event: Event,
+    },
+    Apply {
+        generation: Option<u64>,
+        apply: ApplyFn,
+    },
+    MediaReady {
+        generation: u64,
+        outcome: MediaOutcome,
+    },
+}
+
+struct Bg {
+    generation: u64,
+    counter: Arc<AtomicU64>,
+    tx: UnboundedSender<Internal>,
+}
+
+impl Bg {
+    fn cancelled(&self) -> bool {
+        self.counter.load(Ordering::Acquire) != self.generation
+    }
+
+    fn progress(&self, event: Event) {
+        if self.cancelled() {
+            return;
+        }
+        let _ = self.tx.send(Internal::Event {
+            generation: Some(self.generation),
+            event,
+        });
+    }
+
+    fn finish(&self, apply: impl FnOnce(&mut Actor) + Send + 'static) {
+        if self.cancelled() {
+            return;
+        }
+        let _ = self.tx.send(Internal::Apply {
+            generation: Some(self.generation),
+            apply: Box::new(apply),
+        });
+    }
+
+    fn finish_media(&self, outcome: MediaOutcome) {
+        if self.cancelled() {
+            return;
+        }
+        let _ = self.tx.send(Internal::MediaReady {
+            generation: self.generation,
+            outcome,
+        });
+    }
+}
+
+fn bump_generation(counter: &AtomicU64) -> u64 {
+    counter.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+struct MediaJob {
+    peer_id: String,
+    id: String,
+    at: DateTime<Utc>,
+    upload: crate::inventory::InventoryUpload,
+    kind: crate::inventory::MessageMediaKind,
+}
+
+struct InventoryJob {
+    path: String,
+    local: PathBuf,
+}
+
+enum UploadJob {
+    Media(MediaJob),
+    Inventory(InventoryJob),
+}
+
+enum MediaOutcome {
+    Ready {
+        id: String,
+        payload: Value,
+        thumbnail: Option<String>,
+    },
+    Failed {
+        id: String,
+        error: ApiError,
+    },
+}
+
 #[derive(Clone)]
 pub struct Net {
     tx: UnboundedSender<Command>,
+    generation: Arc<AtomicU64>,
 }
 
 impl Net {
@@ -320,10 +417,12 @@ impl Net {
         uid: String,
         events: UnboundedSender<Event>,
     ) -> Result<Self, ApiError> {
-        let actor = Actor::new(uid, events)?;
+        let generation = Arc::new(AtomicU64::new(0));
+        let (internal_tx, internal_rx) = tokio::sync::mpsc::unbounded_channel();
+        let actor = Actor::new(uid, events, generation.clone(), internal_tx)?;
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         runtime.spawn(async move {
-            actor.run(rx).await;
+            actor.run(rx, internal_rx).await;
         });
         let heartbeat_tx = tx.clone();
         runtime.spawn(async move {
@@ -347,10 +446,16 @@ impl Net {
                 }
             }
         });
-        Ok(Self { tx })
+        Ok(Self { tx, generation })
     }
 
     pub fn send(&self, command: Command) {
+        if matches!(
+            &command,
+            Command::Login { .. } | Command::Resume { .. } | Command::Logout
+        ) {
+            bump_generation(&self.generation);
+        }
         let _ = self.tx.send(command);
     }
 }
@@ -359,6 +464,11 @@ struct Actor {
     uid: String,
     client: Client,
     events: UnboundedSender<Event>,
+    generation_counter: Arc<AtomicU64>,
+    generation: u64,
+    internal_tx: UnboundedSender<Internal>,
+    upload_active: bool,
+    upload_queue: VecDeque<UploadJob>,
     auth: Option<Auth>,
     me: Option<String>,
     hub: Option<Hub>,
@@ -374,11 +484,21 @@ struct Actor {
 }
 
 impl Actor {
-    fn new(uid: String, events: UnboundedSender<Event>) -> Result<Self, ApiError> {
+    fn new(
+        uid: String,
+        events: UnboundedSender<Event>,
+        generation_counter: Arc<AtomicU64>,
+        internal_tx: UnboundedSender<Internal>,
+    ) -> Result<Self, ApiError> {
         Ok(Self {
             client: Client::new(uid.clone())?,
             uid,
             events,
+            generation_counter,
+            generation: 0,
+            internal_tx,
+            upload_active: false,
+            upload_queue: VecDeque::new(),
             auth: None,
             me: None,
             hub: None,
@@ -392,6 +512,48 @@ impl Actor {
             status_session_id: uuid::Uuid::new_v4().to_string(),
             status_hash_salt: uuid::Uuid::new_v4().to_string(),
         })
+    }
+
+    fn bg(&self) -> Bg {
+        Bg {
+            generation: self.generation,
+            counter: self.generation_counter.clone(),
+            tx: self.internal_tx.clone(),
+        }
+    }
+
+    fn advance_generation(&mut self) {
+        self.generation = bump_generation(&self.generation_counter);
+    }
+
+    fn reset_offload(&mut self) {
+        self.upload_queue.clear();
+        self.upload_active = false;
+    }
+
+    fn is_current(&self, generation: Option<u64>) -> bool {
+        match generation {
+            None => true,
+            Some(generation) => {
+                generation == self.generation
+                    && generation == self.generation_counter.load(Ordering::Acquire)
+            }
+        }
+    }
+
+    fn spawn_bg<F, Fut>(&self, task: F)
+    where
+        F: FnOnce(Client, Bg) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let bg = self.bg();
+        if bg.cancelled() {
+            return;
+        }
+        let client = self.client.clone();
+        tokio::spawn(async move {
+            task(client, bg).await;
+        });
     }
 
     fn online_is_invisible(&self) -> bool {
@@ -438,43 +600,74 @@ impl Actor {
         let _ = self.events.send(event);
     }
 
-    async fn run(mut self, mut commands: UnboundedReceiver<Command>) {
+    async fn run(
+        mut self,
+        mut commands: UnboundedReceiver<Command>,
+        mut internal_rx: UnboundedReceiver<Internal>,
+    ) {
+        enum Input {
+            Command(Option<Command>),
+            Internal(Option<Internal>),
+            Hub(Option<HubEvent>),
+        }
         loop {
-            if self.hub_events.is_some() {
+            let input = if self.hub_events.is_some() {
                 let mut events = self.hub_events.take();
-                let event = {
+                let input = {
                     let receiver = events.as_mut().expect("hub receiver");
                     tokio::select! {
-                        command = commands.recv() => {
-                            self.hub_events = events;
-                            match command {
-                                Some(command) => self.handle(command).await,
-                                None => break,
-                            }
-                            continue;
-                        }
-                        event = receiver.recv() => event,
+                        command = commands.recv() => Input::Command(command),
+                        internal = internal_rx.recv() => Input::Internal(internal),
+                        event = receiver.recv() => Input::Hub(event),
                     }
                 };
                 self.hub_events = events;
-                match event {
-                    Some(event) => {
-                        self.on_hub(event);
-                        if self.pending_catch_up && self.hub_connected {
-                            self.pending_catch_up = false;
-                            self.catch_up().await;
-                        }
-                    }
-                    None => {
-                        self.hub = None;
-                        self.hub_events = None;
-                        self.hub_connected = false;
+                input
+            } else {
+                tokio::select! {
+                    command = commands.recv() => Input::Command(command),
+                    internal = internal_rx.recv() => Input::Internal(internal),
+                }
+            };
+            match input {
+                Input::Command(Some(command)) => self.handle(command).await,
+                Input::Command(None) => break,
+                Input::Internal(Some(internal)) => self.on_internal(internal).await,
+                Input::Internal(None) => {}
+                Input::Hub(Some(event)) => {
+                    self.on_hub(event);
+                    if self.pending_catch_up && self.hub_connected {
+                        self.pending_catch_up = false;
+                        self.catch_up().await;
                     }
                 }
-            } else {
-                match commands.recv().await {
-                    Some(command) => self.handle(command).await,
-                    None => break,
+                Input::Hub(None) => {
+                    self.hub = None;
+                    self.hub_events = None;
+                    self.hub_connected = false;
+                }
+            }
+        }
+    }
+
+    async fn on_internal(&mut self, internal: Internal) {
+        match internal {
+            Internal::Event { generation, event } => {
+                if self.is_current(generation) {
+                    self.emit(event);
+                }
+            }
+            Internal::Apply { generation, apply } => {
+                if self.is_current(generation) {
+                    apply(self);
+                }
+            }
+            Internal::MediaReady {
+                generation,
+                outcome,
+            } => {
+                if self.is_current(Some(generation)) {
+                    self.finish_media_ready(outcome).await;
                 }
             }
         }
@@ -488,6 +681,8 @@ impl Actor {
                 totp,
                 machine_id,
             } => {
+                self.advance_generation();
+                self.reset_offload();
                 self.hub = None;
                 self.hub_events = None;
                 self.hub_connected = false;
@@ -517,6 +712,8 @@ impl Actor {
                 }
             }
             Command::Resume { auth } => {
+                self.advance_generation();
+                self.reset_offload();
                 let session = Auth {
                     user_id: auth.user_id.clone(),
                     token: auth.token.clone(),
@@ -545,6 +742,8 @@ impl Actor {
                 }
             }
             Command::Logout => {
+                self.advance_generation();
+                self.reset_offload();
                 if self.client.auth().is_some() {
                     let _ = self.client.logout().await;
                 }
@@ -561,19 +760,37 @@ impl Actor {
                 self.emit(Event::LoggedOut);
             }
             Command::RefreshContacts => {
-                self.fetch_contacts().await;
+                self.spawn_bg(|client, bg| async move {
+                    match client.contacts().await {
+                        Ok(contacts) => bg.finish(move |actor| {
+                            actor.emit(Event::Contacts(contacts));
+                            actor.emit(Event::ContactsDone);
+                        }),
+                        Err(error) => bg.finish(move |actor| {
+                            if is_auth_error(&error) {
+                                actor.clear_session();
+                            } else {
+                                actor.emit(Event::Error(error));
+                            }
+                        }),
+                    }
+                });
             }
             Command::LoadThread { peer_id } => {
                 if self.me.is_none() {
                     return;
                 }
-                match self.client.messages_with(&peer_id, Some(100)).await {
-                    Ok(mut messages) => {
-                        messages.reverse();
-                        self.emit(Event::Thread { peer_id, messages });
+                self.spawn_bg(move |client, bg| async move {
+                    match client.messages_with(&peer_id, Some(100)).await {
+                        Ok(mut messages) => {
+                            messages.reverse();
+                            bg.finish(move |actor| actor.emit(Event::Thread { peer_id, messages }));
+                        }
+                        Err(error) => bg.finish(move |actor| {
+                            actor.emit(Event::ThreadFailed { peer_id, error })
+                        }),
                     }
-                    Err(error) => self.emit(Event::ThreadFailed { peer_id, error }),
-                }
+                });
             }
             Command::SendText {
                 peer_id,
@@ -617,96 +834,13 @@ impl Actor {
                     });
                     return;
                 }
-                let _ = self.events.send(Event::MediaProgress {
-                    stage: UploadStage::Preprocessing,
-                    done: 0,
-                    total: upload.assets.len() as u64,
-                });
-                let diffs = match self.client.preprocess_record(&upload.record).await {
-                    Ok(diffs) => diffs,
-                    Err(error) => {
-                        self.fail_media(&id, error);
-                        return;
-                    }
-                };
-                let missing: Vec<_> = upload
-                    .assets
-                    .iter()
-                    .filter(|asset| {
-                        diffs
-                            .iter()
-                            .any(|diff| diff.hash == asset.hash && !diff.is_uploaded)
-                    })
-                    .collect();
-                let total = missing.len() as u64;
-                for (index, asset) in missing.into_iter().enumerate() {
-                    let _ = self.events.send(Event::MediaProgress {
-                        stage: UploadStage::Uploading,
-                        done: index as u64,
-                        total,
-                    });
-                    if let Err(error) = self.client.upload_asset(&asset.hash, &asset.data).await {
-                        self.fail_media(&id, error);
-                        return;
-                    }
-                }
-                let _ = self.events.send(Event::MediaProgress {
-                    stage: UploadStage::Saving,
-                    done: total,
-                    total,
-                });
-                if let Err(error) = self.client.save_record(&upload.record).await {
-                    self.fail_media(&id, error);
-                    return;
-                }
-                let thumbnail = upload
-                    .record
-                    .image_url()
-                    .or_else(|| upload.record.thumbnail_url());
-                let message_type = if kind == crate::inventory::MessageMediaKind::Voice {
-                    "Sound"
-                } else {
-                    "Object"
-                };
-                let content = match serde_json::to_string(&upload.record) {
-                    Ok(content) => content,
-                    Err(error) => {
-                        self.emit(Event::MediaFailed {
-                            id,
-                            error: error.to_string(),
-                        });
-                        return;
-                    }
-                };
-                let Some(me) = self.me.clone() else {
-                    self.emit(Event::MediaFailed {
-                        id,
-                        error: "Not signed in".into(),
-                    });
-                    return;
-                };
-                let payload = json!({
-                    "id": id,
-                    "ownerId": me,
-                    "senderId": me,
-                    "recipientId": peer_id,
-                    "messageType": message_type,
-                    "content": content,
-                    "sendTime": at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                    "lastUpdateTime": at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                });
-                let sent = match self.hub.clone() {
-                    Some(hub) => hub.send_confirmed("SendMessage", vec![payload]).await,
-                    None => false,
-                };
-                if sent {
-                    self.emit(Event::MediaSent { id, thumbnail });
-                } else {
-                    self.emit(Event::MediaFailed {
-                        id,
-                        error: "The hub rejected the message".into(),
-                    });
-                }
+                self.enqueue_upload(UploadJob::Media(MediaJob {
+                    peer_id,
+                    id,
+                    at,
+                    upload,
+                    kind,
+                }));
             }
             Command::MarkRead { peer_id, ids } => {
                 if ids.is_empty() {
@@ -744,18 +878,31 @@ impl Actor {
                     });
                     return;
                 }
-                let users = if query.starts_with("U-") {
-                    self.client
-                        .user_by_id(&query)
-                        .await
-                        .map(|u| vec![u])
-                        .unwrap_or_default()
-                } else {
-                    self.client.search_users(&query).await.unwrap_or_default()
-                };
-                self.emit(Event::SearchResults { query, users });
+                self.spawn_bg(move |client, bg| async move {
+                    let users = if query.starts_with("U-") {
+                        client
+                            .user_by_id(&query)
+                            .await
+                            .map(|user| vec![user])
+                            .unwrap_or_default()
+                    } else {
+                        client.search_users(&query).await.unwrap_or_default()
+                    };
+                    bg.finish(move |actor| actor.emit(Event::SearchResults { query, users }));
+                });
             }
-            Command::RefreshStats => self.refresh_stats().await,
+            Command::RefreshStats => {
+                self.spawn_bg(|client, bg| async move {
+                    if let Ok(stats) = client.online_stats().await {
+                        bg.finish(move |actor| {
+                            actor.emit(Event::Telemetry {
+                                users: stats.users,
+                                sessions: stats.sessions,
+                            })
+                        });
+                    }
+                });
+            }
             Command::UpdateProfile {
                 tagline,
                 description,
@@ -799,43 +946,61 @@ impl Actor {
                 }
             }
             Command::LoadUserWorlds { seq, user_id } => {
-                let search = WorldSearch {
-                    count: 8,
-                    owner_id: Some(user_id.clone()),
-                    ..WorldSearch::default()
-                };
-                match self.client.search_worlds(&search).await {
-                    Ok(response) => self.emit(Event::UserWorlds {
-                        seq,
-                        user_id,
-                        records: response.records,
-                    }),
-                    Err(error) if is_auth_error(&error) => self.clear_session(),
-                    Err(error) => self.emit(Event::UserWorldsFailed {
-                        seq,
-                        user_id,
-                        error,
-                    }),
-                }
+                self.spawn_bg(move |client, bg| async move {
+                    let search = WorldSearch {
+                        count: 8,
+                        owner_id: Some(user_id.clone()),
+                        ..WorldSearch::default()
+                    };
+                    match client.search_worlds(&search).await {
+                        Ok(response) => bg.finish(move |actor| {
+                            actor.emit(Event::UserWorlds {
+                                seq,
+                                user_id,
+                                records: response.records,
+                            })
+                        }),
+                        Err(error) if is_auth_error(&error) => {
+                            bg.finish(|actor| actor.clear_session())
+                        }
+                        Err(error) => bg.finish(move |actor| {
+                            actor.emit(Event::UserWorldsFailed {
+                                seq,
+                                user_id,
+                                error,
+                            })
+                        }),
+                    }
+                });
             }
             Command::LoadInventory { owner, path } => {
-                match self.client.records_for(&owner, Some(&path)).await {
-                    Ok(records) => self.emit(Event::Inventory {
-                        owner,
-                        path,
-                        records,
-                    }),
-                    Err(error) if is_auth_error(&error) => self.clear_session(),
-                    Err(error) => self.emit(Event::InventoryFailed { path, error }),
-                }
+                self.spawn_bg(move |client, bg| async move {
+                    match client.records_for(&owner, Some(&path)).await {
+                        Ok(records) => bg.finish(move |actor| {
+                            actor.emit(Event::Inventory {
+                                owner,
+                                path,
+                                records,
+                            })
+                        }),
+                        Err(error) if is_auth_error(&error) => {
+                            bg.finish(|actor| actor.clear_session())
+                        }
+                        Err(error) => bg.finish(move |actor| {
+                            actor.emit(Event::InventoryFailed { path, error })
+                        }),
+                    }
+                });
             }
             Command::OpenInventoryLink { owner, target } => {
-                self.open_inventory_link(owner, target).await;
+                self.spawn_bg(move |client, bg| open_inventory_link(client, bg, owner, target));
             }
             Command::RefreshStorage => {
-                if let Ok(storage) = self.client.storage().await {
-                    self.emit(Event::InventoryStorage(storage));
-                }
+                self.spawn_bg(|client, bg| async move {
+                    if let Ok(storage) = client.storage().await {
+                        bg.finish(move |actor| actor.emit(Event::InventoryStorage(storage)));
+                    }
+                });
             }
             Command::CreateFolder { path, name } => {
                 let Some(me) = self.me.clone() else {
@@ -860,7 +1025,7 @@ impl Actor {
                 Err(error) => self.emit(Event::InventoryFailed { path, error }),
             },
             Command::UploadInventory { path, local } => {
-                self.upload_inventory(path, local).await;
+                self.enqueue_upload(UploadJob::Inventory(InventoryJob { path, local }));
             }
             Command::PasteInventoryLink { path, uri } => {
                 self.paste_inventory_link(path, uri).await;
@@ -869,60 +1034,124 @@ impl Actor {
                 seq,
                 search,
                 append,
-            } => match self.client.search_worlds(&search).await {
-                Ok(response) => self.emit(Event::Worlds {
-                    seq,
-                    records: response.records,
-                    has_more_results: response.has_more_results,
-                    append,
-                }),
-                Err(error) if is_auth_error(&error) => self.clear_session(),
-                Err(error) => self.emit(Event::WorldsFailed { seq, error }),
-            },
-            Command::LoadMyWorlds { seq } => match self.client.records(None).await {
-                Ok(records) => {
-                    let records = records
-                        .into_iter()
-                        .filter(|record| record.kind() == RecordKind::World && !record.is_deleted)
-                        .collect();
-                    self.emit(Event::MyWorlds { seq, records });
-                }
-                Err(error) if is_auth_error(&error) => self.clear_session(),
-                Err(error) => self.emit(Event::WorldsFailed { seq, error }),
-            },
-            Command::LoadGroupWorlds { seq } => match fetch_group_worlds(self.client.clone()).await
-            {
-                Ok(records) => self.emit(Event::Worlds {
-                    seq,
-                    records,
-                    has_more_results: false,
-                    append: false,
-                }),
-                Err(error) if is_auth_error(&error) => self.clear_session(),
-                Err(error) => self.emit(Event::WorldsFailed { seq, error }),
-            },
-            Command::LoadWorldDetail { seq, owner, id } => {
-                match self.client.record_for(&owner, &id).await {
-                    Ok(record) => self.emit(Event::WorldDetail { seq, record }),
-                    Err(error) if is_auth_error(&error) => self.clear_session(),
-                    Err(error) => self.emit(Event::WorldDetailFailed { seq, error }),
-                }
+            } => {
+                self.spawn_bg(move |client, bg| async move {
+                    match client.search_worlds(&search).await {
+                        Ok(response) => bg.finish(move |actor| {
+                            actor.emit(Event::Worlds {
+                                seq,
+                                records: response.records,
+                                has_more_results: response.has_more_results,
+                                append,
+                            })
+                        }),
+                        Err(error) if is_auth_error(&error) => {
+                            bg.finish(|actor| actor.clear_session())
+                        }
+                        Err(error) => {
+                            bg.finish(move |actor| actor.emit(Event::WorldsFailed { seq, error }))
+                        }
+                    }
+                });
             }
-            Command::LoadSessions { seq, query } => match self.client.sessions(&query).await {
-                Ok(sessions) => self.emit(Event::Sessions { seq, sessions }),
-                Err(error) if is_auth_error(&error) => self.clear_session(),
-                Err(error) => self.emit(Event::SessionsFailed { seq, error }),
-            },
-            Command::LoadSession { seq, id } => match self.client.session(&id).await {
-                Ok(session) => self.emit(Event::SessionDetail { seq, session }),
-                Err(error) if is_auth_error(&error) => self.clear_session(),
-                Err(error) => self.emit(Event::SessionDetailFailed { seq, error }),
-            },
+            Command::LoadMyWorlds { seq } => {
+                self.spawn_bg(move |client, bg| async move {
+                    match client.records(None).await {
+                        Ok(records) => {
+                            let records = records
+                                .into_iter()
+                                .filter(|record| {
+                                    record.kind() == RecordKind::World && !record.is_deleted
+                                })
+                                .collect();
+                            bg.finish(move |actor| actor.emit(Event::MyWorlds { seq, records }));
+                        }
+                        Err(error) if is_auth_error(&error) => {
+                            bg.finish(|actor| actor.clear_session())
+                        }
+                        Err(error) => {
+                            bg.finish(move |actor| actor.emit(Event::WorldsFailed { seq, error }))
+                        }
+                    }
+                });
+            }
+            Command::LoadGroupWorlds { seq } => {
+                self.spawn_bg(move |client, bg| async move {
+                    match fetch_group_worlds(client).await {
+                        Ok(records) => bg.finish(move |actor| {
+                            actor.emit(Event::Worlds {
+                                seq,
+                                records,
+                                has_more_results: false,
+                                append: false,
+                            })
+                        }),
+                        Err(error) if is_auth_error(&error) => {
+                            bg.finish(|actor| actor.clear_session())
+                        }
+                        Err(error) => {
+                            bg.finish(move |actor| actor.emit(Event::WorldsFailed { seq, error }))
+                        }
+                    }
+                });
+            }
+            Command::LoadWorldDetail { seq, owner, id } => {
+                self.spawn_bg(move |client, bg| async move {
+                    match client.record_for(&owner, &id).await {
+                        Ok(record) => {
+                            bg.finish(move |actor| actor.emit(Event::WorldDetail { seq, record }))
+                        }
+                        Err(error) if is_auth_error(&error) => {
+                            bg.finish(|actor| actor.clear_session())
+                        }
+                        Err(error) => bg.finish(move |actor| {
+                            actor.emit(Event::WorldDetailFailed { seq, error })
+                        }),
+                    }
+                });
+            }
+            Command::LoadSessions { seq, query } => {
+                self.spawn_bg(move |client, bg| async move {
+                    match client.sessions(&query).await {
+                        Ok(sessions) => {
+                            bg.finish(move |actor| actor.emit(Event::Sessions { seq, sessions }))
+                        }
+                        Err(error) if is_auth_error(&error) => {
+                            bg.finish(|actor| actor.clear_session())
+                        }
+                        Err(error) => {
+                            bg.finish(move |actor| actor.emit(Event::SessionsFailed { seq, error }))
+                        }
+                    }
+                });
+            }
+            Command::LoadSession { seq, id } => {
+                self.spawn_bg(move |client, bg| async move {
+                    match client.session(&id).await {
+                        Ok(session) => bg
+                            .finish(move |actor| actor.emit(Event::SessionDetail { seq, session })),
+                        Err(error) if is_auth_error(&error) => {
+                            bg.finish(|actor| actor.clear_session())
+                        }
+                        Err(error) => bg.finish(move |actor| {
+                            actor.emit(Event::SessionDetailFailed { seq, error })
+                        }),
+                    }
+                });
+            }
             Command::LoadServerStatus { seq } => {
-                match fetch_server_status(self.client.clone()).await {
-                    Ok(status) => self.emit(Event::ServerStatus { seq, status }),
-                    Err(error) => self.emit(Event::ServerStatusFailed { seq, error }),
-                }
+                let client = self.client.clone();
+                let tx = self.internal_tx.clone();
+                tokio::spawn(async move {
+                    let result = fetch_server_status(client).await;
+                    let _ = tx.send(Internal::Apply {
+                        generation: None,
+                        apply: Box::new(move |actor| match result {
+                            Ok(status) => actor.emit(Event::ServerStatus { seq, status }),
+                            Err(error) => actor.emit(Event::ServerStatusFailed { seq, error }),
+                        }),
+                    });
+                });
             }
             Command::Ping => {
                 if let Some(hub) = &self.hub {
@@ -990,6 +1219,8 @@ impl Actor {
     }
 
     fn clear_session(&mut self) {
+        self.advance_generation();
+        self.reset_offload();
         self.client.set_auth(None);
         self.auth = None;
         self.me = None;
@@ -1141,68 +1372,105 @@ impl Actor {
         }
     }
 
-    async fn open_inventory_link(&mut self, owner: String, target: String) {
-        let mut guard = LinkGuard::new();
-        let mut owner = owner;
-        let mut target = target;
-        loop {
-            if target.starts_with("R-") {
-                if let Err(message) = guard.begin(&owner, &target) {
-                    self.emit(Event::InventoryFailed {
-                        path: target,
-                        error: ApiError::Local(message),
+    fn enqueue_upload(&mut self, job: UploadJob) {
+        self.upload_queue.push_back(job);
+        self.start_next_upload();
+    }
+
+    fn start_next_upload(&mut self) {
+        if self.upload_active {
+            return;
+        }
+        while let Some(job) = self.upload_queue.pop_front() {
+            match job {
+                UploadJob::Media(job) => {
+                    if !self.hub_connected {
+                        self.emit(Event::MediaFailed {
+                            id: job.id,
+                            error: "Not connected".into(),
+                        });
+                        continue;
+                    }
+                    let Some(me) = self.me.clone() else {
+                        self.emit(Event::MediaFailed {
+                            id: job.id,
+                            error: "Not signed in".into(),
+                        });
+                        continue;
+                    };
+                    let bg = self.bg();
+                    if bg.cancelled() {
+                        continue;
+                    }
+                    self.upload_active = true;
+                    let client = self.client.clone();
+                    tokio::spawn(async move {
+                        run_media_upload(&client, &bg, job, me).await;
                     });
                     return;
                 }
-                match self.client.record_for(&owner, &target).await {
-                    Ok(record) => {
-                        if record.is_link() {
-                            if let Some(uri) = record.asset_uri.as_deref() {
-                                if let Some((next_owner, next_target)) = parse_resrec(uri) {
-                                    owner = next_owner;
-                                    target = next_target;
-                                    continue;
-                                }
-                            }
+                UploadJob::Inventory(job) => {
+                    let Some(me) = self.me.clone() else {
+                        continue;
+                    };
+                    let bg = self.bg();
+                    if bg.cancelled() {
+                        continue;
+                    }
+                    self.upload_active = true;
+                    let client = self.client.clone();
+                    let uid = self.uid.clone();
+                    let InventoryJob { path, local } = job;
+                    tokio::spawn(async move {
+                        let result =
+                            run_inventory_upload(&client, &bg, &path, local, me, uid).await;
+                        if let Some(result) = result {
+                            bg.finish(move |actor| actor.finish_inventory_upload(path, result));
                         }
-                        let parent = record.path.unwrap_or_default();
-                        let path = if parent.is_empty() {
-                            record.name.clone()
-                        } else {
-                            format!("{parent}\\{}", record.name)
-                        };
-                        self.emit(Event::InventoryLink {
-                            owner,
-                            owner_name: record.owner_name.unwrap_or_default(),
-                            path,
-                            label: record.name,
-                        });
-                        return;
-                    }
-                    Err(error) if is_auth_error(&error) => {
-                        self.clear_session();
-                        return;
-                    }
-                    Err(error) => {
-                        self.emit(Event::InventoryFailed {
-                            path: target,
-                            error,
-                        });
-                        return;
-                    }
+                    });
+                    return;
                 }
-            } else {
-                let path = target.replace('/', "\\");
-                let label = path.rsplit('\\').next().unwrap_or(&path).to_string();
-                self.emit(Event::InventoryLink {
-                    owner,
-                    owner_name: String::new(),
-                    path,
-                    label,
-                });
-                return;
             }
         }
+    }
+
+    async fn finish_media_ready(&mut self, outcome: MediaOutcome) {
+        match outcome {
+            MediaOutcome::Ready {
+                id,
+                payload,
+                thumbnail,
+            } => {
+                let sent = match self.hub.clone() {
+                    Some(hub) => hub.send_confirmed("SendMessage", vec![payload]).await,
+                    None => false,
+                };
+                if sent {
+                    self.emit(Event::MediaSent { id, thumbnail });
+                } else {
+                    self.emit(Event::MediaFailed {
+                        id,
+                        error: "The hub rejected the message".into(),
+                    });
+                }
+            }
+            MediaOutcome::Failed { id, error } => self.fail_media(&id, error),
+        }
+        self.upload_active = false;
+        self.start_next_upload();
+    }
+
+    fn finish_inventory_upload(&mut self, path: String, result: Result<Record, ApiError>) {
+        match result {
+            Ok(record) => self.emit(Event::InventoryUploaded { path, record }),
+            Err(error) if is_auth_error(&error) => {
+                self.clear_session();
+                return;
+            }
+            Err(error) => self.emit(Event::InventoryFailed { path, error }),
+        }
+        self.upload_active = false;
+        self.start_next_upload();
     }
 
     async fn paste_inventory_link(&mut self, path: String, uri: String) {
@@ -1254,140 +1522,6 @@ impl Actor {
             }
         };
         match self.client.save_record(&record).await {
-            Ok(record) => self.emit(Event::InventoryUploaded { path, record }),
-            Err(error) if is_auth_error(&error) => self.clear_session(),
-            Err(error) => self.emit(Event::InventoryFailed { path, error }),
-        }
-    }
-
-    async fn upload_inventory(&mut self, path: String, local: PathBuf) {
-        let Some(me) = self.me.clone() else {
-            return;
-        };
-        let filename = local
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("upload")
-            .to_string();
-        let _ = self.events.send(Event::InventoryProgress {
-            path: path.clone(),
-            stage: UploadStage::Reading,
-            done: 0,
-            total: 1,
-        });
-        if let Ok(metadata) = tokio::fs::metadata(&local).await {
-            if metadata.len() > crate::inventory::MAX_UPLOAD_BYTES as u64 {
-                self.emit(Event::InventoryFailed {
-                    path,
-                    error: ApiError::Local(UPLOAD_TOO_LARGE.into()),
-                });
-                return;
-            }
-        }
-        let data = match read_bounded(&local).await {
-            Ok(data) if data.len() > crate::inventory::MAX_UPLOAD_BYTES => {
-                self.emit(Event::InventoryFailed {
-                    path,
-                    error: ApiError::Local(UPLOAD_TOO_LARGE.into()),
-                });
-                return;
-            }
-            Ok(data) => data,
-            Err(error) => {
-                self.emit(Event::InventoryFailed {
-                    path,
-                    error: ApiError::Local(format!("Could not read {filename}: {error}")),
-                });
-                return;
-            }
-        };
-        let mime = crate::inventory::mime_for(&filename);
-        let prepare_me = me;
-        let prepare_uid = self.uid.clone();
-        let prepare_path = path.clone();
-        let prepare_filename = filename.clone();
-        let upload = tokio::task::spawn_blocking(move || {
-            crate::inventory::prepare_upload(
-                &prepare_me,
-                &prepare_uid,
-                &prepare_path,
-                &prepare_filename,
-                mime,
-                data,
-            )
-        })
-        .await;
-        let upload = match upload {
-            Ok(Ok(upload)) => upload,
-            Ok(Err(detail)) => {
-                self.emit(Event::InventoryFailed {
-                    path,
-                    error: ApiError::Local(detail),
-                });
-                return;
-            }
-            Err(error) => {
-                self.emit(Event::InventoryFailed {
-                    path,
-                    error: ApiError::Local(format!("Could not prepare {filename}: {error}")),
-                });
-                return;
-            }
-        };
-
-        let _ = self.events.send(Event::InventoryProgress {
-            path: path.clone(),
-            stage: UploadStage::Preprocessing,
-            done: 0,
-            total: upload.assets.len() as u64,
-        });
-        let diffs = match self.client.preprocess_record(&upload.record).await {
-            Ok(diffs) => diffs,
-            Err(error) if is_auth_error(&error) => {
-                self.clear_session();
-                return;
-            }
-            Err(error) => {
-                self.emit(Event::InventoryFailed { path, error });
-                return;
-            }
-        };
-        let missing: Vec<_> = upload
-            .assets
-            .iter()
-            .filter(|asset| {
-                diffs
-                    .iter()
-                    .any(|diff| diff.hash == asset.hash && !diff.is_uploaded)
-            })
-            .collect();
-        let total = missing.len() as u64;
-        let mut done = 0;
-        for asset in missing {
-            let _ = self.events.send(Event::InventoryProgress {
-                path: path.clone(),
-                stage: UploadStage::Uploading,
-                done,
-                total,
-            });
-            if let Err(error) = self.client.upload_asset(&asset.hash, &asset.data).await {
-                if is_auth_error(&error) {
-                    self.clear_session();
-                } else {
-                    self.emit(Event::InventoryFailed { path, error });
-                }
-                return;
-            }
-            done += 1;
-        }
-
-        let _ = self.events.send(Event::InventoryProgress {
-            path: path.clone(),
-            stage: UploadStage::Saving,
-            done,
-            total,
-        });
-        match self.client.save_record(&upload.record).await {
             Ok(record) => self.emit(Event::InventoryUploaded { path, record }),
             Err(error) if is_auth_error(&error) => self.clear_session(),
             Err(error) => self.emit(Event::InventoryFailed { path, error }),
@@ -1453,6 +1587,302 @@ impl Actor {
             )))),
             Err(error) => self.emit(Event::Error(error)),
         }
+    }
+}
+
+async fn open_inventory_link(client: Client, bg: Bg, owner: String, target: String) {
+    let mut guard = LinkGuard::new();
+    let mut owner = owner;
+    let mut target = target;
+    loop {
+        if bg.cancelled() {
+            return;
+        }
+        if target.starts_with("R-") {
+            if let Err(message) = guard.begin(&owner, &target) {
+                bg.finish(move |actor| {
+                    actor.emit(Event::InventoryFailed {
+                        path: target,
+                        error: ApiError::Local(message),
+                    })
+                });
+                return;
+            }
+            match client.record_for(&owner, &target).await {
+                Ok(record) => {
+                    if record.is_link() {
+                        if let Some(uri) = record.asset_uri.as_deref() {
+                            if let Some((next_owner, next_target)) = parse_resrec(uri) {
+                                owner = next_owner;
+                                target = next_target;
+                                continue;
+                            }
+                        }
+                    }
+                    let parent = record.path.unwrap_or_default();
+                    let path = if parent.is_empty() {
+                        record.name.clone()
+                    } else {
+                        format!("{parent}\\{}", record.name)
+                    };
+                    bg.finish(move |actor| {
+                        actor.emit(Event::InventoryLink {
+                            owner,
+                            owner_name: record.owner_name.unwrap_or_default(),
+                            path,
+                            label: record.name,
+                        })
+                    });
+                    return;
+                }
+                Err(error) if is_auth_error(&error) => {
+                    bg.finish(|actor| actor.clear_session());
+                    return;
+                }
+                Err(error) => {
+                    bg.finish(move |actor| {
+                        actor.emit(Event::InventoryFailed {
+                            path: target,
+                            error,
+                        })
+                    });
+                    return;
+                }
+            }
+        } else {
+            let path = target.replace('/', "\\");
+            let label = path.rsplit('\\').next().unwrap_or(&path).to_string();
+            bg.finish(move |actor| {
+                actor.emit(Event::InventoryLink {
+                    owner,
+                    owner_name: String::new(),
+                    path,
+                    label,
+                })
+            });
+            return;
+        }
+    }
+}
+
+async fn run_media_upload(client: &Client, bg: &Bg, job: MediaJob, me: String) {
+    if bg.cancelled() {
+        return;
+    }
+    let MediaJob {
+        peer_id,
+        id,
+        at,
+        upload,
+        kind,
+    } = job;
+    bg.progress(Event::MediaProgress {
+        stage: UploadStage::Preprocessing,
+        done: 0,
+        total: upload.assets.len() as u64,
+    });
+    if bg.cancelled() {
+        return;
+    }
+    let diffs = match client.preprocess_record(&upload.record).await {
+        Ok(diffs) => diffs,
+        Err(error) => {
+            bg.finish_media(MediaOutcome::Failed { id, error });
+            return;
+        }
+    };
+    if bg.cancelled() {
+        return;
+    }
+    let missing: Vec<_> = upload
+        .assets
+        .iter()
+        .filter(|asset| {
+            diffs
+                .iter()
+                .any(|diff| diff.hash == asset.hash && !diff.is_uploaded)
+        })
+        .collect();
+    let total = missing.len() as u64;
+    for (index, asset) in missing.into_iter().enumerate() {
+        if bg.cancelled() {
+            return;
+        }
+        bg.progress(Event::MediaProgress {
+            stage: UploadStage::Uploading,
+            done: index as u64,
+            total,
+        });
+        if let Err(error) = client.upload_asset(&asset.hash, &asset.data).await {
+            bg.finish_media(MediaOutcome::Failed { id, error });
+            return;
+        }
+    }
+    if bg.cancelled() {
+        return;
+    }
+    bg.progress(Event::MediaProgress {
+        stage: UploadStage::Saving,
+        done: total,
+        total,
+    });
+    if let Err(error) = client.save_record(&upload.record).await {
+        bg.finish_media(MediaOutcome::Failed { id, error });
+        return;
+    }
+    if bg.cancelled() {
+        return;
+    }
+    let thumbnail = upload
+        .record
+        .image_url()
+        .or_else(|| upload.record.thumbnail_url());
+    let message_type = if kind == crate::inventory::MessageMediaKind::Voice {
+        "Sound"
+    } else {
+        "Object"
+    };
+    let content = match serde_json::to_string(&upload.record) {
+        Ok(content) => content,
+        Err(error) => {
+            bg.finish_media(MediaOutcome::Failed {
+                id,
+                error: ApiError::Local(error.to_string()),
+            });
+            return;
+        }
+    };
+    let payload = json!({
+        "id": id,
+        "ownerId": me,
+        "senderId": me,
+        "recipientId": peer_id,
+        "messageType": message_type,
+        "content": content,
+        "sendTime": at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "lastUpdateTime": at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    });
+    bg.finish_media(MediaOutcome::Ready {
+        id,
+        payload,
+        thumbnail,
+    });
+}
+
+async fn run_inventory_upload(
+    client: &Client,
+    bg: &Bg,
+    path: &str,
+    local: PathBuf,
+    me: String,
+    uid: String,
+) -> Option<Result<Record, ApiError>> {
+    let filename = local
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("upload")
+        .to_string();
+    bg.progress(Event::InventoryProgress {
+        path: path.to_string(),
+        stage: UploadStage::Reading,
+        done: 0,
+        total: 1,
+    });
+    if bg.cancelled() {
+        return None;
+    }
+    if let Ok(metadata) = tokio::fs::metadata(&local).await {
+        if metadata.len() > crate::inventory::MAX_UPLOAD_BYTES as u64 {
+            return Some(Err(ApiError::Local(UPLOAD_TOO_LARGE.into())));
+        }
+    }
+    if bg.cancelled() {
+        return None;
+    }
+    let data = match read_bounded(&local).await {
+        Ok(data) if data.len() > crate::inventory::MAX_UPLOAD_BYTES => {
+            return Some(Err(ApiError::Local(UPLOAD_TOO_LARGE.into())));
+        }
+        Ok(data) => data,
+        Err(error) => {
+            return Some(Err(ApiError::Local(format!(
+                "Could not read {filename}: {error}"
+            ))));
+        }
+    };
+    if bg.cancelled() {
+        return None;
+    }
+    let mime = crate::inventory::mime_for(&filename);
+    let prepare_path = path.to_string();
+    let prepare_filename = filename.clone();
+    let upload = match tokio::task::spawn_blocking(move || {
+        crate::inventory::prepare_upload(&me, &uid, &prepare_path, &prepare_filename, mime, data)
+    })
+    .await
+    {
+        Ok(Ok(upload)) => upload,
+        Ok(Err(detail)) => return Some(Err(ApiError::Local(detail))),
+        Err(error) => {
+            return Some(Err(ApiError::Local(format!(
+                "Could not prepare {filename}: {error}"
+            ))));
+        }
+    };
+    if bg.cancelled() {
+        return None;
+    }
+    bg.progress(Event::InventoryProgress {
+        path: path.to_string(),
+        stage: UploadStage::Preprocessing,
+        done: 0,
+        total: upload.assets.len() as u64,
+    });
+    let diffs = match client.preprocess_record(&upload.record).await {
+        Ok(diffs) => diffs,
+        Err(error) => return Some(Err(error)),
+    };
+    if bg.cancelled() {
+        return None;
+    }
+    let missing: Vec<_> = upload
+        .assets
+        .iter()
+        .filter(|asset| {
+            diffs
+                .iter()
+                .any(|diff| diff.hash == asset.hash && !diff.is_uploaded)
+        })
+        .collect();
+    let total = missing.len() as u64;
+    let mut done = 0;
+    for asset in missing {
+        if bg.cancelled() {
+            return None;
+        }
+        bg.progress(Event::InventoryProgress {
+            path: path.to_string(),
+            stage: UploadStage::Uploading,
+            done,
+            total,
+        });
+        if let Err(error) = client.upload_asset(&asset.hash, &asset.data).await {
+            return Some(Err(error));
+        }
+        done += 1;
+    }
+    if bg.cancelled() {
+        return None;
+    }
+    bg.progress(Event::InventoryProgress {
+        path: path.to_string(),
+        stage: UploadStage::Saving,
+        done,
+        total,
+    });
+    match client.save_record(&upload.record).await {
+        Ok(record) => Some(Ok(record)),
+        Err(error) => Some(Err(error)),
     }
 }
 
@@ -1763,6 +2193,60 @@ mod tests {
         let status = build_server_status(None, None, None, news).expect("news is enough");
         assert_eq!(status.news.len(), 1);
         assert_eq!(status.news[0].title, "Update");
+    }
+
+    #[test]
+    fn generation_bumps_and_cancels_background_tasks() {
+        let counter = AtomicU64::new(0);
+        assert_eq!(bump_generation(&counter), 1);
+        assert_eq!(bump_generation(&counter), 2);
+        let shared = Arc::new(AtomicU64::new(2));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let current = Bg {
+            generation: 2,
+            counter: shared.clone(),
+            tx: tx.clone(),
+        };
+        assert!(!current.cancelled());
+        let stale = Bg {
+            generation: 1,
+            counter: shared,
+            tx,
+        };
+        assert!(stale.cancelled());
+    }
+
+    #[tokio::test]
+    async fn bg_progress_and_finish_are_gated_by_generation() {
+        let counter = Arc::new(AtomicU64::new(1));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let bg = Bg {
+            generation: 1,
+            counter: counter.clone(),
+            tx: tx.clone(),
+        };
+        bg.progress(Event::ContactsDone);
+        match rx.recv().await.expect("progress") {
+            Internal::Event {
+                generation: Some(1),
+                event: Event::ContactsDone,
+            } => {}
+            _ => panic!("unexpected internal message"),
+        }
+        bg.finish(|_actor| {});
+        match rx.recv().await.expect("finish") {
+            Internal::Apply {
+                generation: Some(1),
+                ..
+            } => {}
+            _ => panic!("unexpected internal message"),
+        }
+        counter.store(2, Ordering::Release);
+        bg.progress(Event::ContactsDone);
+        bg.finish(|_actor| {});
+        drop(bg);
+        drop(tx);
+        assert!(rx.recv().await.is_none());
     }
 
     #[test]
