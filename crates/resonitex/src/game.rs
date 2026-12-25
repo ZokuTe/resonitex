@@ -5,10 +5,11 @@
 //! and by parsing the paths Resonite writes at the top of its own log. Nothing
 //! here writes to the game directories.
 
+use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -147,47 +148,26 @@ impl GameInfo {
 
         let mut data_dir = data_candidates().into_iter().find(|path| path.is_dir());
         let mut cache_dir = cache_candidates().into_iter().find(|path| path.is_dir());
-        let mut logs_dir = game_dir.as_ref().map(|dir| dir.join("Logs"));
-        let mut latest_log = logs_dir.as_ref().and_then(|dir| newest_log(dir));
 
         // The first lines of a regular log contain the exact paths, including
         // custom -DataPath/-CachePath/-LogsPath overrides. Prefer those.
-        if let Some(log) = latest_log.as_ref() {
-            if let Some(paths) = log_paths(log) {
-                if paths.app_path.is_some() {
-                    // AppPath is the installation directory, which is more
-                    // precise than the library guess when the game was moved.
-                    // Keep the validated directory if the logged one is absent.
-                }
-                if let Some(path) = paths.data_path.filter(|path| path.is_dir()) {
-                    data_dir = Some(path);
-                }
-                if let Some(path) = paths.cache_path.filter(|path| path.is_dir()) {
-                    cache_dir = Some(path);
-                }
-                if let Some(path) = paths.logs_path.filter(|path| path.is_dir()) {
-                    latest_log = newest_log(&path);
-                    logs_dir = Some(path);
-                }
+        let (logs_dir, latest_log, header) = resolve_logs(game_dir.as_deref());
+        if let Some(paths) = header {
+            if let Some(path) = paths.data_path.filter(|path| path.is_dir()) {
+                data_dir = Some(path);
+            }
+            if let Some(path) = paths.cache_path.filter(|path| path.is_dir()) {
+                cache_dir = Some(path);
             }
         }
 
-        // If the log derives a custom log directory, its newest file is the
-        // useful one to show.
-        if let Some(dir) = logs_dir.as_ref().filter(|dir| dir.is_dir()) {
-            latest_log = newest_log(dir).or(latest_log);
-        }
-
-        let (latest_log_modified, log_tail) = latest_log
-            .as_ref()
-            .map(|path| {
-                let modified = fs::metadata(path)
-                    .and_then(|meta| meta.modified())
-                    .ok()
-                    .map(DateTime::<Utc>::from);
-                (modified, tail(path))
-            })
-            .unwrap_or((None, String::new()));
+        let (latest_log, latest_log_modified, log_tail) = match latest_log {
+            Some((path, modified)) => {
+                let log_tail = tail(&path);
+                (Some(path), Some(DateTime::<Utc>::from(modified)), log_tail)
+            }
+            None => (None, None, String::new()),
+        };
 
         self.game_dir = game_dir;
         self.data_dir = data_dir;
@@ -274,21 +254,48 @@ fn tail(path: &Path) -> String {
     lines[lines.len().saturating_sub(120)..].join("\n")
 }
 
-fn newest_log(dir: &Path) -> Option<PathBuf> {
-    let mut newest: Option<(SystemTime, PathBuf)> = None;
+fn newest_log(dir: &Path) -> Option<(PathBuf, SystemTime)> {
+    let mut newest: Option<(PathBuf, SystemTime)> = None;
     for entry in fs::read_dir(dir).ok()?.flatten() {
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("log") {
             continue;
         }
-        let Some(modified) = entry.metadata().ok().and_then(|meta| meta.modified().ok()) else {
+        let Ok(metadata) = entry.metadata() else {
             continue;
         };
-        if newest.as_ref().is_none_or(|(seen, _)| modified > *seen) {
-            newest = Some((modified, path));
+        if !metadata.is_file() {
+            continue;
+        }
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        if newest.as_ref().is_none_or(|(_, seen)| modified > *seen) {
+            newest = Some((path, modified));
         }
     }
-    newest.map(|(_, path)| path)
+    newest
+}
+
+fn resolve_logs(
+    game_dir: Option<&Path>,
+) -> (
+    Option<PathBuf>,
+    Option<(PathBuf, SystemTime)>,
+    Option<LogPaths>,
+) {
+    let mut logs_dir = game_dir.map(|dir| dir.join("Logs"));
+    let mut latest = logs_dir.as_deref().and_then(newest_log);
+    let header = latest.as_ref().and_then(|(path, _)| log_paths(path));
+    if let Some(path) = header
+        .as_ref()
+        .and_then(|header| header.logs_path.as_deref())
+        .filter(|path| path.is_dir())
+    {
+        logs_dir = Some(path.to_path_buf());
+        latest = newest_log(path);
+    }
+    (logs_dir, latest, header)
 }
 
 fn looks_like_game_dir(dir: &Path) -> bool {
@@ -408,16 +415,131 @@ fn validate_migration_pair(source: &Path, destination: &Path) -> Result<(), Stri
     if destination.starts_with(source) || source.starts_with(destination) {
         return Err("destination must not be inside the source (or the reverse)".into());
     }
-    if destination.exists() {
-        if !destination.is_dir() {
-            return Err(format!(
-                "destination is not a directory: {}",
-                destination.display()
-            ));
+    Ok(())
+}
+
+fn resolve_source(path: &Path, label: &str) -> Result<PathBuf, String> {
+    if !path.is_dir() {
+        return Err(format!("{label} directory not found: {}", path.display()));
+    }
+    fs::canonicalize(path).map_err(|error| {
+        format!(
+            "failed to resolve {label} directory {}: {error}",
+            path.display()
+        )
+    })
+}
+
+fn resolve_destination(path: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty()
+        || path
+            .components()
+            .any(|component| component == Component::ParentDir)
+    {
+        return Err(format!(
+            "destination must not contain '..': {}",
+            path.display()
+        ));
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| format!("{}: {error}", path.display()))?
+            .join(path)
+    };
+    let mut missing: Vec<OsString> = Vec::new();
+    let mut existing = absolute.as_path();
+    let existing_metadata = loop {
+        match fs::symlink_metadata(existing) {
+            Ok(metadata) => break metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let Some(name) = existing.file_name() else {
+                    return Err(format!("{}: {error}", existing.display()));
+                };
+                missing.push(name.to_os_string());
+                let Some(parent) = existing.parent() else {
+                    return Err(format!("{}: {error}", existing.display()));
+                };
+                existing = parent;
+            }
+            Err(error) => return Err(format!("{}: {error}", existing.display())),
         }
-        non_empty_dir(destination)?;
+    };
+    if missing.is_empty() && existing_metadata.file_type().is_symlink() {
+        return Err(format!(
+            "destination must not be a symlink: {}",
+            path.display()
+        ));
+    }
+    let mut resolved =
+        fs::canonicalize(existing).map_err(|error| format!("{}: {error}", existing.display()))?;
+    for name in missing.iter().rev() {
+        resolved.push(name);
+    }
+    Ok(resolved)
+}
+
+#[derive(Debug)]
+struct ResolvedMigration {
+    data_from: PathBuf,
+    data_to: PathBuf,
+    cache_from: PathBuf,
+    cache_to: PathBuf,
+}
+
+fn validate_destination(destination: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(destination) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(format!(
+                    "destination must not be a symlink: {}",
+                    destination.display()
+                ));
+            }
+            if !metadata.is_dir() {
+                return Err(format!(
+                    "destination is not a directory: {}",
+                    destination.display()
+                ));
+            }
+            non_empty_dir(destination)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("{}: {error}", destination.display())),
     }
     Ok(())
+}
+
+fn resolve_migration(
+    data_from: &Path,
+    data_to: &Path,
+    cache_from: &Path,
+    cache_to: &Path,
+) -> Result<ResolvedMigration, String> {
+    let data_from = resolve_source(data_from, "data")?;
+    let cache_from = resolve_source(cache_from, "cache")?;
+    let data_to = resolve_destination(data_to)?;
+    let cache_to = resolve_destination(cache_to)?;
+    validate_migration_pair(&data_from, &data_to)?;
+    validate_migration_pair(&cache_from, &cache_to)?;
+    validate_destination(&data_to)?;
+    validate_destination(&cache_to)?;
+    if data_to == cache_to {
+        return Err("data and cache destinations must be different".into());
+    }
+    if data_to.starts_with(&cache_to) || cache_to.starts_with(&data_to) {
+        return Err("data and cache destinations must not be nested".into());
+    }
+    if data_to.starts_with(&cache_from) || cache_to.starts_with(&data_from) {
+        return Err("the destinations overlap the opposite source directory".into());
+    }
+    Ok(ResolvedMigration {
+        data_from,
+        data_to,
+        cache_from,
+        cache_to,
+    })
 }
 
 /// Validate a data/cache relocation without touching either directory.
@@ -427,57 +549,94 @@ pub fn validate_migration(
     cache_from: &Path,
     cache_to: &Path,
 ) -> Result<(), String> {
-    if !data_from.is_dir() {
-        return Err(format!("data directory not found: {}", data_from.display()));
-    }
-    if !cache_from.is_dir() {
-        return Err(format!(
-            "cache directory not found: {}",
-            cache_from.display()
-        ));
-    }
-    if data_to == cache_to {
-        return Err("data and cache destinations must be different".into());
-    }
-    if data_to.starts_with(cache_to) || cache_to.starts_with(data_to) {
-        return Err("data and cache destinations must not be nested".into());
-    }
-    validate_migration_pair(data_from, data_to)?;
-    validate_migration_pair(cache_from, cache_to)?;
-    if data_to.starts_with(cache_from) || cache_to.starts_with(data_from) {
-        return Err("the destinations overlap the opposite source directory".into());
-    }
-    Ok(())
+    resolve_migration(data_from, data_to, cache_from, cache_to).map(|_| ())
 }
 
 fn tree_size(path: &Path) -> Result<u64, String> {
     let mut total = 0;
     for entry in fs::read_dir(path).map_err(|error| format!("{}: {error}", path.display()))? {
         let entry = entry.map_err(|error| format!("{}: {error}", path.display()))?;
-        let meta = fs::symlink_metadata(entry.path())
-            .map_err(|error| format!("{}: {error}", entry.path().display()))?;
-        if meta.file_type().is_symlink() {
+        let entry_path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("{}: {error}", entry_path.display()))?;
+        if file_type.is_symlink() {
             return Err(format!(
                 "symlinks are not supported: {}",
-                entry.path().display()
+                entry_path.display()
             ));
         }
-        if meta.is_dir() {
-            total += tree_size(&entry.path())?;
-        } else if meta.is_file() {
-            total += meta.len();
+        if file_type.is_dir() {
+            total += tree_size(&entry_path)?;
+        } else if file_type.is_file() {
+            let metadata = entry
+                .metadata()
+                .map_err(|error| format!("{}: {error}", entry_path.display()))?;
+            total += metadata.len();
+        } else {
+            return Err(format!("unsupported file type: {}", entry_path.display()));
         }
     }
     Ok(total)
 }
 
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+const PROGRESS_FILE_STEP: u64 = 128;
+
+struct ProgressState {
+    last_emit: Option<Instant>,
+    files_since_emit: u64,
+    last_label: String,
+}
+
+impl ProgressState {
+    fn new() -> Self {
+        Self {
+            last_emit: None,
+            files_since_emit: 0,
+            last_label: String::new(),
+        }
+    }
+
+    fn record_file(
+        &mut self,
+        path: &Path,
+        copied: u64,
+        total: u64,
+        progress: &mut dyn FnMut(MigrationProgress),
+    ) {
+        self.files_since_emit += 1;
+        let now = Instant::now();
+        let should_emit = match self.last_emit {
+            None => true,
+            Some(last) => {
+                self.files_since_emit >= PROGRESS_FILE_STEP
+                    || now.duration_since(last) >= PROGRESS_INTERVAL
+            }
+        };
+        if should_emit {
+            self.last_label = path_string(path);
+            progress(MigrationProgress {
+                label: self.last_label.clone(),
+                copied,
+                total,
+            });
+            self.files_since_emit = 0;
+            self.last_emit = Some(now);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn copy_tree(
     source: &Path,
     destination: &Path,
     total: u64,
     copied: &mut u64,
     files: &mut u64,
-    progress: &mut impl FnMut(MigrationProgress),
+    progress_state: &mut ProgressState,
+    progress: &mut dyn FnMut(MigrationProgress),
+    copy_file: &mut dyn FnMut(&Path, &Path) -> io::Result<u64>,
 ) -> Result<(), String> {
     fs::create_dir_all(destination)
         .map_err(|error| format!("{}: {error}", destination.display()))?;
@@ -485,36 +644,168 @@ fn copy_tree(
         let entry = entry.map_err(|error| format!("{}: {error}", source.display()))?;
         let from = entry.path();
         let to = destination.join(entry.file_name());
-        let meta =
-            fs::symlink_metadata(&from).map_err(|error| format!("{}: {error}", from.display()))?;
-        if meta.file_type().is_symlink() {
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("{}: {error}", from.display()))?;
+        if file_type.is_symlink() {
             return Err(format!("symlinks are not supported: {}", from.display()));
         }
-        if meta.is_dir() {
-            copy_tree(&from, &to, total, copied, files, progress)?;
-        } else if meta.is_file() {
-            if let Some(parent) = to.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|error| format!("{}: {error}", parent.display()))?;
-            }
-            fs::copy(&from, &to)
-                .map_err(|error| format!("{} → {}: {error}", from.display(), to.display()))?;
-            *copied += meta.len();
-            *files += 1;
-            progress(MigrationProgress {
-                label: path_string(&from),
-                copied: *copied,
+        if file_type.is_dir() {
+            copy_tree(
+                &from,
+                &to,
                 total,
-            });
+                copied,
+                files,
+                progress_state,
+                progress,
+                copy_file,
+            )?;
+        } else if file_type.is_file() {
+            let written = copy_file(&from, &to)
+                .map_err(|error| format!("{} → {}: {error}", from.display(), to.display()))?;
+            *copied += written;
+            *files += 1;
+            progress_state.record_file(&from, *copied, total, progress);
+        } else {
+            return Err(format!("unsupported file type: {}", from.display()));
         }
     }
     Ok(())
+}
+
+fn create_staging(destination: &Path) -> Result<PathBuf, String> {
+    let name = destination
+        .file_name()
+        .ok_or_else(|| format!("invalid destination: {}", destination.display()))?;
+    let parent = destination
+        .parent()
+        .ok_or_else(|| format!("invalid destination: {}", destination.display()))?;
+    fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+    let mut staging_name = name.to_os_string();
+    staging_name.push(format!(".resonitex-staging-{}", uuid::Uuid::new_v4()));
+    let staging = parent.join(staging_name);
+    fs::create_dir(&staging).map_err(|error| format!("{}: {error}", staging.display()))?;
+    Ok(staging)
+}
+
+fn promote(
+    staging: &Path,
+    destination: &Path,
+    pre_existed: bool,
+    rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+) -> Result<(), String> {
+    if pre_existed {
+        fs::remove_dir(destination)
+            .map_err(|error| format!("{}: {error}", destination.display()))?;
+    }
+    if let Err(error) = rename(staging, destination) {
+        if pre_existed {
+            let _ = fs::create_dir_all(destination);
+        }
+        return Err(format!(
+            "{} → {}: {error}",
+            staging.display(),
+            destination.display()
+        ));
+    }
+    Ok(())
+}
+
+fn migrate_directories_impl(
+    data_from: &Path,
+    data_to: &Path,
+    cache_from: &Path,
+    cache_to: &Path,
+    progress: &mut dyn FnMut(MigrationProgress),
+    copy_file: &mut dyn FnMut(&Path, &Path) -> io::Result<u64>,
+    rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+) -> Result<MigrationReport, String> {
+    let migration = resolve_migration(data_from, data_to, cache_from, cache_to)?;
+    let total = tree_size(&migration.data_from)? + tree_size(&migration.cache_from)?;
+    let data_pre_existed = migration.data_to.is_dir();
+    let cache_pre_existed = migration.cache_to.is_dir();
+
+    let data_staging = create_staging(&migration.data_to)?;
+    let cache_staging = match create_staging(&migration.cache_to) {
+        Ok(staging) => staging,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&data_staging);
+            return Err(error);
+        }
+    };
+
+    let mut report = MigrationReport::default();
+    let mut copied = 0;
+    let mut progress_state = ProgressState::new();
+    let mut copy_result = copy_tree(
+        &migration.data_from,
+        &data_staging,
+        total,
+        &mut copied,
+        &mut report.files,
+        &mut progress_state,
+        &mut *progress,
+        &mut *copy_file,
+    );
+    if copy_result.is_ok() {
+        copy_result = copy_tree(
+            &migration.cache_from,
+            &cache_staging,
+            total,
+            &mut copied,
+            &mut report.files,
+            &mut progress_state,
+            &mut *progress,
+            &mut *copy_file,
+        );
+    }
+    if let Err(error) = copy_result {
+        let _ = fs::remove_dir_all(&data_staging);
+        let _ = fs::remove_dir_all(&cache_staging);
+        return Err(error);
+    }
+
+    if let Err(error) = promote(&data_staging, &migration.data_to, data_pre_existed, rename) {
+        let _ = fs::remove_dir_all(&data_staging);
+        let _ = fs::remove_dir_all(&cache_staging);
+        return Err(error);
+    }
+    if let Err(error) = promote(
+        &cache_staging,
+        &migration.cache_to,
+        cache_pre_existed,
+        rename,
+    ) {
+        let _ = fs::remove_dir_all(&migration.data_to);
+        if data_pre_existed {
+            let _ = fs::create_dir_all(&migration.data_to);
+        }
+        let _ = fs::remove_dir_all(&data_staging);
+        let _ = fs::remove_dir_all(&cache_staging);
+        return Err(error);
+    }
+
+    report.bytes = copied;
+    if report.files > 0 {
+        progress(MigrationProgress {
+            label: progress_state.last_label,
+            copied: report.bytes,
+            total,
+        });
+    }
+    Ok(report)
 }
 
 /// Copy the current data and cache directories to new locations.
 ///
 /// This deliberately does not remove the originals: the user can verify the
 /// copy first. Both source directories are read-only during this operation.
+/// Copies are staged in hidden sibling directories named
+/// `<destination>.resonitex-staging-<uuid>` and promoted only after both trees
+/// finish copying. A crash can leave those hidden staging siblings behind;
+/// they are not cleaned up automatically on the next run, while the
+/// destinations stay untouched until promotion.
 pub fn migrate_directories(
     data_from: &Path,
     data_to: &Path,
@@ -522,28 +813,15 @@ pub fn migrate_directories(
     cache_to: &Path,
     mut progress: impl FnMut(MigrationProgress),
 ) -> Result<MigrationReport, String> {
-    validate_migration(data_from, data_to, cache_from, cache_to)?;
-    let total = tree_size(data_from)? + tree_size(cache_from)?;
-    let mut report = MigrationReport::default();
-    let mut copied = 0;
-    copy_tree(
+    migrate_directories_impl(
         data_from,
         data_to,
-        total,
-        &mut copied,
-        &mut report.files,
-        &mut progress,
-    )?;
-    copy_tree(
         cache_from,
         cache_to,
-        total,
-        &mut copied,
-        &mut report.files,
         &mut progress,
-    )?;
-    report.bytes = copied;
-    Ok(report)
+        &mut |from, to| fs::copy(from, to),
+        &mut |from, to| fs::rename(from, to),
+    )
 }
 
 #[cfg(test)]
@@ -635,6 +913,341 @@ mod tests {
         assert!(data_from.is_dir());
         assert!(cache_from.is_dir());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn temp_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "resonitex-game-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn set_modified(path: &Path, modified: SystemTime) {
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
+
+    fn staging_entries(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name.contains(".resonitex-staging-"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn newest_log_picks_the_newest_regular_log_file() {
+        let root = temp_root("newest-log");
+        let log_dir = root.join("Logs");
+        fs::create_dir_all(&log_dir).unwrap();
+        let older = log_dir.join("older.log");
+        let newer = log_dir.join("newer.log");
+        fs::write(&older, b"old").unwrap();
+        fs::write(&newer, b"new").unwrap();
+        fs::write(log_dir.join("recent.txt"), b"ignore").unwrap();
+        fs::create_dir_all(log_dir.join("folder.log")).unwrap();
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        set_modified(&older, base);
+        set_modified(&newer, base + Duration::from_secs(10));
+
+        let (path, modified) = newest_log(&log_dir).unwrap();
+        assert_eq!(path, newer);
+        assert_eq!(modified, base + Duration::from_secs(10));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn resolve_logs_prefers_an_existing_header_logs_override() {
+        let root = temp_root("resolve-logs");
+        let game = root.join("game");
+        let logs = game.join("Logs");
+        let custom = root.join("custom");
+        fs::create_dir_all(&logs).unwrap();
+        fs::create_dir_all(&custom).unwrap();
+        fs::write(
+            logs.join("game.log"),
+            format!("LogsPath: {}\n", custom.display()),
+        )
+        .unwrap();
+        let custom_log = custom.join("custom.log");
+        fs::write(&custom_log, b"custom").unwrap();
+
+        let (logs_dir, latest, header) = resolve_logs(Some(&game));
+        assert_eq!(logs_dir, Some(custom.clone()));
+        assert_eq!(latest.map(|(path, _)| path), Some(custom_log));
+        let header = header.expect("header");
+        assert_eq!(header.logs_path, Some(custom));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn resolve_logs_uses_an_empty_custom_log_directory() {
+        let root = temp_root("resolve-logs-empty");
+        let game = root.join("game");
+        let logs = game.join("Logs");
+        let custom = root.join("custom");
+        fs::create_dir_all(&logs).unwrap();
+        fs::create_dir_all(&custom).unwrap();
+        fs::write(
+            logs.join("game.log"),
+            format!("LogsPath: {}\n", custom.display()),
+        )
+        .unwrap();
+
+        let (logs_dir, latest, header) = resolve_logs(Some(&game));
+        assert_eq!(logs_dir, Some(custom.clone()));
+        assert!(latest.is_none());
+        let header = header.expect("header");
+        assert_eq!(header.logs_path, Some(custom));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn resolve_logs_falls_back_to_the_game_logs_directory() {
+        let root = temp_root("resolve-logs-default");
+        let game = root.join("game");
+        let logs = game.join("Logs");
+        fs::create_dir_all(&logs).unwrap();
+        let log = logs.join("game.log");
+        fs::write(&log, "DataPath: /somewhere/Data\n").unwrap();
+
+        let (logs_dir, latest, header) = resolve_logs(Some(&game));
+        assert_eq!(logs_dir, Some(logs));
+        assert_eq!(latest.map(|(path, _)| path), Some(log));
+        let header = header.expect("header");
+        assert!(header.logs_path.is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn resolve_logs_without_a_game_directory_returns_nothing() {
+        assert_eq!(resolve_logs(None), (None, None, None));
+    }
+
+    #[test]
+    fn migration_rejects_parent_dir_destinations() {
+        let root = migration_case();
+        let data_from = root.join("old/Data");
+        let cache_from = root.join("old/Cache");
+        let error = validate_migration(
+            &data_from,
+            &root.join("new/../escaped/Data"),
+            &cache_from,
+            &root.join("new/Cache"),
+        )
+        .unwrap_err();
+        assert!(error.contains("must not contain '..'"));
+        assert!(!root.join("escaped").exists());
+        let error = validate_migration(
+            &data_from,
+            &root.join("new/Data"),
+            &cache_from,
+            &root.join("new/../escaped/Cache"),
+        )
+        .unwrap_err();
+        assert!(error.contains("must not contain '..'"));
+        assert!(!root.join("escaped").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migration_rejects_a_symlinked_destination_overlap() {
+        use std::os::unix::fs::symlink;
+        let root = migration_case();
+        let link = root.join("link");
+        symlink(root.join("old/Data"), &link).unwrap();
+        let data_from = root.join("old/Data");
+        let cache_from = root.join("old/Cache");
+        let data_to = link.join("new");
+        let cache_to = root.join("new/Cache");
+        let error = validate_migration(&data_from, &data_to, &cache_from, &cache_to).unwrap_err();
+        assert!(error.contains("must not be inside the source"));
+        assert!(!root.join("old/Data/new").exists());
+        let error =
+            migrate_directories(&data_from, &data_to, &cache_from, &cache_to, |_| {}).unwrap_err();
+        assert!(error.contains("must not be inside the source"));
+        assert!(!root.join("old/Data/new").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migration_rejects_symlink_destinations() {
+        use std::os::unix::fs::symlink;
+        let root = migration_case();
+        let target = root.join("target");
+        fs::create_dir_all(&target).unwrap();
+        let link = root.join("link-dest");
+        symlink(&target, &link).unwrap();
+        let error = validate_migration(
+            &root.join("old/Data"),
+            &link,
+            &root.join("old/Cache"),
+            &root.join("new/Cache"),
+        )
+        .unwrap_err();
+        assert!(error.contains("must not be a symlink"));
+        let broken = root.join("broken-link");
+        symlink(root.join("missing-target"), &broken).unwrap();
+        let error = validate_migration(
+            &root.join("old/Data"),
+            &root.join("new/Data"),
+            &root.join("old/Cache"),
+            &broken,
+        )
+        .unwrap_err();
+        assert!(error.contains("must not be a symlink"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn migration_succeeds_into_existing_empty_destinations_without_leftovers() {
+        let root = migration_case();
+        let data_from = root.join("old/Data");
+        let cache_from = root.join("old/Cache");
+        let data_to = root.join("new/Data");
+        let cache_to = root.join("new/Cache");
+        fs::create_dir_all(&data_to).unwrap();
+        fs::create_dir_all(&cache_to).unwrap();
+        let report =
+            migrate_directories(&data_from, &data_to, &cache_from, &cache_to, |_| {}).unwrap();
+        assert_eq!(report.files, 2);
+        assert_eq!(report.bytes, 9);
+        assert_eq!(fs::read(data_to.join("sub/item.txt")).unwrap(), b"data");
+        assert_eq!(fs::read(cache_to.join("blob.bin")).unwrap(), b"cache");
+        assert!(staging_entries(&root.join("new")).is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failed_copy_cleans_staging_and_can_retry() {
+        let root = migration_case();
+        let data_from = root.join("old/Data");
+        let cache_from = root.join("old/Cache");
+        let data_to = root.join("new/Data");
+        let cache_to = root.join("new/Cache");
+
+        let mut calls = 0;
+        let mut failing_copy = |from: &Path, to: &Path| -> io::Result<u64> {
+            calls += 1;
+            if calls == 2 {
+                return Err(io::Error::other("injected copy failure"));
+            }
+            fs::copy(from, to)
+        };
+        let mut rename = |from: &Path, to: &Path| fs::rename(from, to);
+        let error = migrate_directories_impl(
+            &data_from,
+            &data_to,
+            &cache_from,
+            &cache_to,
+            &mut |_| {},
+            &mut failing_copy,
+            &mut rename,
+        )
+        .unwrap_err();
+        assert!(error.contains("injected copy failure"));
+        assert!(!data_to.exists());
+        assert!(!cache_to.exists());
+        assert!(staging_entries(&root.join("new")).is_empty());
+
+        let report =
+            migrate_directories(&data_from, &data_to, &cache_from, &cache_to, |_| {}).unwrap();
+        assert_eq!(report.files, 2);
+        assert_eq!(report.bytes, 9);
+        assert_eq!(fs::read(data_to.join("sub/item.txt")).unwrap(), b"data");
+        assert_eq!(fs::read(cache_to.join("blob.bin")).unwrap(), b"cache");
+        assert!(staging_entries(&root.join("new")).is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failed_second_promote_rolls_back_the_first_destination() {
+        let root = migration_case();
+        let data_from = root.join("old/Data");
+        let cache_from = root.join("old/Cache");
+        let data_to = root.join("new/Data");
+        let cache_to = root.join("new/Cache");
+        fs::create_dir_all(&data_to).unwrap();
+
+        let mut rename_calls = 0;
+        let mut failing_rename = |from: &Path, to: &Path| -> io::Result<()> {
+            rename_calls += 1;
+            if rename_calls == 2 {
+                return Err(io::Error::other("injected rename failure"));
+            }
+            fs::rename(from, to)
+        };
+        let mut copy = |from: &Path, to: &Path| fs::copy(from, to);
+        let error = migrate_directories_impl(
+            &data_from,
+            &data_to,
+            &cache_from,
+            &cache_to,
+            &mut |_| {},
+            &mut copy,
+            &mut failing_rename,
+        )
+        .unwrap_err();
+        assert!(error.contains("injected rename failure"));
+        assert!(data_to.is_dir());
+        assert_eq!(fs::read_dir(&data_to).unwrap().count(), 0);
+        assert!(!cache_to.exists());
+        assert!(staging_entries(&root.join("new")).is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn migration_progress_is_throttled_for_many_small_files() {
+        let root = temp_root("progress");
+        let data_from = root.join("old/Data");
+        let cache_from = root.join("old/Cache");
+        fs::create_dir_all(data_from.join("many")).unwrap();
+        fs::create_dir_all(&cache_from).unwrap();
+        for index in 0..512 {
+            fs::write(data_from.join("many").join(format!("{index}.txt")), b"x").unwrap();
+        }
+        let data_to = root.join("new/Data");
+        let cache_to = root.join("new/Cache");
+        let mut events = Vec::new();
+        let report = migrate_directories(&data_from, &data_to, &cache_from, &cache_to, |event| {
+            events.push(event);
+        })
+        .unwrap();
+        assert_eq!(report.files, 512);
+        assert_eq!(report.bytes, 512);
+        assert!(events.len() < 512);
+        assert!(
+            events.len() <= 64,
+            "unexpected progress event count: {}",
+            events.len()
+        );
+        assert!(events.iter().all(|event| !event.label.is_empty()));
+        let last = events.last().expect("final progress event");
+        assert_eq!(last.copied, report.bytes);
+        assert_eq!(last.total, report.bytes);
+        assert!(last.label.ends_with(".txt"));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

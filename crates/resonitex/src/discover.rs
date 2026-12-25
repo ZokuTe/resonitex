@@ -4,15 +4,62 @@
 //! endpoint knowledge here so a change on either side stays contained.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 use crate::i18n::Language;
 
 const UNIPOCKET_API: &str = "https://api.uni-pocket.com/api";
 const RESDEX_API: &str = "https://resdex.moonclaw.eu";
 const USER_AGENT: &str = concat!("Resonitex/", env!("CARGO_PKG_VERSION"));
+const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
+
+fn http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(Duration::from_secs(18))
+            .build()
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "failed to build discover HTTP client");
+                reqwest::Client::new()
+            })
+    })
+}
+
+fn push_capped(body: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<(), String> {
+    if chunk.len() > limit.saturating_sub(body.len()) {
+        return Err(format!("response exceeds {limit} bytes"));
+    }
+    body.extend_from_slice(chunk);
+    Ok(())
+}
+
+async fn read_json<T: DeserializeOwned>(
+    mut response: reqwest::Response,
+    source: &str,
+) -> Result<T, String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > RESPONSE_LIMIT as u64)
+    {
+        return Err(format!("{source} response exceeds {RESPONSE_LIMIT} bytes"));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("{source}: {error}"))?
+    {
+        push_capped(&mut body, &chunk, RESPONSE_LIMIT)
+            .map_err(|error| format!("{source}: {error}"))?;
+    }
+    serde_json::from_slice(&body).map_err(|error| format!("{source}: {error}"))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiscoverSource {
@@ -160,11 +207,7 @@ pub async fn load(
     category: DiscoverCategory,
     language: Language,
 ) -> Result<Vec<DiscoverItem>, String> {
-    let client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(Duration::from_secs(18))
-        .build()
-        .map_err(|error| error.to_string())?;
+    let client = http_client();
 
     let query = query.trim().to_string();
     let unipocket = async {
@@ -172,9 +215,9 @@ pub async fn load(
             return Ok(Vec::new());
         }
         let result = if query.is_empty() {
-            recent_unipocket(&client, language).await
+            recent_unipocket(client, language).await
         } else {
-            search_unipocket(&client, &query, language).await
+            search_unipocket(client, &query, language).await
         };
         result.map(|items| {
             items
@@ -187,7 +230,7 @@ pub async fn load(
         if !source.includes_resdex() {
             return Ok(Vec::new());
         }
-        search_resdex(&client, &query, category).await
+        search_resdex(client, &query, category).await
     };
 
     let (unipocket, resdex) = tokio::join!(unipocket, resdex);
@@ -229,7 +272,7 @@ async fn recent_unipocket(
     let response = response
         .error_for_status()
         .map_err(|error| error.to_string())?;
-    let events: Vec<UpEvent> = response.json().await.map_err(|error| error.to_string())?;
+    let events: Vec<UpEvent> = read_json(response, "UniPocket timeline").await?;
     let mut seen = HashSet::new();
     let mut items = Vec::new();
     for event in events {
@@ -260,7 +303,7 @@ async fn search_unipocket(
     let response = response
         .error_for_status()
         .map_err(|error| error.to_string())?;
-    let search: UpSearch = response.json().await.map_err(|error| error.to_string())?;
+    let search: UpSearch = read_json(response, "UniPocket search").await?;
     Ok(search
         .items
         .into_iter()
@@ -274,36 +317,79 @@ async fn search_resdex(
     category: DiscoverCategory,
 ) -> Result<Vec<DiscoverItem>, String> {
     let limit = if query.is_empty() { 30 } else { 40 };
+    let filters = category.resdex_filters();
+    if let [filter] = filters {
+        let result = search_resdex_filter(client, query, filter, category).await;
+        return collect_resdex_filter_results(std::iter::once(result), limit);
+    }
+    if filters.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for (index, filter) in filters.iter().enumerate() {
+        let client = client.clone();
+        let query = query.to_string();
+        let filter = filter.to_string();
+        tasks.spawn(async move {
+            (
+                index,
+                search_resdex_filter(&client, &query, &filter, category).await,
+            )
+        });
+    }
+    let mut slots: Vec<Option<Result<Vec<DiscoverItem>, String>>> =
+        (0..filters.len()).map(|_| None).collect();
+    while let Some(joined) = tasks.join_next().await {
+        let (index, result) = joined.map_err(|error| error.to_string())?;
+        slots[index] = Some(result);
+    }
+    let results = slots.into_iter().map(|slot| {
+        slot.unwrap_or_else(|| Err("ResDex search task did not produce a result".into()))
+    });
+    collect_resdex_filter_results(results, limit)
+}
+
+async fn search_resdex_filter(
+    client: &reqwest::Client,
+    query: &str,
+    filter: &str,
+    category: DiscoverCategory,
+) -> Result<Vec<DiscoverItem>, String> {
+    let q = combine_resdex_query(query, filter);
+    let response = client
+        .get(format!("{RESDEX_API}/search"))
+        .query(&[("q", q.as_str()), ("page", "1"), ("safeish_search", "On")])
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    let response = response
+        .error_for_status()
+        .map_err(|error| error.to_string())?;
+    let search: ResdexSearch = read_json(response, "ResDex search").await?;
+    Ok(search
+        .results
+        .into_iter()
+        .filter_map(normalize_resdex)
+        .filter(|item| category == DiscoverCategory::All || item.category() == category)
+        .collect())
+}
+
+fn collect_resdex_filter_results(
+    results: impl IntoIterator<Item = Result<Vec<DiscoverItem>, String>>,
+    limit: usize,
+) -> Result<Vec<DiscoverItem>, String> {
     let mut items = Vec::new();
     let mut seen = HashSet::new();
-    for filter in category.resdex_filters() {
-        let q = combine_resdex_query(query, filter);
-        let response = client
-            .get(format!("{RESDEX_API}/search"))
-            .query(&[("q", q.as_str()), ("page", "1"), ("safeish_search", "On")])
-            .send()
-            .await
-            .map_err(|error| error.to_string())?;
-        let response = response
-            .error_for_status()
-            .map_err(|error| error.to_string())?;
-        let search: ResdexSearch = response.json().await.map_err(|error| error.to_string())?;
-        for record in search.results {
-            let Some(item) = normalize_resdex(record) else {
-                continue;
-            };
-            if category != DiscoverCategory::All && item.category() != category {
-                continue;
-            }
+    for result in results {
+        let batch = result?;
+        for item in batch {
             if seen.insert(item.key()) {
                 items.push(item);
                 if items.len() >= limit {
-                    break;
+                    return Ok(items);
                 }
             }
-        }
-        if items.len() >= limit {
-            break;
         }
     }
     Ok(items)
@@ -319,18 +405,20 @@ fn combine_resdex_query(query: &str, filter: &str) -> String {
 }
 
 fn merge_sources(unipocket: Vec<DiscoverItem>, resdex: Vec<DiscoverItem>) -> Vec<DiscoverItem> {
-    let mut output = Vec::new();
-    let mut positions = HashMap::new();
-    let max = unipocket.len().max(resdex.len());
-    for index in 0..max {
-        for item in [unipocket.get(index).cloned(), resdex.get(index).cloned()]
-            .into_iter()
-            .flatten()
-        {
+    let mut output: Vec<DiscoverItem> = Vec::with_capacity(unipocket.len() + resdex.len());
+    let mut positions: HashMap<String, usize> = HashMap::new();
+    let mut up = unipocket.into_iter();
+    let mut rd = resdex.into_iter();
+    loop {
+        let next_up = up.next();
+        let next_rd = rd.next();
+        if next_up.is_none() && next_rd.is_none() {
+            break;
+        }
+        for item in next_up.into_iter().chain(next_rd) {
             let key = item.key();
             if let Some(position) = positions.get(&key).copied() {
-                let existing: &mut DiscoverItem = &mut output[position];
-                existing.merge(item);
+                output[position].merge(item);
             } else {
                 positions.insert(key, output.len());
                 output.push(item);
@@ -874,6 +962,117 @@ mod tests {
         assert!(merged[0].source_unipocket);
         assert!(merged[0].source_resdex);
         assert_eq!(merged[0].asset_uri.as_deref(), Some("resdb:///x.brson"));
+    }
+
+    #[test]
+    fn push_capped_rejects_overflow_without_touching_the_buffer() {
+        let mut body = vec![1, 2, 3];
+        assert!(push_capped(&mut body, &[4, 5], 4).is_err());
+        assert_eq!(body, vec![1, 2, 3]);
+        push_capped(&mut body, &[4], 4).unwrap();
+        assert_eq!(body, vec![1, 2, 3, 4]);
+        assert!(push_capped(&mut body, &[5], 4).is_err());
+        assert_eq!(body, vec![1, 2, 3, 4]);
+    }
+
+    fn keyed_item(owner_id: &str, record_id: &str) -> DiscoverItem {
+        DiscoverItem {
+            owner_id: owner_id.into(),
+            record_id: Some(record_id.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn merge_sources_preserves_interleaving_order_and_first_precedence() {
+        let unipocket = vec![
+            DiscoverItem {
+                title: "First".into(),
+                description: "Curated".into(),
+                owner_id: "U-1".into(),
+                record_id: Some("R-1".into()),
+                source_unipocket: true,
+                ..Default::default()
+            },
+            DiscoverItem {
+                title: "Second".into(),
+                owner_id: "U-2".into(),
+                record_id: Some("R-2".into()),
+                source_unipocket: true,
+                ..Default::default()
+            },
+        ];
+        let resdex = vec![
+            DiscoverItem {
+                title: "Duplicate".into(),
+                description: "Raw".into(),
+                owner_id: "U-1".into(),
+                record_id: Some("R-1".into()),
+                asset_uri: Some("resdb:///first.brson".into()),
+                source_resdex: true,
+                ..Default::default()
+            },
+            DiscoverItem {
+                title: "Third".into(),
+                owner_id: "U-3".into(),
+                record_id: Some("R-3".into()),
+                source_resdex: true,
+                ..Default::default()
+            },
+        ];
+        let merged = merge_sources(unipocket, resdex);
+        let titles: Vec<&str> = merged.iter().map(|item| item.title.as_str()).collect();
+        assert_eq!(titles, ["First", "Second", "Third"]);
+        assert_eq!(merged[0].description, "Curated");
+        assert!(merged[0].source_unipocket);
+        assert!(merged[0].source_resdex);
+        assert_eq!(merged[0].asset_uri.as_deref(), Some("resdb:///first.brson"));
+        assert!(!merged[1].source_resdex);
+        assert!(merged[2].source_resdex);
+    }
+
+    #[test]
+    fn collect_resdex_filter_results_stops_at_limit_before_late_errors() {
+        let results = vec![
+            Ok(vec![keyed_item("U-1", "R-1"), keyed_item("U-2", "R-2")]),
+            Err("late failure".into()),
+        ];
+        let items = collect_resdex_filter_results(results, 2).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].key(), "U-1/R-1");
+        assert_eq!(items[1].key(), "U-2/R-2");
+    }
+
+    #[test]
+    fn collect_resdex_filter_results_returns_late_errors_before_the_limit() {
+        let results = vec![
+            Ok(vec![keyed_item("U-1", "R-1")]),
+            Err("late failure".into()),
+        ];
+        assert_eq!(
+            collect_resdex_filter_results(results, 2).unwrap_err(),
+            "late failure"
+        );
+    }
+
+    #[test]
+    fn collect_resdex_filter_results_reports_an_error_after_an_empty_result() {
+        let results = vec![Ok(Vec::new()), Err("boom".into())];
+        assert_eq!(
+            collect_resdex_filter_results(results, 2).unwrap_err(),
+            "boom"
+        );
+    }
+
+    #[test]
+    fn collect_resdex_filter_results_dedupes_across_filters() {
+        let results = vec![
+            Ok(vec![keyed_item("U-1", "R-1")]),
+            Ok(vec![keyed_item("U-1", "R-1"), keyed_item("U-2", "R-2")]),
+        ];
+        let items = collect_resdex_filter_results(results, 10).unwrap();
+        let keys: Vec<String> = items.iter().map(DiscoverItem::key).collect();
+        assert_eq!(keys, ["U-1/R-1", "U-2/R-2"]);
     }
 
     #[test]
