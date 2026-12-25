@@ -4,7 +4,6 @@
 //! endpoint knowledge here so a change on either side stays contained.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -14,22 +13,8 @@ use crate::i18n::Language;
 
 const UNIPOCKET_API: &str = "https://api.uni-pocket.com/api";
 const RESDEX_API: &str = "https://resdex.moonclaw.eu";
-const USER_AGENT: &str = concat!("Resonitex/", env!("CARGO_PKG_VERSION"));
-const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
-
-fn http_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(Duration::from_secs(18))
-            .build()
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, "failed to build discover HTTP client");
-                reqwest::Client::new()
-            })
-    })
-}
+const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(18);
 
 fn push_capped(body: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<(), String> {
     if chunk.len() > limit.saturating_sub(body.len()) {
@@ -242,7 +227,7 @@ pub async fn load(
     category: DiscoverCategory,
     language: Language,
 ) -> Result<Vec<DiscoverItem>, String> {
-    let client = http_client();
+    let client = crate::http::client();
 
     let query = query.trim().to_string();
     let unipocket = async {
@@ -300,6 +285,7 @@ async fn recent_unipocket(
 ) -> Result<Vec<DiscoverItem>, String> {
     let response = client
         .get(format!("{UNIPOCKET_API}/timeline"))
+        .timeout(REQUEST_TIMEOUT)
         .query(&[("size", "60")])
         .send()
         .await
@@ -331,6 +317,7 @@ async fn search_unipocket(
 ) -> Result<Vec<DiscoverItem>, String> {
     let response = client
         .get(format!("{UNIPOCKET_API}/search"))
+        .timeout(REQUEST_TIMEOUT)
         .query(&[("q", query), ("size", "40"), ("page", "1")])
         .send()
         .await
@@ -394,6 +381,7 @@ async fn search_resdex_filter(
     let q = combine_resdex_query(query, filter);
     let response = client
         .get(format!("{RESDEX_API}/search"))
+        .timeout(REQUEST_TIMEOUT)
         .query(&[("q", q.as_str()), ("page", "1"), ("safeish_search", "On")])
         .send()
         .await

@@ -15,6 +15,14 @@ pub struct ModStore {
     conn: Mutex<Connection>,
 }
 
+fn configure_connection(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "PRAGMA cache_size = -512;
+         PRAGMA mmap_size = 0;",
+    )?;
+    Ok(())
+}
+
 impl ModStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
@@ -22,6 +30,7 @@ impl ModStore {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
+        configure_connection(&conn)?;
         let store = Self {
             conn: Mutex::new(conn),
         };
@@ -31,6 +40,7 @@ impl ModStore {
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
+        configure_connection(&conn)?;
         let store = Self {
             conn: Mutex::new(conn),
         };
@@ -160,6 +170,34 @@ mod tests {
         };
         rmod.versions.insert(semver, version);
         rmod
+    }
+
+    #[test]
+    fn open_sets_bounded_sqlite_pragmas() {
+        let root = std::env::temp_dir().join(format!(
+            "resonite-mod-pragma-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("mods.sqlite");
+        let store = ModStore::open(&path).unwrap();
+        {
+            let conn = store.lock();
+            let cache_size: i64 = conn
+                .query_row("PRAGMA cache_size", [], |row| row.get(0))
+                .unwrap();
+            let mmap_size: i64 = conn
+                .query_row("PRAGMA mmap_size", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(cache_size, -512);
+            assert_eq!(mmap_size, 0);
+        }
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

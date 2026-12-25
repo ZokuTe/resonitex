@@ -3,6 +3,7 @@ mod discover;
 mod events;
 mod format;
 mod game;
+mod http;
 mod i18n;
 mod inventory;
 mod media;

@@ -3,7 +3,6 @@
 //! The app is distributed through GitHub releases, so the only update source
 //! is the public release feed. No token is sent and drafts are ignored.
 
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use semver::Version;
@@ -11,21 +10,8 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 const RELEASES_URL: &str = "https://api.github.com/repos/ZokuTe/resonitex/releases?per_page=30";
-const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
-
-fn http_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .user_agent(concat!("Resonitex/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(12))
-            .build()
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, "failed to build update HTTP client");
-                reqwest::Client::new()
-            })
-    })
-}
+const RESPONSE_LIMIT: usize = 2 * 1024 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 
 fn push_capped(body: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<(), String> {
     if chunk.len() > limit.saturating_sub(body.len()) {
@@ -81,10 +67,11 @@ struct ReleasePayload {
 
 /// Return the newest published release newer than `env!("CARGO_PKG_VERSION")`.
 pub async fn check() -> Result<Option<UpdateInfo>, String> {
-    let client = http_client();
+    let client = crate::http::client();
 
     let response = client
         .get(RELEASES_URL)
+        .timeout(REQUEST_TIMEOUT)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
