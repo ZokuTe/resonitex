@@ -757,6 +757,7 @@ pub struct InventoryLocation {
 }
 
 pub struct UploadView {
+    pub path: String,
     pub stage: UploadStage,
     pub done: u64,
     pub total: u64,
@@ -814,7 +815,16 @@ pub(crate) struct ActivityViewCache {
     pub filter: ActivityFilter,
     pub language: Language,
     pub revision: u64,
+    pub offset_seconds: i32,
     pub rows: Arc<Vec<(crate::store::EventRow, String)>>,
+    pub feed: Arc<Vec<crate::views::activity::ActivityFeedRow>>,
+}
+
+pub(crate) struct WorldSessionsCache {
+    pub owner: String,
+    pub world_id: String,
+    pub revision: u64,
+    pub sessions: Arc<Vec<Session>>,
 }
 
 pub(crate) struct VisibleSessionsCache {
@@ -914,6 +924,7 @@ pub struct Root {
     pub(crate) inventory_revision: u64,
     pub(crate) inventory_view_key: Option<(String, u64)>,
     pub(crate) inventory_view_records: Arc<Vec<Record>>,
+    pub(crate) inventory_layout_cache: Option<crate::views::inventory::InventoryLayoutCache>,
     pub(crate) threads_revision: u64,
     pub(crate) thread_view_key: Option<(String, u64)>,
     pub(crate) thread_view_rows: Arc<Vec<ThreadView>>,
@@ -925,9 +936,11 @@ pub struct Root {
     pub(crate) mods_view_cache: Option<ModsViewCache>,
     pub(crate) activity_revision: u64,
     pub(crate) activity_view_cache: Option<ActivityViewCache>,
+    pub(crate) community_events_cache: Option<crate::views::activity::CommunityEventsCache>,
     pub(crate) sessions_revision: u64,
     pub(crate) visible_sessions_cache: Option<VisibleSessionsCache>,
-    world_session_counts: Option<(u64, HashMap<(String, String), usize>)>,
+    world_session_counts: Option<(u64, HashMap<String, HashMap<String, usize>>)>,
+    world_sessions_cache: Option<WorldSessionsCache>,
     pub(crate) world_search: String,
     pub(crate) folder_input: String,
     pub(crate) delete_confirm: String,
@@ -1050,6 +1063,7 @@ pub struct Root {
     pub(crate) activity_filter: ActivityFilter,
     pub(crate) user_menu_open: bool,
     pub(crate) note_editing: bool,
+    pub(crate) note_edit_peer: Option<String>,
 
     pub(crate) chat_search: String,
     pub(crate) contact_search: String,
@@ -1278,6 +1292,7 @@ impl Root {
             inventory_revision: 0,
             inventory_view_key: None,
             inventory_view_records: Arc::new(Vec::new()),
+            inventory_layout_cache: None,
             threads_revision: 0,
             thread_view_key: None,
             thread_view_rows: Arc::new(Vec::new()),
@@ -1289,9 +1304,11 @@ impl Root {
             mods_view_cache: None,
             activity_revision: 0,
             activity_view_cache: None,
+            community_events_cache: None,
             sessions_revision: 0,
             visible_sessions_cache: None,
             world_session_counts: None,
+            world_sessions_cache: None,
             world_search: String::new(),
             folder_input: String::new(),
             delete_confirm: String::new(),
@@ -1404,6 +1421,7 @@ impl Root {
             activity_filter: ActivityFilter::All,
             user_menu_open: false,
             note_editing: false,
+            note_edit_peer: None,
             chat_search: String::new(),
             contact_search: String::new(),
             composer: String::new(),
@@ -1588,6 +1606,7 @@ impl Root {
                 }
             }
             UiEvent::NotificationClicked { peer_id } => {
+                self.clear_person_editors();
                 self.selected_peer = Some(peer_id.clone());
                 self.fetched_threads.remove(&peer_id);
                 self.set_page(Page::Chats);
@@ -1769,22 +1788,21 @@ impl Root {
                     }
                 }
             }
-            UiEvent::UploadPicked(path) => {
-                let Some(path) = path else {
+            UiEvent::UploadPicked(local) => {
+                let Some(local) = local else {
                     return;
                 };
                 if self.inventory_path.is_empty() {
                     return;
                 }
+                let path = self.inventory_path.clone();
                 self.inventory_upload = Some(UploadView {
+                    path: path.clone(),
                     stage: UploadStage::Reading,
                     done: 0,
                     total: 1,
                 });
-                self.net.send(Command::UploadInventory {
-                    path: self.inventory_path.clone(),
-                    local: path,
-                });
+                self.net.send(Command::UploadInventory { path, local });
             }
             UiEvent::DownloadPicked { url, name, path } => {
                 let runtime = self.runtime.clone();
@@ -2188,16 +2206,14 @@ impl Root {
             }
             net::Event::Session(session) => {
                 if let Some(id) = session.session_id.clone() {
-                    let known = self
+                    let position = self
                         .sessions_list
                         .iter()
-                        .any(|known| known.session_id.as_deref() == Some(id.as_str()));
-                    if let Some(index) = self
-                        .sessions_list
-                        .iter()
-                        .position(|known| known.session_id.as_deref() == Some(id.as_str()))
-                    {
+                        .position(|known| known.session_id.as_deref() == Some(id.as_str()));
+                    let known = position.is_some();
+                    if let Some(index) = position {
                         self.sessions_list[index] = session.clone();
+                        self.sessions_revision = self.sessions_revision.wrapping_add(1);
                     } else if session.is_live() {
                         self.sessions_list.push(session.clone());
                         self.sessions_revision = self.sessions_revision.wrapping_add(1);
@@ -2210,16 +2226,15 @@ impl Root {
                 }
             }
             net::Event::SessionRemoved(id) => {
-                let removed = self
+                if let Some(index) = self
                     .sessions_list
                     .iter()
-                    .find(|session| session.session_id.as_deref() == Some(id.as_str()))
-                    .cloned();
-                if let Some(session) = removed {
+                    .position(|session| session.session_id.as_deref() == Some(id.as_str()))
+                {
+                    let session = self.sessions_list.remove(index);
+                    self.sessions_revision = self.sessions_revision.wrapping_add(1);
                     self.log_session_event("event-session-ended", &session);
                 }
-                self.sessions_list
-                    .retain(|session| session.session_id.as_deref() != Some(id.as_str()));
                 if self
                     .selected_session
                     .as_ref()
@@ -2467,8 +2482,13 @@ impl Root {
                     self.on_net(net::Event::LoggedOut);
                     return;
                 }
-                let upload_failed = self.inventory_upload.is_some();
-                self.inventory_upload = None;
+                let upload_failed = self
+                    .inventory_upload
+                    .as_ref()
+                    .is_some_and(|upload| upload.path == path);
+                if upload_failed {
+                    self.inventory_upload = None;
+                }
                 let text = self.error_text(&error);
                 if upload_failed {
                     self.desktop_notify(
@@ -2494,11 +2514,22 @@ impl Root {
                 total,
             } => {
                 if path == self.inventory_path {
-                    self.inventory_upload = Some(UploadView { stage, done, total });
+                    self.inventory_upload = Some(UploadView {
+                        path: path.clone(),
+                        stage,
+                        done,
+                        total,
+                    });
                 }
             }
             net::Event::InventoryUploaded { path, record } => {
-                self.inventory_upload = None;
+                if self
+                    .inventory_upload
+                    .as_ref()
+                    .is_some_and(|upload| upload.path == path)
+                {
+                    self.inventory_upload = None;
+                }
                 if path == self.inventory_path {
                     let kind = record.kind();
                     self.inventory_selected = Some(record.id.clone());
@@ -2522,7 +2553,13 @@ impl Root {
                 }
             }
             net::Event::InventoryDeleted { path } => {
-                self.inventory_upload = None;
+                if self
+                    .inventory_upload
+                    .as_ref()
+                    .is_some_and(|upload| upload.path == path)
+                {
+                    self.inventory_upload = None;
+                }
                 if path == self.inventory_path {
                     self.inventory_selected = None;
                     self.load_inventory();
@@ -2740,6 +2777,7 @@ impl Root {
         self.thread_messages = Arc::new(Vec::new());
         self.selected_peer = None;
         self.page_contact = None;
+        self.clear_person_editors();
         self.fetched_threads.clear();
         self.loaded_once = false;
         self.contact_state.clear();
@@ -3306,7 +3344,7 @@ impl Root {
         }
         self.page = Page::Chats;
         self.detail_open = true;
-        self.note_editing = false;
+        self.clear_person_editors();
         self.ensure_person(&peer);
         self.reload_thread();
         if self.mark_selected_read() {
@@ -3713,11 +3751,13 @@ impl Root {
             .as_ref()
             .is_none_or(|(cached, _)| *cached != revision)
         {
-            let mut counts: HashMap<(String, String), usize> = HashMap::new();
+            let mut counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
             for session in &self.sessions_list {
                 if let Some((owner, record)) = session.world_ref() {
                     *counts
-                        .entry((owner.to_string(), record.to_string()))
+                        .entry(owner.to_string())
+                        .or_default()
+                        .entry(record.to_string())
                         .or_default() += 1;
                 }
             }
@@ -3728,15 +3768,26 @@ impl Root {
         };
         self.world_session_counts
             .as_ref()
-            .and_then(|(_, counts)| counts.get(&(owner.to_string(), world.id.clone())).copied())
+            .and_then(|(_, counts)| counts.get(owner))
+            .and_then(|records| records.get(&world.id))
+            .copied()
             .unwrap_or(0)
     }
 
-    pub(crate) fn sessions_for_world(&self, world: &Record) -> Vec<Session> {
+    pub(crate) fn sessions_for_world(&mut self, world: &Record) -> Arc<Vec<Session>> {
         let Some(owner) = world.owner_id.as_deref() else {
-            return Vec::new();
+            return Arc::new(Vec::new());
         };
-        self.sessions_list
+        let revision = self.sessions_revision;
+        if let Some(cache) = &self.world_sessions_cache
+            && cache.revision == revision
+            && cache.owner == owner
+            && cache.world_id == world.id
+        {
+            return cache.sessions.clone();
+        }
+        let sessions: Vec<Session> = self
+            .sessions_list
             .iter()
             .filter(|session| {
                 session.world_ref().is_some_and(|(session_owner, record)| {
@@ -3744,7 +3795,15 @@ impl Root {
                 })
             })
             .cloned()
-            .collect()
+            .collect();
+        let sessions = Arc::new(sessions);
+        self.world_sessions_cache = Some(WorldSessionsCache {
+            owner: owner.to_string(),
+            world_id: world.id.clone(),
+            revision,
+            sessions: sessions.clone(),
+        });
+        sessions
     }
 
     pub(crate) fn set_world_category(&mut self, category: WorldCategory) {
@@ -5043,10 +5102,35 @@ impl Root {
         });
     }
 
+    fn end_note_edit(&mut self) {
+        self.note_editing = false;
+        self.note_edit_peer = None;
+    }
+
+    pub(crate) fn cancel_note_edit(&mut self) {
+        self.end_note_edit();
+        self.note_input.clear();
+    }
+
+    pub(crate) fn clear_person_editors(&mut self) {
+        self.end_note_edit();
+        self.tag_input.clear();
+    }
+
+    pub(crate) fn open_contact(&mut self, peer: String) {
+        self.clear_person_editors();
+        self.page_contact = Some(peer);
+        self.set_page(Page::Contacts);
+    }
+
     pub(crate) fn save_note(&mut self) {
         let Some(peer) = self.active_person_id() else {
             return;
         };
+        if !self.note_editing || self.note_edit_peer.as_deref() != Some(peer.as_str()) {
+            self.end_note_edit();
+            return;
+        }
         let text = self.note_input.trim().to_string();
         if let Some(store) = &self.store {
             if let Err(error) = store.set_meta_fields(&peer, Some(&text), None, None) {
@@ -5060,7 +5144,7 @@ impl Root {
             person.meta.note = text;
         }
         self.people_revision = self.people_revision.wrapping_add(1);
-        self.note_editing = false;
+        self.end_note_edit();
         self.notify_info(self.l10n.text("notice-note-saved"));
     }
 
@@ -5074,6 +5158,7 @@ impl Root {
             .map(|p| p.meta.note.clone())
             .unwrap_or_default();
         self.note_input = note;
+        self.note_edit_peer = Some(peer);
         self.note_editing = true;
     }
 
@@ -5344,10 +5429,7 @@ impl Root {
     pub(crate) fn active_person_id(&self) -> Option<String> {
         match self.page {
             Page::Chats => self.selected_peer.clone(),
-            Page::Contacts => self
-                .page_contact
-                .clone()
-                .or_else(|| self.selected_peer.clone()),
+            Page::Contacts => self.page_contact.clone(),
             _ => self.selected_peer.clone(),
         }
     }
@@ -5474,6 +5556,7 @@ impl Root {
         if self.page != Page::Contacts || self.page_contact.is_some() {
             return;
         }
+        self.clear_person_editors();
         let mut people: Vec<Person> = self
             .people
             .values()
@@ -5528,6 +5611,7 @@ impl Root {
 
     pub(crate) fn set_page(&mut self, page: Page) {
         if self.page != page {
+            self.clear_person_editors();
             self.evict_media_caches();
         }
         self.page = page;
@@ -6927,5 +7011,333 @@ mod cpui_harness_tests {
                 "login page shows an unnamed button"
             );
         }
+    }
+
+    #[test]
+    fn compact_inventory_unresolved_selection_falls_back_to_list_ui() {
+        let (mut harness, _runtime) =
+            demo_harness(Setup::new().size(820.0, 720.0), Page::Inventory, None);
+        harness.app.inventory_selected = Some("R-missing".into());
+        harness.app.inventory_error = Some("failed".into());
+        harness.app.inventory_loading = false;
+        harness.frame();
+        let retry = harness.app.l10n.text("common-retry");
+        harness.get(Role::Button, &retry);
+        let search = harness.app.l10n.text("placeholder-inventory-search");
+        harness.get(Role::TextInput, &search);
+    }
+}
+
+#[cfg(test)]
+mod view_scope_tests {
+    use super::*;
+
+    fn demo_root() -> (Root, tokio::runtime::Runtime) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let (raw_tx, raw_rx) = async_channel::unbounded::<UiEvent>();
+        let (net_tx, _net_rx) = tokio::sync::mpsc::unbounded_channel();
+        let net = Net::spawn(&handle, "U-test".into(), net_tx).expect("net");
+        let mods = ModsHandle::new(handle.clone(), raw_tx.clone(), true);
+        let backend = Backend {
+            runtime: handle,
+            net,
+            mods,
+            tx: raw_tx,
+            rx: Some(raw_rx),
+            prefs: Prefs::default(),
+            demo: true,
+            wake: Arc::new(Mutex::new(None)),
+            session_cache: Arc::new(SessionCache::new()),
+        };
+        (Root::demo(backend), runtime)
+    }
+
+    fn person(id: &str, note: &str) -> Person {
+        let mut person = Person::placeholder(id);
+        person.meta.note = note.to_string();
+        person
+    }
+
+    fn seed_contacts(root: &mut Root) {
+        root.people.insert("U-A".into(), person("U-A", "note A"));
+        root.people.insert("U-B".into(), person("U-B", "note B"));
+        root.page = Page::Contacts;
+        root.page_contact = Some("U-A".into());
+        root.tag_input = "draft-tag".into();
+        root.start_note_edit();
+    }
+
+    fn assert_editors_cleared(root: &Root) {
+        assert!(!root.note_editing);
+        assert_eq!(root.note_edit_peer, None);
+        assert!(root.tag_input.is_empty());
+    }
+
+    fn assert_notes_untouched(root: &Root) {
+        assert_eq!(root.people.get("U-A").unwrap().meta.note, "note A");
+        assert_eq!(root.people.get("U-B").unwrap().meta.note, "note B");
+        assert_eq!(root.store.as_ref().unwrap().contact_meta("U-B").note, "");
+    }
+
+    fn session(id: &str, owner: &str, record: &str) -> Session {
+        serde_json::from_value(serde_json::json!({
+            "sessionId": id,
+            "name": id,
+            "hostUserId": "U-host",
+            "hostUsername": "Host",
+            "hasEnded": false,
+            "isValid": true,
+            "correspondingWorldId": { "ownerId": owner, "recordId": record }
+        }))
+        .expect("session")
+    }
+
+    fn world(id: &str, owner: &str) -> Record {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "ownerId": owner,
+            "name": id,
+            "recordType": "world"
+        }))
+        .expect("world")
+    }
+
+    #[test]
+    fn open_contact_clears_editors_and_stale_save_does_not_write() {
+        let (mut root, _runtime) = demo_root();
+        seed_contacts(&mut root);
+        assert!(root.note_editing);
+        assert_eq!(root.note_edit_peer.as_deref(), Some("U-A"));
+        assert_eq!(root.note_input, "note A");
+
+        root.open_contact("U-B".into());
+        assert_editors_cleared(&root);
+        assert_eq!(root.page, Page::Contacts);
+        assert_eq!(root.page_contact.as_deref(), Some("U-B"));
+
+        root.note_input = "stale draft".into();
+        root.save_note();
+        assert_notes_untouched(&root);
+    }
+
+    #[test]
+    fn set_page_away_and_open_contact_clears_editors() {
+        let (mut root, _runtime) = demo_root();
+        seed_contacts(&mut root);
+        root.set_page(Page::Activity);
+        assert_editors_cleared(&root);
+        root.open_contact("U-B".into());
+        assert_editors_cleared(&root);
+        assert_eq!(root.page_contact.as_deref(), Some("U-B"));
+        root.note_input = "stale draft".into();
+        root.save_note();
+        assert_notes_untouched(&root);
+    }
+
+    #[test]
+    fn select_peer_clears_editors() {
+        let (mut root, _runtime) = demo_root();
+        seed_contacts(&mut root);
+        root.select_peer("U-B".into());
+        assert_editors_cleared(&root);
+        root.note_input = "stale draft".into();
+        root.save_note();
+        assert_notes_untouched(&root);
+    }
+
+    #[test]
+    fn notification_click_clears_editors() {
+        let (mut root, _runtime) = demo_root();
+        seed_contacts(&mut root);
+        root.on_ui_event(UiEvent::NotificationClicked {
+            peer_id: "U-B".into(),
+        });
+        assert_editors_cleared(&root);
+        assert_eq!(root.selected_peer.as_deref(), Some("U-B"));
+        root.note_input = "stale draft".into();
+        root.save_note();
+        assert_notes_untouched(&root);
+    }
+
+    #[test]
+    fn save_note_rejects_mismatched_edit_target() {
+        let (mut root, _runtime) = demo_root();
+        root.people.insert("U-A".into(), person("U-A", "note A"));
+        root.people.insert("U-B".into(), person("U-B", "note B"));
+        root.page = Page::Contacts;
+        root.page_contact = Some("U-B".into());
+        root.note_editing = true;
+        root.note_edit_peer = Some("U-A".into());
+        root.note_input = "wrong target".into();
+        root.save_note();
+        assert_editors_cleared(&root);
+        assert_notes_untouched(&root);
+    }
+
+    #[test]
+    fn save_note_saves_matching_target_without_clearing_tags() {
+        let (mut root, _runtime) = demo_root();
+        root.people.insert("U-A".into(), person("U-A", "note A"));
+        root.page = Page::Contacts;
+        root.page_contact = Some("U-A".into());
+        root.tag_input = "keep-tag".into();
+        root.start_note_edit();
+        root.note_input = "updated note".into();
+        root.save_note();
+        assert!(!root.note_editing);
+        assert_eq!(root.note_edit_peer, None);
+        assert_eq!(root.tag_input, "keep-tag");
+        assert_eq!(root.people.get("U-A").unwrap().meta.note, "updated note");
+        assert_eq!(
+            root.store.as_ref().unwrap().contact_meta("U-A").note,
+            "updated note"
+        );
+    }
+
+    #[test]
+    fn active_person_id_on_contacts_ignores_selected_peer() {
+        let (mut root, _runtime) = demo_root();
+        root.page = Page::Contacts;
+        root.page_contact = None;
+        root.selected_peer = Some("U-A".into());
+        assert_eq!(root.active_person_id(), None);
+        root.page_contact = Some("U-B".into());
+        assert_eq!(root.active_person_id().as_deref(), Some("U-B"));
+    }
+
+    #[test]
+    fn upload_state_is_scoped_to_its_path() {
+        let (mut root, _runtime) = demo_root();
+        root.inventory_path = "Inventory\\Current".into();
+        root.inventory_upload = Some(UploadView {
+            path: "Inventory\\Other".into(),
+            stage: UploadStage::Reading,
+            done: 0,
+            total: 1,
+        });
+        root.open_inventory_path("Inventory\\Current".into());
+        assert!(root.inventory_upload.is_some());
+        root.on_net(net::Event::InventoryProgress {
+            path: "Inventory\\Other".into(),
+            stage: UploadStage::Uploading,
+            done: 2,
+            total: 4,
+        });
+        assert_eq!(root.inventory_upload.as_ref().unwrap().done, 0);
+        root.on_net(net::Event::InventoryFailed {
+            path: "Inventory\\Current".into(),
+            error: resonite_api::Error::Local("denied".into()),
+        });
+        assert!(
+            root.inventory_upload
+                .as_ref()
+                .is_some_and(|upload| upload.path == "Inventory\\Other")
+        );
+        let record: Record = serde_json::from_value(serde_json::json!({
+            "id": "R-1",
+            "name": "Thing",
+            "recordType": "object"
+        }))
+        .expect("record");
+        root.on_net(net::Event::InventoryUploaded {
+            path: "Inventory\\Current".into(),
+            record,
+        });
+        assert!(
+            root.inventory_upload
+                .as_ref()
+                .is_some_and(|upload| upload.path == "Inventory\\Other")
+        );
+        root.on_net(net::Event::InventoryDeleted {
+            path: "Inventory\\Current".into(),
+        });
+        assert!(
+            root.inventory_upload
+                .as_ref()
+                .is_some_and(|upload| upload.path == "Inventory\\Other")
+        );
+
+        root.inventory_path = "Inventory\\Other".into();
+        root.on_net(net::Event::InventoryProgress {
+            path: "Inventory\\Other".into(),
+            stage: UploadStage::Uploading,
+            done: 3,
+            total: 4,
+        });
+        let upload = root.inventory_upload.as_ref().unwrap();
+        assert_eq!(upload.path, "Inventory\\Other");
+        assert_eq!(upload.stage, UploadStage::Uploading);
+        assert_eq!(upload.done, 3);
+        root.on_net(net::Event::InventoryFailed {
+            path: "Inventory\\Other".into(),
+            error: resonite_api::Error::Local("denied".into()),
+        });
+        assert!(root.inventory_upload.is_none());
+    }
+
+    #[test]
+    fn session_counts_and_lists_follow_updates_and_removals() {
+        let (mut root, _runtime) = demo_root();
+        let target = world("R-w", "U-o");
+        assert_eq!(root.session_count_for_world(&target), 0);
+        assert!(root.sessions_for_world(&target).is_empty());
+
+        root.on_net(net::Event::Session(session("S-1", "U-o", "R-w")));
+        assert_eq!(root.session_count_for_world(&target), 1);
+        let first = root.sessions_for_world(&target);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].name(), "S-1");
+
+        root.on_net(net::Event::Session(session("S-2", "U-o", "R-w")));
+        assert_eq!(root.session_count_for_world(&target), 2);
+        assert_eq!(root.sessions_for_world(&target).len(), 2);
+
+        let mut updated = session("S-1", "U-o", "R-w");
+        updated.name = Some("Renamed".into());
+        root.on_net(net::Event::Session(updated));
+        assert_eq!(root.session_count_for_world(&target), 2);
+        let refreshed = root.sessions_for_world(&target);
+        assert_eq!(refreshed.len(), 2);
+        assert!(refreshed.iter().any(|session| session.name() == "Renamed"));
+
+        root.on_net(net::Event::Session(session("S-3", "U-o", "R-other")));
+        assert_eq!(root.session_count_for_world(&target), 2);
+        assert_eq!(root.session_count_for_world(&world("R-other", "U-o")), 1);
+
+        root.on_net(net::Event::SessionRemoved("S-1".into()));
+        assert_eq!(root.session_count_for_world(&target), 1);
+        let remaining = root.sessions_for_world(&target);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].name(), "S-2");
+        assert_eq!(root.session_count_for_world(&world("R-other", "U-o")), 1);
+    }
+
+    #[test]
+    fn community_event_cards_cache_is_stable_across_favorite_changes() {
+        let (mut root, _runtime) = demo_root();
+        let event: CommunityEvent = serde_json::from_value(serde_json::json!({
+            "id": "E-1",
+            "name": "Party",
+            "description": "Hello",
+            "communityName": "Resonite",
+            "startTime": "2026-01-02T15:30:00Z",
+            "endTime": "2026-01-02T17:00:00Z"
+        }))
+        .expect("event");
+        root.community_events = Arc::new(vec![event]);
+        let first = root.community_event_cards();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].title, "Party");
+        root.prefs.event_favorites.push("E-1".into());
+        let second = root.community_event_cards();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "favorite state must be read dynamically instead of rebuilding cached cards"
+        );
     }
 }

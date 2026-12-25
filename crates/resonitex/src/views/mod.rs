@@ -11,7 +11,7 @@ use crate::state::{BannerTone, ConnState, Dialog, FileDialogRequest, Page, Root,
 use crate::theme;
 use crate::ui::widgets::{avatar, icon_button, map_icon, pane_style};
 
-mod activity;
+pub(crate) mod activity;
 mod chats;
 pub(crate) mod contacts;
 mod discover;
@@ -69,6 +69,7 @@ impl App for Root {
                 Page::Chats | Page::Contacts => {
                     self.selected_peer = None;
                     self.page_contact = None;
+                    self.clear_person_editors();
                 }
                 _ => {}
             }

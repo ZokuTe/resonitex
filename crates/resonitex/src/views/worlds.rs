@@ -25,9 +25,12 @@ impl Root {
         } else {
             self.worlds.clone()
         };
-        let selected_world = self.selected_world.clone();
-        let selected_session = self.selected_session.clone();
-        let has_detail = selected_world.is_some() || selected_session.is_some();
+        let selected_world_id = self.selected_world.as_ref().map(|world| world.id.clone());
+        let selected_session_id = self
+            .selected_session
+            .as_ref()
+            .and_then(|session| session.session_id.clone());
+        let has_detail = self.selected_world.is_some() || self.selected_session.is_some();
         let compact = ui.available_width() < 1080.0;
         let show_compact_detail = compact && has_detail && self.world_preview_open;
         let t = ui.theme();
@@ -36,9 +39,9 @@ impl Root {
             if show_compact_detail {
                 ui.container(pane_style(&t).w_fill().min_w(0))
                     .children(|ui| {
-                        if let Some(record) = selected_world.clone() {
+                        if let Some(record) = self.selected_world.clone() {
                             self.render_world_panel(ui, &record);
-                        } else if let Some(session) = selected_session.clone() {
+                        } else if let Some(session) = self.selected_session.clone() {
                             self.render_session_panel(ui, &session);
                         }
                     });
@@ -90,9 +93,6 @@ impl Root {
                             &self.l10n.text("worlds-empty-body"),
                         );
                     } else {
-                        let selected_world_id = selected_world.as_ref().map(|w| w.id.clone());
-                        let selected_session_id =
-                            selected_session.as_ref().and_then(|s| s.session_id.clone());
                         let inner = (ui.available_width() - 36.0).max(212.0);
                         let columns = (((inner + 12.0) / (212.0 + 12.0)).floor() as usize).max(1);
                         let count = if sessions_mode {
@@ -143,9 +143,9 @@ impl Root {
                 });
             if has_detail && !compact {
                 ui.container(pane_style(&t).w(380)).children(|ui| {
-                    if let Some(record) = selected_world.clone() {
+                    if let Some(record) = self.selected_world.clone() {
                         self.render_world_panel(ui, &record);
-                    } else if let Some(session) = selected_session.clone() {
+                    } else if let Some(session) = self.selected_session.clone() {
                         self.render_session_panel(ui, &session);
                     }
                 });
@@ -469,9 +469,8 @@ impl Root {
             .owner_name
             .as_deref()
             .or(world.owner_id.as_deref())
-            .unwrap_or("")
-            .to_string();
-        let description = world.description.clone().unwrap_or_default();
+            .unwrap_or("");
+        let description = world.description.as_deref().unwrap_or("");
         let created = world
             .creation_time
             .map(|time| format::full_date(time, &self.l10n))
@@ -482,15 +481,12 @@ impl Root {
             .unwrap_or_default();
         let sessions = self.sessions_for_world(world);
         let can_launch = world.resrec_url().is_some();
-        let world_copy = world.clone();
-        let world_join = world.clone();
-        let world_web = world.clone();
-        let tags: Vec<String> = world
+        let tags: Vec<&str> = world
             .tags
             .iter()
             .filter(|value| !value.contains(':') && value.as_str() != "world")
             .take(10)
-            .cloned()
+            .map(String::as_str)
             .collect();
         let public_label = if world.is_public {
             self.l10n.text("worlds-public")
@@ -535,7 +531,7 @@ impl Root {
                                 .weight(FontWeight::SEMIBOLD)
                                 .message(),
                         );
-                        ui.text(owner.clone()).text_sm().muted();
+                        ui.text(owner).text_sm().muted();
                         ui.row().gap(4).flex_wrap().children(|ui| {
                             ui.badge(public_label.clone());
                             ui.badge(listed_label.clone());
@@ -545,7 +541,7 @@ impl Root {
                             section_label(ui, &self.l10n.text("worlds-description"));
                             rtf_label(
                                 ui,
-                                &description,
+                                description,
                                 RtfOptions::new(theme::FS_SMALL, 18.0, theme::TEXT_DIM)
                                     .message()
                                     .selectable(true),
@@ -555,7 +551,7 @@ impl Root {
                             section_label(ui, &self.l10n.text("worlds-tags"));
                             ui.row().gap(4).flex_wrap().children(|ui| {
                                 for tag in &tags {
-                                    ui.badge(tag.clone());
+                                    ui.badge(*tag);
                                 }
                             });
                         }
@@ -564,7 +560,7 @@ impl Root {
                             list.item(self.l10n.text("worlds-created")).text(created);
                             list.item(self.l10n.text("worlds-modified")).text(modified);
                             list.item(self.l10n.text("worlds-record-id"))
-                                .text(world.id.clone());
+                                .text(world.id.as_str());
                         });
                         section_label(ui, &self.l10n.text("worlds-sessions"));
                         if sessions.is_empty() {
@@ -572,8 +568,7 @@ impl Root {
                                 .text_sm()
                                 .muted();
                         } else {
-                            for session in sessions {
-                                let current = session.clone();
+                            for session in sessions.iter() {
                                 let hover_bg = ui.theme().muted;
                                 let (_, row) = ui
                                     .row()
@@ -602,7 +597,7 @@ impl Root {
                                         .muted();
                                     });
                                 if row.clicked() {
-                                    self.open_session(current);
+                                    self.open_session(session.clone());
                                 }
                             }
                         }
@@ -617,21 +612,21 @@ impl Root {
                     .disabled(!can_launch)
                     .clicked()
                 {
-                    self.launch_world(&world_join);
+                    self.launch_world(world);
                 }
                 if ui
                     .button(self.l10n.text("worlds-copy-link"))
                     .small()
                     .clicked()
                 {
-                    self.copy_world_link(&world_copy);
+                    self.copy_world_link(world);
                 }
                 if ui
                     .button(self.l10n.text("worlds-open-web"))
                     .small()
                     .clicked()
                 {
-                    self.open_world_web(&world_web);
+                    self.open_world_web(world);
                 }
             });
         });
@@ -640,10 +635,7 @@ impl Root {
     fn render_session_panel(&mut self, ui: &mut Ui<'_>, session: &Session) {
         let url = session.thumbnail();
         let users = session.user_count();
-        let current = session.clone();
-        let copy = session.clone();
-        let web = session.clone();
-        let tags: Vec<String> = session.tags.iter().take(10).cloned().collect();
+        let tags: Vec<&str> = session.tags.iter().take(10).map(String::as_str).collect();
         ui.column().w_fill().h_fill().children(|ui| {
             ui.row()
                 .w_fill()
@@ -672,7 +664,7 @@ impl Root {
                                 .weight(FontWeight::SEMIBOLD)
                                 .message(),
                         );
-                        ui.text(session.host().to_string()).text_sm().muted();
+                        ui.text(session.host()).text_sm().muted();
                         ui.row().gap(4).flex_wrap().children(|ui| {
                             ui.badge(session.access_label().to_string());
                             if session.headless_host {
@@ -689,8 +681,9 @@ impl Root {
                         for user in &session.session_users {
                             let name = user
                                 .username
-                                .clone()
-                                .unwrap_or_else(|| user.user_id.clone().unwrap_or_default());
+                                .as_deref()
+                                .or(user.user_id.as_deref())
+                                .unwrap_or_default();
                             let color = if user.is_present {
                                 theme::GREEN
                             } else {
@@ -710,7 +703,7 @@ impl Root {
                             .last_update
                             .map(|time| format::full_date(time, &self.l10n))
                             .unwrap_or_default();
-                        let session_id = session.session_id.clone().unwrap_or_default();
+                        let session_id = session.session_id.as_deref().unwrap_or_default();
                         ui.description_list().children(|list| {
                             list.item(self.l10n.text("worlds-begin")).text(began);
                             list.item(self.l10n.text("worlds-updated")).text(updated);
@@ -721,7 +714,7 @@ impl Root {
                             section_label(ui, &self.l10n.text("worlds-tags"));
                             ui.row().gap(4).flex_wrap().children(|ui| {
                                 for tag in &tags {
-                                    ui.badge(tag.clone());
+                                    ui.badge(*tag);
                                 }
                             });
                         }
@@ -735,21 +728,21 @@ impl Root {
                     .small()
                     .clicked()
                 {
-                    self.launch_session(&current);
+                    self.launch_session(session);
                 }
                 if ui
                     .button(self.l10n.text("worlds-copy-link"))
                     .small()
                     .clicked()
                 {
-                    self.copy_session_link(&copy);
+                    self.copy_session_link(session);
                 }
                 if ui
                     .button(self.l10n.text("worlds-open-web"))
                     .small()
                     .clicked()
                 {
-                    self.open_session_web(&web);
+                    self.open_session_web(session);
                 }
             });
         });

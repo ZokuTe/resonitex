@@ -1,6 +1,10 @@
-use chrono::{DateTime, Datelike, Local, Timelike, Utc};
+use chrono::{DateTime, Datelike, Local, Offset, Timelike, Utc};
 
 use crate::i18n::{Language, Localizer};
+
+pub fn local_offset_seconds() -> i32 {
+    Local::now().offset().fix().local_minus_utc()
+}
 
 pub fn clock(at: DateTime<Utc>) -> String {
     let local = at.with_timezone(&Local);
