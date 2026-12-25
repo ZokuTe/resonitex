@@ -310,10 +310,16 @@ pub enum UploadStage {
 
 #[derive(Clone)]
 pub struct Net {
-    tx: UnboundedSender<Command>,
+    tx: Option<UnboundedSender<Command>>,
 }
 
 impl Net {
+    /// A disabled backend for demo sessions: commands are dropped without
+    /// starting the actor, HTTP client or heartbeat tasks.
+    pub fn offline() -> Self {
+        Self { tx: None }
+    }
+
     pub fn spawn(
         runtime: &tokio::runtime::Handle,
         uid: String,
@@ -346,11 +352,13 @@ impl Net {
                 }
             }
         });
-        Ok(Self { tx })
+        Ok(Self { tx: Some(tx) })
     }
 
     pub fn send(&self, command: Command) {
-        let _ = self.tx.send(command);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(command);
+        }
     }
 }
 

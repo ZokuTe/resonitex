@@ -702,6 +702,72 @@ pub fn sessions() -> Vec<Session> {
         .collect()
 }
 
+/// Fictional community events for the demo activity feed. They are local
+/// only: no image, web session or community URLs are attached.
+pub fn community_events() -> Vec<crate::events::Event> {
+    let now = Utc::now();
+    let event = |id: &str,
+                 name: &str,
+                 description: &str,
+                 location: &str,
+                 community: &str,
+                 start_hours: i64,
+                 length_hours: i64|
+     -> crate::events::Event {
+        crate::events::Event {
+            id: id.to_string(),
+            name: name.to_string(),
+            description: description.to_string(),
+            session_image: None,
+            location_str: Some(format!("Demo world: {location}")),
+            location_web_session_url: None,
+            start_time: (now + Duration::hours(start_hours)).to_rfc3339(),
+            end_time: Some((now + Duration::hours(start_hours + length_hours)).to_rfc3339()),
+            community_name: community.to_string(),
+            community_url: None,
+            tags: "social, demo".to_string(),
+        }
+    };
+    vec![
+        event(
+            "demo-event-1",
+            "Neon Conservatory Open Studio",
+            "A relaxed evening of light rigs and glasshouse building.",
+            "Neon Conservatory",
+            "Demo Builders",
+            3,
+            2,
+        ),
+        event(
+            "demo-event-2",
+            "Driftwood Station Timetable Run",
+            "Ride the timetable line and help tidy up the platforms.",
+            "Driftwood Station",
+            "Demo Builders",
+            27,
+            2,
+        ),
+        event(
+            "demo-event-3",
+            "Quiet Archive Repair Night",
+            "Bring a broken prefab and sort through the card catalogue.",
+            "Quiet Archive",
+            "Demo Archivists",
+            51,
+            3,
+        ),
+        event(
+            "demo-event-4",
+            "Essentially a Forest Lantern Walk",
+            "Follow the folding path with lanterns and distant bells.",
+            "Essentially a Forest",
+            "Demo Builders",
+            99,
+            2,
+        ),
+    ]
+}
+
 /// A small snapshot for the demo status page. The times and service names are
 /// intentionally generic; the shape is the same as the live aggregation.
 pub fn server_status() -> crate::net::ServerStatusData {
@@ -799,5 +865,41 @@ pub fn server_status() -> crate::net::ServerStatusData {
             ..Default::default()
         }],
         fetched_at: Utc::now(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn community_events_are_sorted_future_and_self_contained() {
+        let events = community_events();
+        assert!((3..=4).contains(&events.len()));
+        let now = Utc::now();
+        let mut ids = HashSet::new();
+        let mut previous = None;
+        for event in &events {
+            assert!(ids.insert(event.id.clone()), "duplicate id {}", event.id);
+            assert!(event.id.starts_with("demo-event-"));
+            assert!(!event.name.trim().is_empty());
+            let start = event.start().expect("valid event start");
+            assert!(start > now);
+            if let Some(previous) = previous {
+                assert!(start >= previous);
+            }
+            previous = Some(start);
+            assert!(event.end().is_some());
+            assert!(event.session_image.is_none());
+            assert!(event.location_web_session_url.is_none());
+            assert!(event.community_url.is_none());
+            assert!(event.image_url().is_none());
+            assert!(event.web_url().is_none());
+            let tags = event.tags();
+            assert!(tags.iter().any(|tag| tag == "social"));
+            assert!(tags.iter().any(|tag| tag == "demo"));
+        }
     }
 }

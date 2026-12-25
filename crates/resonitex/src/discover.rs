@@ -735,7 +735,6 @@ pub fn demo_items(language: Language) -> Vec<DiscoverItem> {
                 "调整了光晕与光束的镜头光晕。光晕现在可以穿透墙壁。",
             ),
             &["Art", "Tool"],
-            Some("resdb:///ad007fc07789abbbc4f9aeb5c63722d0aba065f977ec049b0a3f480d6501744f.webp"),
             Some("resdb:///6b905625c55d8656b0f8bb9b2d9a55a6111a7f8fc1bcf59351425d4cd7cb220f.brson"),
             "Inventory\\MirPASEC items\\Decorations\\Lens flare MK.III",
             true,
@@ -755,7 +754,6 @@ pub fn demo_items(language: Language) -> Vec<DiscoverItem> {
                 "视角位于背上的大熊猫 avatar，最多可以搭载八个人。",
             ),
             &["Avatar", "3D model"],
-            Some("resdb:///ec919995b69b24b710be7d2936f2d0f7b86590ce3252c2e407c8d53e52f0655f.webp"),
             Some("resdb:///a70e7daa535b45ec5234050deb416c7139ee92a3ee0b61943d3a08e4cfe0a50d.brson"),
             "Inventory\\Avatars\\Free avatars",
             true,
@@ -775,7 +773,6 @@ pub fn demo_items(language: Language) -> Vec<DiscoverItem> {
                 "Creator Jam 公共文件夹里的一个小型通用 avatar。",
             ),
             &["common_avatar", "avatar"],
-            Some("resdb:///8ba1ae7e8531ba34903440f57ef0abc3118c749b5cea879d3d4f03c8329550b8.webp"),
             Some("resdb:///b4dd53e90d0a10e502ec18515c72ab224b9167d4a171fde6aa64c10b10a210ba.brson"),
             "Inventory\\Creator Jam Public\\Avatars\\IK less Avatars",
             false,
@@ -795,7 +792,6 @@ pub fn demo_items(language: Language) -> Vec<DiscoverItem> {
                 "用于开关演出效果的活动面板。",
             ),
             &["Tool", "UniFesta Kotobuki"],
-            Some("resdb:///c8cbdc22213befb7f585f3fd962b9390f4021c010bb05f61bc404d029ea174d0.webp"),
             Some("resdb:///7664154c7bb487eb624cf0e9cd3e3927a4a4d19342d401b2c3ef917c9ea5bd9d.brson"),
             "Inventory\\K-Pere Share\\Mobile Effects",
             true,
@@ -815,7 +811,6 @@ pub fn demo_items(language: Language) -> Vec<DiscoverItem> {
                 "带三种动画和一个小搁板的音乐时钟。",
             ),
             &["Art", "toy"],
-            None,
             Some("resdb:///6b905625c55d8656b0f8bb9b2d9a55a6111a7f8fc1bcf59351425d4cd7cb220f.brson"),
             "Inventory\\K-Pere Share\\Decorations",
             false,
@@ -835,7 +830,6 @@ pub fn demo_items(language: Language) -> Vec<DiscoverItem> {
                 "安静的霓虹蕨类温室，适合深夜聊天。",
             ),
             &["Social", "World"],
-            Some("resdb:///8ba1ae7e8531ba34903440f57ef0abc3118c749b5cea879d3d4f03c8329550b8.webp"),
             None,
             "Inventory\\Worlds\\Neon Conservatory",
             false,
@@ -855,7 +849,6 @@ pub fn demo_items(language: Language) -> Vec<DiscoverItem> {
                 "把所有人排进画面并上传到 Misskey 的相机。",
             ),
             &["Tool", "Camera"],
-            Some("resdb:///e0ff16209820c7303cfc56057a24e747146dabdf59408f90fb698595a014a3dc.webp"),
             Some("resdb:///6b905625c55d8656b0f8bb9b2d9a55a6111a7f8fc1bcf59351425d4cd7cb220f.brson"),
             "Inventory\\Yoshi\\Tools",
             true,
@@ -875,7 +868,6 @@ pub fn demo_items(language: Language) -> Vec<DiscoverItem> {
                 "一个小型供奉箱的摄影测量扫描，适合神社或市场场景。",
             ),
             &["Asset", "3D model"],
-            Some("resdb:///0572de2d28710052f9c7c443b7536dcbe4059a78e0ea4880996b8f632804e85f.webp"),
             Some("resdb:///1eb2188fd66712d356acf7e56142c0f8a1750505b37c59afba3f81ab771df502.brson"),
             "Inventory\\Nyaaot\\Props",
             false,
@@ -896,7 +888,6 @@ fn demo_item(
     object_type: Option<&str>,
     description: String,
     tags: &[&str],
-    thumbnail: Option<&str>,
     asset_uri: Option<&str>,
     path: &str,
     source_unipocket: bool,
@@ -912,7 +903,9 @@ fn demo_item(
         object_type: object_type.map(str::to_string),
         description,
         tags: tags.iter().map(|tag| tag.to_string()).collect(),
-        thumbnail: thumbnail.and_then(asset_url),
+        // Demo items stay fully local: thumbnails would otherwise kick off
+        // remote asset downloads when the discovery page opens.
+        thumbnail: None,
         asset_uri: asset_uri.map(str::to_string),
         path: Some(path.to_string()),
         updated: None,
@@ -1200,5 +1193,17 @@ mod tests {
             detect_category("object", None, &["Audio".into()], "Clip"),
             DiscoverCategory::Audio
         );
+    }
+
+    #[test]
+    fn demo_items_have_no_remote_thumbnails() {
+        for language in [Language::En, Language::Ja, Language::Zh] {
+            let items = demo_items(language);
+            assert!(!items.is_empty());
+            assert!(
+                items.iter().all(|item| item.thumbnail.is_none()),
+                "demo items must not point at remote thumbnails"
+            );
+        }
     }
 }
