@@ -41,7 +41,6 @@ fluent-langneg = "0.14.2"
 unic-langid = "0.9.6"
 sys-locale = "0.3.2"
 image = "0.25.10"
-smallvec = "2.0.0"
 cpal = "0.18.2"
 hound = "3.5.1"
 
