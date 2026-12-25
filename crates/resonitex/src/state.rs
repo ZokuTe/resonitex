@@ -31,6 +31,8 @@ use crate::store::{
 };
 use crate::theme;
 
+mod background;
+
 const MESSAGE_LIMIT: u32 = 600;
 const WORLD_PAGE_SIZE: u32 = 60;
 const ASSET_IMAGE_CONCURRENCY: usize = 8;
@@ -912,6 +914,12 @@ pub enum UiEvent {
         seq: u64,
         query: String,
     },
+    LifecycleWake {
+        seq: u64,
+    },
+    AllocTrim {
+        seq: u64,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1124,6 +1132,8 @@ pub struct Root {
     pub(crate) screen: Screen,
     pub(crate) window_active: bool,
     pub(crate) window_hidden: bool,
+    pub(crate) lifecycle: crate::lifecycle::LifecycleMachine,
+    pub(crate) background: background::BackgroundState,
     pub(crate) started: bool,
     handler_depth: usize,
     in_drain: bool,
@@ -1488,6 +1498,8 @@ impl Root {
             screen,
             window_active: false,
             window_hidden: false,
+            lifecycle: crate::lifecycle::LifecycleMachine::new(),
+            background: background::BackgroundState::default(),
             started: false,
             handler_depth: 0,
             in_drain: false,
@@ -2001,12 +2013,17 @@ impl Root {
                 }
             }
             UiEvent::NotificationClicked { peer_id } => {
+                let resumed = self.prepare_notification_click();
                 self.clear_person_editors();
                 self.selected_peer = Some(peer_id.clone());
                 self.fetched_threads.remove(&peer_id);
                 self.set_page(Page::Chats);
                 self.reload_thread();
                 self.focus_window_requested = true;
+                if resumed {
+                    self.finish_notification_click(&peer_id);
+                    self.clear_person_editors();
+                }
             }
             UiEvent::Events {
                 seq,
@@ -2566,6 +2583,8 @@ impl Root {
                     self.net.send(Command::SearchUsers { query });
                 }
             }
+            UiEvent::LifecycleWake { seq } => self.handle_lifecycle_wake(seq),
+            UiEvent::AllocTrim { seq } => self.handle_alloc_trim(seq),
         }
     }
 
@@ -3446,6 +3465,7 @@ impl Root {
         }
         self.session_cache.clear_private_state();
         self.session_cache.clear_namespace("demo-inventory");
+        self.reset_background_drafts_state();
         crate::media::clear_background_stores();
 
         self.threads_dirty = false;
@@ -4496,7 +4516,7 @@ impl Root {
     }
 
     pub(crate) fn ensure_profile_worlds(&mut self, user_id: &str) {
-        if self.profile_worlds_for.as_deref() == Some(user_id) {
+        if self.window_hidden || self.profile_worlds_for.as_deref() == Some(user_id) {
             return;
         }
         self.profile_worlds_for = Some(user_id.to_string());
@@ -7750,15 +7770,25 @@ impl Root {
         if prefs.only_when_unfocused && window_active {
             return;
         }
-        let urgency = match kind {
-            NotificationKind::FriendOnline
-            | NotificationKind::FriendOffline
-            | NotificationKind::FriendSession
-            | NotificationKind::InventoryUpload
-            | NotificationKind::InventoryDownload => notify_rust::Urgency::Low,
-            _ => notify_rust::Urgency::Normal,
-        };
-        self.notifier.send(summary, body, urgency);
+        let summary = summary.into();
+        let body = body.into();
+        #[cfg(test)]
+        {
+            self.background.record_notification(summary, body, None);
+            return;
+        }
+        #[cfg(not(test))]
+        {
+            let urgency = match kind {
+                NotificationKind::FriendOnline
+                | NotificationKind::FriendOffline
+                | NotificationKind::FriendSession
+                | NotificationKind::InventoryUpload
+                | NotificationKind::InventoryDownload => notify_rust::Urgency::Low,
+                _ => notify_rust::Urgency::Normal,
+            };
+            self.notifier.send(summary, body, urgency);
+        }
     }
 
     fn desktop_notify_message(
@@ -7780,13 +7810,29 @@ impl Root {
         if prefs.only_when_unfocused && window_active {
             return;
         }
-        let avatar = self
-            .people
-            .get(peer_id)
-            .and_then(|person| person.icon_url.as_deref())
-            .and_then(resonite_api::models::asset_url);
-        self.notifier
-            .send_message(summary, body, peer_id, avatar, notify_rust::Urgency::Normal);
+        let summary = summary.into();
+        let body = body.into();
+        #[cfg(test)]
+        {
+            self.background
+                .record_notification(summary, body, Some(peer_id.to_string()));
+            return;
+        }
+        #[cfg(not(test))]
+        {
+            let avatar = self
+                .people
+                .get(peer_id)
+                .and_then(|person| person.icon_url.as_deref())
+                .and_then(resonite_api::models::asset_url);
+            self.notifier.send_message(
+                summary,
+                body,
+                peer_id,
+                avatar,
+                notify_rust::Urgency::Normal,
+            );
+        }
     }
 
     fn person_for_notification(&self, id: &str) -> String {
@@ -10169,6 +10215,9 @@ mod media_state_tests {
         assert!(root.inventory_upload.is_none());
     }
 }
+
+#[cfg(test)]
+mod ram_background_tests;
 
 #[cfg(test)]
 mod optimization_tests {

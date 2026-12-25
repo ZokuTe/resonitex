@@ -6,7 +6,9 @@ mod game;
 mod http;
 mod i18n;
 mod inventory;
+mod lifecycle;
 mod media;
+mod memory;
 mod mods;
 mod net;
 mod notify;
@@ -145,6 +147,12 @@ fn main() -> anyhow::Result<()> {
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(worker_threads)
+        // Cap blocking workers (image decode is separately limited to 2
+        // permits by `media::decode_permit`; file/SQLite/allocator work shares
+        // the rest) and let idle ones exit quickly so background sessions do
+        // not retain their stacks.
+        .max_blocking_threads(16)
+        .thread_keep_alive(Duration::from_secs(5))
         .thread_name("resonitex-worker")
         .enable_all()
         .build()

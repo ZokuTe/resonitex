@@ -81,6 +81,47 @@ mod worlds;
 impl App for Root {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         *self.waker_set.lock().unwrap() = Some(ui.waker());
+
+        // Lifecycle transitions come first so backgrounded frames skip tick,
+        // animations and ensure work, and returning frames restore drafts and
+        // resume the current page before rendering.
+        let focused = ui.window_focused();
+        let pointer_down = ui.input().down;
+        self.background.pointer_down = pointer_down;
+        self.background.window_present = true;
+        let frame_elapsed = ui.elapsed();
+        if focused {
+            // Do not clear the custom-minimize flag during extra CPUI passes
+            // of the very frame that requested minimize: focus is still
+            // reported true there. A later focused frame, an observed focus
+            // loss followed by focus, or an explicit show clears it.
+            if self.background.minimize_frame != Some(frame_elapsed) {
+                self.background.minimize_frame = None;
+                self.background.user_minimized = false;
+                self.background.app_minimized = false;
+            }
+        } else {
+            self.background.minimize_frame = None;
+        }
+        self.lifecycle.mark_presented();
+        let input = self.lifecycle_input(
+            true,
+            !self.background.user_minimized && !self.background.app_minimized,
+            focused,
+            self.background.app_minimized,
+        );
+        let was_active = self.window_active;
+        let action = self.lifecycle.step(input, Instant::now());
+        self.apply_lifecycle_action(action);
+        let active_now = focused && self.lifecycle.is_active() && !self.window_hidden;
+        if focused && !was_active && active_now {
+            self.mark_selected_read();
+        }
+        if was_active && !focused {
+            self.flush_game_options();
+        }
+        self.window_active = active_now;
+
         let theme_key = (
             self.prefs.appearance.clone(),
             self.prefs.accent.clone(),
@@ -105,19 +146,21 @@ impl App for Root {
             top: 12.0,
             bottom: 32.0,
         });
-        self.flush_deferred_work();
+
+        if !self.is_backgrounded() {
+            self.flush_deferred_work();
+        }
         if self.drain_ui_events(Some(128)) {
             ui.request_repaint_after(Duration::from_millis(1));
         }
 
-        let focused = ui.window_focused();
-        let was_active = self.window_active;
-        if focused && !was_active {
-            self.mark_selected_read();
-        }
-        self.window_active = focused;
-        if was_active && !focused {
-            self.flush_game_options();
+        // Draining events can leave background (a notification click) or
+        // enter it (a grace timer wake). Re-check before running active work.
+        if self.is_backgrounded() {
+            // Static, load-free render: no tick, animations, page content or
+            // ensure work while backgrounded.
+            self.render_background_frame(ui);
+            return;
         }
 
         self.tick(ui);
@@ -163,9 +206,7 @@ impl App for Root {
 
     fn update(&mut self, app: &mut AppControl<'_>) {
         *self.waker_set.lock().unwrap() = Some(app.waker());
-        let hidden_before = self.window_hidden;
         self.update_calls = self.update_calls.saturating_add(1);
-        self.flush_deferred_work();
 
         let mut activation_token = None;
         if let Some(instance) = &self.single_instance {
@@ -176,6 +217,9 @@ impl App for Root {
                     activation_token = activation.activation_token().map(str::to_owned);
                 }
             }
+        }
+        if app.reopened() {
+            self.focus_window_requested = true;
         }
 
         if !self.tray_tried {
@@ -193,35 +237,32 @@ impl App for Root {
             }
         }
 
-        let mut commands = Vec::new();
+        let mut tray_quit = false;
         if let Some(tray) = &self.tray {
             while let Some(command) = crate::tray::poll(tray) {
-                commands.push(command);
-            }
-        }
-
-        self.drain_ui_events(None);
-
-        for command in commands {
-            match command {
-                crate::tray::TrayCommand::Show => {
-                    self.focus_window_requested = true;
-                }
-                crate::tray::TrayCommand::Quit => {
-                    self.flush_game_options();
-                    self.stop_audio_playback();
-                    self.stop_voice_recording();
-                    self.session_cache.clear();
-                    app.quit();
-                    return;
+                match command {
+                    crate::tray::TrayCommand::Show => {
+                        self.focus_window_requested = true;
+                    }
+                    crate::tray::TrayCommand::Quit => {
+                        tray_quit = true;
+                    }
                 }
             }
         }
+        if tray_quit {
+            self.cleanup_on_quit();
+            app.quit();
+            return;
+        }
 
-        let showing = self.focus_window_requested;
-        if self.focus_window_requested {
+        // Explicit show requests (tray Show, notification click, reopened,
+        // single-instance activation) clear minimize flags and leave the
+        // background even before the compositor grants focus.
+        let show_requested = self.focus_window_requested;
+        if show_requested {
             self.focus_window_requested = false;
-            self.window_hidden = false;
+            self.begin_show_request();
             if app.windows().contains(&CpuiWindow::MAIN) {
                 app.focus_window_with_token(CpuiWindow::MAIN, activation_token.as_deref());
             } else {
@@ -230,58 +271,95 @@ impl App for Root {
             }
         }
 
-        if !app.windows().contains(&CpuiWindow::MAIN) {
-            let was_active = self.window_active;
+        let has_window = app.windows().contains(&CpuiWindow::MAIN);
+        self.background.window_present = has_window;
+        let app_minimized = has_window && app.is_window_minimized(CpuiWindow::MAIN);
+        if has_window {
+            self.background.app_minimized = app_minimized;
+        }
+        let visible = has_window
+            && app.is_window_visible(CpuiWindow::MAIN)
+            && !app_minimized
+            && !self.background.user_minimized;
+        let showing = visible || show_requested;
+
+        let tray_idle = !has_window
+            && self.update_calls > 1
+            && !show_requested
+            && self.prefs.close_action == CloseAction::Tray
+            && self.tray.is_some();
+        if !has_window && self.update_calls > 1 && !show_requested && !tray_idle {
+            self.cleanup_on_quit();
+            app.quit();
+            return;
+        }
+
+        // CRITICAL ordering: step the lifecycle BEFORE flushing deferred work
+        // or draining events. Entering background flushes game options, spills
+        // drafts, suspends caches and sets window_hidden/window_active=false
+        // here, so queued Incoming/Status events in this update see background
+        // state, fire notifications, and never start hidden page/ensure work.
+        let input = self.lifecycle_input(has_window, showing, self.window_active, app_minimized);
+        let action = self.lifecycle.step(input, Instant::now());
+        self.apply_lifecycle_action(action);
+
+        if self.update_calls == 1 && !app.windows().contains(&CpuiWindow::MAIN) {
+            // Startup opens the window and never backgrounds before its first
+            // presented frame.
+            self.clear_minimize_and_unhide();
+            self.dialog_shown = None;
+            app.open_window(CpuiWindow::MAIN, crate::main_window_options(&self.prefs));
+        }
+
+        if self.lifecycle.is_background() {
+            self.window_hidden = true;
             self.window_active = false;
-            if was_active {
-                self.flush_game_options();
-            }
-            if self.update_calls == 1 || showing {
-                // The initial window (or one reopened from the tray) is
-                // requested from this update and appears after it returns.
-                self.window_hidden = false;
-                if self.update_calls == 1 {
-                    app.open_window(CpuiWindow::MAIN, crate::main_window_options(&self.prefs));
-                }
-            } else if self.prefs.close_action != CloseAction::Tray || self.tray.is_none() {
-                self.flush_game_options();
-                self.stop_audio_playback();
-                self.stop_voice_recording();
-                self.session_cache.clear();
-                app.quit();
+        } else if !self.lifecycle.is_grace() && self.window_hidden {
+            self.window_hidden = false;
+        }
+
+        self.drain_ui_events(None);
+
+        // NotificationClicked during the drain requests focus/open. Its
+        // handler already left background and restored drafts; tray/reopen
+        // requests arriving here still get a chance to leave background.
+        if self.focus_window_requested {
+            self.focus_window_requested = false;
+            if self.lifecycle.is_background() {
+                self.begin_show_request();
+                let input = self.lifecycle_input(
+                    app.windows().contains(&CpuiWindow::MAIN),
+                    true,
+                    self.window_active,
+                    false,
+                );
+                let action = self.lifecycle.step(input, Instant::now());
+                self.apply_lifecycle_action(action);
             } else {
-                if !self.window_hidden {
-                    self.flush_game_options();
-                    self.window_hidden = true;
-                    self.suspend_session();
-                }
+                self.clear_minimize_and_unhide();
             }
-        } else {
-            let visible = app.is_window_visible(CpuiWindow::MAIN)
-                && !app.is_window_minimized(CpuiWindow::MAIN);
-            if !visible && !self.window_hidden && !showing && self.update_calls > 1 {
-                self.flush_game_options();
-                self.window_hidden = true;
-                self.suspend_session();
-            }
-            if !showing {
-                self.window_hidden = !visible;
-            }
-            if !visible {
-                let was_active = self.window_active;
-                self.window_active = false;
-                if was_active {
-                    self.flush_game_options();
-                }
+            if app.windows().contains(&CpuiWindow::MAIN) {
+                app.focus_window_with_token(CpuiWindow::MAIN, activation_token.as_deref());
+            } else {
+                self.dialog_shown = None;
+                app.open_window(CpuiWindow::MAIN, crate::main_window_options(&self.prefs));
             }
         }
-        if hidden_before && !self.window_hidden {
-            self.resume_session();
+
+        if !self.lifecycle.is_background() {
+            self.flush_deferred_work();
         }
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
-        self.flush_game_options();
+        // Close-to-tray backgrounds on the next update (the window closes
+        // first); quit does not need to suspend before exiting. Flush pending
+        // game options either way, and fully clean up when quitting.
+        if self.prefs.close_action == CloseAction::Quit {
+            self.cleanup_on_quit();
+        } else {
+            self.flush_game_options();
+        }
         true
     }
 }
@@ -349,7 +427,7 @@ impl Root {
         }
     }
 
-    fn render_window_controls(&self, ui: &mut Ui<'_>) {
+    fn render_window_controls(&mut self, ui: &mut Ui<'_>) {
         let maximized = ui.window_maximized();
         let minimize_label = self.l10n.text("window-minimize");
         if ui
@@ -361,6 +439,17 @@ impl Root {
             .tab_stop(false)
             .clicked()
         {
+            // Track the minimize app-side: on Wayland CPUI's
+            // `is_window_minimized` can stay false after `minimize_window()`.
+            // Suspending before the platform minimize call means caches/audio
+            // are released even if the compositor ignores the request. The
+            // CPUI renderer/surface stays alive while the window is hidden
+            // (Wayland ignores hide_window once shown), which is the residual
+            // frame-pin limitation; we keep the inline layout state instead of
+            // routing minimize through close-to-tray.
+            self.background.user_minimized = true;
+            self.background.minimize_frame = Some(ui.elapsed());
+            self.enter_background_now(crate::lifecycle::BackgroundReason::Minimized);
             ui.minimize_window();
         }
         let (max_icon, max_tip) = if maximized {
@@ -460,8 +549,20 @@ impl Root {
             });
     }
 
+    fn render_background_frame(&self, ui: &mut Ui<'_>) {
+        // A minimal static backdrop keeps CPUI's frame valid without declaring
+        // pages, spinners, reveals or any widget that could spawn ensure/load
+        // work or schedule repaints while suspended.
+        let t = ui.theme();
+        let frame_bg = theme::frame_color(&t).alpha(self.prefs.window_opacity());
+        ui.container(Style::column().fill().bg(frame_bg))
+            .children(|_| {});
+    }
+
     fn render_root(&mut self, ui: &mut Ui<'_>) {
-        self.flush_deferred_work();
+        if !self.is_backgrounded() {
+            self.flush_deferred_work();
+        }
         let t = ui.theme();
         // Only the outermost backdrop is translucent; panes and cards stay
         // opaque so content never stacks faded layers on top of each other.
@@ -509,16 +610,25 @@ impl Root {
         } else {
             self.render_shell(ui, frame_bg, system_decorations);
         }
-        self.render_overlays(ui);
+        if !self.is_backgrounded() {
+            self.render_overlays(ui);
+        }
     }
 
     fn render_shell(&mut self, ui: &mut Ui<'_>, frame_bg: cpui::Color, system_decorations: bool) {
         let page = self.page;
-        let expansion = ui.animate_with(
-            "sidebar-expansion",
-            if self.sidebar_expanded { 1.0 } else { 0.0 },
-            Motion::new(0.18),
-        );
+        let background = self.is_backgrounded();
+        let expansion = if background {
+            // Background frames are static: skip the sidebar motion animation
+            // and request no repaint loop.
+            if self.sidebar_expanded { 1.0 } else { 0.0 }
+        } else {
+            ui.animate_with(
+                "sidebar-expansion",
+                if self.sidebar_expanded { 1.0 } else { 0.0 },
+                Motion::new(0.18),
+            )
+        };
         let sidebar_width = 52.0 + (184.0 - 52.0) * expansion;
         let t = ui.theme();
         let labels = self.page_labels_arc();
@@ -632,7 +742,13 @@ impl Root {
     }
 
     fn render_page_reveal(&mut self, ui: &mut Ui<'_>, page: Page) {
+        let background = self.is_backgrounded();
         ui.column().w_fill().h_fill().min_w(0).children(|ui| {
+            if background {
+                // Static page reveal: no animation clock while backgrounded.
+                self.render_page_content(ui, page, 1.0);
+                return;
+            }
             let drawn = ui.reveal(("page-body", page), true).children(|ui, shown| {
                 self.render_page_content(ui, page, 0.55 + 0.45 * shown);
             });
