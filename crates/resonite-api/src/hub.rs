@@ -10,15 +10,24 @@ use crate::http::Auth;
 use crate::models::{Contact, Message, Session, Status};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::header::{AUTHORIZATION, HeaderName, HeaderValue};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const HUB_URL: &str = "wss://api.resonite.com/hub";
 const RECORD_SEPARATOR: char = '\u{1e}';
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const STABLE_CONNECTION: Duration = Duration::from_secs(30);
+const MAX_BACKOFF_SECS: u64 = 20;
 
 #[derive(Debug, Clone)]
 pub enum HubEvent {
@@ -56,25 +65,25 @@ impl HubEvent {
     pub fn contact(&self) -> Option<Contact> {
         self.invocation("ContactAddedOrUpdated")
             .and_then(|a| a.first())
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .and_then(|v| Contact::deserialize(v).ok())
     }
 
     pub fn message(&self, name: &str) -> Option<Message> {
         self.invocation(name)
             .and_then(|a| a.first())
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .and_then(|v| Message::deserialize(v).ok())
     }
 
     pub fn status(&self) -> Option<Status> {
         self.invocation("ReceiveStatusUpdate")
             .and_then(|a| a.first())
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .and_then(|v| Status::deserialize(v).ok())
     }
 
     pub fn session(&self) -> Option<Session> {
         self.invocation("ReceiveSessionUpdate")
             .and_then(|a| a.first())
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .and_then(|v| Session::deserialize(v).ok())
     }
 
     /// `RemoveSession` carries a session id as its first argument.
@@ -117,6 +126,7 @@ enum Command {
 #[derive(Clone)]
 pub struct Hub {
     tx: mpsc::UnboundedSender<Command>,
+    connected: Arc<AtomicBool>,
 }
 
 impl Hub {
@@ -125,25 +135,43 @@ impl Hub {
     pub fn connect(auth: Auth, uid: String) -> (Self, mpsc::UnboundedReceiver<HubEvent>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let connected = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&connected);
         tokio::spawn(async move {
-            run(auth, uid, cmd_rx, event_tx).await;
+            run(auth, uid, cmd_rx, event_tx, flag).await;
         });
-        (Self { tx: cmd_tx }, event_rx)
+        (
+            Self {
+                tx: cmd_tx,
+                connected,
+            },
+            event_rx,
+        )
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
     }
 
     /// Queue a fire-and-forget invocation. Returns false when the hub task is
-    /// gone, which lets callers surface a delivery failure instead of losing it.
+    /// gone or the connection is down, which lets callers surface a delivery
+    /// failure instead of losing it.
     pub fn send(&self, target: &str, arguments: Vec<Value>) -> bool {
-        self.tx
-            .send(Command::Invoke {
-                target: target.to_string(),
-                arguments,
-                reply: None,
-            })
-            .is_ok()
+        self.is_connected()
+            && self
+                .tx
+                .send(Command::Invoke {
+                    target: target.to_string(),
+                    arguments,
+                    reply: None,
+                })
+                .is_ok()
     }
 
     pub async fn invoke(&self, target: &str, arguments: Vec<Value>) -> Result<Value> {
+        if !self.is_connected() {
+            return Err(Error::Hub("hub is not connected".into()));
+        }
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(Command::Invoke {
@@ -160,46 +188,95 @@ impl Hub {
         }
     }
 
-    pub fn stream(&self, label: &str, target: &str, arguments: Vec<Value>) {
-        let _ = self.tx.send(Command::Stream {
-            label: label.to_string(),
-            target: target.to_string(),
-            arguments,
-        });
+    pub fn stream(&self, label: &str, target: &str, arguments: Vec<Value>) -> bool {
+        self.is_connected()
+            && self
+                .tx
+                .send(Command::Stream {
+                    label: label.to_string(),
+                    target: target.to_string(),
+                    arguments,
+                })
+                .is_ok()
     }
 }
 
 type Reply = oneshot::Sender<std::result::Result<Value, String>>;
+
+enum ConnectOutcome {
+    Fatal(String),
+    Shutdown,
+    Retryable {
+        error: Error,
+        connected_for: Option<Duration>,
+    },
+}
+
+enum ConnectedEnd {
+    Shutdown,
+    Closed(String),
+}
+
+fn retryable(error: impl Into<Error>) -> ConnectOutcome {
+    ConnectOutcome::Retryable {
+        error: error.into(),
+        connected_for: None,
+    }
+}
+
+fn backoff_secs(attempt: u32) -> u64 {
+    (1u64 << attempt.min(5)).min(MAX_BACKOFF_SECS)
+}
 
 async fn run(
     auth: Auth,
     uid: String,
     mut cmd_rx: mpsc::UnboundedReceiver<Command>,
     events: mpsc::UnboundedSender<HubEvent>,
+    connected: Arc<AtomicBool>,
 ) {
     let mut attempt: u32 = 0;
+    let mut disconnected_announced = false;
     loop {
-        match connect_once(&auth, &uid, &mut cmd_rx, &events).await {
-            Ok(Some(reason)) => {
+        match connect_once(&auth, &uid, &mut cmd_rx, &events, &connected).await {
+            ConnectOutcome::Fatal(reason) => {
+                connected.store(false, Ordering::Release);
                 let _ = events.send(HubEvent::Disconnected(reason));
                 return;
             }
-            Ok(None) => return,
-            Err(error) => {
+            ConnectOutcome::Shutdown => {
+                connected.store(false, Ordering::Release);
+                return;
+            }
+            ConnectOutcome::Retryable {
+                error,
+                connected_for,
+            } => {
+                connected.store(false, Ordering::Release);
                 let message = error.to_string();
-                let _ = events.send(HubEvent::Disconnected(message.clone()));
                 if message.contains("401")
                     || message.contains("403")
                     || message.contains("Unauthorized")
                 {
+                    let _ = events.send(HubEvent::Disconnected(message));
                     return;
+                }
+                if let Some(duration) = connected_for {
+                    disconnected_announced = false;
+                    if duration >= STABLE_CONNECTION {
+                        attempt = 0;
+                    }
+                }
+                if !disconnected_announced {
+                    let _ = events.send(HubEvent::Disconnected(message));
+                    disconnected_announced = true;
                 }
             }
         }
 
         fail_pending(&mut cmd_rx);
         attempt = attempt.saturating_add(1);
-        let secs = (1u64 << attempt.min(4)).min(20);
+        let secs = backoff_secs(attempt);
         let _ = events.send(HubEvent::Reconnecting {
             attempt,
             in_secs: secs,
@@ -214,7 +291,10 @@ async fn run(
                         let _ = reply.send(Err("hub is reconnecting".into()));
                     }
                     Some(_) => {}
-                    None => return,
+                    None => {
+                        connected.store(false, Ordering::Release);
+                        return;
+                    }
                 }
             }
         }
@@ -232,23 +312,33 @@ fn fail_pending(cmd_rx: &mut mpsc::UnboundedReceiver<Command>) {
     }
 }
 
-/// Returns `Ok(Some(reason))` when the hub refused the connection (fatal),
-/// `Ok(None)` when the command channel closed, and `Err` for retryable drops.
+/// Runs one connection attempt. A connection that fails before the handshake
+/// is retried; a handshake error record is fatal, as is an auth rejection.
 async fn connect_once(
     auth: &Auth,
     uid: &str,
     cmd_rx: &mut mpsc::UnboundedReceiver<Command>,
     events: &mpsc::UnboundedSender<HubEvent>,
-) -> Result<Option<String>> {
-    let mut request = HUB_URL.into_client_request()?;
-    request.headers_mut().insert(
-        AUTHORIZATION,
-        HeaderValue::from_str(&auth.header_value()).map_err(|e| Error::Hub(e.to_string()))?,
-    );
-    request.headers_mut().insert(
-        HeaderName::from_static("uid"),
-        HeaderValue::from_str(uid).map_err(|e| Error::Hub(e.to_string()))?,
-    );
+    connected: &AtomicBool,
+) -> ConnectOutcome {
+    let mut request = match HUB_URL.into_client_request() {
+        Ok(request) => request,
+        Err(error) => return retryable(error),
+    };
+    match HeaderValue::from_str(&auth.header_value()) {
+        Ok(value) => {
+            request.headers_mut().insert(AUTHORIZATION, value);
+        }
+        Err(error) => return retryable(Error::Hub(error.to_string())),
+    }
+    match HeaderValue::from_str(uid) {
+        Ok(value) => {
+            request
+                .headers_mut()
+                .insert(HeaderName::from_static("uid"), value);
+        }
+        Err(error) => return retryable(Error::Hub(error.to_string())),
+    }
     // The hub accepts the upgrade without a User-Agent but silently drops
     // SendMessage invocations from such sessions. Send one like every other
     // client does.
@@ -262,10 +352,28 @@ async fn connect_once(
         %uid,
         "hub connecting"
     );
-    let (socket, _) = tokio_tungstenite::connect_async(request).await?;
+    let (socket, _) = match tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        tokio_tungstenite::connect_async(request),
+    )
+    .await
+    {
+        Ok(Ok(connected)) => connected,
+        Ok(Err(error)) => return retryable(error),
+        Err(_) => return retryable(Error::Hub("hub connection timed out".into())),
+    };
     let (mut sink, mut source) = socket.split();
 
-    sink.send(WsMessage::text(handshake_message())).await?;
+    match tokio::time::timeout(
+        WRITE_TIMEOUT,
+        sink.send(WsMessage::text(handshake_message())),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return retryable(error),
+        Err(_) => return retryable(Error::Hub("hub handshake write timed out".into())),
+    }
 
     // The handshake reply is `{}`; any record after it is regular protocol
     // traffic. Treating the reply as "not done yet" would hang on servers that
@@ -273,16 +381,15 @@ async fn connect_once(
     let mut trailing = Vec::new();
     let mut handshaken = false;
     while !handshaken {
-        let frame = tokio::time::timeout(Duration::from_secs(10), source.next())
-            .await
-            .map_err(|_| Error::Hub("hub handshake timed out".into()))?;
-        let Some(frame) = frame else {
-            return Ok(Some("connection closed during handshake".into()));
+        let frame = match tokio::time::timeout(HANDSHAKE_TIMEOUT, source.next()).await {
+            Ok(Some(Ok(frame))) => frame,
+            Ok(Some(Err(error))) => return retryable(error),
+            Ok(None) => return retryable(Error::Hub("connection closed during handshake".into())),
+            Err(_) => return retryable(Error::Hub("hub handshake timed out".into())),
         };
-        let frame = frame?;
         for body in split_frame(&frame) {
             if let Some(error) = body.get("error").and_then(Value::as_str) {
-                return Ok(Some(format!("hub refused the connection: {error}")));
+                return ConnectOutcome::Fatal(format!("hub refused the connection: {error}"));
             }
             if body.get("type").is_none() {
                 handshaken = true;
@@ -292,6 +399,8 @@ async fn connect_once(
         }
     }
 
+    connected.store(true, Ordering::Release);
+    let connected_at = Instant::now();
     let _ = events.send(HubEvent::Connected);
 
     let mut streams: HashMap<String, String> = HashMap::new();
@@ -300,27 +409,44 @@ async fn connect_once(
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     for body in trailing {
-        route(body, &mut streams, &mut pending, events);
+        if let Some(reason) = route(body, &mut streams, &mut pending, events) {
+            connected.store(false, Ordering::Release);
+            let elapsed = connected_at.elapsed();
+            close_sink(&mut sink).await;
+            return ConnectOutcome::Retryable {
+                error: Error::Hub(reason),
+                connected_for: Some(elapsed),
+            };
+        }
     }
 
-    loop {
+    let end: std::result::Result<ConnectedEnd, Error> = loop {
         tokio::select! {
             frame = source.next() => {
                 let Some(frame) = frame else {
-                    return Ok(Some("connection closed".into()));
+                    break Err(Error::Hub("connection closed".into()));
                 };
-                let frame = frame?;
+                let frame = match frame {
+                    Ok(frame) => frame,
+                    Err(error) => break Err(error.into()),
+                };
                 if frame.is_close() {
-                    return Ok(Some("server closed the connection".into()));
+                    break Ok(ConnectedEnd::Closed("server closed the connection".into()));
                 }
+                let mut closed = None;
                 for body in split_frame(&frame) {
-                    route(body, &mut streams, &mut pending, events);
+                    if let Some(reason) = route(body, &mut streams, &mut pending, events) {
+                        closed = Some(reason);
+                        break;
+                    }
+                }
+                if let Some(reason) = closed {
+                    break Ok(ConnectedEnd::Closed(reason));
                 }
             }
             command = cmd_rx.recv() => {
                 let Some(command) = command else {
-                    let _ = sink.close().await;
-                    return Ok(None);
+                    break Ok(ConnectedEnd::Shutdown);
                 };
                 match command {
                     Command::Invoke { target, arguments, reply } => {
@@ -339,7 +465,7 @@ async fn connect_once(
                             if let Some(reply) = pending.remove(&id) {
                                 let _ = reply.send(Err(error.to_string()));
                             }
-                            return Err(error);
+                            break Err(error);
                         }
                     }
                     Command::Stream { label, target, arguments } => {
@@ -351,14 +477,49 @@ async fn connect_once(
                             "target": target,
                             "arguments": arguments,
                         });
-                        send_json(&mut sink, &payload).await?;
+                        if let Err(error) = send_json(&mut sink, &payload).await {
+                            break Err(error);
+                        }
                     }
                 }
             }
             _ = heartbeat.tick() => {
-                send_json(&mut sink, &json!({"type": 6})).await?;
+                if let Err(error) = send_json(&mut sink, &json!({"type": 6})).await {
+                    break Err(error);
+                }
             }
         }
+    };
+
+    // Clear the flag before waiting on a close handshake so callers stop
+    // queueing work as soon as the session is known to be over.
+    connected.store(false, Ordering::Release);
+    let elapsed = connected_at.elapsed();
+    close_sink(&mut sink).await;
+    match end {
+        Ok(ConnectedEnd::Shutdown) => ConnectOutcome::Shutdown,
+        Ok(ConnectedEnd::Closed(reason)) => ConnectOutcome::Retryable {
+            error: Error::Hub(reason),
+            connected_for: Some(elapsed),
+        },
+        Err(error) => ConnectOutcome::Retryable {
+            error,
+            connected_for: Some(elapsed),
+        },
+    }
+}
+
+async fn close_sink<S>(sink: &mut S)
+where
+    S: futures_util::Sink<WsMessage> + Unpin,
+{
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, sink.close()).await;
+}
+
+fn take_string(map: &mut serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    match map.remove(key) {
+        Some(Value::String(value)) => Some(value),
+        _ => None,
     }
 }
 
@@ -367,64 +528,49 @@ fn route(
     streams: &mut HashMap<String, String>,
     pending: &mut HashMap<String, Reply>,
     events: &mpsc::UnboundedSender<HubEvent>,
-) {
-    match body.get("type").and_then(Value::as_u64) {
+) -> Option<String> {
+    let Value::Object(mut map) = body else {
+        return None;
+    };
+    match map.remove("type").and_then(|value| value.as_u64()) {
         Some(1) => {
-            let target = body
-                .get("target")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let arguments = body
-                .get("arguments")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+            let target = take_string(&mut map, "target").unwrap_or_default();
+            let arguments = match map.remove("arguments") {
+                Some(Value::Array(values)) => values,
+                _ => Vec::new(),
+            };
             let _ = events.send(HubEvent::Invocation { target, arguments });
+            None
         }
         Some(2) => {
-            let id = body
-                .get("invocationId")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if let Some(label) = streams.get(id).cloned() {
-                let item = body.get("item").cloned().unwrap_or(Value::Null);
+            let id = take_string(&mut map, "invocationId").unwrap_or_default();
+            if let Some(label) = streams.get(&id).cloned() {
+                let item = map.remove("item").unwrap_or(Value::Null);
                 let _ = events.send(HubEvent::StreamItem { label, item });
             }
+            None
         }
         Some(3) => {
-            let id = body
-                .get("invocationId")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
+            let id = take_string(&mut map, "invocationId").unwrap_or_default();
+            let error = take_string(&mut map, "error");
             if let Some(reply) = pending.remove(&id) {
-                let result = match body.get("error").and_then(Value::as_str) {
-                    Some(error) => Err(error.to_string()),
-                    None => Ok(body.get("result").cloned().unwrap_or(Value::Null)),
+                let result = match error {
+                    Some(error) => Err(error),
+                    None => Ok(map.remove("result").unwrap_or(Value::Null)),
                 };
                 let _ = reply.send(result);
             } else if let Some(label) = streams.remove(&id) {
-                let error = body
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
                 let _ = events.send(HubEvent::StreamDone { label, error });
-            } else if let Some(error) = body.get("error").and_then(Value::as_str) {
+            } else if let Some(error) = error {
                 tracing::warn!(%error, "hub completion error");
             } else {
-                tracing::debug!(completion = %body, "unmatched hub completion");
+                tracing::debug!(completion = ?map, "unmatched hub completion");
             }
+            None
         }
-        Some(6) => {}
-        Some(7) => {
-            let error = body
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("hub closed");
-            let _ = events.send(HubEvent::Disconnected(error.to_string()));
-        }
-        _ => {}
+        Some(6) => None,
+        Some(7) => Some(take_string(&mut map, "error").unwrap_or_else(|| "hub closed".into())),
+        _ => None,
     }
 }
 
@@ -435,9 +581,11 @@ where
 {
     let mut text = value.to_string();
     text.push(RECORD_SEPARATOR);
-    sink.send(WsMessage::text(text))
-        .await
-        .map_err(|e| Error::Hub(e.to_string()))
+    match tokio::time::timeout(WRITE_TIMEOUT, sink.send(WsMessage::text(text))).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(Error::Hub(error.to_string())),
+        Err(_) => Err(Error::Hub("hub write timed out".into())),
+    }
 }
 
 fn handshake_message() -> String {
@@ -480,12 +628,13 @@ mod tests {
         let mut streams = HashMap::new();
         streams.insert("abc".to_string(), "contacts".to_string());
         let mut pending = HashMap::new();
-        route(
+        let close = route(
             json!({"type": 2, "invocationId": "abc", "item": {"id": "U-1"}}),
             &mut streams,
             &mut pending,
             &tx,
         );
+        assert_eq!(close, None);
         match rx.try_recv().unwrap() {
             HubEvent::StreamItem { label, item } => {
                 assert_eq!(label, "contacts");
@@ -502,13 +651,78 @@ mod tests {
         let mut pending = HashMap::new();
         let (reply_tx, mut reply_rx) = oneshot::channel();
         pending.insert("1".to_string(), reply_tx);
-        route(
+        let close = route(
             json!({"type": 3, "invocationId": "1", "result": true}),
             &mut streams,
             &mut pending,
             &tx,
         );
+        assert_eq!(close, None);
         assert_eq!(reply_rx.try_recv().unwrap(), Ok(Value::Bool(true)));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn close_record_returns_reason_without_event() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut streams = HashMap::new();
+        let mut pending = HashMap::new();
+        assert_eq!(
+            route(
+                json!({"type": 7, "error": "server shutting down"}),
+                &mut streams,
+                &mut pending,
+                &tx,
+            ),
+            Some("server shutting down".to_string())
+        );
+        assert_eq!(
+            route(json!({"type": 7}), &mut streams, &mut pending, &tx),
+            Some("hub closed".to_string())
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn backoff_reaches_twenty_second_cap() {
+        let secs: Vec<u64> = (1..=6).map(backoff_secs).collect();
+        assert_eq!(secs, vec![2, 4, 8, 16, 20, 20]);
+    }
+
+    #[test]
+    fn accessors_deserialize_borrowed_invocations() {
+        let message = HubEvent::Invocation {
+            target: "ReceiveMessage".into(),
+            arguments: vec![json!({
+                "id": "MSG-1",
+                "senderId": "U-1",
+                "recipientId": "U-2",
+                "messageType": "Text",
+                "content": "hi",
+                "sendTime": "2026-12-10T02:30:02Z",
+                "lastUpdateTime": "2026-12-10T02:30:02Z"
+            })],
+        };
+        let message = message.message("ReceiveMessage").expect("message");
+        assert_eq!(message.id, "MSG-1");
+        assert_eq!(message.sender_id, "U-1");
+
+        let contact = HubEvent::Invocation {
+            target: "ContactAddedOrUpdated".into(),
+            arguments: vec![json!({"id": "U-1"})],
+        };
+        assert_eq!(contact.contact().expect("contact").id, "U-1");
+
+        let status = HubEvent::Invocation {
+            target: "ReceiveStatusUpdate".into(),
+            arguments: vec![json!({"userId": "U-1", "onlineStatus": "Online"})],
+        };
+        assert_eq!(status.status().expect("status").user_id, "U-1");
+
+        let session = HubEvent::Invocation {
+            target: "ReceiveSessionUpdate".into(),
+            arguments: vec![json!({"sessionId": "S-1", "name": "Demo"})],
+        };
+        assert_eq!(session.session().expect("session").id(), "S-1");
     }
 }

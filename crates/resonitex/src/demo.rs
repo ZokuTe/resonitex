@@ -767,7 +767,7 @@ pub fn server_status() -> crate::net::ServerStatusData {
     };
     for id in 1..=3 {
         feed.heartbeat_list.insert(
-            id.to_string(),
+            id,
             vec![Heartbeat {
                 status: 1,
                 time: Some("2026-12-10 02:30:02".into()),
@@ -775,7 +775,7 @@ pub fn server_status() -> crate::net::ServerStatusData {
                 ..Default::default()
             }],
         );
-        feed.uptime_list.insert(format!("{id}_24"), 1.0);
+        feed.uptime_list.insert(id, 1.0);
     }
 
     crate::net::ServerStatusData {

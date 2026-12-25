@@ -7,7 +7,56 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+fn deserialize_heartbeat_map<'de, D>(
+    deserializer: D,
+) -> std::result::Result<HashMap<u64, Vec<Heartbeat>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw: HashMap<String, serde_json::Value> = Deserialize::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|(key, value)| {
+            let monitor_id = key.parse::<u64>().ok()?;
+            let beats = serde_json::from_value(value).ok()?;
+            Some((monitor_id, beats))
+        })
+        .collect())
+}
+
+fn deserialize_uptime_map<'de, D>(
+    deserializer: D,
+) -> std::result::Result<HashMap<u64, f64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw: HashMap<String, serde_json::Value> = Deserialize::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|(key, value)| {
+            let monitor_id = key.strip_suffix("_24")?.parse::<u64>().ok()?;
+            let uptime = value.as_f64()?;
+            Some((monitor_id, uptime))
+        })
+        .collect())
+}
+
+fn serialize_uptime_map<S>(
+    map: &HashMap<u64, f64>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    let mut out = serializer.serialize_map(Some(map.len()))?;
+    for (monitor_id, uptime) in map {
+        out.serialize_entry(&format!("{monitor_id}_24"), uptime)?;
+    }
+    out.end()
+}
 
 pub const RESONITE_STATUS_PAGE: &str = "https://status.resonite.com/api/status-page/resonite";
 pub const RESONITE_STATUS_HEARTBEAT: &str =
@@ -87,10 +136,14 @@ pub struct Heartbeat {
 pub struct StatusFeed {
     #[serde(default)]
     pub page: StatusPage,
-    #[serde(default)]
-    pub heartbeat_list: HashMap<String, Vec<Heartbeat>>,
-    #[serde(default)]
-    pub uptime_list: HashMap<String, f64>,
+    #[serde(default, deserialize_with = "deserialize_heartbeat_map")]
+    pub heartbeat_list: HashMap<u64, Vec<Heartbeat>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_uptime_map",
+        serialize_with = "serialize_uptime_map"
+    )]
+    pub uptime_list: HashMap<u64, f64>,
     #[serde(default)]
     pub incident_history: Vec<StatusIncident>,
 }
@@ -98,10 +151,14 @@ pub struct StatusFeed {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatusHeartbeatResponse {
-    #[serde(default)]
-    pub heartbeat_list: HashMap<String, Vec<Heartbeat>>,
-    #[serde(default)]
-    pub uptime_list: HashMap<String, f64>,
+    #[serde(default, deserialize_with = "deserialize_heartbeat_map")]
+    pub heartbeat_list: HashMap<u64, Vec<Heartbeat>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_uptime_map",
+        serialize_with = "serialize_uptime_map"
+    )]
+    pub uptime_list: HashMap<u64, f64>,
     #[serde(default)]
     pub incident_history: Vec<StatusIncident>,
 }
@@ -149,12 +206,12 @@ pub struct StatusIncident {
 impl StatusFeed {
     pub fn heartbeat(&self, monitor_id: u64) -> Option<&Heartbeat> {
         self.heartbeat_list
-            .get(&monitor_id.to_string())
+            .get(&monitor_id)
             .and_then(|beats| beats.last())
     }
 
     pub fn uptime(&self, monitor_id: u64) -> Option<f64> {
-        self.uptime_list.get(&format!("{monitor_id}_24")).copied()
+        self.uptime_list.get(&monitor_id).copied()
     }
 
     /// Uptime Kuma status codes: 0 down, 1 up, 2 pending, 3 maintenance.
@@ -253,6 +310,66 @@ mod tests {
         assert_eq!(feed.monitor_status(2), Some(1));
         assert_eq!(feed.overall_status(), 0);
         assert_eq!(feed.uptime(3), Some(0.98));
+    }
+
+    #[test]
+    fn tolerates_malformed_status_map_entries() {
+        let payload = json!({
+            "heartbeatList": {
+                "2": [{ "status": 1 }],
+                "not-a-monitor": [{ "status": 0 }],
+                "3": "not-an-array"
+            },
+            "uptimeList": {
+                "2_24": 0.99,
+                "not-a-monitor_24": 1.0,
+                "3_7": 0.5,
+                "4_24": "bad"
+            }
+        });
+        let feed: StatusFeed = serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(feed.monitor_status(2), Some(1));
+        assert!(!feed.heartbeat_list.contains_key(&3));
+        assert_eq!(feed.uptime(2), Some(0.99));
+        assert_eq!(feed.uptime_list.len(), 1);
+
+        let response: StatusHeartbeatResponse = serde_json::from_value(payload).unwrap();
+        assert_eq!(response.heartbeat_list.get(&2).unwrap()[0].status, 1);
+        assert!(!response.heartbeat_list.contains_key(&3));
+        assert_eq!(response.uptime_list.get(&2), Some(&0.99));
+        assert_eq!(response.uptime_list.len(), 1);
+    }
+
+    #[test]
+    fn serializes_status_maps_in_wire_shape() {
+        let mut heartbeat_list = HashMap::new();
+        heartbeat_list.insert(
+            7,
+            vec![Heartbeat {
+                status: 1,
+                ..Default::default()
+            }],
+        );
+        let mut uptime_list = HashMap::new();
+        uptime_list.insert(7, 0.75);
+
+        let feed = StatusFeed {
+            heartbeat_list: heartbeat_list.clone(),
+            uptime_list: uptime_list.clone(),
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&feed).unwrap();
+        assert_eq!(value["heartbeatList"]["7"][0]["status"], 1);
+        assert_eq!(value["uptimeList"], json!({ "7_24": 0.75 }));
+
+        let response = StatusHeartbeatResponse {
+            heartbeat_list,
+            uptime_list,
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&response).unwrap();
+        assert_eq!(value["heartbeatList"]["7"][0]["status"], 1);
+        assert_eq!(value["uptimeList"], json!({ "7_24": 0.75 }));
     }
 
     #[test]

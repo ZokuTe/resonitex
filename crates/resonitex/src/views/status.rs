@@ -231,8 +231,7 @@ impl Root {
                                     .text_with("status-ms", &[("ms", ping.to_string().as_str())])
                             })
                             .unwrap_or_else(|| "—".into());
-                        let monitor_key = monitor.id.to_string();
-                        let beats = feed.heartbeat_list.get(&monitor_key);
+                        let beats = feed.heartbeat_list.get(&monitor.id);
                         ui.row()
                             .w_fill()
                             .min_h(34)
