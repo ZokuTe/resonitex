@@ -72,8 +72,10 @@ Top-level shape:
 - `dependencies` / `conflicts` values are `{ "version": VersionReq }`; semver
   requirement syntax (`^`, `>=`, `*`, etc.).
 - `artifacts[].sha256` is a string, not forced lowercase; comparison lowercases.
-- `artifacts[].installLocation` may be `/Libraries`, `rml_mods`, etc.; a leading
-  `/` is stripped by `dest_within`.
+- `artifacts[].installLocation` must start with a permitted top-level mod
+  directory: `rml_mods`, `rml_libs`, or `Libraries` (exact spelling; nested
+  subdirectories are allowed). A leading `/` is stripped by `dest_within`.
+  Empty, `.`-only, traversal, and other roots are rejected with `Error::Path`.
 - `flags` is conventionally `deprecated`, `plugin`, `final`, etc., but Rust does
   not validate or enumerate it; any string works.
 - `platforms` convention: `android`, `headless`, `linux`, `linux-native`,
@@ -293,6 +295,9 @@ Steps:
 
 1. `base.join(install_location or "rml_mods")`; strip a leading `/` from
    `install_location`.
+   The location must contain at least one normal component, its first
+   component must be exactly `rml_mods`, `rml_libs`, or `Libraries`, and `..`,
+   absolute/prefix, and other top-level roots are rejected with `Error::Path`.
 2. Push filename: explicit `filename`, else last URL path segment; missing →
    error.
 3. `path_clean::PathClean::clean()` normalizes `.`/`..`.

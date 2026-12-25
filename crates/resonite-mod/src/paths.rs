@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::{Error, Result};
@@ -42,9 +43,21 @@ pub(crate) fn validate_filename(filename: &str) -> Result<()> {
     }
 }
 
+/// Top-level directories under the Resonite install root that artifacts may
+/// be installed into. These are the documented mod directories: `rml_mods`
+/// (general mods), `rml_libs` (extra libraries), and `Libraries` (Plugins and
+/// ResoniteModLoader). Matching is exact because the game directory layout is
+/// case-sensitive on Linux; nested subdirectories below these roots are
+/// allowed, but other top-level directories are not.
+const PERMITTED_INSTALL_ROOTS: &[&str] = &["rml_mods", "rml_libs", "Libraries"];
+
 /// Join a relative child location onto a base directory and verify the result
 /// stays inside that base. Leading `/` is accepted because the Resonite mod
 /// manifest convention writes install locations as `/rml_mods`, `/Libraries`.
+///
+/// The location must name at least one normal path component, its first
+/// component must be one of `PERMITTED_INSTALL_ROOTS`, and traversal or
+/// absolute components are rejected with [`Error::Path`].
 pub fn destination_within(
     base: &Path,
     install_location: Option<&str>,
@@ -55,24 +68,44 @@ pub fn destination_within(
     }
     validate_filename(filename)?;
     let base_clean = clean_path(base);
-    let location = install_location.unwrap_or("rml_mods");
-    let location = location.trim_start_matches(['/', '\\']);
+    let raw_location = install_location.unwrap_or("rml_mods");
+    let location = raw_location.trim_start_matches(['/', '\\']);
+    let mut root: Option<&OsStr> = None;
     let mut dest = base_clean.clone();
     for component in Path::new(location).components() {
         match component {
-            Component::Normal(part) => dest.push(part),
+            Component::Normal(part) => {
+                if root.is_none() {
+                    root = Some(part);
+                }
+                dest.push(part);
+            }
             Component::CurDir => {}
             Component::ParentDir => {
                 return Err(Error::Path(format!(
-                    "artifact install location escapes its directory: {location}"
+                    "artifact install location escapes its directory: {raw_location:?}"
                 )));
             }
             Component::RootDir | Component::Prefix(_) => {
                 return Err(Error::Path(format!(
-                    "artifact install location is absolute: {location}"
+                    "artifact install location is absolute: {raw_location:?}"
                 )));
             }
         }
+    }
+    let Some(root) = root else {
+        return Err(Error::Path(format!(
+            "artifact install location must name a permitted mod directory: {raw_location:?}"
+        )));
+    };
+    if !PERMITTED_INSTALL_ROOTS
+        .iter()
+        .any(|allowed| root == OsStr::new(allowed))
+    {
+        return Err(Error::Path(format!(
+            "artifact install location must start with one of [{}]: {raw_location:?}",
+            PERMITTED_INSTALL_ROOTS.join(", ")
+        )));
     }
     dest.push(filename);
     let dest = clean_path(&dest);
@@ -141,13 +174,78 @@ mod tests {
             );
         }
         assert_eq!(
-            destination_within(base, Some("nested/sub"), "Foo.dll").unwrap(),
-            PathBuf::from("/tmp/resonite/nested/sub/Foo.dll")
+            destination_within(base, Some("rml_mods/sub"), "Foo.dll").unwrap(),
+            PathBuf::from("/tmp/resonite/rml_mods/sub/Foo.dll")
         );
         assert_eq!(
             destination_within(base, Some("./rml_mods/./"), "Foo.dll").unwrap(),
             PathBuf::from("/tmp/resonite/rml_mods/Foo.dll")
         );
+    }
+
+    #[test]
+    fn permitted_install_roots_are_accepted() {
+        let base = Path::new("/tmp/resonite");
+        let cases = [
+            (None, "/tmp/resonite/rml_mods/Foo.dll"),
+            (Some("/rml_mods"), "/tmp/resonite/rml_mods/Foo.dll"),
+            (Some("rml_mods"), "/tmp/resonite/rml_mods/Foo.dll"),
+            (Some("rml_libs"), "/tmp/resonite/rml_libs/Foo.dll"),
+            (Some("/rml_libs"), "/tmp/resonite/rml_libs/Foo.dll"),
+            (Some("rml_libs/Sub"), "/tmp/resonite/rml_libs/Sub/Foo.dll"),
+            (Some("/Libraries"), "/tmp/resonite/Libraries/Foo.dll"),
+            (Some("Libraries"), "/tmp/resonite/Libraries/Foo.dll"),
+            (
+                Some("/Libraries/Sub/Deep"),
+                "/tmp/resonite/Libraries/Sub/Deep/Foo.dll",
+            ),
+            (
+                Some("/./Libraries/Sub"),
+                "/tmp/resonite/Libraries/Sub/Foo.dll",
+            ),
+        ];
+        for (location, expected) in cases {
+            assert_eq!(
+                destination_within(base, location, "Foo.dll").unwrap(),
+                PathBuf::from(expected),
+                "location {location:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_and_disallowed_install_roots_are_rejected() {
+        let base = Path::new("/tmp/resonite");
+        for location in [
+            "",
+            "/",
+            "//",
+            ".",
+            "./",
+            "/./",
+            "Root",
+            "/Root",
+            "Resonite_Data",
+            "/Resonite_Data",
+            "Resonite_Data/sub",
+            "libraries",
+            "rml_mods/..",
+            "rml_mods/../rml_libs",
+            "Libraries/..",
+            "Libraries/../Resonite_Data",
+        ] {
+            let error = destination_within(base, Some(location), "Foo.dll")
+                .expect_err(&format!("expected location {location:?} to be rejected"));
+            match error {
+                Error::Path(message) => {
+                    assert!(
+                        message.contains(&format!("{location:?}")),
+                        "error for {location:?} should include the location: {message}"
+                    );
+                }
+                other => panic!("expected Error::Path for {location:?}, got {other:?}"),
+            }
+        }
     }
 
     #[test]
