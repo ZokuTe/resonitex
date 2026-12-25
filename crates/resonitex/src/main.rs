@@ -12,6 +12,7 @@ mod net;
 mod notify;
 mod prefs;
 mod session_cache;
+mod spool;
 mod state;
 mod store;
 mod theme;

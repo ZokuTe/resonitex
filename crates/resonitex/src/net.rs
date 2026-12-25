@@ -4,7 +4,7 @@
 //! receives [`Event`]s, which keeps all blocking or async work off the render
 //! thread and gives one place to reason about reconnects.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,9 +22,35 @@ use resonite_api::status::{StatusFeed, SteamNewsItem};
 use resonite_api::{Auth, Client, Error as ApiError, Hub, HubEvent};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender};
+use tokio::task::JoinHandle;
 
 use crate::prefs::StoredAuth;
+use crate::spool::{self, SpooledUpload};
+
+pub(crate) const MAX_UPLOAD_QUEUE: usize = 8;
+pub(crate) const MAX_OUTBOUND_QUEUE: usize = 64;
+pub(crate) const NET_INTERNAL_CAPACITY: usize = 256;
+pub(crate) const MAX_PENDING_READ_IDS_PER_PEER: usize = 2000;
+pub(crate) const MAX_PENDING_READ_PEERS: usize = 256;
+const MAX_KNOWN_KEYS: usize = 1024;
+
+/// Coarse request identity used to cancel superseded background loads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RequestKey {
+    Status,
+    Worlds,
+    MyWorlds,
+    GroupWorlds,
+    Inventory,
+    Thread,
+    Sessions,
+    SessionDetail,
+    SearchUsers,
+    UserWorlds,
+    Bootstrap,
+    CatchUp,
+}
 
 #[derive(Debug)]
 pub enum Command {
@@ -336,10 +362,11 @@ enum Internal {
     },
 }
 
+#[derive(Clone)]
 struct Bg {
     generation: u64,
     counter: Arc<AtomicU64>,
-    tx: UnboundedSender<Internal>,
+    tx: Sender<Internal>,
 }
 
 impl Bg {
@@ -347,34 +374,43 @@ impl Bg {
         self.counter.load(Ordering::Acquire) != self.generation
     }
 
-    fn progress(&self, event: Event) {
+    async fn progress(&self, event: Event) {
         if self.cancelled() {
             return;
         }
-        let _ = self.tx.send(Internal::Event {
-            generation: Some(self.generation),
-            event,
-        });
+        let _ = self
+            .tx
+            .send(Internal::Event {
+                generation: Some(self.generation),
+                event,
+            })
+            .await;
     }
 
-    fn finish(&self, apply: impl FnOnce(&mut Actor) + Send + 'static) {
+    async fn finish(&self, apply: impl FnOnce(&mut Actor) + Send + 'static) {
         if self.cancelled() {
             return;
         }
-        let _ = self.tx.send(Internal::Apply {
-            generation: Some(self.generation),
-            apply: Box::new(apply),
-        });
+        let _ = self
+            .tx
+            .send(Internal::Apply {
+                generation: Some(self.generation),
+                apply: Box::new(apply),
+            })
+            .await;
     }
 
-    fn finish_media(&self, outcome: MediaOutcome) {
+    async fn finish_media(&self, outcome: MediaOutcome) {
         if self.cancelled() {
             return;
         }
-        let _ = self.tx.send(Internal::MediaReady {
-            generation: self.generation,
-            outcome,
-        });
+        let _ = self
+            .tx
+            .send(Internal::MediaReady {
+                generation: self.generation,
+                outcome,
+            })
+            .await;
     }
 }
 
@@ -386,7 +422,7 @@ struct MediaJob {
     peer_id: String,
     id: String,
     at: DateTime<Utc>,
-    upload: crate::inventory::InventoryUpload,
+    upload: SpooledUpload,
     kind: crate::inventory::MessageMediaKind,
 }
 
@@ -420,16 +456,40 @@ enum MediaOutcome {
 enum OutboundConfirm {
     Text {
         id: String,
-        payload: Value,
+        payload: Option<Value>,
     },
     MarkRead {
-        payload: Value,
+        pending: PendingRead,
     },
     Media {
         id: String,
-        payload: Value,
+        payload: Option<Value>,
         thumbnail: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingRead {
+    peer_id: String,
+    ids: BTreeSet<String>,
+    read_at: String,
+}
+
+impl PendingRead {
+    fn payload(&self) -> Value {
+        json!({
+            "senderId": &self.peer_id,
+            "ids": &self.ids,
+            "readTime": &self.read_at,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingReads {
+    ids: BTreeSet<String>,
+    read_at: String,
+    updated: u64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -438,7 +498,7 @@ enum OutboundResult {
     SendFailed {
         id: String,
     },
-    PendingRead(Value),
+    PendingRead(PendingRead),
     MediaSent {
         id: String,
         thumbnail: Option<String>,
@@ -456,11 +516,14 @@ fn outbound_target(job: &OutboundConfirm) -> &'static str {
     }
 }
 
-fn outbound_payload(job: &OutboundConfirm) -> &Value {
+/// Move the wire payload out of the job instead of cloning it; the remaining
+/// job only keeps the metadata needed to resolve the result.
+fn take_outbound_payload(job: &mut OutboundConfirm) -> Value {
     match job {
-        OutboundConfirm::Text { payload, .. }
-        | OutboundConfirm::MarkRead { payload }
-        | OutboundConfirm::Media { payload, .. } => payload,
+        OutboundConfirm::Text { payload, .. } | OutboundConfirm::Media { payload, .. } => {
+            payload.take().unwrap_or(Value::Null)
+        }
+        OutboundConfirm::MarkRead { pending } => pending.payload(),
     }
 }
 
@@ -473,11 +536,11 @@ fn resolve_outbound(job: OutboundConfirm, sent: bool) -> OutboundResult {
                 OutboundResult::SendFailed { id }
             }
         }
-        OutboundConfirm::MarkRead { payload } => {
+        OutboundConfirm::MarkRead { pending } => {
             if sent {
                 OutboundResult::Nothing
             } else {
-                OutboundResult::PendingRead(payload)
+                OutboundResult::PendingRead(pending)
             }
         }
         OutboundConfirm::Media { id, thumbnail, .. } => {
@@ -520,7 +583,7 @@ impl Net {
         events: UnboundedSender<Event>,
     ) -> Result<Self, ApiError> {
         let generation = Arc::new(AtomicU64::new(0));
-        let (internal_tx, internal_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (internal_tx, internal_rx) = tokio::sync::mpsc::channel(NET_INTERNAL_CAPACITY);
         let actor = Actor::new(uid, events, generation.clone(), internal_tx)?;
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         runtime.spawn(async move {
@@ -573,7 +636,7 @@ struct Actor {
     events: UnboundedSender<Event>,
     generation_counter: Arc<AtomicU64>,
     generation: u64,
-    internal_tx: UnboundedSender<Internal>,
+    internal_tx: Sender<Internal>,
     upload_active: bool,
     upload_queue: VecDeque<UploadJob>,
     outbound: VecDeque<OutboundConfirm>,
@@ -586,7 +649,11 @@ struct Actor {
     had_hub: bool,
     pending_catch_up: bool,
     known_keys: HashSet<String>,
-    pending_reads: Vec<Value>,
+    known_keys_order: VecDeque<String>,
+    pending_reads: HashMap<String, PendingReads>,
+    pending_read_flushing: HashSet<String>,
+    pending_read_clock: u64,
+    keyed: HashMap<RequestKey, JoinHandle<()>>,
     online_status: OnlineStatus,
     status_session_id: String,
     status_hash_salt: String,
@@ -597,7 +664,7 @@ impl Actor {
         uid: String,
         events: UnboundedSender<Event>,
         generation_counter: Arc<AtomicU64>,
-        internal_tx: UnboundedSender<Internal>,
+        internal_tx: Sender<Internal>,
     ) -> Result<Self, ApiError> {
         Ok(Self {
             client: Client::new(uid.clone())?,
@@ -618,7 +685,11 @@ impl Actor {
             had_hub: false,
             pending_catch_up: false,
             known_keys: HashSet::new(),
-            pending_reads: Vec::new(),
+            known_keys_order: VecDeque::new(),
+            pending_reads: HashMap::new(),
+            pending_read_flushing: HashSet::new(),
+            pending_read_clock: 0,
+            keyed: HashMap::new(),
             online_status: OnlineStatus::Online,
             status_session_id: uuid::Uuid::new_v4().to_string(),
             status_hash_salt: uuid::Uuid::new_v4().to_string(),
@@ -634,13 +705,32 @@ impl Actor {
     }
 
     fn advance_generation(&mut self) {
+        self.abort_all_keyed();
         self.generation = bump_generation(&self.generation_counter);
     }
 
+    fn abort_keyed(&mut self, key: RequestKey) {
+        if let Some(handle) = self.keyed.remove(&key) {
+            handle.abort();
+        }
+    }
+
+    fn abort_all_keyed(&mut self) {
+        for (_, handle) in self.keyed.drain() {
+            handle.abort();
+        }
+    }
+
     fn reset_offload(&mut self) {
+        self.abort_all_keyed();
         self.upload_queue.clear();
         self.upload_active = false;
         reset_outbound_state(&mut self.outbound, &mut self.outbound_active);
+        self.pending_reads.clear();
+        self.pending_read_flushing.clear();
+        self.known_keys.clear();
+        self.known_keys_order.clear();
+        spool::clear_spool();
     }
 
     fn is_current(&self, generation: Option<u64>) -> bool {
@@ -666,6 +756,26 @@ impl Actor {
         tokio::spawn(async move {
             task(client, bg).await;
         });
+    }
+
+    /// Start a background request that supersedes any earlier request with the
+    /// same coarse key. Aborting a task is asynchronous-safe and the old task's
+    /// generation-gated completions are dropped even if it finishes first.
+    fn spawn_keyed<F, Fut>(&mut self, key: RequestKey, task: F)
+    where
+        F: FnOnce(Client, Bg) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.abort_keyed(key);
+        let bg = self.bg();
+        if bg.cancelled() {
+            return;
+        }
+        let client = self.client.clone();
+        let handle = tokio::spawn(async move {
+            task(client, bg).await;
+        });
+        self.keyed.insert(key, handle);
     }
 
     fn online_is_invisible(&self) -> bool {
@@ -715,7 +825,7 @@ impl Actor {
     async fn run(
         mut self,
         mut commands: UnboundedReceiver<Command>,
-        mut internal_rx: UnboundedReceiver<Internal>,
+        mut internal_rx: Receiver<Internal>,
     ) {
         enum Input {
             Command(Option<Command>),
@@ -848,7 +958,7 @@ impl Actor {
                         match client.refresh_session().await {
                             Ok(()) => {}
                             Err(error) if is_auth_error(&error) => {
-                                bg.finish(|actor| actor.clear_session())
+                                bg.finish(|actor| actor.clear_session()).await
                             }
                             Err(error) => {
                                 tracing::warn!(%error, "session keep-alive failed");
@@ -879,23 +989,31 @@ impl Actor {
                 self.had_hub = false;
                 self.pending_catch_up = false;
                 self.known_keys.clear();
+                self.known_keys_order.clear();
                 self.pending_reads.clear();
+                self.pending_read_flushing.clear();
                 self.emit(Event::LoggedOut);
             }
             Command::RefreshContacts => {
                 self.spawn_bg(|client, bg| async move {
                     match client.contacts().await {
-                        Ok(contacts) => bg.finish(move |actor| {
-                            actor.emit(Event::Contacts(contacts));
-                            actor.emit(Event::ContactsDone);
-                        }),
-                        Err(error) => bg.finish(move |actor| {
-                            if is_auth_error(&error) {
-                                actor.clear_session();
-                            } else {
-                                actor.emit(Event::Error(error));
-                            }
-                        }),
+                        Ok(contacts) => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::Contacts(contacts));
+                                actor.emit(Event::ContactsDone);
+                            })
+                            .await
+                        }
+                        Err(error) => {
+                            bg.finish(move |actor| {
+                                if is_auth_error(&error) {
+                                    actor.clear_session();
+                                } else {
+                                    actor.emit(Event::Error(error));
+                                }
+                            })
+                            .await
+                        }
                     }
                 });
             }
@@ -903,15 +1021,19 @@ impl Actor {
                 if self.me.is_none() {
                     return;
                 }
-                self.spawn_bg(move |client, bg| async move {
+                self.spawn_keyed(RequestKey::Thread, move |client, bg| async move {
                     match client.messages_with(&peer_id, Some(100)).await {
                         Ok(mut messages) => {
                             messages.reverse();
-                            bg.finish(move |actor| actor.emit(Event::Thread { peer_id, messages }));
+                            bg.finish(move |actor| actor.emit(Event::Thread { peer_id, messages }))
+                                .await;
                         }
-                        Err(error) => bg.finish(move |actor| {
-                            actor.emit(Event::ThreadFailed { peer_id, error })
-                        }),
+                        Err(error) => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::ThreadFailed { peer_id, error })
+                            })
+                            .await
+                        }
                     }
                 });
             }
@@ -935,7 +1057,10 @@ impl Actor {
                     "sendTime": at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                     "lastUpdateTime": at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 });
-                self.enqueue_outbound(OutboundConfirm::Text { id, payload });
+                self.enqueue_outbound(OutboundConfirm::Text {
+                    id,
+                    payload: Some(payload),
+                });
             }
             Command::SendMedia {
                 peer_id,
@@ -951,27 +1076,35 @@ impl Actor {
                     });
                     return;
                 }
-                self.enqueue_upload(UploadJob::Media(MediaJob {
-                    peer_id,
-                    id,
-                    at,
-                    upload,
-                    kind,
-                }));
+                // Spool the prepared payload immediately when the actor receives
+                // it, then drop the in-memory bytes before the job queues up.
+                match spool::spool_upload(upload) {
+                    Ok(upload) => self.enqueue_upload(UploadJob::Media(MediaJob {
+                        peer_id,
+                        id,
+                        at,
+                        upload,
+                        kind,
+                    })),
+                    Err(error) => self.emit(Event::MediaFailed {
+                        id,
+                        error: format!("Could not stage the upload: {error}"),
+                    }),
+                }
             }
             Command::MarkRead { peer_id, ids } => {
                 if ids.is_empty() {
                     return;
                 }
-                let payload = json!({
-                    "senderId": peer_id,
-                    "ids": ids,
-                    "readTime": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                });
+                let pending = PendingRead {
+                    peer_id,
+                    ids: ids.into_iter().collect(),
+                    read_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                };
                 if self.hub.is_none() {
-                    self.pending_reads.push(payload);
+                    self.record_pending_read(pending);
                 } else {
-                    self.enqueue_outbound(OutboundConfirm::MarkRead { payload });
+                    self.enqueue_outbound(OutboundConfirm::MarkRead { pending });
                 }
             }
             Command::ContactAction {
@@ -987,7 +1120,8 @@ impl Actor {
                     if let Some(outcome) =
                         run_contact_action(&client, &bg, me, hub, peer_id, username, action).await
                     {
-                        bg.finish(move |actor| actor.apply_contact_outcome(outcome));
+                        bg.finish(move |actor| actor.apply_contact_outcome(outcome))
+                            .await;
                     }
                 });
             }
@@ -1000,7 +1134,7 @@ impl Actor {
                     });
                     return;
                 }
-                self.spawn_bg(move |client, bg| async move {
+                self.spawn_keyed(RequestKey::SearchUsers, move |client, bg| async move {
                     let users = if query.starts_with("U-") {
                         client
                             .user_by_id(&query)
@@ -1010,7 +1144,8 @@ impl Actor {
                     } else {
                         client.search_users(&query).await.unwrap_or_default()
                     };
-                    bg.finish(move |actor| actor.emit(Event::SearchResults { query, users }));
+                    bg.finish(move |actor| actor.emit(Event::SearchResults { query, users }))
+                        .await;
                 });
             }
             Command::RefreshStats => {
@@ -1021,7 +1156,8 @@ impl Actor {
                                 users: stats.users,
                                 sessions: stats.sessions,
                             })
-                        });
+                        })
+                        .await;
                     }
                 });
             }
@@ -1036,66 +1172,84 @@ impl Actor {
                 self.spawn_bg(move |client, bg| async move {
                     let result = update_profile_request(&client, &me, &tagline, &description).await;
                     match result {
-                        Ok(()) => bg.finish(move |actor| {
-                            actor.emit(Event::ProfileUpdated {
-                                tagline,
-                                description,
+                        Ok(()) => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::ProfileUpdated {
+                                    tagline,
+                                    description,
+                                })
                             })
-                        }),
-                        Err(error) if is_auth_error(&error) => {
-                            bg.finish(|actor| actor.clear_session())
+                            .await
                         }
-                        Err(error) => bg.finish(move |actor| {
-                            actor.emit(Event::ProfileFailed(error.to_string()))
-                        }),
+                        Err(error) if is_auth_error(&error) => {
+                            bg.finish(|actor| actor.clear_session()).await
+                        }
+                        Err(error) => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::ProfileFailed(error.to_string()))
+                            })
+                            .await
+                        }
                     }
                 });
             }
             Command::LoadUserWorlds { seq, user_id } => {
-                self.spawn_bg(move |client, bg| async move {
+                self.spawn_keyed(RequestKey::UserWorlds, move |client, bg| async move {
                     let search = WorldSearch {
                         count: 8,
                         owner_id: Some(user_id.clone()),
                         ..WorldSearch::default()
                     };
                     match client.search_worlds(&search).await {
-                        Ok(response) => bg.finish(move |actor| {
-                            actor.emit(Event::UserWorlds {
-                                seq,
-                                user_id,
-                                records: response.records,
+                        Ok(response) => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::UserWorlds {
+                                    seq,
+                                    user_id,
+                                    records: response.records,
+                                })
                             })
-                        }),
-                        Err(error) if is_auth_error(&error) => {
-                            bg.finish(|actor| actor.clear_session())
+                            .await
                         }
-                        Err(error) => bg.finish(move |actor| {
-                            actor.emit(Event::UserWorldsFailed {
-                                seq,
-                                user_id,
-                                error,
+                        Err(error) if is_auth_error(&error) => {
+                            bg.finish(|actor| actor.clear_session()).await
+                        }
+                        Err(error) => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::UserWorldsFailed {
+                                    seq,
+                                    user_id,
+                                    error,
+                                })
                             })
-                        }),
+                            .await
+                        }
                     }
                 });
             }
             Command::LoadInventory { seq, owner, path } => {
-                self.spawn_bg(move |client, bg| async move {
+                self.spawn_keyed(RequestKey::Inventory, move |client, bg| async move {
                     match client.records_for(&owner, Some(&path)).await {
-                        Ok(records) => bg.finish(move |actor| {
-                            actor.emit(Event::Inventory {
-                                seq,
-                                owner,
-                                path,
-                                records,
+                        Ok(records) => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::Inventory {
+                                    seq,
+                                    owner,
+                                    path,
+                                    records,
+                                })
                             })
-                        }),
-                        Err(error) if is_auth_error(&error) => {
-                            bg.finish(|actor| actor.clear_session())
+                            .await
                         }
-                        Err(error) => bg.finish(move |actor| {
-                            actor.emit(Event::InventoryLoadFailed { seq, path, error })
-                        }),
+                        Err(error) if is_auth_error(&error) => {
+                            bg.finish(|actor| actor.clear_session()).await
+                        }
+                        Err(error) => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::InventoryLoadFailed { seq, path, error })
+                            })
+                            .await
+                        }
                     }
                 });
             }
@@ -1105,7 +1259,8 @@ impl Actor {
             Command::RefreshStorage => {
                 self.spawn_bg(|client, bg| async move {
                     if let Ok(storage) = client.storage().await {
-                        bg.finish(move |actor| actor.emit(Event::InventoryStorage(storage)));
+                        bg.finish(move |actor| actor.emit(Event::InventoryStorage(storage)))
+                            .await;
                     }
                 });
             }
@@ -1122,15 +1277,21 @@ impl Actor {
                 };
                 self.spawn_bg(move |client, bg| async move {
                     match client.save_record(&record).await {
-                        Ok(record) => bg.finish(move |actor| {
-                            actor.emit(Event::InventoryUploaded { path, record })
-                        }),
-                        Err(error) if is_auth_error(&error) => {
-                            bg.finish(|actor| actor.clear_session())
+                        Ok(record) => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::InventoryUploaded { path, record })
+                            })
+                            .await
                         }
-                        Err(error) => bg.finish(move |actor| {
-                            actor.emit(Event::InventoryFailed { path, error })
-                        }),
+                        Err(error) if is_auth_error(&error) => {
+                            bg.finish(|actor| actor.clear_session()).await
+                        }
+                        Err(error) => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::InventoryFailed { path, error })
+                            })
+                            .await
+                        }
                     }
                 });
             }
@@ -1139,13 +1300,17 @@ impl Actor {
                     match client.delete_record(&id).await {
                         Ok(()) => {
                             bg.finish(move |actor| actor.emit(Event::InventoryDeleted { path }))
+                                .await
                         }
                         Err(error) if is_auth_error(&error) => {
-                            bg.finish(|actor| actor.clear_session())
+                            bg.finish(|actor| actor.clear_session()).await
                         }
-                        Err(error) => bg.finish(move |actor| {
-                            actor.emit(Event::InventoryFailed { path, error })
-                        }),
+                        Err(error) => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::InventoryFailed { path, error })
+                            })
+                            .await
+                        }
                     }
                 });
             }
@@ -1163,15 +1328,21 @@ impl Actor {
                         return;
                     };
                     match outcome {
-                        PasteLinkOutcome::Uploaded(record) => bg.finish(move |actor| {
-                            actor.emit(Event::InventoryUploaded { path, record })
-                        }),
-                        PasteLinkOutcome::Failed(error) if is_auth_error(&error) => {
-                            bg.finish(|actor| actor.clear_session())
+                        PasteLinkOutcome::Uploaded(record) => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::InventoryUploaded { path, record })
+                            })
+                            .await
                         }
-                        PasteLinkOutcome::Failed(error) => bg.finish(move |actor| {
-                            actor.emit(Event::InventoryFailed { path, error })
-                        }),
+                        PasteLinkOutcome::Failed(error) if is_auth_error(&error) => {
+                            bg.finish(|actor| actor.clear_session()).await
+                        }
+                        PasteLinkOutcome::Failed(error) => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::InventoryFailed { path, error })
+                            })
+                            .await
+                        }
                     }
                 });
             }
@@ -1180,27 +1351,31 @@ impl Actor {
                 search,
                 append,
             } => {
-                self.spawn_bg(move |client, bg| async move {
+                self.spawn_keyed(RequestKey::Worlds, move |client, bg| async move {
                     match client.search_worlds(&search).await {
-                        Ok(response) => bg.finish(move |actor| {
-                            actor.emit(Event::Worlds {
-                                seq,
-                                records: response.records,
-                                has_more_results: response.has_more_results,
-                                append,
+                        Ok(response) => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::Worlds {
+                                    seq,
+                                    records: response.records,
+                                    has_more_results: response.has_more_results,
+                                    append,
+                                })
                             })
-                        }),
+                            .await
+                        }
                         Err(error) if is_auth_error(&error) => {
-                            bg.finish(|actor| actor.clear_session())
+                            bg.finish(|actor| actor.clear_session()).await
                         }
                         Err(error) => {
                             bg.finish(move |actor| actor.emit(Event::WorldsFailed { seq, error }))
+                                .await
                         }
                     }
                 });
             }
             Command::LoadMyWorlds { seq } => {
-                self.spawn_bg(move |client, bg| async move {
+                self.spawn_keyed(RequestKey::MyWorlds, move |client, bg| async move {
                     match client.records(None).await {
                         Ok(records) => {
                             let records = records
@@ -1209,33 +1384,39 @@ impl Actor {
                                     record.kind() == RecordKind::World && !record.is_deleted
                                 })
                                 .collect();
-                            bg.finish(move |actor| actor.emit(Event::MyWorlds { seq, records }));
+                            bg.finish(move |actor| actor.emit(Event::MyWorlds { seq, records }))
+                                .await;
                         }
                         Err(error) if is_auth_error(&error) => {
-                            bg.finish(|actor| actor.clear_session())
+                            bg.finish(|actor| actor.clear_session()).await
                         }
                         Err(error) => {
                             bg.finish(move |actor| actor.emit(Event::WorldsFailed { seq, error }))
+                                .await
                         }
                     }
                 });
             }
             Command::LoadGroupWorlds { seq } => {
-                self.spawn_bg(move |client, bg| async move {
+                self.spawn_keyed(RequestKey::GroupWorlds, move |client, bg| async move {
                     match fetch_group_worlds(client).await {
-                        Ok(records) => bg.finish(move |actor| {
-                            actor.emit(Event::Worlds {
-                                seq,
-                                records,
-                                has_more_results: false,
-                                append: false,
+                        Ok(records) => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::Worlds {
+                                    seq,
+                                    records,
+                                    has_more_results: false,
+                                    append: false,
+                                })
                             })
-                        }),
+                            .await
+                        }
                         Err(error) if is_auth_error(&error) => {
-                            bg.finish(|actor| actor.clear_session())
+                            bg.finish(|actor| actor.clear_session()).await
                         }
                         Err(error) => {
                             bg.finish(move |actor| actor.emit(Event::WorldsFailed { seq, error }))
+                                .await
                         }
                     }
                 });
@@ -1245,57 +1426,69 @@ impl Actor {
                     match client.record_for(&owner, &id).await {
                         Ok(record) => {
                             bg.finish(move |actor| actor.emit(Event::WorldDetail { seq, record }))
+                                .await
                         }
                         Err(error) if is_auth_error(&error) => {
-                            bg.finish(|actor| actor.clear_session())
+                            bg.finish(|actor| actor.clear_session()).await
                         }
-                        Err(error) => bg.finish(move |actor| {
-                            actor.emit(Event::WorldDetailFailed { seq, error })
-                        }),
+                        Err(error) => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::WorldDetailFailed { seq, error })
+                            })
+                            .await
+                        }
                     }
                 });
             }
             Command::LoadSessions { seq, query } => {
-                self.spawn_bg(move |client, bg| async move {
+                self.spawn_keyed(RequestKey::Sessions, move |client, bg| async move {
                     match client.sessions(&query).await {
                         Ok(sessions) => {
                             bg.finish(move |actor| actor.emit(Event::Sessions { seq, sessions }))
+                                .await
                         }
                         Err(error) if is_auth_error(&error) => {
-                            bg.finish(|actor| actor.clear_session())
+                            bg.finish(|actor| actor.clear_session()).await
                         }
                         Err(error) => {
                             bg.finish(move |actor| actor.emit(Event::SessionsFailed { seq, error }))
+                                .await
                         }
                     }
                 });
             }
             Command::LoadSession { seq, id } => {
-                self.spawn_bg(move |client, bg| async move {
+                self.spawn_keyed(RequestKey::SessionDetail, move |client, bg| async move {
                     match client.session(&id).await {
-                        Ok(session) => bg
-                            .finish(move |actor| actor.emit(Event::SessionDetail { seq, session })),
-                        Err(error) if is_auth_error(&error) => {
-                            bg.finish(|actor| actor.clear_session())
+                        Ok(session) => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::SessionDetail { seq, session })
+                            })
+                            .await
                         }
-                        Err(error) => bg.finish(move |actor| {
-                            actor.emit(Event::SessionDetailFailed { seq, error })
-                        }),
+                        Err(error) if is_auth_error(&error) => {
+                            bg.finish(|actor| actor.clear_session()).await
+                        }
+                        Err(error) => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::SessionDetailFailed { seq, error })
+                            })
+                            .await
+                        }
                     }
                 });
             }
             Command::LoadServerStatus { seq } => {
-                let client = self.client.clone();
-                let tx = self.internal_tx.clone();
-                tokio::spawn(async move {
+                self.spawn_keyed(RequestKey::Status, move |client, bg| async move {
                     let result = fetch_server_status(client).await;
-                    let _ = tx.send(Internal::Apply {
-                        generation: None,
-                        apply: Box::new(move |actor| match result {
-                            Ok(status) => actor.emit(Event::ServerStatus { seq, status }),
-                            Err(error) => actor.emit(Event::ServerStatusFailed { seq, error }),
-                        }),
-                    });
+                    if bg.cancelled() {
+                        return;
+                    }
+                    bg.finish(move |actor| match result {
+                        Ok(status) => actor.emit(Event::ServerStatus { seq, status }),
+                        Err(error) => actor.emit(Event::ServerStatusFailed { seq, error }),
+                    })
+                    .await;
                 });
             }
             Command::Ping => {
@@ -1375,6 +1568,9 @@ impl Actor {
         self.had_hub = false;
         self.pending_catch_up = false;
         self.pending_reads.clear();
+        self.pending_read_flushing.clear();
+        self.known_keys.clear();
+        self.known_keys_order.clear();
         self.emit(Event::LoggedOut);
     }
 
@@ -1435,26 +1631,23 @@ impl Actor {
                 self.pending_catch_up = !first;
                 self.hub_connected = true;
                 self.known_keys.clear();
+                self.known_keys_order.clear();
+                self.pending_read_flushing.clear();
                 self.emit(Event::HubConnected);
-                let pending_reads = std::mem::take(&mut self.pending_reads);
-                let mut still_pending = Vec::new();
-                if let Some(hub) = &self.hub {
+                let hub = self.hub.as_ref().filter(|hub| hub.is_connected()).cloned();
+                if let Some(hub) = hub {
                     hub.stream("contacts", "InitializeContacts", Vec::new());
                     let _ = hub.send(
                         "RequestStatus",
                         vec![Value::Null, json!(self.online_is_invisible())],
                     );
                     self.broadcast_status();
-                    for payload in pending_reads {
-                        if !hub.send("MarkMessagesRead", vec![payload.clone()]) {
-                            still_pending.push(payload);
-                        }
-                    }
+                    self.flush_pending_reads();
                 }
-                self.pending_reads = still_pending;
             }
             HubEvent::Disconnected(reason) => {
                 self.hub_connected = false;
+                self.pending_read_flushing.clear();
                 if is_auth_reason(&reason) {
                     self.clear_session();
                 } else {
@@ -1463,6 +1656,7 @@ impl Actor {
             }
             HubEvent::Reconnecting { in_secs, .. } => {
                 self.hub_connected = false;
+                self.pending_read_flushing.clear();
                 self.emit(Event::Reconnecting(in_secs));
             }
             HubEvent::StreamItem { label, item } if label == "contacts" => {
@@ -1495,13 +1689,17 @@ impl Actor {
                     self.emit(Event::Read { ids, recipient });
                 }
                 if let Some(status) = event.status() {
+                    let mut keys_to_listen = Vec::new();
+                    for session in &status.sessions {
+                        if let Some(key) = session.broadcast_key.as_ref()
+                            && self.remember_known_key(key)
+                        {
+                            keys_to_listen.push(key.clone());
+                        }
+                    }
                     if let Some(hub) = &self.hub {
-                        for session in &status.sessions {
-                            if let Some(key) = session.broadcast_key.as_ref() {
-                                if self.known_keys.insert(key.clone()) {
-                                    let _ = hub.send("ListenOnKey", vec![json!(key)]);
-                                }
-                            }
+                        for key in keys_to_listen {
+                            let _ = hub.send("ListenOnKey", vec![json!(key)]);
                         }
                     }
                     self.emit(Event::Status(status));
@@ -1517,7 +1715,145 @@ impl Actor {
         }
     }
 
+    fn remember_known_key(&mut self, key: &str) -> bool {
+        if !self.known_keys.insert(key.to_string()) {
+            return false;
+        }
+        self.known_keys_order.push_back(key.to_string());
+        while self.known_keys.len() > MAX_KNOWN_KEYS {
+            let Some(oldest) = self.known_keys_order.pop_front() else {
+                break;
+            };
+            self.known_keys.remove(&oldest);
+        }
+        true
+    }
+
+    fn record_pending_read(&mut self, pending: PendingRead) {
+        if pending.ids.is_empty() {
+            return;
+        }
+        if !self.pending_reads.contains_key(&pending.peer_id)
+            && self.pending_reads.len() >= MAX_PENDING_READ_PEERS
+            && let Some(oldest) = self
+                .pending_reads
+                .iter()
+                .min_by(|(a_key, a), (b_key, b)| {
+                    a.updated.cmp(&b.updated).then_with(|| a_key.cmp(b_key))
+                })
+                .map(|(key, _)| key.clone())
+        {
+            self.pending_reads.remove(&oldest);
+        }
+        self.pending_read_clock = self.pending_read_clock.wrapping_add(1);
+        let updated = self.pending_read_clock;
+        let entry = self
+            .pending_reads
+            .entry(pending.peer_id)
+            .or_insert_with(|| PendingReads {
+                ids: BTreeSet::new(),
+                read_at: pending.read_at.clone(),
+                updated,
+            });
+        entry.read_at = pending.read_at;
+        entry.updated = updated;
+        for id in pending.ids {
+            if entry.ids.len() >= MAX_PENDING_READ_IDS_PER_PEER && !entry.ids.contains(&id) {
+                entry.ids.pop_first();
+            }
+            entry.ids.insert(id);
+        }
+        while entry.ids.len() > MAX_PENDING_READ_IDS_PER_PEER {
+            entry.ids.pop_first();
+        }
+    }
+
+    fn flush_pending_reads(&mut self) {
+        let Some(hub) = self.hub.as_ref().filter(|hub| hub.is_connected()).cloned() else {
+            return;
+        };
+        let bg = self.bg();
+        if bg.cancelled() {
+            return;
+        }
+        let peers: Vec<String> = self
+            .pending_reads
+            .keys()
+            .filter(|peer| !self.pending_read_flushing.contains(*peer))
+            .cloned()
+            .collect();
+        for peer in peers {
+            let Some(entry) = self.pending_reads.get(&peer) else {
+                continue;
+            };
+            let ids: BTreeSet<String> = entry
+                .ids
+                .iter()
+                .take(MAX_PENDING_READ_IDS_PER_PEER)
+                .cloned()
+                .collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let pending = PendingRead {
+                peer_id: peer.clone(),
+                ids: ids.clone(),
+                read_at: entry.read_at.clone(),
+            };
+            let payload = pending.payload();
+            self.pending_read_flushing.insert(peer.clone());
+            let hub = hub.clone();
+            let bg = bg.clone();
+            tokio::spawn(async move {
+                let sent = hub.send_confirmed("MarkMessagesRead", vec![payload]).await;
+                bg.finish(move |actor| actor.finish_pending_read_flush(&peer, &ids, sent))
+                    .await;
+            });
+        }
+    }
+
+    fn finish_pending_read_flush(&mut self, peer: &str, sent_ids: &BTreeSet<String>, sent: bool) {
+        self.pending_read_flushing.remove(peer);
+        if !sent {
+            // Keep every id so the next connection or retry can resend it.
+            return;
+        }
+        let (empty, remaining) = if let Some(entry) = self.pending_reads.get_mut(peer) {
+            for id in sent_ids {
+                entry.ids.remove(id);
+            }
+            (entry.ids.is_empty(), !entry.ids.is_empty())
+        } else {
+            (false, false)
+        };
+        if empty {
+            self.pending_reads.remove(peer);
+        }
+        if remaining {
+            // New ids may have been merged while the confirmed send was in
+            // flight; send them on the next connection or now if still online.
+            self.flush_pending_reads();
+        }
+    }
+
+    fn fail_upload_job(&mut self, job: UploadJob, message: &str) {
+        match job {
+            UploadJob::Media(job) => self.emit(Event::MediaFailed {
+                id: job.id,
+                error: message.to_string(),
+            }),
+            UploadJob::Inventory(job) => self.emit(Event::InventoryFailed {
+                path: job.path,
+                error: ApiError::Local(message.to_string()),
+            }),
+        }
+    }
+
     fn enqueue_upload(&mut self, job: UploadJob) {
+        if self.upload_queue.len() >= MAX_UPLOAD_QUEUE {
+            self.fail_upload_job(job, "Upload queue is full");
+            return;
+        }
         self.upload_queue.push_back(job);
         self.start_next_upload();
     }
@@ -1570,7 +1906,8 @@ impl Actor {
                         let result =
                             run_inventory_upload(&client, &bg, &path, local, me, uid).await;
                         if let Some(result) = result {
-                            bg.finish(move |actor| actor.finish_inventory_upload(path, result));
+                            bg.finish(move |actor| actor.finish_inventory_upload(path, result))
+                                .await;
                         }
                     });
                     return;
@@ -1580,6 +1917,11 @@ impl Actor {
     }
 
     fn enqueue_outbound(&mut self, job: OutboundConfirm) {
+        if self.outbound.len() >= MAX_OUTBOUND_QUEUE {
+            let result = resolve_outbound(job, false);
+            self.apply_outbound_result(result);
+            return;
+        }
         self.outbound.push_back(job);
         self.start_next_outbound();
     }
@@ -1589,7 +1931,7 @@ impl Actor {
             return;
         }
         loop {
-            let Some(job) = self.outbound.pop_front() else {
+            let Some(mut job) = self.outbound.pop_front() else {
                 return;
             };
             let hub = self.hub.as_ref().filter(|hub| hub.is_connected()).cloned();
@@ -1606,11 +1948,12 @@ impl Actor {
                 return;
             }
             let target = outbound_target(&job);
-            let payload = outbound_payload(&job).clone();
+            let payload = take_outbound_payload(&mut job);
             self.outbound_active = true;
             tokio::spawn(async move {
                 let sent = hub.send_confirmed(target, vec![payload]).await;
-                bg.finish(move |actor| actor.finish_outbound(job, sent));
+                bg.finish(move |actor| actor.finish_outbound(job, sent))
+                    .await;
             });
             return;
         }
@@ -1627,7 +1970,7 @@ impl Actor {
         match result {
             OutboundResult::Nothing => {}
             OutboundResult::SendFailed { id } => self.emit(Event::SendFailed { id }),
-            OutboundResult::PendingRead(payload) => self.pending_reads.push(payload),
+            OutboundResult::PendingRead(pending) => self.record_pending_read(pending),
             OutboundResult::MediaSent { id, thumbnail } => {
                 self.emit(Event::MediaSent { id, thumbnail })
             }
@@ -1646,7 +1989,7 @@ impl Actor {
             } => {
                 self.enqueue_outbound(OutboundConfirm::Media {
                     id,
-                    payload,
+                    payload: Some(payload),
                     thumbnail,
                 });
             }
@@ -1867,7 +2210,8 @@ async fn open_inventory_link(client: Client, bg: Bg, owner: String, target: Stri
                         path: target,
                         error: ApiError::Local(message),
                     })
-                });
+                })
+                .await;
                 return;
             }
             match client.record_for(&owner, &target).await {
@@ -1894,11 +2238,12 @@ async fn open_inventory_link(client: Client, bg: Bg, owner: String, target: Stri
                             path,
                             label: record.name,
                         })
-                    });
+                    })
+                    .await;
                     return;
                 }
                 Err(error) if is_auth_error(&error) => {
-                    bg.finish(|actor| actor.clear_session());
+                    bg.finish(|actor| actor.clear_session()).await;
                     return;
                 }
                 Err(error) => {
@@ -1907,7 +2252,8 @@ async fn open_inventory_link(client: Client, bg: Bg, owner: String, target: Stri
                             path: target,
                             error,
                         })
-                    });
+                    })
+                    .await;
                     return;
                 }
             }
@@ -1921,7 +2267,8 @@ async fn open_inventory_link(client: Client, bg: Bg, owner: String, target: Stri
                     path,
                     label,
                 })
-            });
+            })
+            .await;
             return;
         }
     }
@@ -1938,45 +2285,85 @@ async fn run_media_upload(client: &Client, bg: &Bg, job: MediaJob, me: String) {
         upload,
         kind,
     } = job;
+    let stale_error =
+        |error: std::io::Error| ApiError::Local(format!("Could not read staged upload: {error}"));
+    let meta = match upload.asset_meta() {
+        Ok(meta) => meta,
+        Err(error) => {
+            bg.finish_media(MediaOutcome::Failed {
+                id,
+                error: stale_error(error),
+            })
+            .await;
+            return;
+        }
+    };
+    let record = match upload.record() {
+        Ok(record) => record,
+        Err(error) => {
+            bg.finish_media(MediaOutcome::Failed {
+                id,
+                error: stale_error(error),
+            })
+            .await;
+            return;
+        }
+    };
     bg.progress(Event::MediaProgress {
         stage: UploadStage::Preprocessing,
         done: 0,
-        total: upload.assets.len() as u64,
-    });
+        total: meta.len() as u64,
+    })
+    .await;
     if bg.cancelled() {
         return;
     }
-    let diffs = match client.preprocess_record(&upload.record).await {
+    let diffs = match client.preprocess_record(&record).await {
         Ok(diffs) => diffs,
         Err(error) => {
-            bg.finish_media(MediaOutcome::Failed { id, error });
+            bg.finish_media(MediaOutcome::Failed { id, error }).await;
             return;
         }
     };
     if bg.cancelled() {
         return;
     }
-    let missing: Vec<_> = upload
-        .assets
+    let missing: Vec<(usize, &spool::AssetMeta)> = meta
         .iter()
-        .filter(|asset| {
+        .enumerate()
+        .filter(|(_, asset)| {
             diffs
                 .iter()
                 .any(|diff| diff.hash == asset.hash && !diff.is_uploaded)
         })
         .collect();
     let total = missing.len() as u64;
-    for (index, asset) in missing.into_iter().enumerate() {
+    for (uploaded, (index, asset)) in missing.into_iter().enumerate() {
         if bg.cancelled() {
             return;
         }
         bg.progress(Event::MediaProgress {
             stage: UploadStage::Uploading,
-            done: index as u64,
+            done: uploaded as u64,
             total,
-        });
-        if let Err(error) = client.upload_asset(&asset.hash, &asset.data).await {
-            bg.finish_media(MediaOutcome::Failed { id, error });
+        })
+        .await;
+        let bytes = match upload.asset_bytes(index) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                bg.finish_media(MediaOutcome::Failed {
+                    id,
+                    error: stale_error(error),
+                })
+                .await;
+                return;
+            }
+        };
+        let result = client.upload_asset(&asset.hash, &bytes).await;
+        // Release each asset blob before reading the next one.
+        drop(bytes);
+        if let Err(error) = result {
+            bg.finish_media(MediaOutcome::Failed { id, error }).await;
             return;
         }
     }
@@ -1987,30 +2374,29 @@ async fn run_media_upload(client: &Client, bg: &Bg, job: MediaJob, me: String) {
         stage: UploadStage::Saving,
         done: total,
         total,
-    });
-    if let Err(error) = client.save_record(&upload.record).await {
-        bg.finish_media(MediaOutcome::Failed { id, error });
+    })
+    .await;
+    if let Err(error) = client.save_record(&record).await {
+        bg.finish_media(MediaOutcome::Failed { id, error }).await;
         return;
     }
     if bg.cancelled() {
         return;
     }
-    let thumbnail = upload
-        .record
-        .image_url()
-        .or_else(|| upload.record.thumbnail_url());
+    let thumbnail = record.image_url().or_else(|| record.thumbnail_url());
     let message_type = if kind == crate::inventory::MessageMediaKind::Voice {
         "Sound"
     } else {
         "Object"
     };
-    let content = match serde_json::to_string(&upload.record) {
+    let content = match serde_json::to_string(&record) {
         Ok(content) => content,
         Err(error) => {
             bg.finish_media(MediaOutcome::Failed {
                 id,
                 error: ApiError::Local(error.to_string()),
-            });
+            })
+            .await;
             return;
         }
     };
@@ -2028,7 +2414,8 @@ async fn run_media_upload(client: &Client, bg: &Bg, job: MediaJob, me: String) {
         id,
         payload,
         thumbnail,
-    });
+    })
+    .await;
 }
 
 async fn run_inventory_upload(
@@ -2049,7 +2436,8 @@ async fn run_inventory_upload(
         stage: UploadStage::Reading,
         done: 0,
         total: 1,
-    });
+    })
+    .await;
     if bg.cancelled() {
         return None;
     }
@@ -2078,8 +2466,19 @@ async fn run_inventory_upload(
     let mime = crate::inventory::mime_for(&filename);
     let prepare_path = path.to_string();
     let prepare_filename = filename.clone();
-    let upload = match tokio::task::spawn_blocking(move || {
-        crate::inventory::prepare_upload(&me, &uid, &prepare_path, &prepare_filename, mime, data)
+    // Prepare and immediately spill the asset bytes to disk so only the spool
+    // handle travels back to the actor task. The in-memory preparation peak
+    // (file bytes + prepared assets) remains unavoidable here.
+    let upload = match tokio::task::spawn_blocking(move || -> Result<SpooledUpload, String> {
+        let upload = crate::inventory::prepare_upload(
+            &me,
+            &uid,
+            &prepare_path,
+            &prepare_filename,
+            mime,
+            data,
+        )?;
+        spool::spool_upload(upload).map_err(|error| format!("Could not stage upload: {error}"))
     })
     .await
     {
@@ -2094,23 +2493,34 @@ async fn run_inventory_upload(
     if bg.cancelled() {
         return None;
     }
+    let stale_error =
+        |error: std::io::Error| ApiError::Local(format!("Could not read staged upload: {error}"));
+    let record = match upload.record() {
+        Ok(record) => record,
+        Err(error) => return Some(Err(stale_error(error))),
+    };
+    let meta = match upload.asset_meta() {
+        Ok(meta) => meta,
+        Err(error) => return Some(Err(stale_error(error))),
+    };
     bg.progress(Event::InventoryProgress {
         path: path.to_string(),
         stage: UploadStage::Preprocessing,
         done: 0,
-        total: upload.assets.len() as u64,
-    });
-    let diffs = match client.preprocess_record(&upload.record).await {
+        total: meta.len() as u64,
+    })
+    .await;
+    let diffs = match client.preprocess_record(&record).await {
         Ok(diffs) => diffs,
         Err(error) => return Some(Err(error)),
     };
     if bg.cancelled() {
         return None;
     }
-    let missing: Vec<_> = upload
-        .assets
+    let missing: Vec<(usize, &spool::AssetMeta)> = meta
         .iter()
-        .filter(|asset| {
+        .enumerate()
+        .filter(|(_, asset)| {
             diffs
                 .iter()
                 .any(|diff| diff.hash == asset.hash && !diff.is_uploaded)
@@ -2118,7 +2528,7 @@ async fn run_inventory_upload(
         .collect();
     let total = missing.len() as u64;
     let mut done = 0;
-    for asset in missing {
+    for (index, asset) in missing {
         if bg.cancelled() {
             return None;
         }
@@ -2127,8 +2537,15 @@ async fn run_inventory_upload(
             stage: UploadStage::Uploading,
             done,
             total,
-        });
-        if let Err(error) = client.upload_asset(&asset.hash, &asset.data).await {
+        })
+        .await;
+        let bytes = match upload.asset_bytes(index) {
+            Ok(bytes) => bytes,
+            Err(error) => return Some(Err(stale_error(error))),
+        };
+        let result = client.upload_asset(&asset.hash, &bytes).await;
+        drop(bytes);
+        if let Err(error) = result {
             return Some(Err(error));
         }
         done += 1;
@@ -2141,8 +2558,9 @@ async fn run_inventory_upload(
         stage: UploadStage::Saving,
         done,
         total,
-    });
-    match client.save_record(&upload.record).await {
+    })
+    .await;
+    match client.save_record(&record).await {
         Ok(record) => Some(Ok(record)),
         Err(error) => Some(Err(error)),
     }
@@ -2463,7 +2881,7 @@ mod tests {
         assert_eq!(bump_generation(&counter), 1);
         assert_eq!(bump_generation(&counter), 2);
         let shared = Arc::new(AtomicU64::new(2));
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
         let current = Bg {
             generation: 2,
             counter: shared.clone(),
@@ -2481,13 +2899,13 @@ mod tests {
     #[tokio::test]
     async fn bg_progress_and_finish_are_gated_by_generation() {
         let counter = Arc::new(AtomicU64::new(1));
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let bg = Bg {
             generation: 1,
             counter: counter.clone(),
             tx: tx.clone(),
         };
-        bg.progress(Event::ContactsDone);
+        bg.progress(Event::ContactsDone).await;
         match rx.recv().await.expect("progress") {
             Internal::Event {
                 generation: Some(1),
@@ -2495,7 +2913,7 @@ mod tests {
             } => {}
             _ => panic!("unexpected internal message"),
         }
-        bg.finish(|_actor| {});
+        bg.finish(|_actor| {}).await;
         match rx.recv().await.expect("finish") {
             Internal::Apply {
                 generation: Some(1),
@@ -2504,16 +2922,49 @@ mod tests {
             _ => panic!("unexpected internal message"),
         }
         counter.store(2, Ordering::Release);
-        bg.progress(Event::ContactsDone);
-        bg.finish(|_actor| {});
+        bg.progress(Event::ContactsDone).await;
+        bg.finish(|_actor| {}).await;
         drop(bg);
         drop(tx);
         assert!(rx.recv().await.is_none());
     }
 
-    fn test_actor() -> (Actor, UnboundedReceiver<Event>, UnboundedReceiver<Internal>) {
+    #[tokio::test]
+    async fn internal_queue_is_bounded() {
+        let counter = Arc::new(AtomicU64::new(1));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(NET_INTERNAL_CAPACITY);
+        let bg = Bg {
+            generation: 1,
+            counter,
+            tx,
+        };
+        for _ in 0..NET_INTERNAL_CAPACITY {
+            bg.progress(Event::ContactsDone).await;
+        }
+        let sender = bg.clone();
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            sender.progress(Event::ContactsDone).await;
+            let _ = done_tx.send(());
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut done_rx)
+                .await
+                .is_err(),
+            "the extra progress send must wait for capacity"
+        );
+        assert!(rx.recv().await.is_some());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), &mut done_rx)
+                .await
+                .is_ok(),
+            "the waiting send completes once a slot frees"
+        );
+    }
+
+    fn test_actor() -> (Actor, UnboundedReceiver<Event>, Receiver<Internal>) {
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (internal_tx, internal_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (internal_tx, internal_rx) = tokio::sync::mpsc::channel(NET_INTERNAL_CAPACITY);
         let actor = Actor::new(
             "U-1".into(),
             event_tx,
@@ -2524,29 +2975,110 @@ mod tests {
         (actor, event_rx, internal_rx)
     }
 
+    struct TestSpoolRoot {
+        path: PathBuf,
+    }
+
+    impl TestSpoolRoot {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "resonitex-net-spool-test-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            ));
+            Self { path }
+        }
+
+        fn spool(&self, name: &str) -> SpooledUpload {
+            let upload = crate::inventory::prepare_upload(
+                "U-1",
+                "M-1",
+                "Inventory",
+                name,
+                "text/plain",
+                b"hello".to_vec(),
+            )
+            .expect("upload");
+            spool::spool_upload_in(&self.path, upload).expect("spool")
+        }
+    }
+
+    impl Drop for TestSpoolRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct DropMarker(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropMarker {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    fn pending_read(peer: &str, ids: &[&str]) -> PendingRead {
+        PendingRead {
+            peer_id: peer.into(),
+            ids: ids.iter().map(|id| id.to_string()).collect(),
+            read_at: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn request_keys_are_distinct() {
+        let keys = [
+            RequestKey::Status,
+            RequestKey::Worlds,
+            RequestKey::MyWorlds,
+            RequestKey::GroupWorlds,
+            RequestKey::Inventory,
+            RequestKey::Thread,
+            RequestKey::Sessions,
+            RequestKey::SessionDetail,
+            RequestKey::SearchUsers,
+            RequestKey::UserWorlds,
+            RequestKey::Bootstrap,
+            RequestKey::CatchUp,
+        ];
+        let unique: HashSet<_> = keys.iter().copied().collect();
+        assert_eq!(unique.len(), keys.len());
+    }
+
     #[test]
     fn outbound_targets_and_resolutions_match_hub_semantics() {
-        let text = OutboundConfirm::Text {
+        let mut text = OutboundConfirm::Text {
             id: "m1".into(),
-            payload: json!({"id": "m1"}),
+            payload: Some(json!({"id": "m1"})),
         };
-        let read = OutboundConfirm::MarkRead {
-            payload: json!({"ids": ["m1"]}),
+        let pending = pending_read("U-2", &["m1"]);
+        let mut read = OutboundConfirm::MarkRead {
+            pending: pending.clone(),
         };
         let media = OutboundConfirm::Media {
             id: "m2".into(),
-            payload: json!({"id": "m2"}),
+            payload: Some(json!({"id": "m2"})),
             thumbnail: Some("thumb".into()),
         };
         assert_eq!(outbound_target(&text), "SendMessage");
         assert_eq!(outbound_target(&read), "MarkMessagesRead");
         assert_eq!(outbound_target(&media), "SendMessage");
-        assert_eq!(outbound_payload(&read), &json!({"ids": ["m1"]}));
+
+        let payload = take_outbound_payload(&mut text);
+        assert_eq!(payload, json!({"id": "m1"}));
+        match &text {
+            OutboundConfirm::Text { payload, .. } => assert!(payload.is_none()),
+            other => panic!("unexpected job: {other:?}"),
+        }
+        let payload = take_outbound_payload(&mut read);
+        assert_eq!(payload["senderId"], json!("U-2"));
+        assert_eq!(payload["ids"], json!(["m1"]));
+        assert_eq!(payload["readTime"], json!("2026-01-01T00:00:00Z"));
 
         assert_eq!(resolve_outbound(text, true), OutboundResult::Nothing);
         let text = OutboundConfirm::Text {
             id: "m1".into(),
-            payload: json!({}),
+            payload: None,
         };
         assert_eq!(
             resolve_outbound(text, false),
@@ -2554,11 +3086,11 @@ mod tests {
         );
         assert_eq!(resolve_outbound(read, true), OutboundResult::Nothing);
         let read = OutboundConfirm::MarkRead {
-            payload: json!({"ids": ["m1"]}),
+            pending: pending.clone(),
         };
         assert_eq!(
             resolve_outbound(read, false),
-            OutboundResult::PendingRead(json!({"ids": ["m1"]}))
+            OutboundResult::PendingRead(pending)
         );
         assert_eq!(
             resolve_outbound(media, true),
@@ -2569,7 +3101,7 @@ mod tests {
         );
         let media = OutboundConfirm::Media {
             id: "m2".into(),
-            payload: json!({}),
+            payload: None,
             thumbnail: None,
         };
         assert_eq!(
@@ -2586,7 +3118,7 @@ mod tests {
         let mut outbound = VecDeque::new();
         outbound.push_back(OutboundConfirm::Text {
             id: "m1".into(),
-            payload: json!({}),
+            payload: None,
         });
         let mut active = true;
         reset_outbound_state(&mut outbound, &mut active);
@@ -2597,27 +3129,28 @@ mod tests {
     #[tokio::test]
     async fn outbound_queue_resolves_without_hub_in_fifo_order() {
         let (mut actor, mut events, _internal) = test_actor();
-        let read_payload = json!({"senderId": "U-2", "ids": ["m1"]});
         actor.enqueue_outbound(OutboundConfirm::Text {
             id: "m1".into(),
-            payload: json!({"id": "m1"}),
+            payload: Some(json!({"id": "m1"})),
         });
         actor.enqueue_outbound(OutboundConfirm::MarkRead {
-            payload: read_payload.clone(),
+            pending: pending_read("U-2", &["m1"]),
         });
         actor.enqueue_outbound(OutboundConfirm::Media {
             id: "m2".into(),
-            payload: json!({"id": "m2"}),
+            payload: Some(json!({"id": "m2"})),
             thumbnail: Some("thumb".into()),
         });
         actor.enqueue_outbound(OutboundConfirm::Text {
             id: "m3".into(),
-            payload: json!({"id": "m3"}),
+            payload: Some(json!({"id": "m3"})),
         });
 
         assert!(actor.outbound.is_empty());
         assert!(!actor.outbound_active);
-        assert_eq!(actor.pending_reads, vec![read_payload]);
+        let pending = actor.pending_reads.get("U-2").expect("pending read");
+        assert_eq!(pending.ids, BTreeSet::from(["m1".to_string()]));
+        assert_eq!(pending.read_at, "2026-01-01T00:00:00Z");
 
         let mut received = Vec::new();
         while let Ok(event) = events.try_recv() {
@@ -2640,16 +3173,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn outbound_queue_cap_fails_overflowing_jobs() {
+        let (mut actor, mut events, _internal) = test_actor();
+        actor.outbound_active = true;
+        for index in 0..MAX_OUTBOUND_QUEUE {
+            actor.enqueue_outbound(OutboundConfirm::Text {
+                id: format!("m{index}"),
+                payload: Some(json!({})),
+            });
+        }
+        assert_eq!(actor.outbound.len(), MAX_OUTBOUND_QUEUE);
+        assert!(events.try_recv().is_err());
+
+        actor.enqueue_outbound(OutboundConfirm::Text {
+            id: "text-overflow".into(),
+            payload: Some(json!({})),
+        });
+        match events.try_recv().expect("send failed") {
+            Event::SendFailed { id } => assert_eq!(id, "text-overflow"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        actor.enqueue_outbound(OutboundConfirm::Media {
+            id: "media-overflow".into(),
+            payload: Some(json!({})),
+            thumbnail: None,
+        });
+        match events.try_recv().expect("media failed") {
+            Event::MediaFailed { id, error } => {
+                assert_eq!(id, "media-overflow");
+                assert_eq!(error, "The hub rejected the message");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        actor.enqueue_outbound(OutboundConfirm::MarkRead {
+            pending: pending_read("U-9", &["m9"]),
+        });
+        assert_eq!(
+            actor.pending_reads.get("U-9").expect("pending").ids,
+            BTreeSet::from(["m9".to_string()])
+        );
+        assert_eq!(actor.outbound.len(), MAX_OUTBOUND_QUEUE);
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn outbound_completion_advances_queue_and_emits_media_sent() {
         let (mut actor, mut events, _internal) = test_actor();
         actor.outbound_active = true;
         actor.outbound.push_back(OutboundConfirm::MarkRead {
-            payload: json!({"ids": ["m2"]}),
+            pending: pending_read("U-2", &["m2"]),
         });
         actor.finish_outbound(
             OutboundConfirm::Media {
                 id: "m1".into(),
-                payload: json!({"id": "m1"}),
+                payload: None,
                 thumbnail: Some("thumb".into()),
             },
             true,
@@ -2657,7 +3234,10 @@ mod tests {
 
         assert!(!actor.outbound_active);
         assert!(actor.outbound.is_empty());
-        assert_eq!(actor.pending_reads, vec![json!({"ids": ["m2"]})]);
+        assert_eq!(
+            actor.pending_reads.get("U-2").expect("pending").ids,
+            BTreeSet::from(["m2".to_string()])
+        );
         match events.try_recv().expect("media sent event") {
             Event::MediaSent { id, thumbnail } => {
                 assert_eq!(id, "m1");
@@ -2665,6 +3245,54 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn upload_queue_cap_fails_overflow_and_cleans_spool() {
+        let root = TestSpoolRoot::new();
+        let (mut actor, mut events, _internal) = test_actor();
+        actor.me = Some("U-1".into());
+        actor.upload_active = true;
+        for index in 0..MAX_UPLOAD_QUEUE {
+            actor.enqueue_upload(UploadJob::Inventory(InventoryJob {
+                path: format!("Inventory/{index}"),
+                local: PathBuf::from("unused.bin"),
+            }));
+        }
+        assert_eq!(actor.upload_queue.len(), MAX_UPLOAD_QUEUE);
+        assert!(events.try_recv().is_err());
+
+        actor.enqueue_upload(UploadJob::Inventory(InventoryJob {
+            path: "Inventory/overflow".into(),
+            local: PathBuf::from("unused.bin"),
+        }));
+        match events.try_recv().expect("inventory failure") {
+            Event::InventoryFailed { path, error } => {
+                assert_eq!(path, "Inventory/overflow");
+                assert!(error.to_string().contains("queue is full"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let spool = root.spool("overflow.txt");
+        let dir = spool.dir().to_path_buf();
+        actor.enqueue_upload(UploadJob::Media(MediaJob {
+            peer_id: "U-2".into(),
+            id: "media-overflow".into(),
+            at: Utc::now(),
+            upload: spool,
+            kind: crate::inventory::MessageMediaKind::File,
+        }));
+        match events.try_recv().expect("media failure") {
+            Event::MediaFailed { id, error } => {
+                assert_eq!(id, "media-overflow");
+                assert!(error.contains("queue is full"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(!dir.exists());
+        assert_eq!(actor.upload_queue.len(), MAX_UPLOAD_QUEUE);
         assert!(events.try_recv().is_err());
     }
 
@@ -2698,26 +3326,248 @@ mod tests {
         assert!(events.try_recv().is_err());
     }
 
+    #[tokio::test]
+    async fn cancelled_media_upload_drops_spooled_job() {
+        let root = TestSpoolRoot::new();
+        let spool = root.spool("cancelled.txt");
+        let dir = spool.dir().to_path_buf();
+        assert!(dir.exists());
+        let counter = Arc::new(AtomicU64::new(1));
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let bg = Bg {
+            generation: 0,
+            counter,
+            tx,
+        };
+        assert!(bg.cancelled());
+        let client = Client::new("U-1".into()).expect("client");
+        run_media_upload(
+            &client,
+            &bg,
+            MediaJob {
+                peer_id: "U-2".into(),
+                id: "m1".into(),
+                at: Utc::now(),
+                upload: spool,
+                kind: crate::inventory::MessageMediaKind::File,
+            },
+            "U-1".into(),
+        )
+        .await;
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn pending_reads_coalesce_per_peer() {
+        let (mut actor, _events, _internal) = test_actor();
+        actor.record_pending_read(PendingRead {
+            peer_id: "U-2".into(),
+            ids: ["m1", "m2"].iter().map(|id| id.to_string()).collect(),
+            read_at: "t1".into(),
+        });
+        actor.record_pending_read(PendingRead {
+            peer_id: "U-2".into(),
+            ids: ["m2", "m3"].iter().map(|id| id.to_string()).collect(),
+            read_at: "t2".into(),
+        });
+        actor.record_pending_read(pending_read("U-3", &["x1"]));
+
+        let entry = actor.pending_reads.get("U-2").expect("peer");
+        assert_eq!(
+            entry.ids,
+            BTreeSet::from(["m1".to_string(), "m2".to_string(), "m3".to_string()])
+        );
+        assert_eq!(entry.read_at, "t2");
+        assert_eq!(entry.updated, 2);
+        assert_eq!(actor.pending_reads.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn mark_read_command_merges_ids_per_peer_and_respects_id_cap() {
+        let (mut actor, _events, _internal) = test_actor();
+        actor
+            .handle(Command::MarkRead {
+                peer_id: "U-2".into(),
+                ids: vec!["m1".into(), "m2".into()],
+            })
+            .await;
+        actor
+            .handle(Command::MarkRead {
+                peer_id: "U-2".into(),
+                ids: vec!["m2".into(), "m3".into()],
+            })
+            .await;
+        let entry = actor.pending_reads.get("U-2").expect("peer");
+        assert_eq!(
+            entry.ids,
+            BTreeSet::from(["m1".to_string(), "m2".to_string(), "m3".to_string()])
+        );
+
+        let ids: Vec<String> = (0..MAX_PENDING_READ_IDS_PER_PEER + 100)
+            .map(|index| format!("id-{index:05}"))
+            .collect();
+        actor
+            .handle(Command::MarkRead {
+                peer_id: "U-4".into(),
+                ids,
+            })
+            .await;
+        assert_eq!(
+            actor.pending_reads.get("U-4").expect("capped").ids.len(),
+            MAX_PENDING_READ_IDS_PER_PEER
+        );
+    }
+
+    #[test]
+    fn pending_reads_peer_cap_evicts_oldest_peer() {
+        let (mut actor, _events, _internal) = test_actor();
+        for index in 0..(MAX_PENDING_READ_PEERS + 4) {
+            actor.record_pending_read(pending_read(
+                &format!("U-{index:04}"),
+                &[&format!("m-{index}")],
+            ));
+        }
+        assert_eq!(actor.pending_reads.len(), MAX_PENDING_READ_PEERS);
+        assert!(!actor.pending_reads.contains_key("U-0000"));
+        assert!(!actor.pending_reads.contains_key("U-0003"));
+        assert!(actor.pending_reads.contains_key("U-0004"));
+        assert!(
+            actor
+                .pending_reads
+                .contains_key(&format!("U-{:04}", MAX_PENDING_READ_PEERS + 3))
+        );
+    }
+
+    #[test]
+    fn pending_read_retry_clears_only_confirmed_ids() {
+        let (mut actor, _events, _internal) = test_actor();
+        actor.record_pending_read(pending_read("U-2", &["a", "b"]));
+        let sent: BTreeSet<String> = ["a", "b"].iter().map(|id| id.to_string()).collect();
+        actor.pending_read_flushing.insert("U-2".into());
+
+        actor.finish_pending_read_flush("U-2", &sent, false);
+        assert!(!actor.pending_read_flushing.contains("U-2"));
+        assert_eq!(
+            actor.pending_reads.get("U-2").expect("retained").ids,
+            BTreeSet::from(["a".to_string(), "b".to_string()])
+        );
+        actor.pending_read_flushing.insert("U-2".into());
+        actor.finish_pending_read_flush("U-2", &BTreeSet::from(["a".to_string()]), true);
+        assert_eq!(
+            actor.pending_reads.get("U-2").expect("remaining").ids,
+            BTreeSet::from(["b".to_string()])
+        );
+        actor.pending_read_flushing.insert("U-2".into());
+        actor.finish_pending_read_flush("U-2", &BTreeSet::from(["b".to_string()]), true);
+        assert!(!actor.pending_reads.contains_key("U-2"));
+
+        actor.apply_outbound_result(OutboundResult::PendingRead(pending_read("U-5", &["z"])));
+        assert_eq!(
+            actor.pending_reads.get("U-5").expect("failed outbound").ids,
+            BTreeSet::from(["z".to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn keyed_requests_abort_previous_and_generation_aborts_all() {
+        let (mut actor, _events, _internal) = test_actor();
+        let first = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let second = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let marker = DropMarker(first.clone());
+        actor.spawn_keyed(RequestKey::Status, move |_client, _bg| async move {
+            let _marker = marker;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let marker = DropMarker(second.clone());
+        actor.spawn_keyed(RequestKey::Status, move |_client, _bg| async move {
+            let _marker = marker;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        assert_eq!(actor.keyed.len(), 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), async {
+                while !first.load(Ordering::Acquire) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .is_ok(),
+            "the first keyed request is aborted when a second one starts"
+        );
+        assert!(!second.load(Ordering::Acquire));
+
+        let third = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let marker = DropMarker(third.clone());
+        actor.spawn_keyed(RequestKey::Inventory, move |_client, _bg| async move {
+            let _marker = marker;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        assert_eq!(actor.keyed.len(), 2);
+        actor.advance_generation();
+        assert_eq!(actor.generation, 1);
+        assert!(actor.keyed.is_empty());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), async {
+                while !(second.load(Ordering::Acquire) && third.load(Ordering::Acquire)) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .is_ok(),
+            "advancing the generation aborts all keyed requests"
+        );
+    }
+
+    #[test]
+    fn known_keys_are_capped_and_evict_oldest() {
+        let (mut actor, _events, _internal) = test_actor();
+        assert!(actor.remember_known_key("first"));
+        assert!(!actor.remember_known_key("first"));
+        for index in 0..(MAX_KNOWN_KEYS + 10) {
+            actor.remember_known_key(&format!("key-{index}"));
+        }
+        assert_eq!(actor.known_keys.len(), MAX_KNOWN_KEYS);
+        assert_eq!(actor.known_keys_order.len(), MAX_KNOWN_KEYS);
+        assert!(!actor.known_keys.contains("key-0"));
+        assert!(!actor.known_keys.contains("key-9"));
+        assert!(actor.known_keys.contains("key-10"));
+        assert!(
+            actor
+                .known_keys
+                .contains(&format!("key-{}", MAX_KNOWN_KEYS + 9))
+        );
+    }
+
     #[test]
     fn reset_offload_clears_upload_and_outbound_state() {
+        let root = TestSpoolRoot::new();
         let (mut actor, _events, _internal) = test_actor();
+        let spool = root.spool("queued.txt");
+        let dir = spool.dir().to_path_buf();
         actor.upload_active = true;
-        actor
-            .upload_queue
-            .push_back(UploadJob::Inventory(InventoryJob {
-                path: "Inventory".into(),
-                local: PathBuf::from("x.bin"),
-            }));
+        actor.upload_queue.push_back(UploadJob::Media(MediaJob {
+            peer_id: "U-2".into(),
+            id: "m1".into(),
+            at: Utc::now(),
+            upload: spool,
+            kind: crate::inventory::MessageMediaKind::File,
+        }));
         actor.outbound_active = true;
         actor.outbound.push_back(OutboundConfirm::Text {
             id: "m1".into(),
-            payload: json!({}),
+            payload: None,
         });
+        actor.record_pending_read(pending_read("U-2", &["m1"]));
+        actor.remember_known_key("key");
         actor.reset_offload();
         assert!(!actor.upload_active);
         assert!(actor.upload_queue.is_empty());
+        assert!(!dir.exists());
         assert!(!actor.outbound_active);
         assert!(actor.outbound.is_empty());
+        assert!(actor.pending_reads.is_empty());
+        assert!(actor.known_keys.is_empty());
+        assert!(actor.known_keys_order.is_empty());
     }
 
     #[tokio::test]
@@ -2770,10 +3620,10 @@ mod tests {
         actor.outbound_active = true;
         actor.outbound.push_back(OutboundConfirm::Text {
             id: "m1".into(),
-            payload: json!({}),
+            payload: None,
         });
-        actor.pending_reads.push(json!({"ids": ["m1"]}));
-        actor.known_keys.insert("key".into());
+        actor.record_pending_read(pending_read("U-2", &["m1"]));
+        actor.remember_known_key("key");
 
         actor.handle(Command::Logout).await;
 
@@ -2790,6 +3640,7 @@ mod tests {
         assert!(actor.outbound.is_empty());
         assert!(actor.pending_reads.is_empty());
         assert!(actor.known_keys.is_empty());
+        assert!(actor.known_keys_order.is_empty());
         assert_eq!(actor.generation, 1);
     }
 
