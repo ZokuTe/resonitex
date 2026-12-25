@@ -136,6 +136,10 @@ pub struct DiscoverItem {
     pub path: Option<String>,
     pub updated: Option<String>,
     pub category_hint: Option<DiscoverCategory>,
+    /// Cached classification computed once the item is finalized after any
+    /// tag merging. `None` until finalized; `category()` falls back to
+    /// detecting from the fields above in that case.
+    pub resolved_category: Option<DiscoverCategory>,
     pub source_unipocket: bool,
     pub source_resdex: bool,
 }
@@ -178,6 +182,9 @@ impl DiscoverItem {
         if let Some(category) = self.category_hint {
             return category;
         }
+        if let Some(category) = self.resolved_category {
+            return category;
+        }
         detect_category(
             &self.record_type,
             self.object_type.as_deref(),
@@ -186,7 +193,20 @@ impl DiscoverItem {
         )
     }
 
+    fn finalize_category(&mut self) {
+        self.resolved_category = Some(match self.category_hint {
+            Some(category) => category,
+            None => detect_category(
+                &self.record_type,
+                self.object_type.as_deref(),
+                &self.tags,
+                &self.title,
+            ),
+        });
+    }
+
     fn merge(&mut self, other: DiscoverItem) {
+        self.resolved_category = None;
         self.source_unipocket |= other.source_unipocket;
         self.source_resdex |= other.source_resdex;
         if self.description.is_empty() {
@@ -440,6 +460,9 @@ fn merge_sources(unipocket: Vec<DiscoverItem>, resdex: Vec<DiscoverItem>) -> Vec
             }
         }
     }
+    for item in &mut output {
+        item.finalize_category();
+    }
     output
 }
 
@@ -488,6 +511,7 @@ fn normalize_unipocket(item: UpItem, language: Language) -> Option<DiscoverItem>
         path: Some(object.path).filter(|path| !path.is_empty()),
         updated: Some(item.updated_at).filter(|value| !value.is_empty()),
         category_hint: None,
+        resolved_category: None,
         source_unipocket: true,
         source_resdex: false,
     })
@@ -540,6 +564,7 @@ fn normalize_resdex(record: ResdexRecord) -> Option<DiscoverItem> {
         path,
         updated: None,
         category_hint,
+        resolved_category: None,
         source_unipocket: false,
         source_resdex: true,
     })
@@ -735,7 +760,7 @@ pub fn demo_items(language: Language) -> Vec<DiscoverItem> {
         Language::Zh => zh.to_string(),
         Language::En => en.to_string(),
     };
-    let items = vec![
+    let mut items = vec![
         demo_item(
             Some("040f2df5-7465-4ff4-a9f9-40ac4ad7a2f4"),
             "Lens flare MK.III : MirPASEC",
@@ -889,6 +914,9 @@ pub fn demo_items(language: Language) -> Vec<DiscoverItem> {
             true,
         ),
     ];
+    for item in &mut items {
+        item.finalize_category();
+    }
     items
 }
 
@@ -925,6 +953,7 @@ fn demo_item(
         path: Some(path.to_string()),
         updated: None,
         category_hint: None,
+        resolved_category: None,
         source_unipocket,
         source_resdex,
     }
@@ -1250,6 +1279,126 @@ mod tests {
             detect_category("object", None, &["Audio".into()], "Clip"),
             DiscoverCategory::Audio
         );
+    }
+
+    #[test]
+    fn category_prefers_hint_over_resolved_cache_and_detection() {
+        let item = DiscoverItem {
+            title: "Avatar world".into(),
+            owner_id: "U-1".into(),
+            record_id: Some("R-1".into()),
+            record_type: "world".into(),
+            object_type: Some("common_avatar".into()),
+            tags: vec!["audio".into()],
+            category_hint: Some(DiscoverCategory::Other),
+            resolved_category: Some(DiscoverCategory::Visuals),
+            ..Default::default()
+        };
+        assert_eq!(item.category(), DiscoverCategory::Other);
+    }
+
+    #[test]
+    fn finalized_unipocket_item_caches_detected_category() {
+        let item = UpItem {
+            id: "up-1".into(),
+            title: Localized {
+                en: "Dragon".into(),
+                ..Default::default()
+            },
+            description: Localized::default(),
+            tags: vec![UpTag {
+                en: "avatar".into(),
+                ..Default::default()
+            }],
+            object: UpObject {
+                id: "R-1".into(),
+                owner_id: "U-1".into(),
+                owner_name: "Owner".into(),
+                name: "Fallback".into(),
+                path: "Inventory\\Things".into(),
+                record_type: "object".into(),
+                ..Default::default()
+            },
+            updated_at: "2026-01-01".into(),
+        };
+        let normalized = normalize_unipocket(item, Language::En).unwrap();
+        assert_eq!(normalized.category_hint, None);
+        assert_eq!(normalized.resolved_category, None);
+        let expected = detect_category(
+            &normalized.record_type,
+            normalized.object_type.as_deref(),
+            &normalized.tags,
+            &normalized.title,
+        );
+        assert_eq!(expected, DiscoverCategory::Avatars);
+
+        let merged = merge_sources(vec![normalized], Vec::new());
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].category_hint, None);
+        assert_eq!(merged[0].resolved_category, Some(expected));
+        assert_eq!(merged[0].category(), expected);
+    }
+
+    #[test]
+    fn demo_items_cache_their_detected_categories() {
+        for language in [Language::En, Language::Ja, Language::Zh] {
+            for item in demo_items(language) {
+                assert_eq!(item.category_hint, None);
+                let expected = detect_category(
+                    &item.record_type,
+                    item.object_type.as_deref(),
+                    &item.tags,
+                    &item.title,
+                );
+                assert_eq!(item.resolved_category, Some(expected));
+                assert_eq!(item.category(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn merge_sources_recomputes_category_after_tags_are_combined() {
+        let first = DiscoverItem {
+            title: "Curated".into(),
+            owner_id: "U-1".into(),
+            record_id: Some("R-1".into()),
+            record_type: "object".into(),
+            source_unipocket: true,
+            resolved_category: Some(DiscoverCategory::Other),
+            ..Default::default()
+        };
+        assert_eq!(first.category(), DiscoverCategory::Other);
+        let second = DiscoverItem {
+            title: "Raw".into(),
+            owner_id: "U-1".into(),
+            record_id: Some("R-1".into()),
+            record_type: "object".into(),
+            tags: vec!["audio".into()],
+            source_resdex: true,
+            ..Default::default()
+        };
+        // The first item alone classifies as Other; the merged tags make it
+        // Audio, so a pre-merge cached value must not survive.
+        let merged = merge_sources(vec![first], vec![second]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].tags, vec!["audio".to_string()]);
+        assert_eq!(merged[0].resolved_category, Some(DiscoverCategory::Audio));
+        assert_eq!(merged[0].category(), DiscoverCategory::Audio);
+    }
+
+    #[test]
+    fn unfinalized_items_fall_back_to_detection() {
+        let item = DiscoverItem {
+            title: "Rain".into(),
+            owner_id: "U-1".into(),
+            record_id: Some("R-1".into()),
+            record_type: "object".into(),
+            tags: vec!["sound".into()],
+            ..Default::default()
+        };
+        assert_eq!(item.category_hint, None);
+        assert_eq!(item.resolved_category, None);
+        assert_eq!(item.category(), DiscoverCategory::Audio);
     }
 
     #[test]
