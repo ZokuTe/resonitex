@@ -12,14 +12,21 @@ use crate::status::{
     StatusIncidentHistory, StatusPage, SteamNewsItem, SteamNewsResponse,
 };
 use std::collections::HashMap;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use futures_util::StreamExt;
 use reqwest::header::{
-    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue,
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderMap, HeaderName, HeaderValue,
+    RETRY_AFTER,
 };
 use serde_json::{Value, json};
 
 pub const API_BASE: &str = "https://api.resonite.com";
+
+const ERROR_BODY_LIMIT: usize = 2048;
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(10);
+const BASE_RETRY_DELAY_MS: u64 = 400;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Auth {
@@ -69,28 +76,48 @@ pub struct OnlineStats {
     pub captured_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryPolicy {
+    Idempotent,
+    Never,
+}
+
+struct SendFailure {
+    error: Error,
+    retryable: bool,
+    retry_after: Option<Duration>,
+}
+
+impl SendFailure {
+    fn deterministic(error: Error) -> Self {
+        Self {
+            error,
+            retryable: false,
+            retry_after: None,
+        }
+    }
+}
+
 impl Client {
-    pub fn new(uid: String) -> Self {
+    pub fn new(uid: String) -> Result<Self> {
         let http = reqwest::Client::builder()
             .user_agent(concat!("Resonitex/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .unwrap_or_default();
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(15))
+            .build()?;
         let archive = reqwest::Client::builder()
             .user_agent(concat!("Resonitex/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_default();
-        Self {
+            .build()?;
+        Ok(Self {
             http,
             archive,
             base: API_BASE.to_string(),
             uid,
             auth: None,
-        }
+        })
     }
 
     pub fn auth(&self) -> Option<&Auth> {
@@ -117,36 +144,58 @@ impl Client {
         Ok(headers)
     }
 
-    async fn send(&self, req: reqwest::RequestBuilder) -> Result<Value> {
+    async fn send_bytes(
+        &self,
+        request: reqwest::RequestBuilder,
+        policy: RetryPolicy,
+        context: &'static str,
+    ) -> Result<Vec<u8>> {
         let mut attempt = 0u32;
-        let mut next = Some(req);
+        let mut next = Some(request);
         loop {
             let Some(request) = next.take() else {
                 return Err(Error::Network("request could not be cloned".into()));
             };
-            let retry = request.try_clone();
-            match self.send_once(request).await {
-                Ok(value) => return Ok(value),
-                Err(error) if attempt < 1 && retry.is_some() && is_retryable(&error) => {
-                    let delay = 400 * u64::from(attempt + 1);
+            let retry = match policy {
+                RetryPolicy::Idempotent => request.try_clone(),
+                RetryPolicy::Never => None,
+            };
+            match self.send_once(request, context).await {
+                Ok(bytes) => return Ok(bytes),
+                Err(failure)
+                    if attempt < 1
+                        && policy == RetryPolicy::Idempotent
+                        && retry.is_some()
+                        && failure.retryable =>
+                {
+                    let delay = retry_delay(attempt, failure.retry_after);
                     tracing::warn!(
                         attempt,
-                        delay_ms = delay,
-                        error = %error,
+                        delay_ms = delay.as_millis() as u64,
+                        context,
+                        error = %failure.error,
                         "retrying API request"
                     );
-                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    tokio::time::sleep(delay).await;
                     next = retry;
                     attempt += 1;
                 }
-                Err(error) => return Err(error),
+                Err(failure) => return Err(failure.error),
             }
         }
     }
 
-    async fn send_once(&self, req: reqwest::RequestBuilder) -> Result<Value> {
-        let response = req.headers(self.headers()?).send().await?;
-        let url = response.url().clone();
+    async fn send_once(
+        &self,
+        req: reqwest::RequestBuilder,
+        context: &'static str,
+    ) -> std::result::Result<Vec<u8>, SendFailure> {
+        let headers = self.headers().map_err(SendFailure::deterministic)?;
+        let response = req
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|error| reqwest_failure(error, context))?;
         let status = response.status();
         let encoding = response
             .headers()
@@ -154,42 +203,85 @@ impl Client {
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
         let declared = response.content_length();
-        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let failure = failure_from_response(response, context).await;
+            tracing::debug!(%status, ?encoding, ?declared, context, "api error response");
+            return Err(failure);
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| {
+                let mut failure = reqwest_failure(error, context);
+                failure.retryable = true;
+                failure
+            })?
+            .to_vec();
         tracing::debug!(
-            %url,
             %status,
             ?encoding,
             ?declared,
-            bytes = text.len(),
+            bytes = bytes.len(),
+            context,
             "api response"
         );
-        if !status.is_success() {
-            return Err(Error::Api {
-                status: status.as_u16(),
-                body: text.trim().to_string(),
-            });
-        }
-        if text.trim().is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_str(&text).map_err(|e| {
+        Ok(bytes)
+    }
+
+    async fn send_as<T: serde::de::DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+        policy: RetryPolicy,
+        context: &'static str,
+    ) -> Result<T> {
+        let bytes = self.send_bytes(request, policy, context).await?;
+        let decoded = decode_json::<T>(&bytes);
+        if let Err(error) = &decoded {
             tracing::warn!(
-                %url,
-                %status,
-                ?encoding,
-                bytes = text.len(),
-                error = %e,
-                "api json decode failed"
+                context,
+                bytes = bytes.len(),
+                error = %error,
+                "api response decode failed"
             );
-            Error::Decode(format!("{e}: {text}"))
-        })
+        }
+        decoded
+    }
+
+    async fn send_value(
+        &self,
+        request: reqwest::RequestBuilder,
+        policy: RetryPolicy,
+        context: &'static str,
+    ) -> Result<Value> {
+        let bytes = self.send_bytes(request, policy, context).await?;
+        let decoded = decode_value(&bytes);
+        if let Err(error) = &decoded {
+            tracing::warn!(
+                context,
+                bytes = bytes.len(),
+                error = %error,
+                "api response decode failed"
+            );
+        }
+        decoded
+    }
+
+    async fn send_direct(
+        &self,
+        request: reqwest::RequestBuilder,
+        policy: RetryPolicy,
+        context: &'static str,
+    ) -> Result<()> {
+        self.send_bytes(request, policy, context).await.map(|_| ())
     }
 
     pub async fn platform(&self) -> Result<PlatformInfo> {
-        let value = self
-            .send(self.http.get(format!("{}/platform", self.base)))
-            .await?;
-        Ok(serde_json::from_value(value)?)
+        self.send_as(
+            self.http.get(format!("{}/platform", self.base)),
+            RetryPolicy::Idempotent,
+            "platform",
+        )
+        .await
     }
 
     /// Create a user session. `totp` is only required when 2FA is enabled.
@@ -223,28 +315,23 @@ impl Client {
         } else {
             body["username"] = json!(username);
         }
-        let response = self
-            .http
-            .post(format!("{}/userSessions", self.base))
-            .headers(headers)
-            .json(&body)
-            .send()
+        let bytes = self
+            .send_bytes(
+                self.http
+                    .post(format!("{}/userSessions", self.base))
+                    .headers(headers)
+                    .json(&body),
+                RetryPolicy::Never,
+                "userSessions",
+            )
             .await?;
-        let status = response.status();
-        let encoding = response
-            .headers()
-            .get(reqwest::header::CONTENT_ENCODING)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string);
-        let text = response.text().await.unwrap_or_default();
-        tracing::debug!(%status, ?encoding, bytes = text.len(), "userSessions response");
-        if !status.is_success() {
-            return Err(Error::Api {
-                status: status.as_u16(),
-                body: text.trim().to_string(),
-            });
-        }
-        parse_login(&text)
+        parse_login(&bytes).inspect_err(|error| {
+            tracing::warn!(
+                bytes = bytes.len(),
+                error = %error,
+                "login response decode failed"
+            );
+        })
     }
 
     /// Extend and validate the current session. Resonite tracks the last
@@ -254,19 +341,12 @@ impl Client {
     /// official client sends.
     pub async fn refresh_session(&self) -> Result<()> {
         self.auth.as_ref().ok_or(Error::NotSignedIn)?;
-        let response = self
-            .http
-            .patch(format!("{}/userSessions", self.base))
-            .headers(self.headers()?)
-            .send()
-            .await?;
-        if !response.status().is_success() {
-            return Err(Error::Api {
-                status: response.status().as_u16(),
-                body: response.text().await.unwrap_or_default(),
-            });
-        }
-        Ok(())
+        self.send_direct(
+            self.http.patch(format!("{}/userSessions", self.base)),
+            RetryPolicy::Never,
+            "refresh session",
+        )
+        .await
     }
 
     pub async fn logout(&self) -> Result<()> {
@@ -274,19 +354,8 @@ impl Client {
             return Ok(());
         };
         let url = format!("{}/userSessions/{}/{}", self.base, auth.user_id, auth.token);
-        let response = self
-            .http
-            .delete(url)
-            .headers(self.headers()?)
-            .send()
-            .await?;
-        if !response.status().is_success() {
-            return Err(Error::Api {
-                status: response.status().as_u16(),
-                body: response.text().await.unwrap_or_default(),
-            });
-        }
-        Ok(())
+        self.send_direct(self.http.delete(url), RetryPolicy::Never, "logout")
+            .await
     }
 
     pub async fn me(&self) -> Result<User> {
@@ -295,72 +364,70 @@ impl Client {
     }
 
     pub async fn user_by_id(&self, id: &str) -> Result<User> {
-        let value = self
-            .send(self.http.get(format!("{}/users/{id}", self.base)))
-            .await?;
-        Ok(serde_json::from_value(value)?)
+        self.send_as(
+            self.http.get(format!("{}/users/{id}", self.base)),
+            RetryPolicy::Idempotent,
+            "user lookup",
+        )
+        .await
     }
 
     /// Raw user payload, used when a profile update must preserve fields this
     /// crate does not model.
     pub async fn user_raw(&self, id: &str) -> Result<Value> {
-        self.send(self.http.get(format!("{}/users/{id}", self.base)))
-            .await
+        self.send_value(
+            self.http.get(format!("{}/users/{id}", self.base)),
+            RetryPolicy::Idempotent,
+            "user lookup",
+        )
+        .await
     }
 
     /// Replace the profile with a raw JSON object. The caller is responsible
     /// for starting from the current profile and changing only edited fields.
     pub async fn update_profile_raw(&self, profile: &Value) -> Result<()> {
         let auth = self.auth.as_ref().ok_or(Error::NotSignedIn)?;
-        let mut headers = self.headers()?;
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        let response = self
-            .http
-            .put(format!("{}/users/{}/profile", self.base, auth.user_id))
-            .headers(headers)
-            .json(profile)
-            .send()
-            .await?;
-        if !response.status().is_success() {
-            return Err(Error::Api {
-                status: response.status().as_u16(),
-                body: response.text().await.unwrap_or_default(),
-            });
-        }
-        Ok(())
+        self.send_direct(
+            self.http
+                .put(format!("{}/users/{}/profile", self.base, auth.user_id))
+                .json(profile),
+            RetryPolicy::Idempotent,
+            "profile update",
+        )
+        .await
     }
 
     pub async fn user_by_name(&self, username: &str) -> Result<User> {
-        let value = self
-            .send(
-                self.http
-                    .get(format!("{}/users/{username}", self.base))
-                    .query(&[("byUsername", "true")]),
-            )
-            .await?;
-        Ok(serde_json::from_value(value)?)
+        self.send_as(
+            self.http
+                .get(format!("{}/users/{username}", self.base))
+                .query(&[("byUsername", "true")]),
+            RetryPolicy::Idempotent,
+            "user lookup",
+        )
+        .await
     }
 
     pub async fn search_users(&self, partial: &str) -> Result<Vec<User>> {
-        let value = self
-            .send(
-                self.http
-                    .get(format!("{}/users", self.base))
-                    .query(&[("name", partial)]),
-            )
-            .await?;
-        Ok(serde_json::from_value(value)?)
+        self.send_as(
+            self.http
+                .get(format!("{}/users", self.base))
+                .query(&[("name", partial)]),
+            RetryPolicy::Idempotent,
+            "user search",
+        )
+        .await
     }
 
     pub async fn contacts(&self) -> Result<Vec<Contact>> {
         let auth = self.auth.as_ref().ok_or(Error::NotSignedIn)?;
-        let value = self
-            .send(
-                self.http
-                    .get(format!("{}/users/{}/contacts", self.base, auth.user_id)),
-            )
-            .await?;
-        Ok(serde_json::from_value(value)?)
+        self.send_as(
+            self.http
+                .get(format!("{}/users/{}/contacts", self.base, auth.user_id)),
+            RetryPolicy::Idempotent,
+            "contacts",
+        )
+        .await
     }
 
     /// Fetch messages between us and `user`. `max_items = None` returns the
@@ -371,49 +438,49 @@ impl Client {
         if let Some(max) = max_items {
             query.push(("maxItems".into(), max.to_string()));
         }
-        let value = self
-            .send(
-                self.http
-                    .get(format!("{}/users/{}/messages", self.base, auth.user_id))
-                    .query(&query),
-            )
-            .await?;
-        Ok(serde_json::from_value(value)?)
+        self.send_as(
+            self.http
+                .get(format!("{}/users/{}/messages", self.base, auth.user_id))
+                .query(&query),
+            RetryPolicy::Idempotent,
+            "messages",
+        )
+        .await
     }
 
     pub async fn recent_messages(&self, max_items: u32) -> Result<Vec<Message>> {
         let auth = self.auth.as_ref().ok_or(Error::NotSignedIn)?;
-        let value = self
-            .send(
-                self.http
-                    .get(format!("{}/users/{}/messages", self.base, auth.user_id))
-                    .query(&[("maxItems", max_items.to_string())]),
-            )
-            .await?;
-        Ok(serde_json::from_value(value)?)
+        self.send_as(
+            self.http
+                .get(format!("{}/users/{}/messages", self.base, auth.user_id))
+                .query(&[("maxItems", max_items.to_string())]),
+            RetryPolicy::Idempotent,
+            "messages",
+        )
+        .await
     }
 
     pub async fn unread_messages(&self) -> Result<Vec<Message>> {
         let auth = self.auth.as_ref().ok_or(Error::NotSignedIn)?;
-        let value = self
-            .send(
-                self.http
-                    .get(format!("{}/users/{}/messages", self.base, auth.user_id))
-                    .query(&[("unread", "true".to_string())]),
-            )
-            .await?;
-        Ok(serde_json::from_value(value)?)
+        self.send_as(
+            self.http
+                .get(format!("{}/users/{}/messages", self.base, auth.user_id))
+                .query(&[("unread", "true".to_string())]),
+            RetryPolicy::Idempotent,
+            "messages",
+        )
+        .await
     }
 
     pub async fn sessions(&self, query: &SessionQuery) -> Result<Vec<Session>> {
-        let value = self
-            .send(
-                self.http
-                    .get(format!("{}/sessions", self.base))
-                    .query(&query.to_query()),
-            )
-            .await?;
-        Ok(serde_json::from_value(value)?)
+        self.send_as(
+            self.http
+                .get(format!("{}/sessions", self.base))
+                .query(&query.to_query()),
+            RetryPolicy::Idempotent,
+            "sessions",
+        )
+        .await
     }
 
     /// Paged discovery search used by the world browser. The endpoint is
@@ -421,39 +488,36 @@ impl Client {
     /// to "my worlds" or a group's worlds.
     pub async fn search_worlds(&self, search: &WorldSearch) -> Result<WorldSearchResponse> {
         self.auth.as_ref().ok_or(Error::NotSignedIn)?;
-        let mut headers = self.headers()?;
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        let value = self
-            .send(
-                self.http
-                    .post(format!("{}/records/pagedSearch", self.base))
-                    .headers(headers)
-                    .json(search),
-            )
-            .await?;
-        Ok(serde_json::from_value(value)?)
+        self.send_as(
+            self.http
+                .post(format!("{}/records/pagedSearch", self.base))
+                .json(search),
+            RetryPolicy::Idempotent,
+            "world search",
+        )
+        .await
     }
 
     /// Groups the signed-in user belongs to, used by the group-world filter.
     pub async fn memberships(&self) -> Result<Vec<Membership>> {
         let auth = self.auth.as_ref().ok_or(Error::NotSignedIn)?;
-        let value = self
-            .send(
-                self.http
-                    .get(format!("{}/users/{}/memberships", self.base, auth.user_id)),
-            )
-            .await?;
-        Ok(serde_json::from_value(value)?)
+        self.send_as(
+            self.http
+                .get(format!("{}/users/{}/memberships", self.base, auth.user_id)),
+            RetryPolicy::Idempotent,
+            "memberships",
+        )
+        .await
     }
 
     pub async fn session(&self, session_id: &str) -> Result<Session> {
-        let value = self
-            .send(
-                self.http
-                    .get(format!("{}/sessions/{session_id}", self.base)),
-            )
-            .await?;
-        Ok(serde_json::from_value(value)?)
+        self.send_as(
+            self.http
+                .get(format!("{}/sessions/{session_id}", self.base)),
+            RetryPolicy::Idempotent,
+            "session",
+        )
+        .await
     }
 
     pub async fn records(&self, path: Option<&str>) -> Result<Vec<Record>> {
@@ -476,8 +540,8 @@ impl Client {
         if let Some(path) = path.filter(|path| !path.is_empty()) {
             request = request.query(&[("path", path)]);
         }
-        let value = self.send(request).await?;
-        Ok(serde_json::from_value(value)?)
+        self.send_as(request, RetryPolicy::Idempotent, "records")
+            .await
     }
 
     pub async fn record(&self, record_id: &str) -> Result<Record> {
@@ -492,69 +556,63 @@ impl Client {
         } else {
             "users"
         };
-        let value = self
-            .send(self.http.get(format!(
+        self.send_as(
+            self.http.get(format!(
                 "{}/{}/{}/records/{record_id}",
                 self.base, owner_type, owner
-            )))
-            .await?;
-        Ok(serde_json::from_value(value)?)
+            )),
+            RetryPolicy::Idempotent,
+            "record",
+        )
+        .await
     }
 
     pub async fn save_record(&self, record: &Record) -> Result<Record> {
         let auth = self.auth.as_ref().ok_or(Error::NotSignedIn)?;
-        let mut headers = self.headers()?;
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        let value = self
-            .send(
-                self.http
-                    .put(format!(
-                        "{}/users/{}/records/{}",
-                        self.base, auth.user_id, record.id
-                    ))
-                    .headers(headers)
-                    .json(record),
-            )
-            .await?;
-        Ok(serde_json::from_value(value)?)
+        self.send_as(
+            self.http
+                .put(format!(
+                    "{}/users/{}/records/{}",
+                    self.base, auth.user_id, record.id
+                ))
+                .json(record),
+            RetryPolicy::Idempotent,
+            "save record",
+        )
+        .await
     }
 
     pub async fn delete_record(&self, record_id: &str) -> Result<()> {
         let auth = self.auth.as_ref().ok_or(Error::NotSignedIn)?;
-        let response = self
-            .http
-            .delete(format!(
+        self.send_direct(
+            self.http.delete(format!(
                 "{}/users/{}/records/{record_id}",
                 self.base, auth.user_id
-            ))
-            .headers(self.headers()?)
-            .send()
-            .await?;
-        if !response.status().is_success() {
-            return Err(Error::Api {
-                status: response.status().as_u16(),
-                body: response.text().await.unwrap_or_default(),
-            });
-        }
-        Ok(())
+            )),
+            RetryPolicy::Never,
+            "delete record",
+        )
+        .await
     }
 
     pub async fn storage(&self) -> Result<StorageQuota> {
         let auth = self.auth.as_ref().ok_or(Error::NotSignedIn)?;
-        let value = self
-            .send(
-                self.http
-                    .get(format!("{}/users/{}/storage", self.base, auth.user_id)),
-            )
-            .await?;
-        Ok(serde_json::from_value(value)?)
+        self.send_as(
+            self.http
+                .get(format!("{}/users/{}/storage", self.base, auth.user_id)),
+            RetryPolicy::Idempotent,
+            "storage",
+        )
+        .await
     }
 
     pub async fn asset_info(&self, hash: &str) -> Result<AssetInfo> {
-        let value = self
-            .send(self.http.get(format!("{}/assets/{hash}", self.base)))
-            .await?;
-        Ok(serde_json::from_value(value)?)
+        self.send_as(
+            self.http.get(format!("{}/assets/{hash}", self.base)),
+            RetryPolicy::Idempotent,
+            "asset info",
+        )
+        .await
     }
 
     /// Run Resonite's preprocess step for a record and return the assets that
@@ -562,14 +620,16 @@ impl Client {
     /// older alias too.
     pub async fn preprocess_record(&self, record: &Record) -> Result<Vec<PreprocessDiff>> {
         let auth = self.auth.as_ref().ok_or(Error::NotSignedIn)?;
-        let mut headers = self.headers()?;
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         let path = format!(
             "{}/users/{}/records/{}/preprocess",
             self.base, auth.user_id, record.id
         );
         let mut value = self
-            .send(self.http.post(&path).headers(headers).json(record))
+            .send_value(
+                self.http.post(&path).json(record),
+                RetryPolicy::Never,
+                "preprocess",
+            )
             .await?;
         let mut polls = 0;
         while value
@@ -585,12 +645,12 @@ impl Client {
                 .or_else(|| value.get("preprocessId"))
                 .and_then(Value::as_str)
                 .ok_or_else(|| Error::Decode("preprocess response has no id".into()))?;
-            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            tokio::time::sleep(Duration::from_millis(700)).await;
             value = self
-                .send(
-                    self.http
-                        .get(format!("{path}/{id}"))
-                        .headers(self.headers()?),
+                .send_value(
+                    self.http.get(format!("{path}/{id}")),
+                    RetryPolicy::Idempotent,
+                    "preprocess poll",
                 )
                 .await?;
             polls += 1;
@@ -606,13 +666,58 @@ impl Client {
                 .unwrap_or("record preprocessing failed");
             return Err(Error::Local(reason.to_string()));
         }
-        serde_json::from_value(
-            value
-                .get("resultDiffs")
-                .cloned()
-                .unwrap_or_else(|| Value::Array(Vec::new())),
-        )
-        .map_err(Error::from)
+        let diffs = value
+            .get_mut("resultDiffs")
+            .map(Value::take)
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        serde_json::from_value(diffs).map_err(Error::from)
+    }
+
+    async fn upload_chunk(
+        &self,
+        plan: &UploadPlan,
+        index: usize,
+        chunk: &[u8],
+    ) -> Result<Option<UploadedChunk>> {
+        let mut request = self
+            .archive
+            .put(&plan.upload_endpoint)
+            .header("Upload-Key", &plan.upload_key)
+            .header(CONTENT_TYPE, "application/octet-stream");
+        if plan.is_direct_upload {
+            request = request.header("Upload-Timestamp", &plan.created_on);
+        } else {
+            request = request.header("Part-Number", (index + 1).to_string());
+        }
+        let response = request.body(chunk.to_vec()).send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(failure_from_response(response, "archive upload")
+                .await
+                .error);
+        }
+        if plan.is_direct_upload {
+            return Ok(None);
+        }
+        let header_etag = response
+            .headers()
+            .get(ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let key = match header_etag {
+            Some(key) => key,
+            None => {
+                let bytes = response.bytes().await?.to_vec();
+                serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .and_then(|value| value.get("ETag")?.as_str().map(str::to_string))
+                    .ok_or_else(|| Error::Decode("upload response has no ETag".into()))?
+            }
+        };
+        Ok(Some(UploadedChunk {
+            index: index as u64,
+            key,
+        }))
     }
 
     /// Upload one asset through Resonite's signed, one-shot upload flow. The
@@ -633,15 +738,13 @@ impl Client {
             hash,
             bytes.len()
         );
-        let value = self
-            .send(
-                self.http
-                    .post(upload_path)
-                    .headers(self.headers()?)
-                    .header(CONTENT_LENGTH, 0),
+        let mut plan: UploadPlan = self
+            .send_as(
+                self.http.post(upload_path).header(CONTENT_LENGTH, 0),
+                RetryPolicy::Never,
+                "upload plan",
             )
             .await?;
-        let mut plan: UploadPlan = serde_json::from_value(value)?;
         if plan.hash != hash || plan.total_bytes != bytes.len() as u64 {
             return Err(Error::Decode("upload plan does not match the asset".into()));
         }
@@ -650,49 +753,38 @@ impl Client {
         let chunk_size = if plan.chunk_size == 0 {
             bytes.len()
         } else {
-            plan.chunk_size as usize
-        };
-        let mut uploaded = Vec::new();
-        for (index, chunk) in bytes.chunks(chunk_size.max(1)).enumerate() {
-            let mut request = self
-                .archive
-                .put(&plan.upload_endpoint)
-                .header("Upload-Key", &plan.upload_key)
-                .header(CONTENT_TYPE, "application/octet-stream");
-            if plan.is_direct_upload {
-                request = request.header("Upload-Timestamp", &plan.created_on);
-            } else {
-                request = request.header("Part-Number", (index + 1).to_string());
-            }
-            let response = request.body(chunk.to_vec()).send().await?;
-            if !response.status().is_success() {
-                return Err(Error::Api {
-                    status: response.status().as_u16(),
-                    body: response.text().await.unwrap_or_default(),
-                });
-            }
-            if !plan.is_direct_upload {
-                let header_etag = response
-                    .headers()
-                    .get(reqwest::header::ETAG)
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_string);
-                let key = match header_etag {
-                    Some(key) => key,
-                    None => {
-                        let text = response.text().await.unwrap_or_default();
-                        serde_json::from_str::<Value>(&text)
-                            .ok()
-                            .and_then(|value| value.get("ETag")?.as_str().map(str::to_string))
-                            .ok_or_else(|| Error::Decode("upload response has no ETag".into()))?
-                    }
-                };
-                uploaded.push(UploadedChunk {
-                    index: index as u64,
-                    key,
-                });
-            }
+            usize::try_from(plan.chunk_size).unwrap_or(usize::MAX)
         }
+        .max(1);
+        let chunk_count = bytes.len().div_ceil(chunk_size);
+        let uploaded = if plan.is_direct_upload || chunk_count <= 1 {
+            let mut uploaded = Vec::new();
+            for (index, chunk) in bytes.chunks(chunk_size).enumerate() {
+                if let Some(done) = self.upload_chunk(&plan, index, chunk).await? {
+                    uploaded.push(done);
+                }
+            }
+            uploaded
+        } else {
+            let limit = upload_concurrency(plan.max_upload_concurrency, chunk_count);
+            let mut uploaded = Vec::with_capacity(chunk_count);
+            let plan_ref = &plan;
+            let stream = futures_util::stream::iter(0..chunk_count)
+                .map(|index| async move {
+                    let start = index.saturating_mul(chunk_size);
+                    let end = start.saturating_add(chunk_size).min(bytes.len());
+                    self.upload_chunk(plan_ref, index, &bytes[start..end]).await
+                })
+                .buffer_unordered(limit);
+            let mut stream = std::pin::pin!(stream);
+            while let Some(result) = stream.next().await {
+                if let Some(done) = result? {
+                    uploaded.push(done);
+                }
+            }
+            uploaded.sort_by_key(|chunk| chunk.index);
+            uploaded
+        };
 
         if !plan.is_direct_upload {
             plan.chunks = Some(uploaded);
@@ -700,21 +792,12 @@ impl Client {
                 "{}/users/{}/assets/{}/upload/{}",
                 self.base, auth.user_id, hash, plan.id
             );
-            let mut headers = self.headers()?;
-            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            let response = self
-                .http
-                .patch(url)
-                .headers(headers)
-                .json(&plan)
-                .send()
-                .await?;
-            if !response.status().is_success() {
-                return Err(Error::Api {
-                    status: response.status().as_u16(),
-                    body: response.text().await.unwrap_or_default(),
-                });
-            }
+            self.send_direct(
+                self.http.patch(url).json(&plan),
+                RetryPolicy::Never,
+                "upload finalize",
+            )
+            .await?;
         }
 
         for attempt in 0..45 {
@@ -731,7 +814,7 @@ impl Client {
                     "Resonite did not finish storing the uploaded asset".into(),
                 ));
             }
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
         Ok(())
     }
@@ -748,45 +831,58 @@ impl Client {
             .send()
             .await?;
         if !response.status().is_success() {
-            return Err(Error::Api {
-                status: response.status().as_u16(),
-                body: String::new(),
-            });
+            return Err(failure_from_response(response, "asset download")
+                .await
+                .error);
         }
         Ok(response.bytes().await?.to_vec())
     }
 
     pub async fn online_stats(&self) -> Result<OnlineStats> {
         let value = self
-            .send(self.http.get(format!("{}/stats/onlineStats", self.base)))
+            .send_value(
+                self.http.get(format!("{}/stats/onlineStats", self.base)),
+                RetryPolicy::Idempotent,
+                "online stats",
+            )
             .await?;
         Ok(parse_online_stats(&value))
     }
 
     /// Public Uptime Kuma page definition plus the heartbeat/uptime feed.
     pub async fn status_feed(&self) -> Result<StatusFeed> {
-        let page = self
-            .public_json::<StatusPage>(self.http.get(RESONITE_STATUS_PAGE))
-            .await?;
-        let heartbeats = self
-            .public_json::<StatusHeartbeatResponse>(self.http.get(RESONITE_STATUS_HEARTBEAT))
-            .await?;
+        let page_future = self.public_json::<StatusPage>(self.http.get(RESONITE_STATUS_PAGE));
+        let heartbeat_future =
+            self.public_json::<StatusHeartbeatResponse>(self.http.get(RESONITE_STATUS_HEARTBEAT));
+        let first_incidents_future =
+            self.public_json::<StatusIncidentHistory>(self.http.get(RESONITE_STATUS_INCIDENTS));
+        let (page, heartbeats, first_incidents) =
+            tokio::join!(page_future, heartbeat_future, first_incidents_future);
+        let page = page?;
+        let heartbeats = heartbeats?;
         // Incident history is a separate Uptime Kuma endpoint. It is optional:
         // a status page that has never recorded an incident may not expose it.
         let mut incident_history = Vec::new();
-        let mut cursor: Option<String> = None;
-        for _ in 0..4 {
-            let mut request = self.http.get(RESONITE_STATUS_INCIDENTS);
-            if let Some(cursor) = cursor.as_deref() {
-                request = request.query(&[("cursor", cursor)]);
-            }
-            let Ok(history) = self.public_json::<StatusIncidentHistory>(request).await else {
-                break;
-            };
+        if let Ok(history) = first_incidents {
+            let mut has_more = history.has_more;
             incident_history.extend(history.incidents);
-            cursor = history.next_cursor;
-            if !history.has_more || cursor.is_none() {
-                break;
+            let mut cursor = history.next_cursor;
+            let mut pages = 1;
+            while pages < 4 && has_more && cursor.is_some() {
+                let mut request = self.http.get(RESONITE_STATUS_INCIDENTS);
+                if let Some(cursor) = cursor.as_deref() {
+                    request = request.query(&[("cursor", cursor)]);
+                }
+                let Ok(history) = self.public_json::<StatusIncidentHistory>(request).await else {
+                    break;
+                };
+                incident_history.extend(history.incidents);
+                cursor = history.next_cursor;
+                has_more = history.has_more;
+                pages += 1;
+                if !has_more || cursor.is_none() {
+                    break;
+                }
             }
         }
         Ok(StatusFeed {
@@ -817,14 +913,121 @@ impl Client {
     ) -> Result<T> {
         let response = request.send().await?;
         let status = response.status();
-        let text = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(Error::Api {
-                status: status.as_u16(),
-                body: text.trim().to_string(),
-            });
+            return Err(failure_from_response(response, "public endpoint")
+                .await
+                .error);
         }
-        serde_json::from_str(&text).map_err(|e| Error::Decode(format!("{e}: {text}")))
+        let bytes = response.bytes().await?.to_vec();
+        let decoded = decode_json::<T>(&bytes);
+        if let Err(error) = &decoded {
+            tracing::warn!(
+                %status,
+                bytes = bytes.len(),
+                error = %error,
+                "public json decode failed"
+            );
+        }
+        decoded
+    }
+}
+
+fn body_snippet(bytes: &[u8]) -> String {
+    let truncated = bytes.len() > ERROR_BODY_LIMIT;
+    let slice = if truncated {
+        &bytes[..ERROR_BODY_LIMIT]
+    } else {
+        bytes
+    };
+    let text = String::from_utf8_lossy(slice);
+    let trimmed = text.trim();
+    if truncated {
+        format!("{trimmed}…")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn parse_retry_after(value: &str, now: DateTime<Utc>) -> Option<Duration> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds).min(MAX_RETRY_DELAY));
+    }
+    let date = DateTime::parse_from_rfc2822(value).ok()?;
+    let delta = date.with_timezone(&Utc).signed_duration_since(now);
+    if delta <= chrono::Duration::zero() {
+        return Some(Duration::ZERO);
+    }
+    Some(
+        delta
+            .to_std()
+            .unwrap_or(MAX_RETRY_DELAY)
+            .min(MAX_RETRY_DELAY),
+    )
+}
+
+fn retry_delay(attempt: u32, retry_after: Option<Duration>) -> Duration {
+    match retry_after {
+        Some(delay) => delay.min(MAX_RETRY_DELAY),
+        None => Duration::from_millis(BASE_RETRY_DELAY_MS * u64::from(attempt + 1)),
+    }
+}
+
+fn upload_concurrency(configured: u64, chunk_count: usize) -> usize {
+    let limit = configured.clamp(1, 4);
+    usize::try_from(limit).unwrap_or(1).min(chunk_count)
+}
+
+fn decode_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    serde_json::from_slice(bytes)
+        .map_err(|error| Error::Decode(format!("{error}: {}", body_snippet(bytes))))
+}
+
+fn decode_value(bytes: &[u8]) -> Result<Value> {
+    if bytes.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Ok(Value::Null);
+    }
+    decode_json(bytes)
+}
+
+fn reqwest_failure(error: reqwest::Error, context: &'static str) -> SendFailure {
+    let retryable =
+        error.is_connect() || error.is_timeout() || error.is_request() || error.is_body();
+    let error = Error::from(error);
+    tracing::debug!(context, error = %error, "API request failed");
+    SendFailure {
+        error,
+        retryable,
+        retry_after: None,
+    }
+}
+
+async fn failure_from_response(response: reqwest::Response, context: &'static str) -> SendFailure {
+    let status = response.status();
+    let retry_after = response
+        .headers()
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| parse_retry_after(value, Utc::now()));
+    let bytes = match response.bytes().await {
+        Ok(bytes) => bytes.to_vec(),
+        Err(_) => {
+            tracing::warn!(%status, context, "could not read API error response body");
+            Vec::new()
+        }
+    };
+    tracing::debug!(%status, context, bytes = bytes.len(), "API error response");
+    let retryable = status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+    SendFailure {
+        error: Error::Api {
+            status: status.as_u16(),
+            body: body_snippet(&bytes),
+        },
+        retryable,
+        retry_after,
     }
 }
 
@@ -843,10 +1046,11 @@ fn validate_upload_endpoint(url: &str) -> Result<()> {
 
 /// The API wraps session data in `{"entity": {...}}`; older deployments return
 /// it flat. Accept both.
-fn parse_login(text: &str) -> Result<LoginResponse> {
-    let value: Value = serde_json::from_str(text)?;
-    let entity = value.get("entity").cloned().unwrap_or(value);
-    serde_json::from_value(entity).map_err(|e| Error::Decode(format!("{e}: {text}")))
+fn parse_login(bytes: &[u8]) -> Result<LoginResponse> {
+    let mut value = decode_value(bytes)?;
+    let entity = value.get_mut("entity").map(Value::take).unwrap_or(value);
+    serde_json::from_value(entity)
+        .map_err(|error| Error::Decode(format!("{error}: {}", body_snippet(bytes))))
 }
 
 fn parse_online_stats(value: &Value) -> OnlineStats {
@@ -904,14 +1108,6 @@ fn parse_online_stats(value: &Value) -> OnlineStats {
     }
 }
 
-fn is_retryable(error: &Error) -> bool {
-    match error {
-        Error::Network(_) | Error::Decode(_) => true,
-        Error::Api { status, .. } => *status == 429 || *status >= 500,
-        _ => false,
-    }
-}
-
 /// Format a timestamp the way the API expects for `fromTime`.
 pub fn iso8601(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -923,11 +1119,109 @@ mod tests {
 
     #[test]
     fn login_accepts_wrapped_and_flat_responses() {
-        let wrapped = r#"{"entity":{"userId":"U-1","token":"abc="},"success":true}"#;
+        let wrapped = br#"{"entity":{"userId":"U-1","token":"abc="},"success":true}"#;
         assert_eq!(parse_login(wrapped).unwrap().user_id, "U-1");
         assert_eq!(parse_login(wrapped).unwrap().token, "abc=");
 
-        let flat = r#"{"userId":"U-2","token":"def="}"#;
+        let flat = br#"{"userId":"U-2","token":"def="}"#;
         assert_eq!(parse_login(flat).unwrap().user_id, "U-2");
+    }
+
+    #[test]
+    fn body_snippet_handles_lossy_utf8_trimming_and_truncation() {
+        assert_eq!(body_snippet(b"  hello \n"), "hello");
+
+        let lossy = body_snippet(&[b'a', 0xff, b'b']);
+        assert!(lossy.starts_with('a'));
+        assert!(lossy.ends_with('b'));
+        assert!(lossy.contains('\u{fffd}'));
+
+        let long = vec![b'x'; ERROR_BODY_LIMIT + 500];
+        let snippet = body_snippet(&long);
+        assert!(snippet.ends_with('…'));
+        assert_eq!(
+            snippet.chars().filter(|ch| *ch == 'x').count(),
+            ERROR_BODY_LIMIT
+        );
+        assert!(snippet.len() <= ERROR_BODY_LIMIT + '…'.len_utf8());
+    }
+
+    #[test]
+    fn decode_helpers_validate_json_and_cap_errors() {
+        let value: Value = decode_json(br#"{"ok":true}"#).unwrap();
+        assert_eq!(value["ok"], Value::Bool(true));
+        assert_eq!(decode_value(b" \n\t").unwrap(), Value::Null);
+
+        let broken = format!("{{\"x\": {}", "y".repeat(ERROR_BODY_LIMIT + 100));
+        let error = decode_json::<Value>(broken.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("line 1 column"), "{error}");
+        assert!(error.contains('…'), "{error}");
+        assert!(error.len() < ERROR_BODY_LIMIT + 300, "{}", error.len());
+    }
+
+    #[test]
+    fn retry_after_parses_seconds_http_dates_and_rejects_invalid() {
+        let now = DateTime::parse_from_rfc3339("2025-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(parse_retry_after("3", now), Some(Duration::from_secs(3)));
+        assert_eq!(parse_retry_after("120", now), Some(Duration::from_secs(10)));
+        assert_eq!(parse_retry_after("0", now), Some(Duration::ZERO));
+        assert_eq!(
+            parse_retry_after("Wed, 01 Jan 2025 00:00:05 GMT", now),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            parse_retry_after("Wed, 01 Jan 2025 00:01:00 GMT", now),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            parse_retry_after("Tue, 31 Dec 2024 23:59:55 GMT", now),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(parse_retry_after("not-a-delay", now), None);
+        assert_eq!(parse_retry_after("", now), None);
+    }
+
+    #[test]
+    fn retry_delay_uses_base_backoff_and_honors_retry_after() {
+        assert_eq!(retry_delay(0, None), Duration::from_millis(400));
+        assert_eq!(retry_delay(1, None), Duration::from_millis(800));
+        assert_eq!(
+            retry_delay(0, Some(Duration::from_secs(3))),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            retry_delay(0, Some(Duration::from_secs(30))),
+            Duration::from_secs(10)
+        );
+    }
+
+    #[test]
+    fn upload_concurrency_clamps_between_one_and_four() {
+        assert_eq!(upload_concurrency(0, 10), 1);
+        assert_eq!(upload_concurrency(1, 10), 1);
+        assert_eq!(upload_concurrency(3, 10), 3);
+        assert_eq!(upload_concurrency(10, 10), 4);
+        assert_eq!(upload_concurrency(4, 2), 2);
+        assert_eq!(upload_concurrency(4, 0), 0);
+    }
+
+    #[tokio::test]
+    async fn builder_errors_are_not_retryable_and_omit_urls() {
+        let error = reqwest::Client::new()
+            .get("ftp://example.invalid/secret-token?key=abc")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(error.is_builder());
+        let failure = reqwest_failure(error, "test");
+        assert!(!failure.retryable);
+        assert!(failure.retry_after.is_none());
+        let display = failure.error.to_string();
+        assert!(!display.contains("secret-token"), "{display}");
+        assert!(!display.contains("example.invalid"), "{display}");
     }
 }

@@ -63,7 +63,7 @@ pub(crate) fn main_window_options() -> Options {
         )
 }
 
-fn main() -> Result<(), cpui::Error> {
+fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -108,7 +108,7 @@ fn main() -> Result<(), cpui::Error> {
     let (raw_tx, raw_rx) = async_channel::unbounded::<UiEvent>();
     let wake: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
     let (net_tx, mut net_rx) = tokio::sync::mpsc::unbounded_channel();
-    let net = net::Net::spawn(&runtime_handle, uid, net_tx);
+    let net = net::Net::spawn(&runtime_handle, uid, net_tx)?;
     let mods = mods::ModsHandle::new(runtime_handle.clone(), raw_tx.clone(), demo);
     let net_forward = raw_tx.clone();
     runtime_handle.spawn(async move {
@@ -160,5 +160,6 @@ fn main() -> Result<(), cpui::Error> {
 
     let result = cpui::run(main_window_options(), root);
     session_cache.clear();
-    result
+    result?;
+    Ok(())
 }

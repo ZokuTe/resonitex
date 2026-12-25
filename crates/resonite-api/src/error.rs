@@ -20,6 +20,7 @@ pub enum Error {
 
 impl From<reqwest::Error> for Error {
     fn from(value: reqwest::Error) -> Self {
+        let value = value.without_url();
         let mut detail = value.to_string();
         let mut source = std::error::Error::source(&value);
         while let Some(cause) = source {
@@ -40,5 +41,23 @@ impl From<serde_json::Error> for Error {
 impl From<tokio_tungstenite::tungstenite::Error> for Error {
     fn from(value: tokio_tungstenite::tungstenite::Error) -> Self {
         Self::Hub(value.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reqwest_errors_strip_sensitive_urls() {
+        let error = reqwest::Client::new()
+            .get("ftp://example.invalid/secret-token?key=abc")
+            .send()
+            .await
+            .unwrap_err();
+        let error = Error::from(error);
+        let display = error.to_string();
+        assert!(!display.contains("secret-token"), "{display}");
+        assert!(!display.contains("example.invalid"), "{display}");
     }
 }
