@@ -109,8 +109,11 @@ impl Root {
                         let row_height = card_width * PANORAMA_ASPECT + 104.0;
                         ui.container(Style::column().fill().px(18).py(14))
                             .children(|ui| {
-                                ui.list(rows).estimated_row_height(row_height).fill().show(
-                                    |ui, row| {
+                                let list = ui
+                                    .list(rows)
+                                    .estimated_row_height(row_height)
+                                    .fill()
+                                    .show(|ui, row| {
                                         let start = row * columns;
                                         let end = (start + columns).min(count);
                                         ui.container(Style::default().w_fill().pb(12)).children(
@@ -139,8 +142,11 @@ impl Root {
                                                     });
                                             },
                                         );
-                                    },
-                                );
+                                    });
+                                if self.worlds_scroll_to_top {
+                                    ui.set_scroll_offset(&list, 0.0);
+                                    self.worlds_scroll_to_top = false;
+                                }
                             });
                     }
                 });
@@ -274,15 +280,15 @@ impl Root {
                     if icon_button(ui, "refresh", self.l10n.text("common-refresh")) {
                         self.reload_worlds();
                     }
-                    if icon_button(ui, "chevron-left", self.l10n.text("worlds-section-worlds"))
+                    if icon_button(ui, "chevron-left", self.l10n.text("worlds-page-prev"))
                         && can_prev
                     {
                         self.previous_worlds_page();
                     }
-                    if icon_button(ui, "chevron-right", self.l10n.text("worlds-section-more"))
+                    if icon_button(ui, "chevron-right", self.l10n.text("worlds-page-next"))
                         && can_next
                     {
-                        self.load_more_worlds();
+                        self.next_worlds_page();
                     }
                 } else if icon_button(ui, "refresh", self.l10n.text("common-refresh")) {
                     self.reload_worlds();
