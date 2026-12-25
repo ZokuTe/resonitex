@@ -653,7 +653,7 @@ pub enum UiEvent {
         result: Result<Box<PreparedMedia>, String>,
     },
     VoiceStarted(Result<crate::voice::VoiceRecorder, String>),
-    VoiceClip(Result<(Vec<u8>, u64), String>),
+    VoiceClip(Result<(Vec<u8>, u64), crate::voice::VoiceError>),
     AudioStarted {
         id: String,
         duration: Option<Duration>,
@@ -1558,6 +1558,19 @@ impl Root {
                 active = true;
             }
         }
+        if self
+            .voice_recorder
+            .as_ref()
+            .is_some_and(|r| r.is_finished())
+        {
+            if let Some(recorder) = self.voice_recorder.take() {
+                let tx = self.ui_tx.clone();
+                std::thread::spawn(move || {
+                    let result = recorder.stop();
+                    let _ = tx.send_blocking(UiEvent::VoiceClip(result));
+                });
+            }
+        }
         if self.voice_recorder.is_some() {
             active = true;
         }
@@ -1720,7 +1733,11 @@ impl Root {
                             Some(duration_ms),
                         );
                     }
-                    Err(error) => {
+                    Err(crate::voice::VoiceError::TooLong) => {
+                        tracing::warn!("voice recording exceeded the maximum size");
+                        self.notify_error(self.l10n.text("media-too-large"));
+                    }
+                    Err(crate::voice::VoiceError::Mic(error)) => {
                         tracing::warn!(%error, "voice recording failed");
                         self.notify_error(self.l10n.text("media-mic-unavailable"));
                     }
@@ -3506,7 +3523,7 @@ impl Root {
             return;
         }
         let limit = if duration_ms.is_some() {
-            10 * 1024 * 1024
+            crate::voice::MAX_VOICE_WAV_BYTES
         } else {
             25 * 1024 * 1024
         };
