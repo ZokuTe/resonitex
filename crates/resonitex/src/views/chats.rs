@@ -13,7 +13,8 @@ use crate::ui::widgets::{icon_button, pane_style};
 impl Root {
     pub(crate) fn render_thread_list(&mut self, ui: &mut Ui<'_>) {
         let query = self.chat_search.trim().to_lowercase();
-        let threads = self.filtered_threads();
+        let thread_list = self.filtered_threads();
+        let threads = &thread_list;
         let active = self.selected_peer.clone();
         let title = self.l10n.text("chats-title");
         let list_title = self.l10n.text("chats-list-title");
@@ -63,7 +64,7 @@ impl Root {
                             .estimated_row_height(64)
                             .fill()
                             .show(|ui, index| {
-                                let thread = &threads[index];
+                                let thread = thread_list[index].clone();
                                 let is_active = active.as_deref() == Some(thread.peer_id.as_str());
                                 let t = ui.theme();
                                 let selected_bg = t.accent.alpha(0.13);
@@ -162,6 +163,13 @@ impl Root {
             return;
         };
         let show_detail = self.detail_open && ui.available_width() >= 720.0;
+        if !show_detail
+            && (self.profile_worlds_for.is_some()
+                || self.profile_worlds_loading
+                || !self.profile_worlds.is_empty())
+        {
+            self.clear_profile_worlds();
+        }
         self.ensure_person_avatar_by_id(&peer);
         let t = ui.theme();
         ui.row().fill().gap(6).children(|ui| {
@@ -177,7 +185,7 @@ impl Root {
                 ui.container(pane_style(&t).w(300)).children(|ui| {
                     ui.scroll().fill().children(|ui| {
                         if let Some(person) = &person {
-                            self.render_person_panel(ui, person, false);
+                            self.render_person_panel(ui, person.as_ref(), false);
                         }
                     });
                 });
@@ -248,6 +256,9 @@ impl Root {
                 }
                 if icon_button(ui, "panel", &self.l10n.text("contacts-details")) {
                     self.detail_open = !detail_open;
+                    if !self.detail_open {
+                        self.clear_profile_worlds();
+                    }
                 }
             });
     }
@@ -295,8 +306,7 @@ impl Root {
                             .stick_to_end()
                             .show(|ui, index| {
                                 let message = &thread.messages[index];
-                                let payload =
-                                    thread.payloads.get(index).unwrap_or(&MessagePayload::Other);
+                                let payload = thread.payload(index);
                                 let outgoing = message.is_outgoing(&me);
                                 let previous = index.checked_sub(1).map(|i| &thread.messages[i]);
                                 let day = format::day_key(message.sent_at);
