@@ -1617,7 +1617,7 @@ mod tests {
             mods,
             tx: raw_tx,
             rx: Some(raw_rx),
-            prefs: Prefs::default(),
+            prefs: Prefs::for_demo(),
             demo: true,
             wake: Arc::new(Mutex::new(None)),
             session_cache: Arc::new(SessionCache::new()),

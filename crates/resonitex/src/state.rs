@@ -620,11 +620,32 @@ pub struct InvitePayload {
 }
 
 #[derive(Debug, Clone)]
+pub struct ObjectPayload {
+    pub name: String,
+    pub kind: RecordKind,
+    pub size_bytes: u64,
+    pub preview_url: Option<String>,
+    pub resrec_url: Option<String>,
+}
+
+impl ObjectPayload {
+    pub(crate) fn from_record(record: Record) -> Self {
+        Self {
+            name: record.name.clone(),
+            kind: record.kind(),
+            size_bytes: record.size_bytes(),
+            preview_url: record.image_url().or_else(|| record.thumbnail_url()),
+            resrec_url: record.resrec_url(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum MessagePayload {
     Other,
     Invite(Option<InvitePayload>),
-    Sound(Option<Record>),
-    Object(Option<Record>),
+    Sound(Option<String>),
+    Object(Option<ObjectPayload>),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -642,8 +663,12 @@ impl ThreadMessages {
     fn payload_for(message: &StoredMessage) -> MessagePayload {
         match message.kind() {
             MessageKind::Invite => MessagePayload::Invite(parse_invite_payload(&message.body)),
-            MessageKind::Sound => MessagePayload::Sound(parse_record(&message.body)),
-            MessageKind::Object => MessagePayload::Object(parse_record(&message.body)),
+            MessageKind::Sound => {
+                MessagePayload::Sound(parse_record(&message.body).map(|record| record.name))
+            }
+            MessageKind::Object => {
+                MessagePayload::Object(parse_record(&message.body).map(ObjectPayload::from_record))
+            }
             _ => MessagePayload::Other,
         }
     }
@@ -1063,6 +1088,13 @@ pub(crate) struct WorldSessionsCache {
     pub sessions: Arc<Vec<Session>>,
 }
 
+struct PresenceSessionCacheEntry {
+    revision: u64,
+    hash_salt: String,
+    expected_hash: String,
+    session: Option<Session>,
+}
+
 pub(crate) struct VisibleSessionsCache {
     pub category: crate::state::WorldCategory,
     pub search: String,
@@ -1136,7 +1168,7 @@ pub struct Root {
     pub(crate) statuses: HashMap<String, Status>,
     pub(crate) sessions: HashMap<String, Session>,
     live_statuses: HashSet<String>,
-    presence_session_cache: HashMap<(u64, String, String), Option<Session>>,
+    presence_session_cache: HashMap<String, PresenceSessionCacheEntry>,
     pub(crate) threads: Vec<ThreadView>,
     pub(crate) contact_state: HashMap<String, (bool, bool, bool)>,
     pub(crate) loaded_once: bool,
@@ -1408,7 +1440,17 @@ impl Root {
         root
     }
 
-    fn with_backend(backend: Backend, store: Option<Store>, me_id: String, screen: Screen) -> Self {
+    fn with_backend(
+        mut backend: Backend,
+        store: Option<Store>,
+        me_id: String,
+        screen: Screen,
+    ) -> Self {
+        // Demo and test roots must never write the user's real preferences or
+        // touch the system keyring.
+        if backend.demo {
+            backend.prefs.disable_persistence();
+        }
         let debug = std::env::var("RESONITEX_DEBUG").is_ok();
         let prefs = backend.prefs.clone();
         theme::set_theme(prefs.theme_id());
@@ -1747,7 +1789,8 @@ impl Root {
         root
     }
 
-    pub fn demo(backend: Backend) -> Self {
+    pub fn demo(mut backend: Backend) -> Self {
+        backend.prefs.disable_persistence();
         let store = Store::in_memory().ok();
         let me_id = "U-Demo".to_string();
         let mut root = Self::with_backend(backend, store, me_id, Screen::Main);
@@ -3929,13 +3972,17 @@ impl Root {
             )
         };
         let session = if let Some((hash_salt, expected_hash)) = session_request {
-            let key = (
-                self.sessions_revision,
-                hash_salt.clone(),
-                expected_hash.clone(),
-            );
-            if let Some(cached) = self.presence_session_cache.get(&key) {
-                cached.clone()
+            let cached = self
+                .presence_session_cache
+                .get(user_id)
+                .filter(|entry| {
+                    entry.revision == self.sessions_revision
+                        && entry.hash_salt == hash_salt
+                        && entry.expected_hash == expected_hash
+                })
+                .map(|entry| entry.session.clone());
+            if let Some(cached) = cached {
+                cached
             } else {
                 let found = self.sessions.values().find_map(|candidate| {
                     let session_id = candidate.session_id.as_deref()?;
@@ -3943,7 +3990,15 @@ impl Root {
                         .eq_ignore_ascii_case(&expected_hash)
                         .then(|| candidate.clone())
                 });
-                self.presence_session_cache.insert(key, found.clone());
+                self.presence_session_cache.insert(
+                    user_id.to_string(),
+                    PresenceSessionCacheEntry {
+                        revision: self.sessions_revision,
+                        hash_salt,
+                        expected_hash,
+                        session: found.clone(),
+                    },
+                );
                 found
             }
         } else {
@@ -6485,6 +6540,12 @@ impl Root {
         if self.page != page {
             self.clear_person_editors();
             self.evict_media_caches();
+            if self.page == Page::Mods {
+                // The snapshot duplicates the loaded mod manifest; release it
+                // when the Mods page is no longer visible.
+                self.mods_view_cache = None;
+                self.mods_detail_cache = None;
+            }
         }
         self.page = page;
         if page == Page::Contacts {
@@ -7582,7 +7643,7 @@ mod panorama_state_tests {
             mods,
             tx: raw_tx,
             rx: Some(raw_rx),
-            prefs: Prefs::default(),
+            prefs: Prefs::for_demo(),
             demo: true,
             wake: Arc::new(Mutex::new(None)),
             session_cache: Arc::new(SessionCache::new()),
@@ -7685,7 +7746,7 @@ mod inventory_navigation_tests {
             mods,
             tx: raw_tx,
             rx: Some(raw_rx),
-            prefs: Prefs::default(),
+            prefs: Prefs::for_demo(),
             demo: true,
             wake: Arc::new(Mutex::new(None)),
             session_cache: Arc::new(SessionCache::new()),
@@ -7917,7 +7978,7 @@ mod cpui_harness_tests {
             mods,
             tx: raw_tx,
             rx: Some(raw_rx),
-            prefs: Prefs::default(),
+            prefs: Prefs::for_demo(),
             demo: true,
             wake: Arc::new(Mutex::new(None)),
             session_cache: Arc::new(SessionCache::new()),
@@ -8291,7 +8352,7 @@ mod view_scope_tests {
             mods,
             tx: raw_tx,
             rx: Some(raw_rx),
-            prefs: Prefs::default(),
+            prefs: Prefs::for_demo(),
             demo: true,
             wake: Arc::new(Mutex::new(None)),
             session_cache: Arc::new(SessionCache::new()),
@@ -8643,12 +8704,12 @@ mod thread_messages_tests {
         }
         assert!(matches!(&thread.payloads[1], MessagePayload::Invite(None)));
         match &thread.payloads[2] {
-            MessagePayload::Sound(Some(record)) => assert_eq!(record.name, "Voice memo"),
+            MessagePayload::Sound(Some(name)) => assert_eq!(name, "Voice memo"),
             other => panic!("expected parsed sound, got {other:?}"),
         }
         assert!(matches!(&thread.payloads[3], MessagePayload::Sound(None)));
         match &thread.payloads[4] {
-            MessagePayload::Object(Some(record)) => assert_eq!(record.name, "Nox plush"),
+            MessagePayload::Object(Some(payload)) => assert_eq!(payload.name, "Nox plush"),
             other => panic!("expected parsed object, got {other:?}"),
         }
         assert!(matches!(&thread.payloads[5], MessagePayload::Object(None)));
@@ -8677,7 +8738,7 @@ mod game_save_tests {
             mods,
             tx: raw_tx,
             rx: Some(raw_rx),
-            prefs: Prefs::default(),
+            prefs: Prefs::for_demo(),
             demo: true,
             wake: Arc::new(Mutex::new(None)),
             session_cache: Arc::new(SessionCache::new()),
@@ -8844,7 +8905,7 @@ mod discover_asset_tests {
             mods,
             tx: raw_tx,
             rx: Some(raw_rx),
-            prefs: Prefs::default(),
+            prefs: Prefs::for_demo(),
             demo: true,
             wake: Arc::new(Mutex::new(None)),
             session_cache: Arc::new(SessionCache::new()),
@@ -9023,7 +9084,7 @@ mod media_state_tests {
             mods,
             tx: raw_tx,
             rx: Some(raw_rx),
-            prefs: Prefs::default(),
+            prefs: Prefs::for_demo(),
             demo: true,
             wake: Arc::new(Mutex::new(None)),
             session_cache: Arc::new(SessionCache::new()),
@@ -9387,8 +9448,15 @@ mod optimization_tests {
             revision: 1,
             sessions: Arc::new(Vec::new()),
         });
-        root.presence_session_cache
-            .insert((0, "salt".into(), "hash".into()), None);
+        root.presence_session_cache.insert(
+            "U-A".into(),
+            PresenceSessionCacheEntry {
+                revision: 0,
+                hash_salt: "salt".into(),
+                expected_hash: "hash".into(),
+                session: None,
+            },
+        );
         root.contacts = vec![contact("U-A", "a", "A", "Accepted", true, None)];
         root.people.insert("U-A".into(), Person::placeholder("U-A"));
         root.contacts_revision = 7;
@@ -10155,10 +10223,9 @@ mod optimization_tests {
                 .name(),
             "One"
         );
-        let key = (root.sessions_revision, salt.to_string(), hash_a.clone());
         let resolved = root.resolve_presence("U-A").unwrap();
         assert_eq!(resolved.session.unwrap().name(), "One");
-        assert!(root.presence_session_cache.contains_key(&key));
+        assert!(root.presence_session_cache.contains_key("U-A"));
         let cached_len = root.presence_session_cache.len();
         let resolved = root.resolve_presence("U-A").unwrap();
         assert_eq!(resolved.session.unwrap().name(), "One");

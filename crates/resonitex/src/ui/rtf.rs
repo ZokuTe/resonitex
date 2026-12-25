@@ -12,7 +12,7 @@ use std::sync::Arc;
 use cpui::{Color, FontWeight, Response, Ui};
 
 const MAX_ACTIVE_DEPTH: usize = 64;
-const MAX_CACHE_BYTES: usize = 1024 * 1024;
+const MAX_CACHE_BYTES: usize = 512 * 1024;
 const MAX_CACHE_ENTRIES: usize = 1024;
 const MAX_ENTRY_BYTES: usize = 256 * 1024;
 
@@ -1164,9 +1164,10 @@ mod tests {
         assert!(slot.get("k999").is_some());
 
         let mut slot = CacheSlot::default();
+        let entry_bytes = (MAX_CACHE_BYTES / 5).saturating_sub(1024);
         let make_document = || {
             Arc::new(RtfDocument {
-                text: "a".repeat(190_000),
+                text: "a".repeat(entry_bytes),
                 ..RtfDocument::default()
             })
         };

@@ -595,16 +595,15 @@ impl Root {
         max_w: f32,
     ) {
         let fallback;
-        let record = match payload {
-            MessagePayload::Sound(Some(record)) => Some(record),
+        let title_name = match payload {
+            MessagePayload::Sound(Some(name)) => Some(name.as_str()),
             MessagePayload::Sound(None) => None,
             _ => {
-                fallback = parse_record(&message.body);
-                fallback.as_ref()
+                fallback = parse_record(&message.body).map(|record| record.name);
+                fallback.as_deref()
             }
         };
-        let title = record
-            .map(|record| record.name.as_str())
+        let title = title_name
             .filter(|name| !name.trim().is_empty())
             .map(Cow::Borrowed)
             .unwrap_or_else(|| Cow::Owned(self.l10n.text("message-voice")));
@@ -684,15 +683,15 @@ impl Root {
         max_w: f32,
     ) {
         let fallback;
-        let record = match payload {
-            MessagePayload::Object(Some(record)) => record,
+        let object = match payload {
+            MessagePayload::Object(Some(payload)) => payload,
             MessagePayload::Object(None) => {
                 meta_bubble(ui, "package", &self.l10n.text("message-item"), bg, border);
                 return;
             }
             _ => match parse_record(&message.body) {
                 Some(parsed) => {
-                    fallback = parsed;
+                    fallback = crate::state::ObjectPayload::from_record(parsed);
                     &fallback
                 }
                 None => {
@@ -701,24 +700,26 @@ impl Root {
                 }
             },
         };
-        let title = record.name.as_str();
-        let kind = crate::views::inventory::record_type_label(&self.l10n, record.kind());
-        let size = crate::views::inventory::record_size(record, &self.l10n);
+        let title = object.name.as_str();
+        let kind = crate::views::inventory::record_type_label(&self.l10n, object.kind);
+        let size = if object.size_bytes == 0 {
+            "—".to_string()
+        } else {
+            format::bytes(object.size_bytes)
+        };
         let meta = if size == "—" {
             kind
         } else {
             format!("{kind} · {size}")
         };
-        let thumbnail_url = record.image_url().or_else(|| record.thumbnail_url());
-        if let Some(url) = &thumbnail_url {
+        let thumbnail_url = object.preview_url.as_deref();
+        if let Some(url) = thumbnail_url {
             self.ensure_asset_image(url);
         }
         let image = thumbnail_url
-            .as_ref()
             .and_then(|url| self.asset_images.get(url))
             .cloned();
         let dims = thumbnail_url
-            .as_ref()
             .and_then(|url| self.asset_image_dims.get(url))
             .copied();
         let (mut display_w, mut display_h) = image_size(dims);
@@ -727,7 +728,7 @@ impl Root {
             display_w = max_w;
             display_h = (display_h * scale).max(48.0);
         }
-        let url = record.resrec_url();
+        let url = object.resrec_url.as_deref();
         ui.container(
             Style::column()
                 .w(display_w)
@@ -773,7 +774,7 @@ impl Root {
                 ui.row().w_fill().items_center().gap(6).children(|ui| {
                     ui.text(meta).text_size(10.5).muted().truncate();
                     ui.spacer();
-                    if let Some(url) = &url {
+                    if let Some(url) = url {
                         let copy_label = self.l10n.text("common-copy-id");
                         if ui
                             .button(copy_label.clone())
@@ -784,7 +785,7 @@ impl Root {
                             .tooltip(copy_label)
                             .clicked()
                         {
-                            self.copy_to_clipboard(url.clone());
+                            self.copy_to_clipboard(url.to_string());
                         }
                     }
                 });

@@ -890,10 +890,18 @@ impl Prefs {
         self.auth.as_ref().filter(|auth| !auth.token.is_empty())
     }
 
+    /// Keep this value in memory only; used for demo sessions and test roots.
+    pub(crate) fn disable_persistence(&mut self) {
+        self.persist = false;
+    }
+
     pub fn save(&self) {
         if !self.persist {
             return;
         }
+        #[cfg(test)]
+        panic!("tests must not write the real preference file; use Prefs::for_demo()");
+        #[cfg(not(test))]
         self.save_to(&Self::path());
     }
 
@@ -903,6 +911,9 @@ impl Prefs {
         if !self.persist {
             return Ok(());
         }
+        #[cfg(test)]
+        panic!("tests must not write the real preference file; use Prefs::for_demo()");
+        #[cfg(not(test))]
         self.try_save_to(&Self::path())
             .map_err(|error| error.to_string())
     }
@@ -929,6 +940,13 @@ impl Prefs {
     }
 
     pub fn set_auth(&mut self, user_id: &str, token: &str, username: &str) {
+        if !self.persist {
+            self.set_auth_at(Path::new(""), &KeyringStore, user_id, token, username);
+            return;
+        }
+        #[cfg(test)]
+        panic!("tests must not write the real preference file; use Prefs::for_demo()");
+        #[cfg(not(test))]
         self.set_auth_at(&Self::path(), &KeyringStore, user_id, token, username);
     }
 
@@ -971,6 +989,13 @@ impl Prefs {
     }
 
     pub fn clear_auth(&mut self) {
+        if !self.persist {
+            self.auth = None;
+            return;
+        }
+        #[cfg(test)]
+        panic!("tests must not touch the real keyring; use Prefs::for_demo()");
+        #[cfg(not(test))]
         self.clear_auth_at(&Self::path(), &KeyringStore);
     }
 

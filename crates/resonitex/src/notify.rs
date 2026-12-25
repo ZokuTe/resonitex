@@ -127,6 +127,7 @@ impl Notifier {
             let avatars = self.avatars.clone();
             let spawned = thread::Builder::new()
                 .name(format!("resonitex-notifications-{index}"))
+                .stack_size(512 * 1024)
                 .spawn(move || worker_loop(rx, events, show_lock, avatars));
             match spawned {
                 Ok(_) => started += 1,
@@ -347,6 +348,7 @@ impl AvatarCache {
         let (tx, rx) = mpsc::sync_channel::<String>(AVATAR_QUEUE_SIZE);
         let spawned = thread::Builder::new()
             .name("resonitex-notification-avatars".into())
+            .stack_size(1024 * 1024)
             .spawn(move || avatar_worker(dir, client, failed, queued, rx));
         match spawned {
             Ok(_) => {
