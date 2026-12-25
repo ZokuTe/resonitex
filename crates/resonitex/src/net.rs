@@ -405,6 +405,92 @@ enum MediaOutcome {
     },
 }
 
+/// Ordered hub invocations that must be confirmed over the connection before
+/// the next one is attempted. Keeping them in one FIFO queue preserves the
+/// cross-command send order that the actor previously got by awaiting each
+/// `send_confirmed` inline.
+#[derive(Debug)]
+enum OutboundConfirm {
+    Text {
+        id: String,
+        payload: Value,
+    },
+    MarkRead {
+        payload: Value,
+    },
+    Media {
+        id: String,
+        payload: Value,
+        thumbnail: Option<String>,
+    },
+}
+
+#[derive(Debug, PartialEq)]
+enum OutboundResult {
+    Nothing,
+    SendFailed {
+        id: String,
+    },
+    PendingRead(Value),
+    MediaSent {
+        id: String,
+        thumbnail: Option<String>,
+    },
+    MediaFailed {
+        id: String,
+        error: String,
+    },
+}
+
+fn outbound_target(job: &OutboundConfirm) -> &'static str {
+    match job {
+        OutboundConfirm::Text { .. } | OutboundConfirm::Media { .. } => "SendMessage",
+        OutboundConfirm::MarkRead { .. } => "MarkMessagesRead",
+    }
+}
+
+fn outbound_payload(job: &OutboundConfirm) -> &Value {
+    match job {
+        OutboundConfirm::Text { payload, .. }
+        | OutboundConfirm::MarkRead { payload }
+        | OutboundConfirm::Media { payload, .. } => payload,
+    }
+}
+
+fn resolve_outbound(job: OutboundConfirm, sent: bool) -> OutboundResult {
+    match job {
+        OutboundConfirm::Text { id, .. } => {
+            if sent {
+                OutboundResult::Nothing
+            } else {
+                OutboundResult::SendFailed { id }
+            }
+        }
+        OutboundConfirm::MarkRead { payload } => {
+            if sent {
+                OutboundResult::Nothing
+            } else {
+                OutboundResult::PendingRead(payload)
+            }
+        }
+        OutboundConfirm::Media { id, thumbnail, .. } => {
+            if sent {
+                OutboundResult::MediaSent { id, thumbnail }
+            } else {
+                OutboundResult::MediaFailed {
+                    id,
+                    error: "The hub rejected the message".into(),
+                }
+            }
+        }
+    }
+}
+
+fn reset_outbound_state(outbound: &mut VecDeque<OutboundConfirm>, active: &mut bool) {
+    outbound.clear();
+    *active = false;
+}
+
 #[derive(Clone)]
 pub struct Net {
     tx: Option<UnboundedSender<Command>>,
@@ -483,6 +569,8 @@ struct Actor {
     internal_tx: UnboundedSender<Internal>,
     upload_active: bool,
     upload_queue: VecDeque<UploadJob>,
+    outbound: VecDeque<OutboundConfirm>,
+    outbound_active: bool,
     auth: Option<Auth>,
     me: Option<String>,
     hub: Option<Hub>,
@@ -513,6 +601,8 @@ impl Actor {
             internal_tx,
             upload_active: false,
             upload_queue: VecDeque::new(),
+            outbound: VecDeque::new(),
+            outbound_active: false,
             auth: None,
             me: None,
             hub: None,
@@ -543,6 +633,7 @@ impl Actor {
     fn reset_offload(&mut self) {
         self.upload_queue.clear();
         self.upload_active = false;
+        reset_outbound_state(&mut self.outbound, &mut self.outbound_active);
     }
 
     fn is_current(&self, generation: Option<u64>) -> bool {
@@ -646,7 +737,7 @@ impl Actor {
             match input {
                 Input::Command(Some(command)) => self.handle(command).await,
                 Input::Command(None) => break,
-                Input::Internal(Some(internal)) => self.on_internal(internal).await,
+                Input::Internal(Some(internal)) => self.on_internal(internal),
                 Input::Internal(None) => {}
                 Input::Hub(Some(event)) => {
                     self.on_hub(event);
@@ -664,7 +755,7 @@ impl Actor {
         }
     }
 
-    async fn on_internal(&mut self, internal: Internal) {
+    fn on_internal(&mut self, internal: Internal) {
         match internal {
             Internal::Event { generation, event } => {
                 if self.is_current(generation) {
@@ -681,7 +772,7 @@ impl Actor {
                 outcome,
             } => {
                 if self.is_current(Some(generation)) {
-                    self.finish_media_ready(outcome).await;
+                    self.finish_media_ready(outcome);
                 }
             }
         }
@@ -746,22 +837,33 @@ impl Actor {
             }
             Command::KeepAlive => {
                 if self.auth.is_some() {
-                    match self.client.refresh_session().await {
-                        Ok(()) => {}
-                        Err(error) if is_auth_error(&error) => self.clear_session(),
-                        Err(error) => {
-                            tracing::warn!(%error, "session keep-alive failed");
+                    self.spawn_bg(|client, bg| async move {
+                        match client.refresh_session().await {
+                            Ok(()) => {}
+                            Err(error) if is_auth_error(&error) => {
+                                bg.finish(|actor| actor.clear_session())
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "session keep-alive failed");
+                            }
                         }
-                    }
+                    });
                 }
             }
             Command::Logout => {
+                // Revocation is best-effort: clear local state and tell the UI
+                // immediately instead of blocking logout on the network.
                 self.advance_generation();
                 self.reset_offload();
-                if self.client.auth().is_some() {
-                    let _ = self.client.logout().await;
-                }
+                let logout_client = self.client.auth().is_some().then(|| self.client.clone());
                 self.client.set_auth(None);
+                if let Some(client) = logout_client {
+                    tokio::spawn(async move {
+                        if let Err(error) = client.logout().await {
+                            tracing::warn!(%error, "could not revoke session on logout");
+                        }
+                    });
+                }
                 self.auth = None;
                 self.me = None;
                 self.hub = None;
@@ -816,10 +918,6 @@ impl Actor {
                     self.emit(Event::SendFailed { id });
                     return;
                 };
-                let Some(hub) = self.hub.clone() else {
-                    self.emit(Event::SendFailed { id });
-                    return;
-                };
                 let payload = json!({
                     "id": id,
                     "ownerId": me,
@@ -830,9 +928,7 @@ impl Actor {
                     "sendTime": at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                     "lastUpdateTime": at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 });
-                if !hub.send_confirmed("SendMessage", vec![payload]).await {
-                    self.emit(Event::SendFailed { id });
-                }
+                self.enqueue_outbound(OutboundConfirm::Text { id, payload });
             }
             Command::SendMedia {
                 peer_id,
@@ -865,15 +961,10 @@ impl Actor {
                     "ids": ids,
                     "readTime": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 });
-                let sent = match self.hub.clone() {
-                    Some(hub) => {
-                        hub.send_confirmed("MarkMessagesRead", vec![payload.clone()])
-                            .await
-                    }
-                    None => false,
-                };
-                if !sent {
+                if self.hub.is_none() {
                     self.pending_reads.push(payload);
+                } else {
+                    self.enqueue_outbound(OutboundConfirm::MarkRead { payload });
                 }
             }
             Command::ContactAction {
@@ -881,7 +972,17 @@ impl Actor {
                 username,
                 action,
             } => {
-                self.contact_action(peer_id, username, action).await;
+                let Some(me) = self.me.clone() else {
+                    return;
+                };
+                let hub = self.hub.clone();
+                self.spawn_bg(move |client, bg| async move {
+                    if let Some(outcome) =
+                        run_contact_action(&client, &bg, me, hub, peer_id, username, action).await
+                    {
+                        bg.finish(move |actor| actor.apply_contact_outcome(outcome));
+                    }
+                });
             }
             Command::SearchUsers { query } => {
                 let query = query.trim().to_string();
@@ -925,39 +1026,23 @@ impl Actor {
                     self.emit(Event::ProfileFailed("Not signed in".into()));
                     return;
                 };
-                let result = async {
-                    let user = self.client.user_raw(&me).await?;
-                    let mut profile = user
-                        .get("profile")
-                        .and_then(Value::as_object)
-                        .cloned()
-                        .unwrap_or_default();
-                    for (key, value) in [
-                        ("tagline", tagline.clone()),
-                        ("description", description.clone()),
-                    ] {
-                        if let Some(value) = value {
-                            let value = value.trim();
-                            if value.is_empty() {
-                                profile.remove(key);
-                            } else {
-                                profile.insert(key.to_string(), Value::String(value.to_string()));
-                            }
+                self.spawn_bg(move |client, bg| async move {
+                    let result = update_profile_request(&client, &me, &tagline, &description).await;
+                    match result {
+                        Ok(()) => bg.finish(move |actor| {
+                            actor.emit(Event::ProfileUpdated {
+                                tagline,
+                                description,
+                            })
+                        }),
+                        Err(error) if is_auth_error(&error) => {
+                            bg.finish(|actor| actor.clear_session())
                         }
+                        Err(error) => bg.finish(move |actor| {
+                            actor.emit(Event::ProfileFailed(error.to_string()))
+                        }),
                     }
-                    self.client
-                        .update_profile_raw(&Value::Object(profile))
-                        .await
-                }
-                .await;
-                match result {
-                    Ok(()) => self.emit(Event::ProfileUpdated {
-                        tagline,
-                        description,
-                    }),
-                    Err(error) if is_auth_error(&error) => self.clear_session(),
-                    Err(error) => self.emit(Event::ProfileFailed(error.to_string())),
-                }
+                });
             }
             Command::LoadUserWorlds { seq, user_id } => {
                 self.spawn_bg(move |client, bg| async move {
@@ -1027,22 +1112,60 @@ impl Actor {
                         return;
                     }
                 };
-                match self.client.save_record(&record).await {
-                    Ok(record) => self.emit(Event::InventoryUploaded { path, record }),
-                    Err(error) if is_auth_error(&error) => self.clear_session(),
-                    Err(error) => self.emit(Event::InventoryFailed { path, error }),
-                }
+                self.spawn_bg(move |client, bg| async move {
+                    match client.save_record(&record).await {
+                        Ok(record) => bg.finish(move |actor| {
+                            actor.emit(Event::InventoryUploaded { path, record })
+                        }),
+                        Err(error) if is_auth_error(&error) => {
+                            bg.finish(|actor| actor.clear_session())
+                        }
+                        Err(error) => bg.finish(move |actor| {
+                            actor.emit(Event::InventoryFailed { path, error })
+                        }),
+                    }
+                });
             }
-            Command::DeleteRecord { path, id } => match self.client.delete_record(&id).await {
-                Ok(()) => self.emit(Event::InventoryDeleted { path }),
-                Err(error) if is_auth_error(&error) => self.clear_session(),
-                Err(error) => self.emit(Event::InventoryFailed { path, error }),
-            },
+            Command::DeleteRecord { path, id } => {
+                self.spawn_bg(move |client, bg| async move {
+                    match client.delete_record(&id).await {
+                        Ok(()) => {
+                            bg.finish(move |actor| actor.emit(Event::InventoryDeleted { path }))
+                        }
+                        Err(error) if is_auth_error(&error) => {
+                            bg.finish(|actor| actor.clear_session())
+                        }
+                        Err(error) => bg.finish(move |actor| {
+                            actor.emit(Event::InventoryFailed { path, error })
+                        }),
+                    }
+                });
+            }
             Command::UploadInventory { path, local } => {
                 self.enqueue_upload(UploadJob::Inventory(InventoryJob { path, local }));
             }
             Command::PasteInventoryLink { path, uri } => {
-                self.paste_inventory_link(path, uri).await;
+                let Some(me) = self.me.clone() else {
+                    return;
+                };
+                self.spawn_bg(move |client, bg| async move {
+                    let Some(outcome) =
+                        run_paste_inventory_link(&client, &bg, &me, &path, &uri).await
+                    else {
+                        return;
+                    };
+                    match outcome {
+                        PasteLinkOutcome::Uploaded(record) => bg.finish(move |actor| {
+                            actor.emit(Event::InventoryUploaded { path, record })
+                        }),
+                        PasteLinkOutcome::Failed(error) if is_auth_error(&error) => {
+                            bg.finish(|actor| actor.clear_session())
+                        }
+                        PasteLinkOutcome::Failed(error) => bg.finish(move |actor| {
+                            actor.emit(Event::InventoryFailed { path, error })
+                        }),
+                    }
+                });
             }
             Command::LoadWorlds {
                 seq,
@@ -1448,25 +1571,76 @@ impl Actor {
         }
     }
 
-    async fn finish_media_ready(&mut self, outcome: MediaOutcome) {
+    fn enqueue_outbound(&mut self, job: OutboundConfirm) {
+        self.outbound.push_back(job);
+        self.start_next_outbound();
+    }
+
+    fn start_next_outbound(&mut self) {
+        if self.outbound_active {
+            return;
+        }
+        loop {
+            let Some(job) = self.outbound.pop_front() else {
+                return;
+            };
+            let hub = self.hub.as_ref().filter(|hub| hub.is_connected()).cloned();
+            let Some(hub) = hub else {
+                let result = resolve_outbound(job, false);
+                self.apply_outbound_result(result);
+                continue;
+            };
+            let bg = self.bg();
+            if bg.cancelled() {
+                // A session transition is pending. Drop this job and the rest
+                // of the queue instead of sending under a stale generation.
+                self.outbound.clear();
+                return;
+            }
+            let target = outbound_target(&job);
+            let payload = outbound_payload(&job).clone();
+            self.outbound_active = true;
+            tokio::spawn(async move {
+                let sent = hub.send_confirmed(target, vec![payload]).await;
+                bg.finish(move |actor| actor.finish_outbound(job, sent));
+            });
+            return;
+        }
+    }
+
+    fn finish_outbound(&mut self, job: OutboundConfirm, sent: bool) {
+        self.outbound_active = false;
+        let result = resolve_outbound(job, sent);
+        self.apply_outbound_result(result);
+        self.start_next_outbound();
+    }
+
+    fn apply_outbound_result(&mut self, result: OutboundResult) {
+        match result {
+            OutboundResult::Nothing => {}
+            OutboundResult::SendFailed { id } => self.emit(Event::SendFailed { id }),
+            OutboundResult::PendingRead(payload) => self.pending_reads.push(payload),
+            OutboundResult::MediaSent { id, thumbnail } => {
+                self.emit(Event::MediaSent { id, thumbnail })
+            }
+            OutboundResult::MediaFailed { id, error } => {
+                self.emit(Event::MediaFailed { id, error })
+            }
+        }
+    }
+
+    fn finish_media_ready(&mut self, outcome: MediaOutcome) {
         match outcome {
             MediaOutcome::Ready {
                 id,
                 payload,
                 thumbnail,
             } => {
-                let sent = match self.hub.clone() {
-                    Some(hub) => hub.send_confirmed("SendMessage", vec![payload]).await,
-                    None => false,
-                };
-                if sent {
-                    self.emit(Event::MediaSent { id, thumbnail });
-                } else {
-                    self.emit(Event::MediaFailed {
-                        id,
-                        error: "The hub rejected the message".into(),
-                    });
-                }
+                self.enqueue_outbound(OutboundConfirm::Media {
+                    id,
+                    payload,
+                    thumbnail,
+                });
             }
             MediaOutcome::Failed { id, error } => self.fail_media(&id, error),
         }
@@ -1487,105 +1661,170 @@ impl Actor {
         self.start_next_upload();
     }
 
-    async fn paste_inventory_link(&mut self, path: String, uri: String) {
-        let Some(me) = self.me.clone() else {
-            return;
-        };
-        let Some((owner, target)) = parse_resrec(&uri) else {
-            self.emit(Event::InventoryFailed {
-                path,
-                error: ApiError::Local("Clipboard does not contain a resrec link.".into()),
-            });
-            return;
-        };
-        let name = if target.starts_with("R-") {
-            match self.client.record_for(&owner, &target).await {
-                Ok(record) if record.is_directory() || record.is_link() => record.name,
-                Ok(_) => {
-                    self.emit(Event::InventoryFailed {
-                        path,
-                        error: ApiError::Local("That link is not a folder.".into()),
-                    });
-                    return;
+    fn apply_contact_outcome(&mut self, outcome: ContactActionOutcome) {
+        match outcome {
+            ContactActionOutcome::Rejected(error) => self.emit(Event::Error(error)),
+            ContactActionOutcome::Updated { contact, contacts } => match contacts {
+                Ok(contacts) => {
+                    self.emit(Event::Contacts(contacts));
+                    self.emit(Event::ContactsDone);
+                    self.emit(Event::ContactUpdated(contact));
                 }
-                Err(error) if is_auth_error(&error) => {
-                    self.clear_session();
-                    return;
-                }
+                Err(error) if is_auth_error(&error) => self.clear_session(),
                 Err(error) => {
-                    self.emit(Event::InventoryFailed { path, error });
-                    return;
+                    self.emit(Event::Error(error));
+                    self.emit(Event::ContactUpdated(contact));
                 }
-            }
-        } else {
-            target
-                .rsplit('\\')
-                .next()
-                .filter(|name| !name.is_empty())
-                .unwrap_or("Inventory link")
-                .to_string()
-        };
-        let record = match crate::inventory::new_link(&me, &path, &name, &uri) {
-            Ok(record) => record,
-            Err(detail) => {
-                self.emit(Event::InventoryFailed {
-                    path,
-                    error: ApiError::Local(detail),
-                });
-                return;
-            }
-        };
-        match self.client.save_record(&record).await {
-            Ok(record) => self.emit(Event::InventoryUploaded { path, record }),
-            Err(error) if is_auth_error(&error) => self.clear_session(),
-            Err(error) => self.emit(Event::InventoryFailed { path, error }),
+            },
         }
     }
+}
 
-    async fn contact_action(&mut self, peer_id: String, username: String, action: ContactAction) {
-        let Some(me) = self.me.clone() else {
-            return;
-        };
-        let contacts = self.client.contacts().await.unwrap_or_default();
-        let existing = contacts.iter().find(|c| c.id == peer_id).cloned();
-        let status = match action {
-            ContactAction::Add | ContactAction::Accept => ContactStatus::Accepted,
-            ContactAction::Ignore | ContactAction::Remove => ContactStatus::Ignored,
-            ContactAction::Block => ContactStatus::Blocked,
-        };
-        let is_accepted = existing.as_ref().map(|c| c.is_accepted).unwrap_or(false);
-        let username = existing
-            .as_ref()
-            .and_then(|c| c.contact_username.clone())
-            .unwrap_or(username);
-        let latest = existing
-            .as_ref()
-            .and_then(|c| c.latest_message_time)
-            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-            .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string());
-        let payload = json!({
-            "id": peer_id,
-            "contactUsername": username,
-            "ownerId": me,
-            "contactStatus": status,
-            "isAccepted": is_accepted,
-            "userStatus": {},
-            "profile": existing.as_ref().and_then(|c| c.profile.clone()).map(|p| serde_json::to_value(p).unwrap_or(Value::Null)).unwrap_or(Value::Null),
-            "latestMessageTime": latest,
-        });
-        let Some(hub) = &self.hub else {
-            self.emit(Event::Error(ApiError::Hub(
-                "not connected to the Resonite hub".into(),
-            )));
-            return;
-        };
-        match hub.invoke("UpdateContact", vec![payload]).await {
-            Ok(Value::Bool(true)) => {
-                let _ = self.fetch_contacts().await;
-                if self.auth.is_none() {
-                    return;
-                }
-                self.emit(Event::ContactUpdated(Contact {
+async fn update_profile_request(
+    client: &Client,
+    me: &str,
+    tagline: &Option<String>,
+    description: &Option<String>,
+) -> Result<(), ApiError> {
+    let user = client.user_raw(me).await?;
+    let mut profile = user
+        .get("profile")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for (key, value) in [("tagline", tagline), ("description", description)] {
+        if let Some(value) = value {
+            let value = value.trim();
+            if value.is_empty() {
+                profile.remove(key);
+            } else {
+                profile.insert(key.to_string(), Value::String(value.to_string()));
+            }
+        }
+    }
+    client.update_profile_raw(&Value::Object(profile)).await
+}
+
+enum PasteLinkOutcome {
+    Uploaded(Record),
+    Failed(ApiError),
+}
+
+async fn run_paste_inventory_link(
+    client: &Client,
+    bg: &Bg,
+    me: &str,
+    path: &str,
+    uri: &str,
+) -> Option<PasteLinkOutcome> {
+    if bg.cancelled() {
+        return None;
+    }
+    let Some((owner, target)) = parse_resrec(uri) else {
+        return Some(PasteLinkOutcome::Failed(ApiError::Local(
+            "Clipboard does not contain a resrec link.".into(),
+        )));
+    };
+    let name = if target.starts_with("R-") {
+        if bg.cancelled() {
+            return None;
+        }
+        match client.record_for(&owner, &target).await {
+            Ok(record) if record.is_directory() || record.is_link() => record.name,
+            Ok(_) => {
+                return Some(PasteLinkOutcome::Failed(ApiError::Local(
+                    "That link is not a folder.".into(),
+                )));
+            }
+            Err(error) => return Some(PasteLinkOutcome::Failed(error)),
+        }
+    } else {
+        target
+            .rsplit('\\')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("Inventory link")
+            .to_string()
+    };
+    if bg.cancelled() {
+        return None;
+    }
+    let record = match crate::inventory::new_link(me, path, &name, uri) {
+        Ok(record) => record,
+        Err(detail) => return Some(PasteLinkOutcome::Failed(ApiError::Local(detail))),
+    };
+    if bg.cancelled() {
+        return None;
+    }
+    match client.save_record(&record).await {
+        Ok(record) => Some(PasteLinkOutcome::Uploaded(record)),
+        Err(error) => Some(PasteLinkOutcome::Failed(error)),
+    }
+}
+
+enum ContactActionOutcome {
+    Rejected(ApiError),
+    Updated {
+        contact: Contact,
+        contacts: Result<Vec<Contact>, ApiError>,
+    },
+}
+
+async fn run_contact_action(
+    client: &Client,
+    bg: &Bg,
+    me: String,
+    hub: Option<Hub>,
+    peer_id: String,
+    username: String,
+    action: ContactAction,
+) -> Option<ContactActionOutcome> {
+    if bg.cancelled() {
+        return None;
+    }
+    let contacts = client.contacts().await.unwrap_or_default();
+    let existing = contacts.iter().find(|c| c.id == peer_id).cloned();
+    let status = match action {
+        ContactAction::Add | ContactAction::Accept => ContactStatus::Accepted,
+        ContactAction::Ignore | ContactAction::Remove => ContactStatus::Ignored,
+        ContactAction::Block => ContactStatus::Blocked,
+    };
+    let is_accepted = existing.as_ref().map(|c| c.is_accepted).unwrap_or(false);
+    let username = existing
+        .as_ref()
+        .and_then(|c| c.contact_username.clone())
+        .unwrap_or(username);
+    let latest = existing
+        .as_ref()
+        .and_then(|c| c.latest_message_time)
+        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string());
+    let payload = json!({
+        "id": peer_id,
+        "contactUsername": username,
+        "ownerId": me,
+        "contactStatus": status,
+        "isAccepted": is_accepted,
+        "userStatus": {},
+        "profile": existing.as_ref().and_then(|c| c.profile.clone()).map(|p| serde_json::to_value(p).unwrap_or(Value::Null)).unwrap_or(Value::Null),
+        "latestMessageTime": latest,
+    });
+    if bg.cancelled() {
+        return None;
+    }
+    let Some(hub) = hub else {
+        return Some(ContactActionOutcome::Rejected(ApiError::Hub(
+            "not connected to the Resonite hub".into(),
+        )));
+    };
+    match hub.invoke("UpdateContact", vec![payload]).await {
+        Ok(Value::Bool(true)) => {
+            if bg.cancelled() {
+                return None;
+            }
+            let contacts = client.contacts().await;
+            Some(ContactActionOutcome::Updated {
+                contact: Contact {
                     id: peer_id,
                     owner_id: Some(me),
                     contact_username: Some(username),
@@ -1594,13 +1833,14 @@ impl Actor {
                     profile: existing.as_ref().and_then(|c| c.profile.clone()),
                     latest_message_time: existing.as_ref().and_then(|c| c.latest_message_time),
                     user_status: existing.as_ref().and_then(|c| c.user_status.clone()),
-                }));
-            }
-            Ok(value) => self.emit(Event::Error(ApiError::Hub(format!(
-                "contact update rejected: {value}"
-            )))),
-            Err(error) => self.emit(Event::Error(error)),
+                },
+                contacts,
+            })
         }
+        Ok(value) => Some(ContactActionOutcome::Rejected(ApiError::Hub(format!(
+            "contact update rejected: {value}"
+        )))),
+        Err(error) => Some(ContactActionOutcome::Rejected(error)),
     }
 }
 
@@ -2261,6 +2501,288 @@ mod tests {
         drop(bg);
         drop(tx);
         assert!(rx.recv().await.is_none());
+    }
+
+    fn test_actor() -> (Actor, UnboundedReceiver<Event>, UnboundedReceiver<Internal>) {
+        let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (internal_tx, internal_rx) = tokio::sync::mpsc::unbounded_channel();
+        let actor = Actor::new(
+            "U-1".into(),
+            event_tx,
+            Arc::new(AtomicU64::new(0)),
+            internal_tx,
+        )
+        .expect("actor");
+        (actor, event_rx, internal_rx)
+    }
+
+    #[test]
+    fn outbound_targets_and_resolutions_match_hub_semantics() {
+        let text = OutboundConfirm::Text {
+            id: "m1".into(),
+            payload: json!({"id": "m1"}),
+        };
+        let read = OutboundConfirm::MarkRead {
+            payload: json!({"ids": ["m1"]}),
+        };
+        let media = OutboundConfirm::Media {
+            id: "m2".into(),
+            payload: json!({"id": "m2"}),
+            thumbnail: Some("thumb".into()),
+        };
+        assert_eq!(outbound_target(&text), "SendMessage");
+        assert_eq!(outbound_target(&read), "MarkMessagesRead");
+        assert_eq!(outbound_target(&media), "SendMessage");
+        assert_eq!(outbound_payload(&read), &json!({"ids": ["m1"]}));
+
+        assert_eq!(resolve_outbound(text, true), OutboundResult::Nothing);
+        let text = OutboundConfirm::Text {
+            id: "m1".into(),
+            payload: json!({}),
+        };
+        assert_eq!(
+            resolve_outbound(text, false),
+            OutboundResult::SendFailed { id: "m1".into() }
+        );
+        assert_eq!(resolve_outbound(read, true), OutboundResult::Nothing);
+        let read = OutboundConfirm::MarkRead {
+            payload: json!({"ids": ["m1"]}),
+        };
+        assert_eq!(
+            resolve_outbound(read, false),
+            OutboundResult::PendingRead(json!({"ids": ["m1"]}))
+        );
+        assert_eq!(
+            resolve_outbound(media, true),
+            OutboundResult::MediaSent {
+                id: "m2".into(),
+                thumbnail: Some("thumb".into()),
+            }
+        );
+        let media = OutboundConfirm::Media {
+            id: "m2".into(),
+            payload: json!({}),
+            thumbnail: None,
+        };
+        assert_eq!(
+            resolve_outbound(media, false),
+            OutboundResult::MediaFailed {
+                id: "m2".into(),
+                error: "The hub rejected the message".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn reset_outbound_state_clears_queue_and_active() {
+        let mut outbound = VecDeque::new();
+        outbound.push_back(OutboundConfirm::Text {
+            id: "m1".into(),
+            payload: json!({}),
+        });
+        let mut active = true;
+        reset_outbound_state(&mut outbound, &mut active);
+        assert!(outbound.is_empty());
+        assert!(!active);
+    }
+
+    #[tokio::test]
+    async fn outbound_queue_resolves_without_hub_in_fifo_order() {
+        let (mut actor, mut events, _internal) = test_actor();
+        let read_payload = json!({"senderId": "U-2", "ids": ["m1"]});
+        actor.enqueue_outbound(OutboundConfirm::Text {
+            id: "m1".into(),
+            payload: json!({"id": "m1"}),
+        });
+        actor.enqueue_outbound(OutboundConfirm::MarkRead {
+            payload: read_payload.clone(),
+        });
+        actor.enqueue_outbound(OutboundConfirm::Media {
+            id: "m2".into(),
+            payload: json!({"id": "m2"}),
+            thumbnail: Some("thumb".into()),
+        });
+        actor.enqueue_outbound(OutboundConfirm::Text {
+            id: "m3".into(),
+            payload: json!({"id": "m3"}),
+        });
+
+        assert!(actor.outbound.is_empty());
+        assert!(!actor.outbound_active);
+        assert_eq!(actor.pending_reads, vec![read_payload]);
+
+        let mut received = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            received.push(format!("{event:?}"));
+        }
+        assert_eq!(
+            received,
+            vec![
+                format!("{:?}", Event::SendFailed { id: "m1".into() }),
+                format!(
+                    "{:?}",
+                    Event::MediaFailed {
+                        id: "m2".into(),
+                        error: "The hub rejected the message".into(),
+                    }
+                ),
+                format!("{:?}", Event::SendFailed { id: "m3".into() }),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn outbound_completion_advances_queue_and_emits_media_sent() {
+        let (mut actor, mut events, _internal) = test_actor();
+        actor.outbound_active = true;
+        actor.outbound.push_back(OutboundConfirm::MarkRead {
+            payload: json!({"ids": ["m2"]}),
+        });
+        actor.finish_outbound(
+            OutboundConfirm::Media {
+                id: "m1".into(),
+                payload: json!({"id": "m1"}),
+                thumbnail: Some("thumb".into()),
+            },
+            true,
+        );
+
+        assert!(!actor.outbound_active);
+        assert!(actor.outbound.is_empty());
+        assert_eq!(actor.pending_reads, vec![json!({"ids": ["m2"]})]);
+        match events.try_recv().expect("media sent event") {
+            Event::MediaSent { id, thumbnail } => {
+                assert_eq!(id, "m1");
+                assert_eq!(thumbnail.as_deref(), Some("thumb"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn media_ready_queues_outbound_and_advances_upload_pipeline() {
+        let (mut actor, mut events, _internal) = test_actor();
+        actor.upload_active = true;
+        actor
+            .upload_queue
+            .push_back(UploadJob::Inventory(InventoryJob {
+                path: "Inventory".into(),
+                local: PathBuf::from("missing.bin"),
+            }));
+        actor.finish_media_ready(MediaOutcome::Ready {
+            id: "m1".into(),
+            payload: json!({"id": "m1"}),
+            thumbnail: Some("thumb".into()),
+        });
+
+        assert!(!actor.upload_active);
+        assert!(actor.upload_queue.is_empty());
+        assert!(actor.outbound.is_empty());
+        assert!(!actor.outbound_active);
+        match events.try_recv().expect("media outcome event") {
+            Event::MediaFailed { id, error } => {
+                assert_eq!(id, "m1");
+                assert_eq!(error, "The hub rejected the message");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn reset_offload_clears_upload_and_outbound_state() {
+        let (mut actor, _events, _internal) = test_actor();
+        actor.upload_active = true;
+        actor
+            .upload_queue
+            .push_back(UploadJob::Inventory(InventoryJob {
+                path: "Inventory".into(),
+                local: PathBuf::from("x.bin"),
+            }));
+        actor.outbound_active = true;
+        actor.outbound.push_back(OutboundConfirm::Text {
+            id: "m1".into(),
+            payload: json!({}),
+        });
+        actor.reset_offload();
+        assert!(!actor.upload_active);
+        assert!(actor.upload_queue.is_empty());
+        assert!(!actor.outbound_active);
+        assert!(actor.outbound.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_internal_apply_is_dropped_after_generation_change() {
+        let (mut actor, _events, _internal) = test_actor();
+        actor.advance_generation();
+        assert_eq!(actor.generation, 1);
+        let applied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = applied.clone();
+        actor.on_internal(Internal::Apply {
+            generation: Some(1),
+            apply: Box::new(move |_actor| {
+                flag.store(true, Ordering::Release);
+            }),
+        });
+        assert!(applied.load(Ordering::Acquire));
+
+        actor.advance_generation();
+        let applied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = applied.clone();
+        actor.on_internal(Internal::Apply {
+            generation: Some(1),
+            apply: Box::new(move |_actor| {
+                flag.store(true, Ordering::Release);
+            }),
+        });
+        assert!(!applied.load(Ordering::Acquire));
+
+        // A counter bump before the actor handles the transition also makes
+        // completions stale even if the actor's local generation has not moved.
+        let bumped = actor.generation_counter.load(Ordering::Acquire);
+        actor.generation = bumped;
+        bump_generation(&actor.generation_counter);
+        let applied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = applied.clone();
+        actor.on_internal(Internal::Apply {
+            generation: Some(bumped),
+            apply: Box::new(move |_actor| {
+                flag.store(true, Ordering::Release);
+            }),
+        });
+        assert!(!applied.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn logout_emits_logged_out_and_clears_local_state() {
+        let (mut actor, mut events, _internal) = test_actor();
+        actor.me = Some("U-1".into());
+        actor.upload_active = true;
+        actor.outbound_active = true;
+        actor.outbound.push_back(OutboundConfirm::Text {
+            id: "m1".into(),
+            payload: json!({}),
+        });
+        actor.pending_reads.push(json!({"ids": ["m1"]}));
+        actor.known_keys.insert("key".into());
+
+        actor.handle(Command::Logout).await;
+
+        match events.try_recv().expect("logged out") {
+            Event::LoggedOut => {}
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(events.try_recv().is_err());
+        assert!(actor.auth.is_none());
+        assert!(actor.me.is_none());
+        assert!(actor.hub.is_none());
+        assert!(!actor.upload_active);
+        assert!(!actor.outbound_active);
+        assert!(actor.outbound.is_empty());
+        assert!(actor.pending_reads.is_empty());
+        assert!(actor.known_keys.is_empty());
+        assert_eq!(actor.generation, 1);
     }
 
     #[test]
