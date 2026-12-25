@@ -18,7 +18,7 @@ use crate::discover::{DiscoverCategory, DiscoverItem, DiscoverSource};
 use crate::events::Event as CommunityEvent;
 use crate::format;
 use crate::i18n::{Language, Localizer};
-use crate::media::AssetEntry;
+use crate::media::AssetVariant;
 use crate::mods::{ModAction, ModsEvent, ModsHandle};
 use crate::net::{self, Command, ContactAction, Net, UploadStage};
 use crate::prefs::{
@@ -33,8 +33,8 @@ use crate::theme;
 
 const MESSAGE_LIMIT: u32 = 600;
 const WORLD_PAGE_SIZE: u32 = 60;
-const ASSET_IMAGE_CONCURRENCY: usize = 12;
-const AVATAR_CONCURRENCY: usize = 24;
+const ASSET_IMAGE_CONCURRENCY: usize = 8;
+const AVATAR_CONCURRENCY: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -795,11 +795,13 @@ pub enum UiEvent {
     AssetImage {
         generation: u64,
         url: String,
-        entry: AssetEntry,
+        variant: AssetVariant,
+        entry: crate::media::AssetVariantEntry,
     },
     AssetImageFailed {
         generation: u64,
         url: String,
+        variant: AssetVariant,
     },
     UploadPicked(Option<PathBuf>),
     MediaPicked {
@@ -829,6 +831,7 @@ pub enum UiEvent {
     },
     VoiceClip {
         generation: u64,
+        token: u64,
         peer_id: String,
         result: Result<(Vec<u8>, u64), crate::voice::VoiceError>,
     },
@@ -890,9 +893,14 @@ pub enum UiEvent {
     NotificationClicked {
         peer_id: String,
     },
-    Events(Result<Vec<CommunityEvent>, String>),
+    Events {
+        seq: u64,
+        generation: u64,
+        result: Result<Vec<CommunityEvent>, String>,
+    },
     Discover {
         seq: u64,
+        generation: u64,
         result: Result<Vec<DiscoverItem>, String>,
     },
     Mods(ModsEvent),
@@ -1000,7 +1008,7 @@ pub struct PreparedMedia {
     pub upload: crate::inventory::InventoryUpload,
     pub kind: crate::inventory::MessageMediaKind,
     pub body: String,
-    pub preview: Option<(String, AssetEntry)>,
+    pub preview: Option<(String, crate::media::AssetVariantEntry)>,
 }
 
 pub(crate) enum AudioCommand {
@@ -1013,6 +1021,7 @@ pub(crate) enum AudioCommand {
     Pause,
     Resume,
     Stop,
+    Shutdown,
 }
 
 #[derive(Default)]
@@ -1198,6 +1207,7 @@ pub struct Root {
     pub(crate) file_dialog_request: Option<FileDialogRequest>,
     pub(crate) file_dialog_active: Option<FileDialogRequest>,
     pub(crate) inventory_revision: u64,
+    inventory_seq: u64,
     pub(crate) inventory_view_key: Option<(String, u64)>,
     pub(crate) inventory_view_records: Arc<Vec<Record>>,
     pub(crate) inventory_layout_cache: Option<crate::views::inventory::InventoryLayoutCache>,
@@ -1217,6 +1227,7 @@ pub struct Root {
     pub(crate) mods_detail_cache: Option<ModsDetailCache>,
     pub(crate) activity_revision: u64,
     activity_dirty: bool,
+    events_dirty: bool,
     pub(crate) activity_view_cache: Option<ActivityViewCache>,
     pub(crate) community_events_cache: Option<crate::views::activity::CommunityEventsCache>,
     pub(crate) sessions_revision: u64,
@@ -1226,15 +1237,9 @@ pub struct Root {
     pub(crate) world_search: String,
     pub(crate) folder_input: String,
     pub(crate) delete_confirm: String,
-    pub(crate) asset_images: HashMap<String, Bitmap>,
-    /// Cover-cropped to [`crate::ui::widgets::CARD_MEDIA_ASPECT`] for card
-    /// previews, so rendering a grid does not allocate bitmaps every frame.
-    pub(crate) asset_covers: HashMap<String, Bitmap>,
-    /// Fit-and-centered in a transparent thumbnail canvas for icons and
-    /// transparent-background item images.
-    pub(crate) asset_contains: HashMap<String, Bitmap>,
-    pub(crate) asset_image_dims: HashMap<String, (u32, u32)>,
-    pub(crate) asset_image_pending: HashSet<String>,
+    pub(crate) asset_cache: crate::media::AssetCache,
+    pub(crate) asset_image_pending: HashSet<crate::media::AssetKey>,
+    pub(crate) asset_generation: u64,
     pub(crate) asset_image_failed: HashSet<String>,
     asset_image_retries: HashMap<String, u8>,
     asset_image_retry_at: HashMap<String, std::time::Instant>,
@@ -1349,6 +1354,7 @@ pub struct Root {
     pub(crate) community_events: Arc<Vec<CommunityEvent>>,
     pub(crate) community_events_loading: bool,
     pub(crate) community_events_error: Option<String>,
+    community_events_seq: u64,
     pub(crate) activity_filter: ActivityFilter,
     pub(crate) user_menu_open: bool,
     pub(crate) note_editing: bool,
@@ -1384,8 +1390,9 @@ pub struct Root {
     add_seq: u64,
     pub(crate) profile_requested: HashSet<String>,
 
-    pub(crate) avatars: HashMap<String, Bitmap>,
-    pub(crate) avatar_pending: HashSet<String>,
+    pub(crate) avatars: crate::media::AvatarCache,
+    pub(crate) avatar_pending: HashMap<String, String>,
+    pub(crate) avatar_generation: u64,
     avatar_failed: HashMap<String, String>,
 }
 
@@ -1601,6 +1608,7 @@ impl Root {
             file_dialog_request: None,
             file_dialog_active: None,
             inventory_revision: 0,
+            inventory_seq: 0,
             inventory_view_key: None,
             inventory_view_records: Arc::new(Vec::new()),
             inventory_layout_cache: None,
@@ -1620,6 +1628,7 @@ impl Root {
             mods_detail_cache: None,
             activity_revision: 0,
             activity_dirty: false,
+            events_dirty: false,
             activity_view_cache: None,
             community_events_cache: None,
             sessions_revision: 0,
@@ -1629,11 +1638,9 @@ impl Root {
             world_search: String::new(),
             folder_input: String::new(),
             delete_confirm: String::new(),
-            asset_images: HashMap::new(),
-            asset_covers: HashMap::new(),
-            asset_contains: HashMap::new(),
-            asset_image_dims: HashMap::new(),
+            asset_cache: crate::media::AssetCache::new(crate::media::ASSET_CACHE_BUDGET_BYTES),
             asset_image_pending: HashSet::new(),
+            asset_generation: 0,
             asset_image_failed: HashSet::new(),
             asset_image_retries: HashMap::new(),
             asset_image_retry_at: HashMap::new(),
@@ -1742,6 +1749,7 @@ impl Root {
             community_events: Arc::new(Vec::new()),
             community_events_loading: false,
             community_events_error: None,
+            community_events_seq: 0,
             activity_filter: ActivityFilter::All,
             user_menu_open: false,
             note_editing: false,
@@ -1774,8 +1782,9 @@ impl Root {
             add_busy: false,
             add_seq: 0,
             profile_requested: HashSet::new(),
-            avatars: HashMap::new(),
-            avatar_pending: HashSet::new(),
+            avatars: crate::media::AvatarCache::new(crate::media::AVATAR_CACHE_BUDGET_BYTES),
+            avatar_pending: HashMap::new(),
+            avatar_generation: 0,
             avatar_failed: HashMap::new(),
         };
         if debug {
@@ -1898,6 +1907,9 @@ impl Root {
     }
 
     pub(crate) fn flush_deferred_work(&mut self) {
+        if self.window_hidden {
+            return;
+        }
         if self.threads_dirty {
             self.refresh_threads();
         }
@@ -1931,16 +1943,23 @@ impl Root {
         {
             if let Some(recorder) = self.voice_recorder.take() {
                 let generation = self.data_generation;
+                let token = self.voice_seq;
                 let peer_id = self.voice_peer.take().unwrap_or_default();
-                let tx = self.ui_tx.clone();
-                std::thread::spawn(move || {
-                    let result = recorder.stop();
-                    let _ = tx.send_blocking(UiEvent::VoiceClip {
-                        generation,
-                        peer_id,
-                        result,
+                if self.window_hidden || self.page != Page::Chats {
+                    self.voice_pending = None;
+                    std::thread::spawn(move || recorder.cancel());
+                } else {
+                    let tx = self.ui_tx.clone();
+                    std::thread::spawn(move || {
+                        let result = recorder.stop();
+                        let _ = tx.send_blocking(UiEvent::VoiceClip {
+                            generation,
+                            token,
+                            peer_id,
+                            result,
+                        });
                     });
-                });
+                }
             }
         }
         if self.voice_recorder.is_some() {
@@ -1989,8 +2008,21 @@ impl Root {
                 self.reload_thread();
                 self.focus_window_requested = true;
             }
-            UiEvent::Events(result) => {
+            UiEvent::Events {
+                seq,
+                generation,
+                result,
+            } => {
+                if generation != self.data_generation || seq != self.community_events_seq {
+                    return;
+                }
                 self.community_events_loading = false;
+                if self.window_hidden
+                    || self.page != Page::Activity
+                    || self.activity_tab != ActivityTab::Events
+                {
+                    return;
+                }
                 match result {
                     Ok(events) => {
                         self.community_events = Arc::new(events);
@@ -2002,11 +2034,18 @@ impl Root {
                     }
                 }
             }
-            UiEvent::Discover { seq, result } => {
-                if seq != self.discover_seq {
+            UiEvent::Discover {
+                seq,
+                generation,
+                result,
+            } => {
+                if generation != self.data_generation || seq != self.discover_seq {
                     return;
                 }
                 self.discover_loading = false;
+                if self.window_hidden || self.page != Page::Discover {
+                    return;
+                }
                 match result {
                     Ok(items) => {
                         self.discover_items = Arc::new(items);
@@ -2025,14 +2064,6 @@ impl Root {
                         .any(|item| item.matches_key(selected))
                 }) {
                     self.discover_selected = None;
-                }
-                if self.page == Page::Discover {
-                    let items = self.discover_items.clone();
-                    for item in items.iter() {
-                        if let Some(url) = item.thumbnail.as_deref() {
-                            self.ensure_asset_image(url);
-                        }
-                    }
                 }
             }
             UiEvent::Mods(event) => self.on_mods_event(event),
@@ -2111,7 +2142,12 @@ impl Root {
                 peer_id,
                 result,
             } => {
-                if generation != self.data_generation || self.voice_pending != Some(token) {
+                if generation != self.data_generation
+                    || self.voice_pending != Some(token)
+                    || token != self.voice_seq
+                    || self.window_hidden
+                    || self.page != Page::Chats
+                {
                     if let Ok(recorder) = result {
                         std::thread::spawn(move || recorder.cancel());
                     }
@@ -2132,10 +2168,15 @@ impl Root {
             }
             UiEvent::VoiceClip {
                 generation,
+                token,
                 peer_id,
                 result,
             } => {
-                if generation != self.data_generation {
+                if generation != self.data_generation
+                    || token != self.voice_seq
+                    || self.window_hidden
+                    || self.page != Page::Chats
+                {
                     return;
                 }
                 match result {
@@ -2164,7 +2205,10 @@ impl Root {
                 url,
                 image,
             } => {
-                if generation != self.data_generation {
+                if generation != self.avatar_generation {
+                    return;
+                }
+                if self.avatar_pending.get(&user_id).map(String::as_str) != Some(url.as_str()) {
                     return;
                 }
                 self.avatar_pending.remove(&user_id);
@@ -2172,7 +2216,7 @@ impl Root {
                     Some(image) => {
                         self.avatar_failed.remove(&user_id);
                         if !self.window_hidden {
-                            self.avatars.insert(user_id, image);
+                            self.avatars.insert(&user_id, &url, image);
                         }
                     }
                     None => {
@@ -2182,36 +2226,44 @@ impl Root {
                     }
                 }
             }
-            UiEvent::AssetImageFailed { generation, url } => {
-                if generation != self.data_generation {
+            UiEvent::AssetImageFailed {
+                generation,
+                url,
+                variant,
+            } => {
+                if generation != self.asset_generation {
                     return;
                 }
-                self.asset_image_pending.remove(&url);
-                if !self.window_hidden && self.asset_image_is_relevant(&url) {
+                let was_pending = self.asset_image_pending.remove(&(url.clone(), variant));
+                if was_pending && !self.window_hidden && self.asset_image_is_relevant(&url) {
                     self.retry_asset_image(url);
                 }
             }
             UiEvent::AssetImage {
                 generation,
                 url,
+                variant,
                 entry,
             } => {
-                if generation != self.data_generation {
+                if generation != self.asset_generation {
                     return;
                 }
-                self.asset_image_pending.remove(&url);
+                self.asset_image_pending.remove(&(url.clone(), variant));
                 self.asset_image_retries.remove(&url);
                 self.asset_image_retry_at.remove(&url);
                 self.asset_image_failed.remove(&url);
                 if !self.window_hidden && self.asset_image_is_relevant(&url) {
-                    let dims = entry.dims;
-                    if let Some(dims) = dims {
-                        self.asset_image_dims.insert(url.clone(), dims);
-                    }
-                    self.asset_images.insert(url.clone(), entry.original);
-                    self.asset_covers.insert(url.clone(), entry.cover);
-                    self.asset_contains.insert(url.clone(), entry.contain);
-                    if self.panorama_url.as_deref() == Some(url.as_str()) {
+                    self.asset_cache.insert(
+                        &url,
+                        crate::media::AssetVariantEntry {
+                            bitmap: entry.bitmap,
+                            dims: entry.dims,
+                            variant,
+                        },
+                    );
+                    if self.panorama_url.as_deref() == Some(url.as_str())
+                        && variant == AssetVariant::Original
+                    {
                         self.prepare_panorama();
                     }
                 }
@@ -2279,6 +2331,8 @@ impl Root {
             } => {
                 if request != self.audio.request
                     || self.audio.loading.as_deref() != Some(id.as_str())
+                    || self.window_hidden
+                    || self.page != Page::Chats
                 {
                     return;
                 }
@@ -2310,6 +2364,8 @@ impl Root {
             } => {
                 if request != self.audio.request
                     || self.audio.loading.as_deref() != Some(id.as_str())
+                    || self.window_hidden
+                    || self.page != Page::Chats
                 {
                     return;
                 }
@@ -2321,7 +2377,7 @@ impl Root {
                 self.audio.error_id = None;
             }
             UiEvent::AudioEnded { request, id } => {
-                if request != self.audio.request {
+                if request != self.audio.request || self.window_hidden || self.page != Page::Chats {
                     return;
                 }
                 if self.audio.playing.as_deref() == Some(id.as_str()) {
@@ -2331,7 +2387,7 @@ impl Root {
                 }
             }
             UiEvent::AudioFailed { request, id, error } => {
-                if request != self.audio.request {
+                if request != self.audio.request || self.window_hidden || self.page != Page::Chats {
                     return;
                 }
                 let loading = self.audio.loading.as_deref() == Some(id.as_str());
@@ -2473,12 +2529,20 @@ impl Root {
                     self.media_pending_id = None;
                     self.media_deadline = None;
                     self.media_progress = None;
-                    self.reload_thread();
+                    if self.chats_visible() {
+                        self.reload_thread();
+                    } else {
+                        self.thread_view_key = None;
+                    }
                     self.request_threads_refresh();
                 } else if failed && self.media_pending_id.is_none() {
                     self.media_deadline = None;
                     self.media_progress = None;
-                    self.reload_thread();
+                    if self.chats_visible() {
+                        self.reload_thread();
+                    } else {
+                        self.thread_view_key = None;
+                    }
                     self.request_threads_refresh();
                 }
             }
@@ -2489,7 +2553,11 @@ impl Root {
                     .map(|store| store.mark_failed_if_pending(&id))
                     .unwrap_or(false);
                 if failed {
-                    self.reload_thread();
+                    if self.chats_visible() {
+                        self.reload_thread();
+                    } else {
+                        self.thread_view_key = None;
+                    }
                     self.request_threads_refresh();
                 }
             }
@@ -2577,6 +2645,10 @@ impl Root {
                 let was_signed_in = self.screen != Screen::Login;
                 self.prefs.clear_auth();
                 self.store = None;
+                if !self.me_id.is_empty() {
+                    self.session_cache
+                        .clear_namespace(&format!("account:{}", self.me_id));
+                }
                 self.me_id.clear();
                 self.reset_data();
                 self.screen = Screen::Login;
@@ -2591,9 +2663,6 @@ impl Root {
             net::Event::Me(user) => {
                 if self.me_id.is_empty() {
                     self.me_id = user.id.clone();
-                }
-                if let Some(icon) = user.profile.as_ref().and_then(|p| p.icon_asset_url()) {
-                    self.ensure_avatar(&user.id, &icon);
                 }
                 self.people_revision = self.people_revision.wrapping_add(1);
                 self.people.insert(
@@ -2637,17 +2706,19 @@ impl Root {
             }
             net::Event::Incoming(message) => {
                 let peer = message.counter_party(&self.me_id).to_string();
+                let visible_chats = self.chats_visible();
                 let unknown = !self.people.contains_key(&peer);
                 if let Some(store) = &self.store {
                     store.upsert_messages(&self.me_id, std::slice::from_ref(&message));
                 }
                 self.ensure_person(&peer);
-                if unknown {
+                if unknown && visible_chats {
                     self.request_profile(&peer);
                 }
-                let active_thread =
-                    self.window_active && self.selected_peer.as_deref() == Some(peer.as_str());
-                if self.selected_peer.as_deref() == Some(peer.as_str()) {
+                let active_thread = visible_chats
+                    && self.window_active
+                    && self.selected_peer.as_deref() == Some(peer.as_str());
+                if visible_chats && self.selected_peer.as_deref() == Some(peer.as_str()) {
                     self.patch_open_thread(&message);
                     if self.window_active {
                         self.mark_selected_read();
@@ -2668,14 +2739,23 @@ impl Root {
                     };
                     self.desktop_notify_message(kind, summary, body, &peer, self.window_active);
                 }
+                if !visible_chats {
+                    self.thread_view_key = None;
+                }
                 self.request_threads_refresh();
             }
             net::Event::Sent(message) => {
                 if let Some(store) = &self.store {
                     store.upsert_messages(&self.me_id, std::slice::from_ref(&message));
                 }
-                if self.selected_peer.as_deref() == Some(message.counter_party(&self.me_id)) {
+                let visible_chats = self.chats_visible();
+                if visible_chats
+                    && self.selected_peer.as_deref() == Some(message.counter_party(&self.me_id))
+                {
                     self.patch_open_thread(&message);
+                }
+                if !visible_chats {
+                    self.thread_view_key = None;
                 }
                 self.request_threads_refresh();
             }
@@ -2683,15 +2763,20 @@ impl Root {
                 if let Some(store) = &self.store {
                     store.mark_read(&ids);
                 }
+                let visible_chats = self.chats_visible();
                 let selected = self.selected_peer.as_deref() == Some(recipient.as_str());
-                let in_current = !selected
+                let in_current = visible_chats
+                    && !selected
                     && self
                         .thread_messages
                         .messages
                         .iter()
                         .any(|message| ids.iter().any(|id| id == &message.id));
-                if selected || in_current {
+                if visible_chats && (selected || in_current) {
                     self.reload_thread();
+                }
+                if !visible_chats {
+                    self.thread_view_key = None;
                 }
                 self.request_threads_refresh();
             }
@@ -2747,6 +2832,7 @@ impl Root {
                 self.recompute_presence_ids(&affected);
             }
             net::Event::Thread { peer_id, messages } => {
+                let visible_chats = self.chats_visible();
                 if let Some(store) = &self.store {
                     store.upsert_messages(&self.me_id, &messages);
                     if peer_id.is_empty() {
@@ -2761,33 +2847,42 @@ impl Root {
                     }
                 }
                 if peer_id.is_empty() {
-                    self.request_threads_refresh();
-                    if self.selected_peer.is_some() {
-                        self.reload_thread();
-                    }
                     for message in &messages {
                         let peer = message.counter_party(&self.me_id).to_string();
                         if !self.people.contains_key(&peer) {
                             self.ensure_person(&peer);
                         }
                     }
+                    if visible_chats && self.selected_peer.is_some() {
+                        self.reload_thread();
+                    } else if !visible_chats {
+                        self.thread_view_key = None;
+                    }
+                    self.request_threads_refresh();
                 } else {
-                    self.thread_loading = false;
                     if self.selected_peer.as_deref() == Some(peer_id.as_str()) {
+                        self.thread_loading = false;
+                    }
+                    if visible_chats && self.selected_peer.as_deref() == Some(peer_id.as_str()) {
                         self.reload_thread();
                         self.mark_selected_read();
+                    } else {
+                        self.thread_view_key = None;
                     }
                     self.request_threads_refresh();
                 }
             }
             net::Event::ThreadFailed { peer_id, error } => {
+                let visible_chats = self.chats_visible();
                 self.fetched_threads.remove(&peer_id);
-                self.thread_loading = false;
+                if self.selected_peer.as_deref() == Some(peer_id.as_str()) {
+                    self.thread_loading = false;
+                }
                 if net::is_auth_error(&error) {
                     self.on_net(net::Event::LoggedOut);
                     return;
                 }
-                if self.selected_peer.as_deref() == Some(peer_id.as_str()) {
+                if visible_chats && self.selected_peer.as_deref() == Some(peer_id.as_str()) {
                     self.reload_thread();
                 }
                 let text = self.error_text(&error);
@@ -2839,7 +2934,12 @@ impl Root {
                 if let Some(store) = &self.store {
                     store.mark_delivery(&id, Delivery::Failed);
                 }
-                self.reload_thread();
+                let visible_chats = self.chats_visible();
+                if visible_chats {
+                    self.reload_thread();
+                } else {
+                    self.thread_view_key = None;
+                }
                 self.request_threads_refresh();
                 self.notify_error(self.l10n.text("notice-message-failed"));
                 self.desktop_notify(
@@ -2865,7 +2965,12 @@ impl Root {
                 self.media_pending_id = None;
                 self.media_deadline = None;
                 self.media_progress = None;
-                self.reload_thread();
+                let visible_chats = self.chats_visible();
+                if visible_chats {
+                    self.reload_thread();
+                } else {
+                    self.thread_view_key = None;
+                }
                 self.request_threads_refresh();
                 self.notify_error(self.l10n.text("media-failed"));
             }
@@ -2876,14 +2981,19 @@ impl Root {
                 if let Some(store) = &self.store {
                     store.mark_delivery(&id, Delivery::Sent);
                 }
+                let visible_chats = self.chats_visible();
                 if let Some(url) = thumbnail {
                     self.asset_image_failed.remove(&url);
                     self.asset_image_retries.remove(&url);
                     self.asset_image_retry_at.remove(&url);
-                    self.ensure_asset_image(&url);
+                    if visible_chats {
+                        self.ensure_asset_image(&url, AssetVariant::Original);
+                    }
                 }
-                if self.selected_peer.is_some() {
+                if visible_chats && self.selected_peer.is_some() {
                     self.reload_thread();
+                } else if !visible_chats {
+                    self.thread_view_key = None;
                 }
                 self.request_threads_refresh();
             }
@@ -2909,41 +3019,55 @@ impl Root {
                 user_id,
                 records,
             } => {
-                if seq == self.profile_worlds_seq
-                    && self.profile_worlds_for.as_deref() == Some(user_id.as_str())
+                if seq != self.profile_worlds_seq
+                    || self.profile_worlds_for.as_deref() != Some(user_id.as_str())
                 {
-                    self.profile_worlds_loading = false;
-                    self.profile_worlds_error = None;
-                    self.profile_worlds = records;
-                    let thumbnails: Vec<String> = self
-                        .profile_worlds
-                        .iter()
-                        .filter_map(|record| record.thumbnail_url())
-                        .collect();
-                    for url in thumbnails {
-                        self.ensure_asset_image(&url);
-                    }
+                    return;
                 }
+                self.profile_worlds_loading = false;
+                if self.window_hidden
+                    || self.page != Page::Contacts
+                    || self.page_contact.as_deref() != Some(user_id.as_str())
+                {
+                    return;
+                }
+                self.profile_worlds_error = None;
+                self.profile_worlds = records;
             }
             net::Event::UserWorldsFailed {
                 seq,
                 user_id,
                 error,
             } => {
-                if seq == self.profile_worlds_seq
-                    && self.profile_worlds_for.as_deref() == Some(user_id.as_str())
+                if seq != self.profile_worlds_seq
+                    || self.profile_worlds_for.as_deref() != Some(user_id.as_str())
                 {
-                    self.profile_worlds_loading = false;
-                    self.profile_worlds_error = Some(error.to_string());
+                    return;
                 }
+                self.profile_worlds_loading = false;
+                if self.window_hidden
+                    || self.page != Page::Contacts
+                    || self.page_contact.as_deref() != Some(user_id.as_str())
+                {
+                    return;
+                }
+                self.profile_worlds_error = Some(error.to_string());
             }
             net::Event::Inventory {
+                seq,
                 owner,
                 path,
                 records,
             } => {
-                if owner == self.inventory_owner && path == self.inventory_path {
+                if seq != self.inventory_seq {
+                    return;
+                }
+                if self.window_hidden || self.page != Page::Inventory {
                     self.inventory_loading = false;
+                    return;
+                }
+                self.inventory_loading = false;
+                if owner == self.inventory_owner && path == self.inventory_path {
                     self.inventory_error = None;
                     self.inventory_records = records;
                     self.inventory_revision = self.inventory_revision.wrapping_add(1);
@@ -2953,19 +3077,29 @@ impl Root {
                             .iter()
                             .find_map(|record| record.owner_name.clone());
                     }
-                    let thumbnails: Vec<String> = self
-                        .inventory_records
-                        .iter()
-                        .filter_map(Record::thumbnail_url)
-                        .collect();
-                    for url in thumbnails {
-                        self.ensure_asset_image(&url);
-                    }
                     if let Some(id) = self.inventory_selected.clone() {
                         if !self.inventory_records.iter().any(|record| record.id == id) {
                             self.inventory_selected = None;
                         }
                     }
+                }
+            }
+            net::Event::InventoryLoadFailed { seq, path, error } => {
+                if seq != self.inventory_seq {
+                    return;
+                }
+                if net::is_auth_error(&error) {
+                    self.on_net(net::Event::LoggedOut);
+                    return;
+                }
+                self.inventory_loading = false;
+                if self.window_hidden || self.page != Page::Inventory {
+                    return;
+                }
+                if path == self.inventory_path {
+                    let text = self.error_text(&error);
+                    self.inventory_error = Some(text.clone());
+                    self.notify_error(text);
                 }
             }
             net::Event::InventoryLink {
@@ -3013,7 +3147,10 @@ impl Root {
                         self.window_active,
                     );
                 }
-                if path == self.inventory_path || path.starts_with("R-") {
+                if !self.window_hidden
+                    && self.page == Page::Inventory
+                    && (path == self.inventory_path || path.starts_with("R-"))
+                {
                     self.inventory_loading = false;
                     self.inventory_error = Some(text.clone());
                     self.notify_error(text);
@@ -3090,6 +3227,10 @@ impl Root {
                 if seq != self.worlds_seq {
                     return;
                 }
+                if self.window_hidden || self.page != Page::Worlds {
+                    self.worlds_loading = false;
+                    return;
+                }
                 self.worlds_loading = false;
                 self.worlds_error = None;
                 self.worlds_has_more = has_more_results;
@@ -3111,6 +3252,10 @@ impl Root {
                 if seq != self.worlds_seq {
                     return;
                 }
+                if self.window_hidden || self.page != Page::Worlds {
+                    self.worlds_loading = false;
+                    return;
+                }
                 self.worlds_loading = false;
                 self.worlds_error = None;
                 self.worlds_offset = 0;
@@ -3129,6 +3274,9 @@ impl Root {
                 }
                 self.worlds_loading = false;
                 self.sessions_loading = false;
+                if self.window_hidden || self.page != Page::Worlds {
+                    return;
+                }
                 let text = self.error_text(&error);
                 self.worlds_error = Some(text.clone());
                 self.notify_error(text);
@@ -3137,10 +3285,10 @@ impl Root {
                 if seq != self.world_detail_seq {
                     return;
                 }
-                if let Some(url) = record.thumbnail_url() {
-                    self.ensure_asset_image(&url);
-                }
                 self.world_detail_loading = false;
+                if self.window_hidden || self.page != Page::Worlds {
+                    return;
+                }
                 self.selected_world = Some(record);
             }
             net::Event::WorldDetailFailed { seq, error } => {
@@ -3152,6 +3300,9 @@ impl Root {
                     return;
                 }
                 self.world_detail_loading = false;
+                if self.window_hidden || self.page != Page::Worlds {
+                    return;
+                }
                 let text = self.error_text(&error);
                 self.notify_error(text);
             }
@@ -3160,17 +3311,12 @@ impl Root {
                     return;
                 }
                 self.sessions_loading = false;
+                if self.window_hidden || self.page != Page::Worlds {
+                    return;
+                }
                 self.sessions_error = None;
                 self.sessions_list = sessions;
                 self.bump_sessions_revision();
-                let thumbnails: Vec<String> = self
-                    .sessions_list
-                    .iter()
-                    .filter_map(|session| session.thumbnail())
-                    .collect();
-                for url in thumbnails {
-                    self.ensure_asset_image(&url);
-                }
                 if self.world_category.is_sessions()
                     && self.selected_world.is_none()
                     && self.selected_session.is_none()
@@ -3190,6 +3336,9 @@ impl Root {
                     return;
                 }
                 self.sessions_loading = false;
+                if self.window_hidden || self.page != Page::Worlds {
+                    return;
+                }
                 let text = self.error_text(&error);
                 self.sessions_error = Some(text.clone());
                 self.notify_error(text);
@@ -3198,10 +3347,10 @@ impl Root {
                 if seq != self.session_detail_seq {
                     return;
                 }
-                if let Some(url) = session.thumbnail() {
-                    self.ensure_asset_image(&url);
-                }
                 self.session_detail_loading = false;
+                if self.window_hidden || self.page != Page::Worlds {
+                    return;
+                }
                 self.selected_session = Some(session);
             }
             net::Event::SessionDetailFailed { seq, error } => {
@@ -3213,6 +3362,9 @@ impl Root {
                     return;
                 }
                 self.session_detail_loading = false;
+                if self.window_hidden || self.page != Page::Worlds {
+                    return;
+                }
                 let text = self.error_text(&error);
                 self.notify_error(text);
             }
@@ -3221,7 +3373,6 @@ impl Root {
                     return;
                 }
                 self.status_loading = false;
-                self.status_error = None;
                 let incidents: Vec<(u64, String, String)> = status
                     .feed
                     .as_ref()
@@ -3258,13 +3409,19 @@ impl Root {
                         );
                     }
                 }
-                self.status_data = Some(Arc::new(status));
+                if self.page == Page::Status && !self.window_hidden {
+                    self.status_error = None;
+                    self.status_data = Some(Arc::new(status));
+                }
             }
             net::Event::ServerStatusFailed { seq, error } => {
                 if seq != self.status_seq {
                     return;
                 }
                 self.status_loading = false;
+                if self.window_hidden || self.page != Page::Status {
+                    return;
+                }
                 let text = self.error_text(&error);
                 self.status_error = Some(text.clone());
                 self.notify_error(text);
@@ -3282,120 +3439,172 @@ impl Root {
 
     fn reset_data(&mut self) {
         self.data_generation = self.data_generation.wrapping_add(1);
+        let previous_account = self.me_id.clone();
+        if !previous_account.is_empty() {
+            self.session_cache
+                .clear_namespace(&format!("account:{previous_account}"));
+        }
+        self.session_cache.clear_private_state();
+        self.session_cache.clear_namespace("demo-inventory");
+        crate::media::clear_background_stores();
+
         self.threads_dirty = false;
         self.activity_dirty = false;
+        self.events_dirty = false;
         self.me = None;
-        self.profile_tagline.clear();
-        self.profile_bio.clear();
+        self.profile_tagline = String::new();
+        self.profile_bio = String::new();
         self.profile_saving = false;
-        self.profile_requested.clear();
-        self.profile_worlds.clear();
+        self.profile_requested = HashSet::new();
+        self.profile_worlds = Vec::new();
         self.profile_worlds_for = None;
         self.profile_worlds_loading = false;
         self.profile_worlds_error = None;
         self.profile_worlds_seq = self.profile_worlds_seq.wrapping_add(1);
-        self.contacts.clear();
-        self.people.clear();
+        self.contacts = Vec::new();
+        self.people = HashMap::new();
         self.people_revision = self.people_revision.wrapping_add(1);
         self.contacts_revision = self.contacts_revision.wrapping_add(1);
-        self.statuses.clear();
-        self.sessions.clear();
-        self.live_statuses.clear();
-        self.presence_session_cache.clear();
-        self.threads.clear();
+        self.statuses = HashMap::new();
+        self.sessions = HashMap::new();
+        self.live_statuses = HashSet::new();
+        self.presence_session_cache = HashMap::new();
+        self.threads = Vec::new();
         self.threads_revision = self.threads_revision.wrapping_add(1);
+        self.thread_view_key = None;
+        self.thread_view_rows = Arc::new(Vec::new());
         self.thread_messages = Arc::new(ThreadMessages::default());
         self.thread_loading = false;
         self.selected_peer = None;
         self.page_contact = None;
+        self.detail_open = true;
         self.clear_person_editors();
-        self.note_input.clear();
-        self.folder_input.clear();
-        self.delete_confirm.clear();
-        self.composer_drafts.clear();
-        self.composer.clear();
-        self.add_results.clear();
-        self.add_search.clear();
+        self.note_input = String::new();
+        self.folder_input = String::new();
+        self.delete_confirm = String::new();
+        self.composer_drafts = HashMap::new();
+        self.composer = String::new();
+        self.add_results = Vec::new();
+        self.add_search = String::new();
         self.add_busy = false;
         self.add_seq = self.add_seq.wrapping_add(1);
         self.dialog = Dialog::None;
         self.dialog_shown = None;
         self.file_dialog_request = None;
         self.file_dialog_active = None;
-        self.fetched_threads.clear();
+        self.fetched_threads = HashSet::new();
         self.loaded_once = false;
-        self.contact_state.clear();
+        self.contact_state = HashMap::new();
         self.contact_view_key = None;
         self.contact_view_rows = Arc::new(Vec::new());
         self.contact_view_unread = Arc::new(HashMap::new());
         self.visible_sessions_cache = None;
         self.world_session_counts = None;
         self.world_sessions_cache = None;
-        self.events.clear();
+        self.events = Vec::new();
         self.activity_revision = self.activity_revision.wrapping_add(1);
         self.activity_view_cache = None;
+        self.community_events = Arc::new(Vec::new());
         self.community_events_cache = None;
-        self.avatars.clear();
-        self.avatar_pending.clear();
-        self.avatar_failed.clear();
-        self.asset_images.clear();
-        self.asset_covers.clear();
-        self.asset_contains.clear();
-        self.asset_image_dims.clear();
-        self.asset_image_pending.clear();
-        self.asset_image_failed.clear();
-        self.asset_image_retries.clear();
-        self.asset_image_retry_at.clear();
+        self.community_events_loading = false;
+        self.community_events_error = None;
+        self.community_events_seq = self.community_events_seq.wrapping_add(1);
+        self.evict_media_caches();
         self.message_count = None;
-        self.inventory_records.clear();
+        self.telemetry = None;
+
+        self.inventory_records = Vec::new();
+        self.inventory_view_records = Arc::new(Vec::new());
+        self.inventory_view_key = None;
+        self.inventory_layout_cache = None;
         self.inventory_revision = self.inventory_revision.wrapping_add(1);
+        self.inventory_seq = self.inventory_seq.wrapping_add(1);
         self.inventory_owner = self.me_id.clone();
         self.inventory_owner_name = None;
         self.inventory_root_path = "Inventory".into();
         self.inventory_root_label = "Inventory".into();
         self.inventory_read_only = false;
         self.inventory_path = "Inventory".into();
-        self.inventory_trail.clear();
-        self.inventory_trail.push(self.inventory_root_location());
+        let inventory_root = self.inventory_root_location();
+        self.inventory_trail = vec![inventory_root];
         self.inventory_selected = None;
         self.inventory_loading = false;
         self.inventory_error = None;
         self.inventory_storage = None;
         self.inventory_upload = None;
-        self.voice_pending = None;
-        self.voice_peer = None;
-        if let Some(recorder) = self.voice_recorder.take() {
-            std::thread::spawn(move || recorder.cancel());
-        }
-        self.audio_request_seq = self.audio_request_seq.wrapping_add(1);
-        self.audio_latest
-            .store(self.audio_request_seq, Ordering::Relaxed);
-        if let Some(worker) = &self.audio.worker {
-            let _ = worker.send(AudioCommand::Stop);
-        }
-        self.audio = AudioState::default();
+        self.inventory_search = String::new();
+        self.inventory_view = self
+            .prefs
+            .inventory_view
+            .as_deref()
+            .map(InventoryView::from_code)
+            .unwrap_or(InventoryView::Icons);
+        self.inventory_detail_open = true;
+
+        self.stop_voice_recording();
+        self.stop_audio_playback();
         self.media_progress = None;
         self.media_pending_id = None;
         self.media_deadline = None;
+
         self.status_data = None;
         self.status_loading = false;
         self.status_error = None;
         self.status_incidents_seen = None;
-        Arc::make_mut(&mut self.worlds).clear();
+        self.status_seq = self.status_seq.wrapping_add(1);
+
+        self.worlds = Arc::new(Vec::new());
         self.worlds_loading = false;
         self.worlds_error = None;
         self.worlds_offset = 0;
         self.worlds_has_more = false;
+        self.worlds_seq = self.worlds_seq.wrapping_add(1);
         self.selected_world = None;
         self.world_preview_open = false;
         self.world_detail_loading = false;
-        self.sessions_list.clear();
-        self.bump_sessions_revision();
+        self.world_detail_seq = self.world_detail_seq.wrapping_add(1);
+        self.sessions_list = Vec::new();
         self.sessions_loading = false;
         self.sessions_error = None;
+        self.sessions_seq = self.sessions_seq.wrapping_add(1);
         self.selected_session = None;
         self.session_detail_loading = false;
+        self.session_detail_seq = self.session_detail_seq.wrapping_add(1);
+        self.bump_sessions_revision();
         self.reset_panorama_state();
+
+        self.discover_items = Arc::new(Vec::new());
+        self.discover_selected = None;
+        self.discover_loading = false;
+        self.discover_error = None;
+        self.discover_seq = self.discover_seq.wrapping_add(1);
+
+        self.mods.stop_watching();
+        self.mods.invalidate_pending();
+        self.mods_map = resonite_mod::ModIndex::new();
+        self.mods_view_cache = None;
+        self.mods_detail_cache = None;
+        self.mods_path_cache = None;
+        self.mods_loaded = false;
+        self.mods_loading = false;
+        self.mods_error = None;
+        self.mods_discovering = false;
+        self.mods_syncing = false;
+        self.mods_folder_dirty = false;
+        self.mods_progress = None;
+        self.mods_cancelling = false;
+        self.mods_batch_updating = false;
+        self.mods_batch_ids = HashSet::new();
+        self.mods_seq = self.mods_seq.wrapping_add(1);
+        self.mods_discover_seq = self.mods_discover_seq.wrapping_add(1);
+        self.mods_sync_seq = self.mods_sync_seq.wrapping_add(1);
+        self.mods_revision = self.mods_revision.wrapping_add(1);
+
+        self.banner = None;
+        self.banner_deadline = None;
+        self.user_menu_open = false;
+        self.note_editing = false;
+        self.note_edit_peer = None;
     }
 
     fn load_cached(&mut self) {
@@ -3474,8 +3683,18 @@ impl Root {
             self.contacts = contacts;
             self.contacts_revision = self.contacts_revision.wrapping_add(1);
             self.rebuild_people_with(meta);
-            self.refresh_threads_from(threads);
+            if self.window_hidden {
+                self.threads_dirty = true;
+            } else {
+                self.refresh_threads_from(threads);
+            }
             self.ensure_contact_selection();
+        }
+        if self.window_hidden {
+            if !events.is_empty() {
+                self.events_dirty = true;
+            }
+            return;
         }
         if self.events.is_empty() {
             self.events = events;
@@ -3494,20 +3713,6 @@ impl Root {
             self.events = merged;
             self.activity_dirty = false;
             self.activity_revision = self.activity_revision.wrapping_add(1);
-        }
-        let avatars: Vec<(String, String)> = self
-            .contacts
-            .iter()
-            .filter_map(|contact| {
-                contact
-                    .profile
-                    .as_ref()
-                    .and_then(|profile| profile.icon_asset_url())
-                    .map(|url| (contact.id.clone(), url))
-            })
-            .collect();
-        for (id, url) in avatars {
-            self.ensure_avatar(&id, &url);
         }
     }
 
@@ -3537,20 +3742,6 @@ impl Root {
                 .map(|person| person.display_name.clone())
                 .unwrap_or_else(|| id.clone());
             self.log_contact_transition(&id, old, new, name, window_active);
-        }
-        let avatars: Vec<(String, String)> = self
-            .contacts
-            .iter()
-            .filter_map(|contact| {
-                contact
-                    .profile
-                    .as_ref()
-                    .and_then(|profile| profile.icon_asset_url())
-                    .map(|url| (contact.id.clone(), url))
-            })
-            .collect();
-        for (id, url) in avatars {
-            self.ensure_avatar(&id, &url);
         }
         self.loaded_once = true;
         self.ensure_contact_selection();
@@ -3630,9 +3821,6 @@ impl Root {
                 .map(|person| person.display_name.clone())
                 .unwrap_or_else(|| id.clone());
             self.log_contact_transition(&id, old, flags, name, window_active);
-        }
-        if let Some(url) = contact.profile.as_ref().and_then(|p| p.icon_asset_url()) {
-            self.ensure_avatar(&id, &url);
         }
         self.loaded_once = true;
         self.ensure_contact_selection();
@@ -3779,9 +3967,6 @@ impl Root {
                 person.display_name = user.display_name().to_string();
                 person.icon_url = user.profile.as_ref().and_then(|p| p.icon_asset_url());
             }
-        }
-        if let Some(url) = user.profile.as_ref().and_then(|p| p.icon_asset_url()) {
-            self.ensure_avatar(&user.id, &url);
         }
         self.people_revision = self.people_revision.wrapping_add(1);
     }
@@ -4130,7 +4315,13 @@ impl Root {
             self.composer = draft;
         }
         self.selected_peer = Some(peer.clone());
-        if changed {
+        if self.page != Page::Chats {
+            let old = self.page;
+            self.clear_page_caches(old);
+            self.evict_media_caches();
+            self.stop_audio_playback();
+            self.stop_voice_recording();
+        } else if changed {
             self.evict_asset_caches();
         }
         self.page = Page::Chats;
@@ -4334,11 +4525,13 @@ impl Root {
         let tx = self.ui_tx.clone();
         if let Some(recorder) = self.voice_recorder.take() {
             let generation = self.data_generation;
+            let token = self.voice_seq;
             let peer_id = self.voice_peer.take().unwrap_or_default();
             std::thread::spawn(move || {
                 let result = recorder.stop();
                 let _ = tx.send_blocking(UiEvent::VoiceClip {
                     generation,
+                    token,
                     peer_id,
                     result,
                 });
@@ -4367,11 +4560,35 @@ impl Root {
     }
 
     pub(crate) fn cancel_voice(&mut self) {
+        self.stop_voice_recording();
+    }
+
+    /// Cancels any pending or active voice recording and invalidates stale
+    /// start/clip completions.
+    pub(crate) fn stop_voice_recording(&mut self) {
+        self.voice_seq = self.voice_seq.wrapping_add(1);
         self.voice_pending = None;
         self.voice_peer = None;
         if let Some(recorder) = self.voice_recorder.take() {
             std::thread::spawn(move || recorder.cancel());
         }
+    }
+
+    /// Stops audio playback, releases the worker and invalidates stale audio
+    /// completions. The worker is respawned lazily on the next play request.
+    pub(crate) fn stop_audio_playback(&mut self) {
+        self.audio_request_seq = self.audio_request_seq.wrapping_add(1);
+        self.audio_latest
+            .store(self.audio_request_seq, Ordering::Relaxed);
+        if let Some(worker) = self.audio.worker.take() {
+            let _ = worker.send(AudioCommand::Stop);
+            let _ = worker.send(AudioCommand::Shutdown);
+        }
+        self.audio = AudioState::default();
+    }
+
+    fn chats_visible(&self) -> bool {
+        !self.window_hidden && self.page == Page::Chats
     }
 
     fn prepare_media_async(
@@ -4401,11 +4618,7 @@ impl Root {
         let machine_id = resonite_api::device_uid(&self.prefs.machine_id);
         let me_id = self.me_id.clone();
         let session_cache = self.session_cache.clone();
-        let store_path = self
-            .store
-            .as_ref()
-            .and_then(|store| store.path())
-            .map(PathBuf::from);
+        let is_image = mime.starts_with("image/");
         let runtime = self.runtime.clone();
         let tx = self.ui_tx.clone();
         self.media_progress = Some(MediaProgressView {
@@ -4414,6 +4627,11 @@ impl Root {
             total: 1,
         });
         runtime.spawn(async move {
+            let decode_permit = if is_image {
+                Some(crate::media::decode_permit().await)
+            } else {
+                None
+            };
             let result =
                 tokio::task::spawn_blocking(move || -> Result<Box<PreparedMedia>, String> {
                     let (upload, kind) = crate::inventory::prepare_message_media(
@@ -4427,7 +4645,8 @@ impl Root {
                     )?;
                     // Show an image immediately from the bytes the user picked;
                     // the source asset is not on the archive yet, so waiting for
-                    // the remote thumbnail would 404 during upload.
+                    // the remote thumbnail would 404 during upload. The preview
+                    // source is not persisted to the account store.
                     let preview = upload
                         .record
                         .image_url()
@@ -4435,12 +4654,13 @@ impl Root {
                         .and_then(|url| {
                             let asset = upload.assets.first()?;
                             let format = crate::media::detect_format(&asset.data, &url)?;
-                            let entry = crate::media::decode_and_store_asset(
+                            let entry = crate::media::decode_and_store_asset_variant(
                                 &url,
                                 format,
                                 &asset.data,
+                                AssetVariant::Original,
                                 &session_cache,
-                                store_path.as_deref(),
+                                None,
                             )?;
                             Some((url, entry))
                         });
@@ -4453,6 +4673,7 @@ impl Root {
                     }))
                 })
                 .await;
+            drop(decode_permit);
             let result = match result {
                 Ok(result) => result,
                 Err(error) => Err(error.to_string()),
@@ -4496,12 +4717,7 @@ impl Root {
             self.asset_image_retries.remove(&url);
             self.asset_image_retry_at.remove(&url);
             if !self.window_hidden {
-                if let Some(dims) = entry.dims {
-                    self.asset_image_dims.insert(url.clone(), dims);
-                }
-                self.asset_images.insert(url.clone(), entry.original);
-                self.asset_covers.insert(url.clone(), entry.cover);
-                self.asset_contains.insert(url.clone(), entry.contain);
+                self.asset_cache.insert(&url, entry);
             }
         }
         let wire_kind = if kind == crate::inventory::MessageMediaKind::Voice {
@@ -4740,14 +4956,6 @@ impl Root {
     }
 
     fn finish_worlds_loaded(&mut self) {
-        let thumbnails: Vec<String> = self
-            .worlds
-            .iter()
-            .filter_map(|record| record.thumbnail_url())
-            .collect();
-        for url in thumbnails {
-            self.ensure_asset_image(&url);
-        }
         if self.selected_world.is_none()
             && self.selected_session.is_none()
             && !self.world_category.is_sessions()
@@ -4909,9 +5117,6 @@ impl Root {
     pub(crate) fn open_world(&mut self, record: Record) {
         self.selected_session = None;
         self.reset_panorama_state();
-        if let Some(url) = record.thumbnail_url() {
-            self.ensure_asset_image(&url);
-        }
         self.selected_world = Some(record.clone());
         self.world_preview_open = true;
         let Some(owner) = record.owner_id.clone() else {
@@ -4932,9 +5137,6 @@ impl Root {
     pub(crate) fn open_session(&mut self, session: Session) {
         self.selected_world = None;
         self.reset_panorama_state();
-        if let Some(url) = session.thumbnail() {
-            self.ensure_asset_image(&url);
-        }
         self.world_preview_open = true;
         let Some(id) = session.session_id.clone().filter(|id| !id.is_empty()) else {
             self.selected_session = Some(session);
@@ -5095,11 +5297,11 @@ impl Root {
             self.panorama_url = Some(url.clone());
             self.panorama_source_pending = true;
         }
-        self.ensure_asset_image(&url);
+        self.ensure_asset_image(&url, AssetVariant::Original);
         if self.panorama_source_loading {
             return;
         }
-        let Some(image) = self.asset_images.get(&url).cloned() else {
+        let Some(image) = self.asset_image(&url, AssetVariant::Original) else {
             return;
         };
         self.start_panorama_source(url, image);
@@ -5282,22 +5484,6 @@ impl Root {
             self.sessions_list = crate::demo::sessions();
             self.bump_sessions_revision();
         }
-        let world_thumbs: Vec<String> = self
-            .worlds
-            .iter()
-            .filter_map(|record| record.thumbnail_url())
-            .collect();
-        for url in world_thumbs {
-            self.ensure_asset_image(&url);
-        }
-        let session_thumbs: Vec<String> = self
-            .sessions_list
-            .iter()
-            .filter_map(|session| session.thumbnail())
-            .collect();
-        for url in session_thumbs {
-            self.ensure_asset_image(&url);
-        }
         if self.world_category.is_sessions() {
             if let Some(session) = self.visible_sessions().first().cloned() {
                 self.open_session(session);
@@ -5390,9 +5576,11 @@ impl Root {
     pub(crate) fn load_inventory(&mut self) {
         self.inventory_loading = true;
         self.inventory_error = None;
+        self.inventory_seq = self.inventory_seq.wrapping_add(1);
+        let seq = self.inventory_seq;
         let path = self.inventory_path.clone();
         let owner = self.inventory_owner.clone();
-        self.net.send(Command::LoadInventory { owner, path });
+        self.net.send(Command::LoadInventory { seq, owner, path });
         if !self.inventory_read_only {
             self.net.send(Command::RefreshStorage);
         }
@@ -5415,9 +5603,11 @@ impl Root {
         self.inventory_revision = self.inventory_revision.wrapping_add(1);
         self.inventory_loading = true;
         self.inventory_error = None;
+        self.inventory_seq = self.inventory_seq.wrapping_add(1);
+        let seq = self.inventory_seq;
         let path = self.inventory_path.clone();
         let owner = self.inventory_owner.clone();
-        self.net.send(Command::LoadInventory { owner, path });
+        self.net.send(Command::LoadInventory { seq, owner, path });
         if !self.inventory_read_only {
             self.net.send(Command::RefreshStorage);
         }
@@ -5529,17 +5719,7 @@ impl Root {
     }
 
     pub(crate) fn select_inventory(&mut self, id: String) {
-        self.inventory_selected = Some(id.clone());
-        if let Some(record) = self
-            .inventory_records
-            .iter()
-            .find(|record| record.id == id)
-            .cloned()
-        {
-            if let Some(url) = record.thumbnail_url() {
-                self.ensure_asset_image(&url);
-            }
-        }
+        self.inventory_selected = Some(id);
     }
 
     pub(crate) fn activate_inventory(&mut self, id: String) {
@@ -5697,10 +5877,12 @@ impl Root {
 
     fn prune_asset_urls(&mut self, urls: &HashSet<String>) {
         for url in urls {
-            self.asset_images.remove(url);
-            self.asset_covers.remove(url);
-            self.asset_contains.remove(url);
-            self.asset_image_dims.remove(url);
+            self.asset_cache.remove_url(url);
+            self.asset_image_pending
+                .retain(|(pending, _)| pending != url);
+            self.asset_image_failed.remove(url);
+            self.asset_image_retries.remove(url);
+            self.asset_image_retry_at.remove(url);
         }
     }
 
@@ -5725,31 +5907,346 @@ impl Root {
     /// cache as they were decoded, so the next render can load them back off
     /// the UI thread without a network request.
     pub(crate) fn evict_media_caches(&mut self) {
-        self.asset_images.clear();
-        self.asset_covers.clear();
-        self.asset_contains.clear();
-        self.asset_image_dims.clear();
-        self.avatars.clear();
-        self.reset_panorama_state();
+        self.evict_asset_caches();
+        self.avatars = crate::media::AvatarCache::new(crate::media::AVATAR_CACHE_BUDGET_BYTES);
+        self.avatar_pending = HashMap::new();
+        self.avatar_failed = HashMap::new();
+        self.avatar_generation = self.avatar_generation.wrapping_add(1);
+        crate::ui::rtf::clear_caches();
     }
 
     pub(crate) fn evict_asset_caches(&mut self) {
-        self.asset_images.clear();
-        self.asset_covers.clear();
-        self.asset_contains.clear();
-        self.asset_image_dims.clear();
+        self.asset_cache = crate::media::AssetCache::new(crate::media::ASSET_CACHE_BUDGET_BYTES);
+        self.asset_image_pending = HashSet::new();
+        self.asset_image_failed = HashSet::new();
+        self.asset_image_retries = HashMap::new();
+        self.asset_image_retry_at = HashMap::new();
+        self.asset_generation = self.asset_generation.wrapping_add(1);
         self.reset_panorama_state();
     }
 
-    pub(crate) fn suspend_media_caches(&mut self) {
-        self.evict_media_caches();
+    pub(crate) fn clear_page_caches(&mut self, page: Page) {
+        match page {
+            Page::Chats => self.clear_chats_caches(),
+            Page::Contacts => self.clear_contacts_caches(),
+            Page::Worlds => self.clear_worlds_caches(),
+            Page::Discover => self.clear_discover_caches(),
+            Page::Inventory => self.clear_inventory_caches(),
+            Page::Activity => self.clear_activity_caches(),
+            Page::Mods => self.clear_mods_caches(),
+            Page::Status => self.clear_status_caches(),
+            Page::Settings => self.clear_settings_caches(),
+        }
     }
 
-    pub(crate) fn ensure_asset_image(&mut self, url: &str) {
+    pub(crate) fn clear_chats_caches(&mut self) {
+        self.thread_messages = Arc::new(ThreadMessages::default());
+        self.thread_view_key = None;
+        self.thread_view_rows = Arc::new(Vec::new());
+        self.fetched_threads = HashSet::new();
+        self.thread_loading = false;
+    }
+
+    pub(crate) fn clear_contacts_caches(&mut self) {
+        self.contact_view_key = None;
+        self.contact_view_rows = Arc::new(Vec::new());
+        self.contact_view_unread = Arc::new(HashMap::new());
+        self.contacts_revision = self.contacts_revision.wrapping_add(1);
+        self.profile_worlds = Vec::new();
+        self.profile_worlds_for = None;
+        self.profile_worlds_loading = false;
+        self.profile_worlds_error = None;
+        self.profile_worlds_seq = self.profile_worlds_seq.wrapping_add(1);
+    }
+
+    pub(crate) fn clear_worlds_caches(&mut self) {
+        self.worlds = Arc::new(Vec::new());
+        self.worlds_loading = false;
+        self.worlds_error = None;
+        self.worlds_offset = 0;
+        self.worlds_has_more = false;
+        self.worlds_seq = self.worlds_seq.wrapping_add(1);
+        self.selected_world = None;
+        self.selected_session = None;
+        self.world_preview_open = false;
+        self.world_detail_loading = false;
+        self.world_detail_seq = self.world_detail_seq.wrapping_add(1);
+        self.sessions = HashMap::new();
+        self.sessions_list = Vec::new();
+        self.sessions_loading = false;
+        self.sessions_error = None;
+        self.sessions_seq = self.sessions_seq.wrapping_add(1);
+        self.session_detail_loading = false;
+        self.session_detail_seq = self.session_detail_seq.wrapping_add(1);
+        self.visible_sessions_cache = None;
+        self.world_session_counts = None;
+        self.world_sessions_cache = None;
+        self.bump_sessions_revision();
+        self.reset_panorama_state();
+    }
+
+    pub(crate) fn clear_discover_caches(&mut self) {
+        self.discover_items = Arc::new(Vec::new());
+        self.discover_selected = None;
+        self.discover_loading = false;
+        self.discover_error = None;
+        self.discover_seq = self.discover_seq.wrapping_add(1);
+    }
+
+    pub(crate) fn clear_inventory_caches(&mut self) {
+        if self.demo && !self.inventory_records.is_empty() {
+            self.spill_demo_inventory();
+        }
+        self.inventory_records = Vec::new();
+        self.inventory_view_records = Arc::new(Vec::new());
+        self.inventory_view_key = None;
+        self.inventory_layout_cache = None;
+        self.inventory_storage = None;
+        self.inventory_selected = None;
+        self.inventory_loading = false;
+        self.inventory_error = None;
+        self.inventory_revision = self.inventory_revision.wrapping_add(1);
+        self.inventory_seq = self.inventory_seq.wrapping_add(1);
+    }
+
+    fn spill_demo_inventory(&self) {
+        let Ok(bytes) = serde_json::to_vec(&self.inventory_records) else {
+            return;
+        };
+        self.session_cache
+            .write_temp("demo-inventory", &self.inventory_path, &bytes);
+    }
+
+    fn restore_demo_inventory(&mut self) {
+        if !self.demo || !self.inventory_records.is_empty() {
+            return;
+        }
+        let Some(bytes) = self
+            .session_cache
+            .read_temp("demo-inventory", &self.inventory_path)
+        else {
+            return;
+        };
+        let Ok(records) = serde_json::from_slice::<Vec<Record>>(&bytes) else {
+            return;
+        };
+        self.inventory_records = records;
+        self.inventory_revision = self.inventory_revision.wrapping_add(1);
+    }
+
+    pub(crate) fn clear_activity_caches(&mut self) {
+        self.events = Vec::new();
+        self.activity_view_cache = None;
+        self.community_events = Arc::new(Vec::new());
+        self.community_events_cache = None;
+        self.community_events_loading = false;
+        self.community_events_error = None;
+        self.community_events_seq = self.community_events_seq.wrapping_add(1);
+        self.activity_dirty = false;
+        self.events_dirty = false;
+        self.activity_revision = self.activity_revision.wrapping_add(1);
+    }
+
+    pub(crate) fn clear_mods_caches(&mut self) {
+        self.mods.stop_watching();
+        self.mods.invalidate_pending();
+        self.mods_map = resonite_mod::ModIndex::new();
+        self.mods_view_cache = None;
+        self.mods_detail_cache = None;
+        self.mods_path_cache = None;
+        self.mods_loaded = false;
+        self.mods_loading = false;
+        self.mods_error = None;
+        self.mods_discovering = false;
+        self.mods_syncing = false;
+        self.mods_seq = self.mods_seq.wrapping_add(1);
+        self.mods_discover_seq = self.mods_discover_seq.wrapping_add(1);
+        self.mods_sync_seq = self.mods_sync_seq.wrapping_add(1);
+        self.mods_revision = self.mods_revision.wrapping_add(1);
+        if !self.mods_operations.is_empty() {
+            self.mods_folder_dirty = true;
+        }
+    }
+
+    pub(crate) fn clear_status_caches(&mut self) {
+        self.status_data = None;
+        self.status_loading = false;
+        self.status_error = None;
+        self.status_seq = self.status_seq.wrapping_add(1);
+    }
+
+    pub(crate) fn clear_settings_caches(&mut self) {}
+
+    /// Drops all heavy in-memory state when the window is hidden or
+    /// minimized, leaving only account identity, contacts, prefs, store and
+    /// notification services alive. Restoring calls [`Self::resume_session`]
+    /// to reload the visible page lazily.
+    pub(crate) fn suspend_session(&mut self) {
+        self.stop_audio_playback();
+        self.stop_voice_recording();
+        self.evict_media_caches();
+        crate::ui::rtf::clear_caches();
+        for page in [
+            Page::Chats,
+            Page::Worlds,
+            Page::Discover,
+            Page::Mods,
+            Page::Status,
+            Page::Inventory,
+            Page::Contacts,
+            Page::Activity,
+            Page::Settings,
+        ] {
+            self.clear_page_caches(page);
+        }
+        self.threads = Vec::new();
+        self.threads_revision = self.threads_revision.wrapping_add(1);
+        self.threads_dirty = true;
+        self.thread_view_key = None;
+        self.thread_view_rows = Arc::new(Vec::new());
+        self.events = Vec::new();
+        self.activity_dirty = false;
+        self.events_dirty = true;
+        self.activity_revision = self.activity_revision.wrapping_add(1);
+        self.activity_view_cache = None;
+        self.community_events = Arc::new(Vec::new());
+        self.community_events_cache = None;
+        self.community_events_loading = false;
+        self.community_events_error = None;
+        self.status_data = None;
+        self.profile_worlds = Vec::new();
+        self.profile_worlds_for = None;
+        self.profile_worlds_loading = false;
+        self.profile_worlds_error = None;
+        self.fetched_threads = HashSet::new();
+        self.sessions = HashMap::new();
+        self.sessions_list = Vec::new();
+        self.visible_sessions_cache = None;
+        self.world_session_counts = None;
+        self.world_sessions_cache = None;
+        self.profile_requested = HashSet::new();
+        self.presence_session_cache = HashMap::new();
+
+        let me_id = self.me_id.clone();
+        let selected_peer = self.selected_peer.clone();
+        let page_contact = self.page_contact.clone();
+        let contact_ids: HashSet<String> = self
+            .contacts
+            .iter()
+            .map(|contact| contact.id.clone())
+            .collect();
+        self.people.retain(|id, person| {
+            person.contact.is_some()
+                || *id == me_id
+                || selected_peer.as_deref() == Some(id.as_str())
+                || page_contact.as_deref() == Some(id.as_str())
+        });
+        self.statuses.retain(|id, _| {
+            contact_ids.contains(id)
+                || *id == me_id
+                || selected_peer.as_deref() == Some(id.as_str())
+                || page_contact.as_deref() == Some(id.as_str())
+        });
+        let status_ids: HashSet<String> = self.statuses.keys().cloned().collect();
+        self.live_statuses.retain(|id| status_ids.contains(id));
+        self.people.shrink_to_fit();
+        self.statuses.shrink_to_fit();
+        self.live_statuses.shrink_to_fit();
+        self.people_revision = self.people_revision.wrapping_add(1);
+    }
+
+    /// Alias kept for existing call sites/tests.
+    pub(crate) fn suspend_media_caches(&mut self) {
+        self.suspend_session();
+    }
+
+    /// Reloads the current page and thread after returning from the background.
+    pub(crate) fn resume_session(&mut self) {
+        if self.window_hidden || self.screen != Screen::Main {
+            return;
+        }
+        if self.threads_dirty {
+            self.refresh_threads();
+        }
+        match self.page {
+            Page::Chats => {
+                self.reload_open_thread_after_enter();
+            }
+            Page::Contacts => self.ensure_contact_selection(),
+            Page::Worlds => {
+                if self.worlds.is_empty()
+                    && self.sessions_list.is_empty()
+                    && !self.worlds_loading
+                    && !self.sessions_loading
+                {
+                    self.reload_worlds();
+                }
+            }
+            Page::Inventory => {
+                if self.inventory_records.is_empty() {
+                    if self.demo {
+                        self.restore_demo_inventory();
+                    } else {
+                        self.load_inventory();
+                    }
+                }
+            }
+            Page::Discover => {
+                if self.discover_items.is_empty() && !self.discover_loading {
+                    self.reload_discover();
+                }
+            }
+            Page::Activity => {
+                self.refresh_events();
+                if self.activity_tab == ActivityTab::Events
+                    && self.community_events.is_empty()
+                    && !self.community_events_loading
+                {
+                    self.load_community_events();
+                }
+            }
+            Page::Mods => {
+                self.mods_path_cache = None;
+                if !self.mods_loaded && !self.mods_loading && !self.mods_discovering {
+                    if self.demo {
+                        self.load_demo_mods();
+                    } else {
+                        self.reload_mods(false);
+                    }
+                }
+            }
+            Page::Status => {
+                if self.status_data.is_none() && !self.status_loading {
+                    self.load_server_status();
+                }
+            }
+            Page::Settings => {}
+        }
+    }
+
+    pub(crate) fn resume_after_background(&mut self) {
+        self.resume_session();
+    }
+
+    pub(crate) fn asset_image(&mut self, url: &str, variant: AssetVariant) -> Option<Bitmap> {
+        self.asset_cache.get(url, variant)
+    }
+
+    pub(crate) fn has_asset_image(&self, url: &str, variant: AssetVariant) -> bool {
+        self.asset_cache.contains(url, variant)
+    }
+
+    pub(crate) fn asset_image_dims(&self, url: &str) -> Option<(u32, u32)> {
+        self.asset_cache.dims(url)
+    }
+
+    pub(crate) fn ensure_asset_image(&mut self, url: &str, variant: AssetVariant) {
         if self.window_hidden
-            || self.asset_images.contains_key(url)
+            || self.asset_cache.contains(url, variant)
             || self.asset_image_failed.contains(url)
-            || self.asset_image_pending.contains(url)
+            || self
+                .asset_image_pending
+                .contains(&(url.to_string(), variant))
         {
             return;
         }
@@ -5765,8 +6262,8 @@ impl Root {
         if self.asset_image_pending.len() >= ASSET_IMAGE_CONCURRENCY {
             return;
         }
-        self.asset_image_pending.insert(url.to_string());
-        let generation = self.data_generation;
+        self.asset_image_pending.insert((url.to_string(), variant));
+        let generation = self.asset_generation;
         let runtime = self.runtime.clone();
         let tx = self.ui_tx.clone();
         let cache = self.session_cache.clone();
@@ -5780,21 +6277,26 @@ impl Root {
             let url_for_cache = url.clone();
             let cache_for_load = cache.clone();
             let store_for_load = store_path.clone();
-            let cached = tokio::task::spawn_blocking(move || {
-                crate::media::load_asset_cached(
-                    &url_for_cache,
-                    &cache_for_load,
-                    store_for_load.as_deref(),
-                )
-            })
-            .await
-            .ok()
-            .flatten();
+            let cached = {
+                let _permit = crate::media::decode_permit().await;
+                tokio::task::spawn_blocking(move || {
+                    crate::media::load_asset_cached_variant(
+                        &url_for_cache,
+                        variant,
+                        &cache_for_load,
+                        store_for_load.as_deref(),
+                    )
+                })
+                .await
+                .ok()
+                .flatten()
+            };
             if let Some(entry) = cached {
                 let _ = tx
                     .send(UiEvent::AssetImage {
                         generation,
                         url,
+                        variant,
                         entry,
                     })
                     .await;
@@ -5806,36 +6308,53 @@ impl Root {
                     let cache_for_decode = cache.clone();
                     let store_for_decode = store_path.clone();
                     let format = format.to_string();
-                    let decoded = tokio::task::spawn_blocking(move || {
-                        crate::media::decode_and_store_asset(
-                            &url_for_decode,
-                            &format,
-                            &bytes,
-                            &cache_for_decode,
-                            store_for_decode.as_deref(),
-                        )
-                    })
-                    .await
-                    .ok()
-                    .flatten();
+                    let decoded = {
+                        let _permit = crate::media::decode_permit().await;
+                        tokio::task::spawn_blocking(move || {
+                            crate::media::decode_and_store_asset_variant(
+                                &url_for_decode,
+                                &format,
+                                &bytes,
+                                variant,
+                                &cache_for_decode,
+                                store_for_decode.as_deref(),
+                            )
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    };
                     match decoded {
                         Some(entry) => {
                             let _ = tx
                                 .send(UiEvent::AssetImage {
                                     generation,
                                     url,
+                                    variant,
                                     entry,
                                 })
                                 .await;
                         }
                         None => {
                             tracing::debug!(%url, "asset image could not be decoded");
-                            let _ = tx.send(UiEvent::AssetImageFailed { generation, url }).await;
+                            let _ = tx
+                                .send(UiEvent::AssetImageFailed {
+                                    generation,
+                                    url,
+                                    variant,
+                                })
+                                .await;
                         }
                     }
                 }
                 None => {
-                    let _ = tx.send(UiEvent::AssetImageFailed { generation, url }).await;
+                    let _ = tx
+                        .send(UiEvent::AssetImageFailed {
+                            generation,
+                            url,
+                            variant,
+                        })
+                        .await;
                 }
             }
         });
@@ -6225,18 +6744,22 @@ impl Root {
 
     pub(crate) fn ensure_avatar(&mut self, user_id: &str, url: &str) {
         if self.window_hidden
-            || self.avatars.contains_key(user_id)
-            || self.avatar_pending.contains(user_id)
+            || self.avatars.matches(user_id, url)
+            || self.avatar_pending.get(user_id).map(String::as_str) == Some(url)
             || self
                 .avatar_failed
                 .get(user_id)
                 .is_some_and(|failed| failed == url)
-            || self.avatar_pending.len() >= AVATAR_CONCURRENCY
         {
             return;
         }
-        self.avatar_pending.insert(user_id.to_string());
-        let generation = self.data_generation;
+        let replaces_pending = self.avatar_pending.contains_key(user_id);
+        if !replaces_pending && self.avatar_pending.len() >= AVATAR_CONCURRENCY {
+            return;
+        }
+        self.avatar_pending
+            .insert(user_id.to_string(), url.to_string());
+        let generation = self.avatar_generation;
         let runtime = self.runtime.clone();
         let tx = self.ui_tx.clone();
         let cache = self.session_cache.clone();
@@ -6252,17 +6775,20 @@ impl Root {
             let url_for_cache = url.clone();
             let cache_for_load = cache.clone();
             let store_for_load = store_path.clone();
-            let cached = tokio::task::spawn_blocking(move || {
-                crate::media::load_avatar_cached(
-                    &user_for_cache,
-                    &url_for_cache,
-                    &cache_for_load,
-                    store_for_load.as_deref(),
-                )
-            })
-            .await
-            .ok()
-            .flatten();
+            let cached = {
+                let _permit = crate::media::decode_permit().await;
+                tokio::task::spawn_blocking(move || {
+                    crate::media::load_avatar_cached(
+                        &user_for_cache,
+                        &url_for_cache,
+                        &cache_for_load,
+                        store_for_load.as_deref(),
+                    )
+                })
+                .await
+                .ok()
+                .flatten()
+            };
             if let Some(image) = cached {
                 let _ = tx
                     .send(UiEvent::Avatar {
@@ -6281,19 +6807,22 @@ impl Root {
                     let cache_for_decode = cache.clone();
                     let store_for_decode = store_path.clone();
                     let format = format.to_string();
-                    let decoded = tokio::task::spawn_blocking(move || {
-                        crate::media::decode_and_store_avatar(
-                            &user_for_decode,
-                            &url_for_decode,
-                            &format,
-                            &bytes,
-                            &cache_for_decode,
-                            store_for_decode.as_deref(),
-                        )
-                    })
-                    .await
-                    .ok()
-                    .flatten();
+                    let decoded = {
+                        let _permit = crate::media::decode_permit().await;
+                        tokio::task::spawn_blocking(move || {
+                            crate::media::decode_and_store_avatar(
+                                &user_for_decode,
+                                &url_for_decode,
+                                &format,
+                                &bytes,
+                                &cache_for_decode,
+                                store_for_decode.as_deref(),
+                            )
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    };
                     let _ = tx
                         .send(UiEvent::Avatar {
                             generation,
@@ -6416,16 +6945,31 @@ impl Root {
             store.log_event_row(kind, user_id, &detail, Some(key), json.as_deref())
         });
         if let Some(row) = row {
-            let position = self.events.partition_point(|existing| {
-                existing.at > row.at || (existing.at == row.at && existing.id > row.id)
-            });
-            self.events.insert(position, row);
-            self.events.truncate(200);
-            self.activity_dirty = true;
+            let visible = !self.window_hidden
+                && self.page == Page::Activity
+                && self.activity_tab == ActivityTab::Feed;
+            if visible {
+                let position = self.events.partition_point(|existing| {
+                    existing.at > row.at || (existing.at == row.at && existing.id > row.id)
+                });
+                self.events.insert(position, row);
+                self.events.truncate(200);
+                self.activity_dirty = true;
+            } else {
+                self.events_dirty = true;
+            }
         }
     }
 
     pub(crate) fn set_activity_tab(&mut self, tab: ActivityTab) {
+        let changed = self.activity_tab != tab;
+        if changed {
+            self.community_events = Arc::new(Vec::new());
+            self.community_events_cache = None;
+            self.community_events_loading = false;
+            self.community_events_error = None;
+            self.community_events_seq = self.community_events_seq.wrapping_add(1);
+        }
         self.activity_tab = tab;
         self.prefs.activity_tab = Some(tab.code().to_string());
         self.prefs.save();
@@ -6435,21 +6979,30 @@ impl Root {
     }
 
     pub(crate) fn load_community_events(&mut self) {
+        if self.community_events_loading {
+            return;
+        }
+        self.community_events_seq = self.community_events_seq.wrapping_add(1);
+        let seq = self.community_events_seq;
         if self.demo {
             self.community_events = Arc::new(crate::demo::community_events());
             self.community_events_loading = false;
             self.community_events_error = None;
             return;
         }
-        if self.community_events_loading {
-            return;
-        }
+        let generation = self.data_generation;
         self.community_events_loading = true;
         self.community_events_error = None;
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let result = crate::events::fetch().await;
-            let _ = tx.send(UiEvent::Events(result)).await;
+            let _ = tx
+                .send(UiEvent::Events {
+                    seq,
+                    generation,
+                    result,
+                })
+                .await;
         });
     }
 
@@ -6468,10 +7021,15 @@ impl Root {
     }
 
     pub(crate) fn refresh_events(&mut self) {
+        if self.window_hidden {
+            self.events_dirty = true;
+            return;
+        }
         let events = self.store.as_ref().map(|store| store.events(200));
         if let Some(events) = events {
             self.events = events;
             self.activity_dirty = false;
+            self.events_dirty = false;
             self.activity_revision = self.activity_revision.wrapping_add(1);
         }
     }
@@ -6533,27 +7091,51 @@ impl Root {
         }
     }
 
+    fn reload_open_thread_after_enter(&mut self) {
+        let Some(peer) = self.selected_peer.clone() else {
+            self.thread_messages = Arc::new(ThreadMessages::default());
+            self.thread_loading = false;
+            return;
+        };
+        self.reload_thread();
+        let needs_fetch = !self.fetched_threads.contains(&peer);
+        self.thread_loading = needs_fetch && !self.demo && self.thread_messages.messages.is_empty();
+        if needs_fetch {
+            self.fetched_threads.insert(peer.clone());
+            self.net.send(Command::LoadThread {
+                peer_id: peer.clone(),
+            });
+        }
+        if !self.window_hidden
+            && self
+                .people
+                .get(&peer)
+                .is_some_and(|person| person.contact.is_none() && person.username == peer)
+        {
+            self.request_profile(&peer);
+        }
+        if self.mark_selected_read() {
+            self.refresh_threads();
+        }
+    }
+
     pub(crate) fn set_page(&mut self, page: Page) {
         if self.page == Page::Settings && page != Page::Settings {
             self.flush_game_options();
         }
         if self.page != page {
-            self.clear_person_editors();
+            let old = self.page;
+            self.clear_page_caches(old);
             self.evict_media_caches();
-            if self.page == Page::Mods {
-                // The snapshot duplicates the loaded mod manifest; release it
-                // when the Mods page is no longer visible.
-                self.mods_view_cache = None;
-                self.mods_detail_cache = None;
-            }
+            self.stop_audio_playback();
+            self.stop_voice_recording();
+            self.clear_person_editors();
         }
         self.page = page;
         if page == Page::Contacts {
             self.ensure_contact_selection();
         } else if page == Page::Chats {
-            if self.mark_selected_read() {
-                self.refresh_threads();
-            }
+            self.reload_open_thread_after_enter();
         }
         self.user_menu_open = false;
         self.prefs.last_page = Some(
@@ -6577,11 +7159,22 @@ impl Root {
                 self.load_community_events();
             }
         }
-        if page == Page::Inventory && !self.demo {
-            self.load_inventory();
+        if page == Page::Inventory {
+            if self.demo {
+                self.restore_demo_inventory();
+            } else {
+                self.load_inventory();
+            }
         }
-        if page == Page::Worlds && self.worlds.is_empty() && !self.worlds_loading {
-            self.reload_worlds();
+        if page == Page::Worlds && !self.worlds_loading && !self.sessions_loading {
+            let empty = if self.world_category.is_sessions() {
+                self.sessions_list.is_empty()
+            } else {
+                self.worlds.is_empty()
+            };
+            if empty {
+                self.reload_worlds();
+            }
         }
         if page == Page::Discover && self.discover_items.is_empty() && !self.discover_loading {
             self.reload_discover();
@@ -6736,19 +7329,12 @@ impl Root {
             }
             self.discover_items = Arc::new(items);
             self.discover_loading = false;
-            if self.page == Page::Discover {
-                let items = self.discover_items.clone();
-                for item in items.iter() {
-                    if let Some(url) = item.thumbnail.as_deref() {
-                        self.ensure_asset_image(url);
-                    }
-                }
-            }
             return;
         }
 
         self.discover_seq += 1;
         let seq = self.discover_seq;
+        let generation = self.data_generation;
         let source = self.discover_source;
         let category = self.discover_category;
         let language = self.l10n.language();
@@ -6756,17 +7342,20 @@ impl Root {
         self.discover_loading = true;
         self.runtime.spawn(async move {
             let result = crate::discover::load(query, source, category, language).await;
-            let _ = tx.send(UiEvent::Discover { seq, result }).await;
+            let _ = tx
+                .send(UiEvent::Discover {
+                    seq,
+                    generation,
+                    result,
+                })
+                .await;
         });
     }
 
     pub(crate) fn select_discover(&mut self, key: String) {
         let items = self.discover_items.clone();
-        let Some(item) = items.iter().find(|item| item.matches_key(&key)) else {
+        if !items.iter().any(|item| item.matches_key(&key)) {
             return;
-        };
-        if let Some(url) = item.thumbnail.as_deref() {
-            self.ensure_asset_image(url);
         }
         self.discover_selected = Some(key);
     }
@@ -7153,6 +7742,7 @@ impl Root {
         if self.demo {
             return;
         }
+        let window_active = window_active && !self.window_hidden;
         let prefs = &self.prefs.notifications;
         if !prefs.allows(kind) {
             return;
@@ -7182,6 +7772,7 @@ impl Root {
         if self.demo {
             return;
         }
+        let window_active = window_active && !self.window_hidden;
         let prefs = &self.prefs.notifications;
         if !prefs.allows(kind) {
             return;
@@ -7266,10 +7857,14 @@ impl Root {
             }
         }
         self.thread_messages = Arc::new(ThreadMessages::default());
-        self.events.clear();
+        self.thread_view_key = None;
+        self.thread_view_rows = Arc::new(Vec::new());
+        self.events = Vec::new();
+        self.events_dirty = false;
         self.activity_dirty = false;
         self.activity_revision = self.activity_revision.wrapping_add(1);
         self.message_count = None;
+        crate::ui::rtf::clear_caches();
         self.refresh_threads();
         self.notify_info(self.l10n.text("notice-history-cleared"));
         if let Some(path) = store_path {
@@ -7302,8 +7897,14 @@ impl Root {
         self.prefs.clear_auth();
         self.net.send(Command::Logout);
         self.store = None;
+        if !self.me_id.is_empty() {
+            self.session_cache
+                .clear_namespace(&format!("account:{}", self.me_id));
+        }
+        self.session_cache.clear_private_state();
         self.me_id.clear();
         self.reset_data();
+        crate::ui::rtf::clear_caches();
         self.screen = Screen::Login;
         self.conn = ConnState::Offline;
         self.login_busy = false;
@@ -7325,6 +7926,18 @@ impl Root {
             LoginField::Password
         });
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_session_cache() -> Arc<SessionCache> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let base = std::env::temp_dir().join(format!(
+        "resonitex-state-session-test-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    Arc::new(SessionCache::new_at(&base))
 }
 
 fn notification_text(raw: &str, limit: usize) -> String {
@@ -7402,9 +8015,10 @@ fn audio_worker_thread(
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         } else {
-            match rx.recv() {
+            match rx.recv_timeout(Duration::from_secs(45)) {
                 Ok(command) => Some(command),
-                Err(_) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         };
         match command {
@@ -7446,6 +8060,7 @@ fn audio_worker_thread(
                 }
             }
             Some(AudioCommand::Stop) => active = None,
+            Some(AudioCommand::Shutdown) => break,
             None => {}
         }
     }
@@ -7646,7 +8261,7 @@ mod panorama_state_tests {
             prefs: Prefs::for_demo(),
             demo: true,
             wake: Arc::new(Mutex::new(None)),
-            session_cache: Arc::new(SessionCache::new()),
+            session_cache: test_session_cache(),
         };
         (Root::demo(backend), runtime)
     }
@@ -7749,7 +8364,7 @@ mod inventory_navigation_tests {
             prefs: Prefs::for_demo(),
             demo: true,
             wake: Arc::new(Mutex::new(None)),
-            session_cache: Arc::new(SessionCache::new()),
+            session_cache: test_session_cache(),
         };
         (Root::demo(backend), runtime)
     }
@@ -7913,7 +8528,7 @@ mod demo_isolation_tests {
             prefs: Prefs::for_demo(),
             demo: true,
             wake: Arc::new(Mutex::new(None)),
-            session_cache: Arc::new(SessionCache::new()),
+            session_cache: test_session_cache(),
         };
         (Root::demo(backend), runtime)
     }
@@ -7981,7 +8596,7 @@ mod cpui_harness_tests {
             prefs: Prefs::for_demo(),
             demo: true,
             wake: Arc::new(Mutex::new(None)),
-            session_cache: Arc::new(SessionCache::new()),
+            session_cache: test_session_cache(),
         };
         let mut root = Root::demo(backend);
         root.l10n = Localizer::new(Language::En);
@@ -8228,21 +8843,22 @@ mod cpui_harness_tests {
         };
         harness.app.discover_items = Arc::new(vec![item]);
         harness.app.discover_selected = Some("U-1/R-1".into());
-        harness.app.asset_images.clear();
-        harness.app.asset_covers.clear();
-        harness.app.asset_contains.clear();
-        harness.app.asset_image_dims.clear();
+        harness.app.asset_cache =
+            crate::media::AssetCache::new(crate::media::ASSET_CACHE_BUDGET_BYTES);
         harness.app.asset_image_pending.clear();
         harness.app.asset_image_failed.clear();
         harness.app.asset_image_retries.clear();
         harness.app.asset_image_retry_at.clear();
         harness.frame();
         assert!(
-            harness.app.asset_image_pending.contains(&url)
-                || harness.app.asset_images.contains_key(&url)
+            harness
+                .app
+                .asset_image_pending
+                .contains(&(url.clone(), AssetVariant::Contain))
+                || harness.app.has_asset_image(&url, AssetVariant::Contain)
                 || harness.app.asset_image_retries.contains_key(&url)
                 || harness.app.asset_image_failed.contains(&url),
-            "compact detail must request its thumbnail"
+            "compact detail must request its Contain thumbnail"
         );
     }
 
@@ -8329,6 +8945,253 @@ mod cpui_harness_tests {
             "warning should name the invalid path"
         );
     }
+
+    fn variant_harness(
+        setup: Setup,
+        page: Page,
+        _tab: Option<SettingsTab>,
+    ) -> (Harness<Root>, tokio::runtime::Runtime) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let (raw_tx, raw_rx) = async_channel::unbounded::<UiEvent>();
+        let mods = ModsHandle::new(handle.clone(), raw_tx.clone(), true);
+        let backend = Backend {
+            runtime: handle,
+            net: Net::offline(),
+            mods,
+            tx: raw_tx,
+            rx: Some(raw_rx),
+            prefs: Prefs::for_demo(),
+            demo: true,
+            wake: Arc::new(Mutex::new(None)),
+            session_cache: test_session_cache(),
+        };
+        let mut root = Root::demo(backend);
+        root.l10n = Localizer::new(Language::En);
+        root.start();
+        root.page = page;
+        (Harness::with(setup, root), runtime)
+    }
+
+    #[test]
+    fn visible_cards_request_only_their_page_variants() {
+        fn clear_assets(root: &mut Root) {
+            root.asset_cache =
+                crate::media::AssetCache::new(crate::media::ASSET_CACHE_BUDGET_BYTES);
+            root.asset_image_pending.clear();
+            root.asset_image_failed.clear();
+            root.asset_image_retries.clear();
+            root.asset_image_retry_at.clear();
+        }
+        fn object_record(id: &str, url: &str) -> Record {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "ownerId": "U-Demo",
+                "name": id,
+                "recordType": "object",
+                "thumbnailUri": url,
+            }))
+            .expect("record")
+        }
+        fn world_record(id: &str, url: &str) -> Record {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "ownerId": "U-Demo",
+                "name": id,
+                "recordType": "world",
+                "thumbnailUri": url,
+            }))
+            .expect("world")
+        }
+        fn session_record(id: &str, url: &str) -> Session {
+            serde_json::from_value(serde_json::json!({
+                "sessionId": id,
+                "name": id,
+                "hostUserId": "U-host",
+                "hostUsername": "Host",
+                "hasEnded": false,
+                "isValid": true,
+                "thumbnailUrl": url,
+            }))
+            .expect("session")
+        }
+
+        // Discover cards and detail request Contain.
+        let (mut harness, _rt) =
+            variant_harness(Setup::new().size(1280.0, 900.0), Page::Discover, None);
+        let discover_url = "https://example.invalid/discover.png".to_string();
+        harness.app.discover_items = Arc::new(vec![DiscoverItem {
+            owner_id: "U-1".into(),
+            record_id: Some("R-1".into()),
+            title: "Item".into(),
+            thumbnail: Some(discover_url.clone()),
+            ..Default::default()
+        }]);
+        harness.app.discover_selected = None;
+        clear_assets(&mut harness.app);
+        harness.frame();
+        assert!(
+            harness
+                .app
+                .asset_image_pending
+                .contains(&(discover_url.clone(), AssetVariant::Contain))
+        );
+        assert!(
+            !harness
+                .app
+                .asset_image_pending
+                .contains(&(discover_url.clone(), AssetVariant::Original))
+        );
+        assert!(
+            !harness
+                .app
+                .asset_image_pending
+                .contains(&(discover_url.clone(), AssetVariant::Cover))
+        );
+
+        // Inventory grid requests Contain; the record panel requests Original.
+        let (mut harness, _rt) =
+            variant_harness(Setup::new().size(1280.0, 900.0), Page::Inventory, None);
+        let inv_url = "https://example.invalid/inventory.png".to_string();
+        harness.app.inventory_records = vec![object_record("R-inv", &inv_url)];
+        harness.app.inventory_selected = None;
+        harness.app.inventory_view_key = None;
+        harness.app.inventory_revision = harness.app.inventory_revision.wrapping_add(1);
+        clear_assets(&mut harness.app);
+        harness.frame();
+        assert!(
+            harness
+                .app
+                .asset_image_pending
+                .contains(&(inv_url.clone(), AssetVariant::Contain))
+        );
+        assert!(
+            !harness
+                .app
+                .asset_image_pending
+                .contains(&(inv_url.clone(), AssetVariant::Original))
+        );
+        harness.app.inventory_selected = Some("R-inv".into());
+        clear_assets(&mut harness.app);
+        harness.frame();
+        assert!(
+            harness
+                .app
+                .asset_image_pending
+                .contains(&(inv_url.clone(), AssetVariant::Original))
+        );
+
+        // Worlds and session cards request Cover.
+        let (mut harness, _rt) =
+            variant_harness(Setup::new().size(1280.0, 900.0), Page::Worlds, None);
+        let world_url = "https://example.invalid/world.png".to_string();
+        harness.app.worlds = Arc::new(vec![world_record("R-world", &world_url)]);
+        harness.app.world_category = WorldCategory::All;
+        harness.app.selected_world = None;
+        harness.app.selected_session = None;
+        harness.app.world_preview_open = false;
+        harness.frame();
+        clear_assets(&mut harness.app);
+        harness.frame();
+        assert!(
+            harness
+                .app
+                .asset_image_pending
+                .contains(&(world_url.clone(), AssetVariant::Cover))
+        );
+        assert!(
+            !harness
+                .app
+                .asset_image_pending
+                .contains(&(world_url.clone(), AssetVariant::Contain))
+        );
+
+        let (mut harness, _rt) =
+            variant_harness(Setup::new().size(1280.0, 900.0), Page::Worlds, None);
+        let session_url = "https://example.invalid/session.png".to_string();
+        harness.app.world_category = WorldCategory::ActiveSessions;
+        harness.app.sessions_list = vec![session_record("S-1", &session_url)];
+        harness.app.selected_world = None;
+        harness.app.selected_session = None;
+        harness.app.world_preview_open = false;
+        harness.app.visible_sessions_cache = None;
+        harness.frame();
+        clear_assets(&mut harness.app);
+        harness.frame();
+        assert!(
+            harness
+                .app
+                .asset_image_pending
+                .contains(&(session_url.clone(), AssetVariant::Cover))
+        );
+
+        // Activity event cards request Cover.
+        let (mut harness, _rt) =
+            variant_harness(Setup::new().size(1280.0, 1600.0), Page::Activity, None);
+        let event_url = "https://example.invalid/event.png".to_string();
+        let event: CommunityEvent = serde_json::from_value(serde_json::json!({
+            "id": "E-1",
+            "name": "Party",
+            "description": "Hello",
+            "community_name": "Resonite",
+            "session_image": event_url,
+            "start_time": "2030-01-02T15:30:00Z",
+            "end_time": "2030-01-02T17:00:00Z"
+        }))
+        .expect("event");
+        harness.app.page = Page::Activity;
+        harness.app.activity_tab = ActivityTab::Events;
+        harness.app.community_events = Arc::new(vec![event]);
+        harness.app.community_events_cache = None;
+        clear_assets(&mut harness.app);
+        harness.frame();
+        assert!(
+            harness
+                .app
+                .asset_image_pending
+                .contains(&(event_url.clone(), AssetVariant::Cover))
+        );
+        assert!(
+            !harness
+                .app
+                .asset_image_pending
+                .contains(&(event_url.clone(), AssetVariant::Original))
+        );
+
+        // Chat object bubbles request Original.
+        let (mut harness, _rt) =
+            variant_harness(Setup::new().size(1280.0, 900.0), Page::Chats, None);
+        let chat_url = "https://example.invalid/object.png".to_string();
+        let body = serde_json::to_string(&object_record("R-chat", &chat_url)).unwrap();
+        harness.app.selected_peer = Some("U-DemoMori".into());
+        harness.app.detail_open = true;
+        harness.app.thread_messages = Arc::new(ThreadMessages::new(vec![StoredMessage {
+            id: "MSG-object".into(),
+            sender_id: "U-DemoMori".into(),
+            kind: "Object".into(),
+            body,
+            sent_at: Utc::now(),
+            read_at: None,
+            delivery: Delivery::Sent,
+        }]));
+        clear_assets(&mut harness.app);
+        harness.frame();
+        assert!(
+            harness
+                .app
+                .asset_image_pending
+                .contains(&(chat_url.clone(), AssetVariant::Original))
+        );
+        assert!(
+            !harness
+                .app
+                .asset_image_pending
+                .contains(&(chat_url.clone(), AssetVariant::Contain))
+        );
+    }
 }
 
 #[cfg(test)]
@@ -8355,7 +9218,7 @@ mod view_scope_tests {
             prefs: Prefs::for_demo(),
             demo: true,
             wake: Arc::new(Mutex::new(None)),
-            session_cache: Arc::new(SessionCache::new()),
+            session_cache: test_session_cache(),
         };
         (Root::demo(backend), runtime)
     }
@@ -8741,7 +9604,7 @@ mod game_save_tests {
             prefs: Prefs::for_demo(),
             demo: true,
             wake: Arc::new(Mutex::new(None)),
-            session_cache: Arc::new(SessionCache::new()),
+            session_cache: test_session_cache(),
         };
         (Root::demo(backend), runtime)
     }
@@ -8908,7 +9771,7 @@ mod discover_asset_tests {
             prefs: Prefs::for_demo(),
             demo: true,
             wake: Arc::new(Mutex::new(None)),
-            session_cache: Arc::new(SessionCache::new()),
+            session_cache: test_session_cache(),
         };
         (Root::demo(backend), runtime)
     }
@@ -8927,13 +9790,21 @@ mod discover_asset_tests {
         Bitmap::from_rgba(2, 2, vec![128; 16]).unwrap()
     }
 
-    fn asset_entry() -> AssetEntry {
-        let bitmap = bitmap();
-        AssetEntry {
-            original: bitmap.clone(),
-            cover: bitmap.clone(),
-            contain: bitmap,
+    fn asset_entry(variant: AssetVariant) -> crate::media::AssetVariantEntry {
+        crate::media::AssetVariantEntry {
+            bitmap: bitmap(),
             dims: Some((2, 2)),
+            variant,
+        }
+    }
+
+    fn insert_all_variants(root: &mut Root, url: &str) {
+        for variant in [
+            AssetVariant::Original,
+            AssetVariant::Cover,
+            AssetVariant::Contain,
+        ] {
+            root.asset_cache.insert(url, asset_entry(variant));
         }
     }
 
@@ -8946,20 +9817,19 @@ mod discover_asset_tests {
         let other_url = "https://example.invalid/other.png".to_string();
         root.discover_items = Arc::new(vec![thumbnail_item("U-1", "R-1", &previous_url)]);
         for url in [&previous_url, &other_url] {
-            root.asset_images.insert(url.clone(), bitmap());
-            root.asset_covers.insert(url.clone(), bitmap());
-            root.asset_contains.insert(url.clone(), bitmap());
-            root.asset_image_dims.insert(url.clone(), (2, 2));
+            insert_all_variants(&mut root, url);
         }
         root.reload_discover();
-        assert!(!root.asset_images.contains_key(&previous_url));
-        assert!(!root.asset_covers.contains_key(&previous_url));
-        assert!(!root.asset_contains.contains_key(&previous_url));
-        assert!(!root.asset_image_dims.contains_key(&previous_url));
-        assert!(root.asset_images.contains_key(&other_url));
-        assert!(root.asset_covers.contains_key(&other_url));
-        assert!(root.asset_contains.contains_key(&other_url));
-        assert!(root.asset_image_dims.contains_key(&other_url));
+        for variant in [
+            AssetVariant::Original,
+            AssetVariant::Cover,
+            AssetVariant::Contain,
+        ] {
+            assert!(!root.has_asset_image(&previous_url, variant));
+            assert!(root.has_asset_image(&other_url, variant));
+        }
+        assert!(root.asset_image_dims(&previous_url).is_none());
+        assert_eq!(root.asset_image_dims(&other_url), Some((2, 2)));
         assert!(!root.discover_items.is_empty());
     }
 
@@ -8970,96 +9840,176 @@ mod discover_asset_tests {
         let current_url = "https://example.invalid/current.png".to_string();
         let stale_url = "https://example.invalid/stale.png".to_string();
         root.discover_items = Arc::new(vec![thumbnail_item("U-1", "R-1", &current_url)]);
-        root.asset_image_pending.insert(stale_url.clone());
+
+        // Old generation results must not touch a newly-pending request.
+        let old_generation = root.asset_generation.wrapping_sub(1);
+        root.asset_image_pending
+            .insert((current_url.clone(), AssetVariant::Original));
+        root.asset_image_failed.insert(current_url.clone());
+        root.asset_image_retries.insert(current_url.clone(), 1);
+        root.on_ui_event(UiEvent::AssetImage {
+            generation: old_generation,
+            url: current_url.clone(),
+            variant: AssetVariant::Original,
+            entry: asset_entry(AssetVariant::Original),
+        });
+        assert!(
+            root.asset_image_pending
+                .contains(&(current_url.clone(), AssetVariant::Original))
+        );
+        assert!(root.asset_image_failed.contains(&current_url));
+        assert!(!root.has_asset_image(&current_url, AssetVariant::Original));
+
+        root.asset_image_pending
+            .insert((stale_url.clone(), AssetVariant::Original));
         root.asset_image_retries.insert(stale_url.clone(), 2);
         root.asset_image_retry_at
             .insert(stale_url.clone(), Instant::now());
         root.asset_image_failed.insert(stale_url.clone());
         root.on_ui_event(UiEvent::AssetImage {
-            generation: root.data_generation,
+            generation: root.asset_generation,
             url: stale_url.clone(),
-            entry: asset_entry(),
+            variant: AssetVariant::Original,
+            entry: asset_entry(AssetVariant::Original),
         });
-        assert!(!root.asset_image_pending.contains(&stale_url));
+        assert!(
+            !root
+                .asset_image_pending
+                .contains(&(stale_url.clone(), AssetVariant::Original))
+        );
         assert!(!root.asset_image_retries.contains_key(&stale_url));
         assert!(!root.asset_image_retry_at.contains_key(&stale_url));
         assert!(!root.asset_image_failed.contains(&stale_url));
-        assert!(!root.asset_images.contains_key(&stale_url));
-        assert!(!root.asset_covers.contains_key(&stale_url));
-        assert!(!root.asset_contains.contains_key(&stale_url));
-        assert!(!root.asset_image_dims.contains_key(&stale_url));
+        assert!(!root.has_asset_image(&stale_url, AssetVariant::Original));
 
-        root.asset_image_pending.insert(current_url.clone());
+        root.asset_image_pending
+            .insert((current_url.clone(), AssetVariant::Original));
         root.asset_image_retries.insert(current_url.clone(), 1);
         root.asset_image_retry_at
             .insert(current_url.clone(), Instant::now());
         root.asset_image_failed.insert(current_url.clone());
         root.on_ui_event(UiEvent::AssetImage {
-            generation: root.data_generation,
+            generation: root.asset_generation,
             url: current_url.clone(),
-            entry: asset_entry(),
+            variant: AssetVariant::Original,
+            entry: asset_entry(AssetVariant::Original),
         });
-        assert!(!root.asset_image_pending.contains(&current_url));
+        assert!(
+            !root
+                .asset_image_pending
+                .contains(&(current_url.clone(), AssetVariant::Original))
+        );
         assert!(!root.asset_image_retries.contains_key(&current_url));
         assert!(!root.asset_image_retry_at.contains_key(&current_url));
         assert!(!root.asset_image_failed.contains(&current_url));
-        assert!(root.asset_images.contains_key(&current_url));
-        assert!(root.asset_covers.contains_key(&current_url));
-        assert!(root.asset_contains.contains_key(&current_url));
-        assert_eq!(root.asset_image_dims.get(&current_url), Some(&(2, 2)));
+        assert!(root.has_asset_image(&current_url, AssetVariant::Original));
+        assert_eq!(root.asset_image_dims(&current_url), Some((2, 2)));
 
-        root.asset_image_pending.insert(stale_url.clone());
+        root.asset_image_pending
+            .insert((stale_url.clone(), AssetVariant::Cover));
         root.on_ui_event(UiEvent::AssetImageFailed {
-            generation: root.data_generation,
+            generation: root.asset_generation,
             url: stale_url.clone(),
+            variant: AssetVariant::Cover,
         });
-        assert!(!root.asset_image_pending.contains(&stale_url));
+        assert!(
+            !root
+                .asset_image_pending
+                .contains(&(stale_url.clone(), AssetVariant::Cover))
+        );
         assert!(!root.asset_image_retries.contains_key(&stale_url));
         assert!(!root.asset_image_retry_at.contains_key(&stale_url));
-        assert!(!root.asset_image_failed.contains(&stale_url));
 
         root.window_hidden = true;
-        root.asset_images.remove(&current_url);
-        root.asset_covers.remove(&current_url);
-        root.asset_contains.remove(&current_url);
-        root.asset_image_dims.remove(&current_url);
-        root.asset_image_pending.insert(current_url.clone());
+        root.asset_cache.remove_url(&current_url);
+        root.asset_image_pending
+            .insert((current_url.clone(), AssetVariant::Contain));
         root.asset_image_failed.insert(current_url.clone());
         root.asset_image_retries.insert(current_url.clone(), 1);
         root.asset_image_retry_at
             .insert(current_url.clone(), Instant::now());
         root.on_ui_event(UiEvent::AssetImage {
-            generation: root.data_generation,
+            generation: root.asset_generation,
             url: current_url.clone(),
-            entry: asset_entry(),
+            variant: AssetVariant::Contain,
+            entry: asset_entry(AssetVariant::Contain),
         });
-        assert!(!root.asset_image_pending.contains(&current_url));
+        assert!(
+            !root
+                .asset_image_pending
+                .contains(&(current_url.clone(), AssetVariant::Contain))
+        );
         assert!(!root.asset_image_failed.contains(&current_url));
         assert!(!root.asset_image_retries.contains_key(&current_url));
         assert!(!root.asset_image_retry_at.contains_key(&current_url));
-        assert!(!root.asset_images.contains_key(&current_url));
-        assert!(!root.asset_contains.contains_key(&current_url));
+        assert!(!root.has_asset_image(&current_url, AssetVariant::Original));
+        assert!(!root.has_asset_image(&current_url, AssetVariant::Contain));
     }
 
     #[test]
-    fn discover_results_prefetch_only_while_on_discover_page() {
+    fn discover_results_are_dropped_off_page_hidden_and_never_prefetch() {
         let (mut root, _runtime) = demo_root();
         let url = "https://example.invalid/prefetch.png".to_string();
         let items = vec![thumbnail_item("U-1", "R-1", &url)];
         root.discover_seq = 7;
+        let generation = root.data_generation;
         root.page = Page::Chats;
+        root.discover_loading = true;
         root.on_ui_event(UiEvent::Discover {
             seq: 7,
+            generation,
+            result: Ok(items.clone()),
+        });
+        assert!(root.discover_items.is_empty());
+        assert!(!root.discover_loading);
+        assert!(root.asset_image_pending.is_empty());
+
+        root.page = Page::Discover;
+        root.discover_loading = true;
+        root.on_ui_event(UiEvent::Discover {
+            seq: 7,
+            generation,
             result: Ok(items.clone()),
         });
         assert_eq!(root.discover_items.len(), 1);
-        assert!(!root.asset_image_pending.contains(&url));
-        root.page = Page::Discover;
+        assert!(!root.discover_loading);
+        assert!(
+            root.asset_image_pending.is_empty(),
+            "result handlers must not prefetch unseen thumbnails"
+        );
+
+        root.discover_items = Arc::new(Vec::new());
+        root.discover_seq = 8;
+        root.discover_loading = true;
+        root.window_hidden = true;
         root.on_ui_event(UiEvent::Discover {
-            seq: 7,
+            seq: 8,
+            generation,
+            result: Ok(items.clone()),
+        });
+        assert!(root.discover_items.is_empty());
+        assert!(!root.discover_loading);
+
+        root.window_hidden = false;
+        root.discover_seq = 9;
+        root.discover_loading = true;
+        root.on_ui_event(UiEvent::Discover {
+            seq: 9,
+            generation: generation.wrapping_sub(1),
+            result: Ok(items.clone()),
+        });
+        assert!(
+            root.discover_loading,
+            "stale generation must not reset the newer request's loading flag"
+        );
+        assert!(root.discover_items.is_empty());
+        root.on_ui_event(UiEvent::Discover {
+            seq: 9,
+            generation,
             result: Ok(items),
         });
-        assert!(root.asset_image_pending.contains(&url));
+        assert_eq!(root.discover_items.len(), 1);
+        assert!(!root.discover_loading);
     }
 }
 
@@ -9087,7 +10037,7 @@ mod media_state_tests {
             prefs: Prefs::for_demo(),
             demo: true,
             wake: Arc::new(Mutex::new(None)),
-            session_cache: Arc::new(SessionCache::new()),
+            session_cache: test_session_cache(),
         };
         (Root::demo(backend), runtime)
     }
@@ -9207,6 +10157,7 @@ mod media_state_tests {
     #[test]
     fn inventory_link_failure_clears_inventory_loading() {
         let (mut root, _runtime) = demo_root();
+        root.page = Page::Inventory;
         root.inventory_loading = true;
         root.inventory_error = None;
         root.on_net(net::Event::InventoryFailed {
@@ -9252,7 +10203,7 @@ mod optimization_tests {
             prefs: Prefs::for_demo(),
             demo: true,
             wake: Arc::new(Mutex::new(None)),
-            session_cache: Arc::new(SessionCache::new()),
+            session_cache: test_session_cache(),
         };
         let mut root = Root::demo(backend);
         root.l10n = Localizer::new(Language::En);
@@ -9363,13 +10314,11 @@ mod optimization_tests {
         Bitmap::from_rgba(2, 2, vec![128; 16]).unwrap()
     }
 
-    fn asset_entry() -> AssetEntry {
-        let bitmap = bitmap();
-        AssetEntry {
-            original: bitmap.clone(),
-            cover: bitmap.clone(),
-            contain: bitmap,
+    fn asset_entry(variant: AssetVariant) -> crate::media::AssetVariantEntry {
+        crate::media::AssetVariantEntry {
+            bitmap: bitmap(),
             dims: Some((2, 2)),
+            variant,
         }
     }
 
@@ -9549,53 +10498,66 @@ mod optimization_tests {
         let old_gen = root.data_generation;
         let current_gen = old_gen.wrapping_add(1);
         root.data_generation = current_gen;
+        let old_asset_gen = root.asset_generation;
+        let current_asset_gen = old_asset_gen.wrapping_add(1);
+        root.asset_generation = current_asset_gen;
+        let old_avatar_gen = root.avatar_generation;
+        let current_avatar_gen = old_avatar_gen.wrapping_add(1);
+        root.avatar_generation = current_avatar_gen;
         let bitmap = bitmap();
-        let entry = asset_entry();
+        let entry = asset_entry(AssetVariant::Original);
 
-        root.avatar_pending.insert("U-stale".into());
+        let avatar_url = "https://example.invalid/stale.png";
+        root.avatar_pending
+            .insert("U-stale".into(), avatar_url.into());
         root.on_ui_event(UiEvent::Avatar {
-            generation: old_gen,
+            generation: old_avatar_gen,
             user_id: "U-stale".into(),
-            url: "https://example.invalid/stale.png".into(),
+            url: avatar_url.into(),
             image: Some(bitmap.clone()),
         });
         assert!(root.avatars.is_empty());
-        assert!(root.avatar_pending.contains("U-stale"));
+        assert!(root.avatar_pending.contains_key("U-stale"));
         root.on_ui_event(UiEvent::Avatar {
-            generation: current_gen,
+            generation: current_avatar_gen,
             user_id: "U-stale".into(),
-            url: "https://example.invalid/stale.png".into(),
+            url: avatar_url.into(),
             image: Some(bitmap),
         });
-        assert!(root.avatars.contains_key("U-stale"));
-        assert!(!root.avatar_pending.contains("U-stale"));
+        assert!(root.avatars.matches("U-stale", avatar_url));
+        assert!(!root.avatar_pending.contains_key("U-stale"));
 
         let url = "https://example.invalid/stale-asset.png".to_string();
-        root.asset_image_pending.insert(url.clone());
+        let key = (url.clone(), AssetVariant::Original);
+        root.asset_image_pending.insert(key.clone());
         root.asset_image_retries.insert(url.clone(), 1);
         root.on_ui_event(UiEvent::AssetImage {
-            generation: old_gen,
+            generation: old_asset_gen,
             url: url.clone(),
+            variant: AssetVariant::Original,
             entry: entry.clone(),
         });
-        assert!(root.asset_images.is_empty());
-        assert!(root.asset_image_pending.contains(&url));
+        assert!(root.asset_cache.is_empty());
+        assert!(root.asset_image_pending.contains(&key));
         assert_eq!(root.asset_image_retries.get(&url), Some(&1));
         root.on_ui_event(UiEvent::AssetImage {
-            generation: current_gen,
+            generation: current_asset_gen,
             url: url.clone(),
+            variant: AssetVariant::Original,
             entry,
         });
-        assert!(root.asset_images.contains_key(&url));
-        assert!(!root.asset_image_pending.contains(&url));
+        assert!(root.has_asset_image(&url, AssetVariant::Original));
+        assert!(!root.asset_image_pending.contains(&key));
 
         let failed_url = "https://example.invalid/stale-failed.png".to_string();
-        root.asset_image_pending.insert(failed_url.clone());
+        let failed_key = (failed_url.clone(), AssetVariant::Cover);
+        root.asset_image_pending.insert(failed_key.clone());
         root.on_ui_event(UiEvent::AssetImageFailed {
-            generation: old_gen,
+            generation: old_asset_gen,
             url: failed_url.clone(),
+            variant: AssetVariant::Cover,
         });
-        assert!(root.asset_image_pending.contains(&failed_url));
+        assert!(root.asset_image_pending.contains(&failed_key));
         assert!(!root.asset_image_retries.contains_key(&failed_url));
         assert!(!root.asset_image_retry_at.contains_key(&failed_url));
 
@@ -9629,14 +10591,17 @@ mod optimization_tests {
         assert!(root.banner.is_none());
         assert_eq!(root.store.as_ref().unwrap().message_count(), 0);
 
+        let voice_token = root.voice_seq;
         root.on_ui_event(UiEvent::VoiceClip {
             generation: old_gen,
+            token: voice_token,
             peer_id: "U-peer".into(),
             result: Err(crate::voice::VoiceError::TooLong),
         });
         assert!(root.banner.is_none());
         root.on_ui_event(UiEvent::VoiceClip {
             generation: current_gen,
+            token: voice_token,
             peer_id: "U-peer".into(),
             result: Err(crate::voice::VoiceError::TooLong),
         });
@@ -9720,12 +10685,14 @@ mod optimization_tests {
         root.media_progress = None;
         root.on_ui_event(UiEvent::VoiceClip {
             generation: root.data_generation.wrapping_sub(1),
+            token: root.voice_seq,
             peer_id: "U-captured".into(),
             result: Ok((vec![1, 2, 3, 4], 42)),
         });
         assert!(root.media_progress.is_none());
         root.on_ui_event(UiEvent::VoiceClip {
             generation: root.data_generation,
+            token: root.voice_seq,
             peer_id: "U-captured".into(),
             result: Ok((vec![1, 2, 3, 4], 42)),
         });
@@ -10009,6 +10976,8 @@ mod optimization_tests {
     #[test]
     fn coalesced_activity_logging_bumps_revision_once() {
         let (mut root, _runtime) = quiet_root();
+        root.page = Page::Activity;
+        root.activity_tab = ActivityTab::Feed;
         root.on_net(net::Event::Contacts(vec![contact(
             "U-friend", "friend", "Friend", "Accepted", true, None,
         )]));
@@ -10052,6 +11021,8 @@ mod optimization_tests {
     #[test]
     fn contact_updated_is_incremental_and_snapshot_clears_removed_contacts() {
         let (mut root, _runtime) = quiet_root();
+        root.page = Page::Activity;
+        root.activity_tab = ActivityTab::Feed;
         let store = root.store.as_ref().unwrap();
         store
             .set_meta_fields("U-A", Some("note A"), Some(&["tag a".into()]), Some(true))
@@ -10104,8 +11075,10 @@ mod optimization_tests {
         );
         assert!(root.people_revision > rev_before);
         assert_eq!(root.contacts_revision, contacts_rev_before + 1);
-        assert!(root.avatar_pending.contains("U-A"));
-        assert!(!root.avatar_pending.contains("U-B"));
+        assert!(
+            root.avatar_pending.is_empty(),
+            "contact updates must not prefetch avatars off-screen"
+        );
         assert_eq!(root.events.len(), 1);
         assert_eq!(
             root.events[0].i18n_key.as_deref(),
@@ -10183,6 +11156,8 @@ mod optimization_tests {
     #[test]
     fn presence_cache_and_status_transitions_are_incremental() {
         let (mut root, _runtime) = quiet_root();
+        root.page = Page::Activity;
+        root.activity_tab = ActivityTab::Feed;
         root.on_net(net::Event::Contacts(vec![
             contact("U-A", "a", "A", "Accepted", true, None),
             contact("U-B", "b", "B", "Accepted", true, None),
@@ -10473,6 +11448,8 @@ mod optimization_tests {
     #[test]
     fn in_memory_log_event_inserts_and_caps_without_reloading() {
         let (mut root, _runtime) = quiet_root();
+        root.page = Page::Activity;
+        root.activity_tab = ActivityTab::Feed;
         let base = Utc::now() - chrono::Duration::days(1);
         let mut old: Vec<EventRow> = (0..200)
             .map(|index| EventRow {
@@ -10632,8 +11609,8 @@ mod optimization_tests {
     #[test]
     fn avatar_failed_map_is_per_user_url() {
         let (mut root, _runtime) = quiet_root();
-        let generation = root.data_generation;
-        root.avatar_pending.insert("U-1".into());
+        let generation = root.avatar_generation;
+        root.avatar_pending.insert("U-1".into(), "url-1".into());
         root.on_ui_event(UiEvent::Avatar {
             generation,
             user_id: "U-1".into(),
@@ -10644,11 +11621,28 @@ mod optimization_tests {
             root.avatar_failed.get("U-1").map(String::as_str),
             Some("url-1")
         );
-        assert!(!root.avatar_pending.contains("U-1"));
+        assert!(!root.avatar_pending.contains_key("U-1"));
         root.ensure_avatar("U-1", "url-1");
-        assert!(!root.avatar_pending.contains("U-1"));
+        assert!(!root.avatar_pending.contains_key("U-1"));
         root.ensure_avatar("U-1", "url-2");
-        assert!(root.avatar_pending.contains("U-1"));
+        assert_eq!(
+            root.avatar_pending.get("U-1").map(String::as_str),
+            Some("url-2")
+        );
+
+        // A result for an older URL must not replace the newer pending URL.
+        root.on_ui_event(UiEvent::Avatar {
+            generation,
+            user_id: "U-1".into(),
+            url: "url-1".into(),
+            image: Some(bitmap()),
+        });
+        assert_eq!(
+            root.avatar_pending.get("U-1").map(String::as_str),
+            Some("url-2")
+        );
+        assert!(!root.avatars.matches("U-1", "url-1"));
+
         root.on_ui_event(UiEvent::Avatar {
             generation,
             user_id: "U-1".into(),
@@ -10656,7 +11650,1483 @@ mod optimization_tests {
             image: Some(bitmap()),
         });
         assert!(root.avatar_failed.get("U-1").is_none());
-        assert!(root.avatars.contains_key("U-1"));
-        assert!(!root.avatar_pending.contains("U-1"));
+        assert!(root.avatars.matches("U-1", "url-2"));
+        assert!(!root.avatar_pending.contains_key("U-1"));
+
+        // Changing the profile URL requests the new avatar rather than reusing
+        // the cached bitmap for the old URL.
+        root.ensure_avatar("U-1", "url-3");
+        assert_eq!(
+            root.avatar_pending.get("U-1").map(String::as_str),
+            Some("url-3")
+        );
+        // A hidden completion is dropped without inserting into the cache.
+        root.window_hidden = true;
+        root.avatar_pending.insert("U-2".into(), "url-h".into());
+        root.on_ui_event(UiEvent::Avatar {
+            generation,
+            user_id: "U-2".into(),
+            url: "url-h".into(),
+            image: Some(bitmap()),
+        });
+        assert!(!root.avatar_pending.contains_key("U-2"));
+        assert!(!root.avatars.matches("U-2", "url-h"));
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use resonite_api::status::{StatusFeed, StatusIncident, StatusPage};
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn backend(runtime: &tokio::runtime::Runtime) -> Backend {
+        let handle = runtime.handle().clone();
+        let (raw_tx, raw_rx) = async_channel::unbounded::<UiEvent>();
+        let mods = ModsHandle::new(handle.clone(), raw_tx.clone(), true);
+        Backend {
+            runtime: handle,
+            net: Net::offline(),
+            mods,
+            tx: raw_tx,
+            rx: Some(raw_rx),
+            prefs: Prefs::for_demo(),
+            demo: true,
+            wake: Arc::new(Mutex::new(None)),
+            session_cache: test_session_cache(),
+        }
+    }
+
+    fn quiet_root() -> (Root, tokio::runtime::Runtime) {
+        let runtime = runtime();
+        let backend = backend(&runtime);
+        let mut root = Root::demo(backend);
+        root.l10n = Localizer::new(Language::En);
+        (root, runtime)
+    }
+
+    fn root_with_store(runtime: &tokio::runtime::Runtime, store: Store) -> Root {
+        let mut backend = backend(runtime);
+        backend.demo = true;
+        let mut root = Root::with_backend(backend, Some(store), "U-test".into(), Screen::Main);
+        root.l10n = Localizer::new(Language::En);
+        root
+    }
+
+    fn contact(id: &str, username: &str, display_name: &str, accepted: bool) -> Contact {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "ownerId": "U-Demo",
+            "contactUsername": username,
+            "contactStatus": if accepted { "Accepted" } else { "None" },
+            "isAccepted": accepted,
+            "profile": { "displayName": display_name },
+        }))
+        .expect("contact")
+    }
+
+    fn status(user_id: &str, online: &str) -> Status {
+        serde_json::from_value(serde_json::json!({
+            "userId": user_id,
+            "onlineStatus": online,
+            "sessionType": "GraphicalClient",
+            "hashSalt": "",
+            "currentSessionIndex": -1,
+            "sessions": [],
+        }))
+        .expect("status")
+    }
+
+    fn record(id: &str, thumbnail: Option<&str>) -> Record {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "ownerId": "U-Demo",
+            "name": id,
+            "recordType": "object",
+            "thumbnailUri": thumbnail,
+        }))
+        .expect("record")
+    }
+
+    fn world(id: &str, thumbnail: Option<&str>) -> Record {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "ownerId": "U-Demo",
+            "name": id,
+            "recordType": "world",
+            "thumbnailUri": thumbnail,
+        }))
+        .expect("world")
+    }
+
+    fn session(id: &str, thumbnail: Option<&str>) -> Session {
+        serde_json::from_value(serde_json::json!({
+            "sessionId": id,
+            "name": id,
+            "hostUserId": "U-host",
+            "hostUsername": "Host",
+            "hasEnded": false,
+            "isValid": true,
+            "thumbnailUrl": thumbnail,
+        }))
+        .expect("session")
+    }
+
+    fn message(id: &str, sender: &str, recipient: &str, body: &str, at: DateTime<Utc>) -> Message {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "senderId": sender,
+            "recipientId": recipient,
+            "messageType": "Text",
+            "content": body,
+            "sendTime": at.to_rfc3339(),
+            "readTime": null,
+        }))
+        .expect("message")
+    }
+
+    fn community_event(id: &str, image: Option<&str>) -> CommunityEvent {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "name": "Party",
+            "description": "Hello",
+            "community_name": "Resonite",
+            "session_image": image,
+            "start_time": "2026-01-02T15:30:00Z",
+            "end_time": "2026-01-02T17:00:00Z"
+        }))
+        .expect("event")
+    }
+
+    fn server_status_with_incident(id: u64) -> net::ServerStatusData {
+        let mut feed = StatusFeed::default();
+        feed.page = StatusPage {
+            incidents: vec![StatusIncident {
+                id: Some(id),
+                title: "Outage".into(),
+                content: Some("Details".into()),
+                active: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        net::ServerStatusData {
+            platform: None,
+            stats: None,
+            feed: Some(feed),
+            news: Vec::new(),
+            fetched_at: Utc::now(),
+        }
+    }
+
+    fn bitmap() -> Bitmap {
+        Bitmap::from_rgba(2, 2, vec![128; 16]).unwrap()
+    }
+
+    fn asset_entry(variant: AssetVariant) -> crate::media::AssetVariantEntry {
+        crate::media::AssetVariantEntry {
+            bitmap: bitmap(),
+            dims: Some((2, 2)),
+            variant,
+        }
+    }
+
+    fn cache_small_input(root: &mut Root) {
+        root.events = Vec::with_capacity(64);
+        root.threads = Vec::with_capacity(32);
+        root.people = HashMap::with_capacity(32);
+        root.contacts = Vec::with_capacity(32);
+    }
+
+    const RED_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    #[test]
+    fn page_leave_clears_each_cache_and_reenter_reloads() {
+        let (mut root, _runtime) = quiet_root();
+        let me = root.me_id.clone();
+        root.store.as_ref().unwrap().insert_outgoing_kind(
+            &me,
+            "U-peer",
+            "hello",
+            "MSG-1",
+            Utc::now(),
+            Delivery::Sent,
+            "Text",
+        );
+
+        // Chats
+        root.page = Page::Chats;
+        root.selected_peer = Some("U-peer".into());
+        root.chat_search = "keep".into();
+        root.composer = "draft".into();
+        root.sync_composer_draft();
+        root.reload_thread();
+        root.fetched_threads.insert("U-peer".into());
+        root.set_page(Page::Settings);
+        assert!(root.thread_messages.messages.is_empty());
+        assert!(root.fetched_threads.is_empty());
+        assert!(root.thread_view_rows.is_empty());
+        assert!(!root.thread_loading);
+        assert_eq!(root.selected_peer.as_deref(), Some("U-peer"));
+        assert_eq!(root.chat_search, "keep");
+        assert_eq!(
+            root.composer_drafts.get("U-peer").map(String::as_str),
+            Some("draft")
+        );
+        root.set_page(Page::Chats);
+        assert_eq!(root.thread_messages.messages.len(), 1);
+        assert!(!root.thread_loading);
+
+        // Contacts
+        root.page = Page::Contacts;
+        root.page_contact = Some("U-A".into());
+        root.contact_search = "keep-contact".into();
+        root.contact_view_key = Some(("q".into(), 1, 1));
+        root.contact_view_rows = Arc::new(vec![crate::views::contacts::ContactListRow::Person(
+            Person::placeholder("U-A"),
+        )]);
+        root.contact_view_unread = Arc::new(HashMap::from([("U-A".into(), 2)]));
+        root.profile_worlds = vec![world("R-w", None)];
+        root.profile_worlds_for = Some("U-A".into());
+        root.profile_worlds_loading = true;
+        root.profile_worlds_error = Some("err".into());
+        let profile_seq = root.profile_worlds_seq;
+        root.set_page(Page::Settings);
+        assert!(root.contact_view_key.is_none());
+        assert!(root.contact_view_rows.is_empty());
+        assert!(root.contact_view_unread.is_empty());
+        assert!(root.profile_worlds.is_empty());
+        assert!(root.profile_worlds_for.is_none());
+        assert!(!root.profile_worlds_loading);
+        assert!(root.profile_worlds_error.is_none());
+        assert_eq!(root.profile_worlds_seq, profile_seq + 1);
+        assert_eq!(root.page_contact.as_deref(), Some("U-A"));
+        assert_eq!(root.contact_search, "keep-contact");
+
+        // Worlds
+        root.page = Page::Worlds;
+        root.world_category = WorldCategory::Featured;
+        root.world_search = "keep-world".into();
+        root.session_filters.min_active_users = 2;
+        root.worlds = Arc::new(vec![world("R-1", None)]);
+        root.sessions_list = vec![session("S-1", None)];
+        root.sessions.insert("S-1".into(), session("S-1", None));
+        root.selected_world = Some(world("R-1", None));
+        root.selected_session = Some(session("S-1", None));
+        root.world_preview_open = true;
+        root.worlds_loading = true;
+        root.worlds_error = Some("err".into());
+        root.world_session_counts = Some((1, HashMap::new()));
+        root.world_sessions_cache = Some(WorldSessionsCache {
+            owner: "U-Demo".into(),
+            world_id: "R-1".into(),
+            revision: 1,
+            sessions: Arc::new(Vec::new()),
+        });
+        let worlds_seq = root.worlds_seq;
+        let sessions_seq = root.sessions_seq;
+        root.set_page(Page::Settings);
+        assert!(root.worlds.is_empty());
+        assert!(root.sessions_list.is_empty());
+        assert!(root.sessions.is_empty());
+        assert!(root.selected_world.is_none());
+        assert!(root.selected_session.is_none());
+        assert!(!root.world_preview_open);
+        assert!(!root.worlds_loading);
+        assert!(root.worlds_error.is_none());
+        assert!(root.world_session_counts.is_none());
+        assert!(root.world_sessions_cache.is_none());
+        assert!(root.worlds_seq > worlds_seq);
+        assert!(root.sessions_seq > sessions_seq);
+        assert_eq!(root.world_category, WorldCategory::Featured);
+        assert_eq!(root.world_search, "keep-world");
+        assert_eq!(root.session_filters.min_active_users, 2);
+        root.set_page(Page::Worlds);
+        assert!(!root.worlds.is_empty());
+
+        // Discover
+        root.page = Page::Discover;
+        root.discover_search = "keep-discover".into();
+        root.discover_source = DiscoverSource::ResDex;
+        root.discover_category = DiscoverCategory::All;
+        root.discover_items = Arc::new(vec![DiscoverItem {
+            owner_id: "U-1".into(),
+            record_id: Some("R-1".into()),
+            title: "Item".into(),
+            ..Default::default()
+        }]);
+        root.discover_selected = Some("U-1/R-1".into());
+        root.discover_loading = true;
+        root.discover_error = Some("err".into());
+        let discover_seq = root.discover_seq;
+        root.set_page(Page::Settings);
+        assert!(root.discover_items.is_empty());
+        assert!(root.discover_selected.is_none());
+        assert!(!root.discover_loading);
+        assert!(root.discover_error.is_none());
+        assert!(root.discover_seq > discover_seq);
+        assert_eq!(root.discover_search, "keep-discover");
+        assert_eq!(root.discover_source, DiscoverSource::ResDex);
+        root.set_page(Page::Discover);
+        assert!(!root.discover_items.is_empty());
+
+        // Inventory (also exercises demo spill/restore)
+        root.page = Page::Inventory;
+        root.inventory_path = "Inventory\\Keep".into();
+        root.inventory_search = "keep-inv".into();
+        root.inventory_owner = me.clone();
+        root.inventory_records = vec![record("R-inv", None)];
+        root.inventory_view_key = Some(("q".into(), 1));
+        root.inventory_view_records = Arc::new(vec![record("R-inv", None)]);
+        root.inventory_storage = Some(StorageQuota {
+            used_bytes: 1,
+            quota_bytes: 2,
+            full_quota_bytes: 3,
+        });
+        root.inventory_selected = Some("R-inv".into());
+        root.inventory_loading = true;
+        root.inventory_error = Some("err".into());
+        let inventory_seq = root.inventory_seq;
+        let inventory_rev = root.inventory_revision;
+        root.set_page(Page::Activity);
+        assert!(root.inventory_records.is_empty());
+        assert!(root.inventory_view_records.is_empty());
+        assert!(root.inventory_view_key.is_none());
+        assert!(root.inventory_layout_cache.is_none());
+        assert!(root.inventory_storage.is_none());
+        assert!(root.inventory_selected.is_none());
+        assert!(!root.inventory_loading);
+        assert!(root.inventory_error.is_none());
+        assert!(root.inventory_seq > inventory_seq);
+        assert!(root.inventory_revision > inventory_rev);
+        assert_eq!(root.inventory_path, "Inventory\\Keep");
+        assert_eq!(root.inventory_search, "keep-inv");
+        assert_eq!(root.inventory_owner, me);
+        root.set_page(Page::Inventory);
+        assert_eq!(root.inventory_records.len(), 1);
+        assert_eq!(root.inventory_records[0].id, "R-inv");
+
+        // Activity
+        root.store
+            .as_ref()
+            .unwrap()
+            .log_event_row("presence", None, "stored event", None, None)
+            .unwrap();
+        root.page = Page::Activity;
+        root.activity_tab = ActivityTab::Feed;
+        root.activity_filter = ActivityFilter::Contacts;
+        root.events = vec![EventRow {
+            id: 1,
+            at: Utc::now(),
+            kind: "presence".into(),
+            user_id: None,
+            detail: "old".into(),
+            i18n_key: None,
+            i18n_args: None,
+        }];
+        root.activity_dirty = true;
+        root.activity_view_cache = Some(ActivityViewCache {
+            filter: ActivityFilter::All,
+            language: Language::En,
+            revision: 0,
+            offset_seconds: 0,
+            rows: Arc::new(Vec::new()),
+            feed: Arc::new(Vec::new()),
+        });
+        root.community_events = Arc::new(vec![community_event("E-1", None)]);
+        root.community_events_cache = Some(crate::views::activity::CommunityEventsCache {
+            source: Arc::new(Vec::new()),
+            language: Language::En,
+            offset_seconds: 0,
+            cards: Arc::new(Vec::new()),
+        });
+        root.community_events_loading = true;
+        root.community_events_error = Some("err".into());
+        let community_seq = root.community_events_seq;
+        root.set_page(Page::Settings);
+        assert!(root.events.is_empty());
+        assert!(root.activity_view_cache.is_none());
+        assert!(root.community_events.is_empty());
+        assert!(root.community_events_cache.is_none());
+        assert!(!root.community_events_loading);
+        assert!(root.community_events_error.is_none());
+        assert!(root.community_events_seq > community_seq);
+        assert!(!root.activity_dirty);
+        assert_eq!(root.activity_tab, ActivityTab::Feed);
+        assert_eq!(root.activity_filter, ActivityFilter::Contacts);
+        root.set_page(Page::Activity);
+        assert_eq!(root.events.len(), 1);
+        assert_eq!(root.events[0].detail, "stored event");
+
+        // Mods (demo loader repopulates on re-enter; watcher/caches cleared)
+        root.page = Page::Mods;
+        root.load_demo_mods();
+        root.mods_query = "keep-mod".into();
+        root.mods_filter = ModsFilter::Installed;
+        root.mods_selected = Some("selected".into());
+        root.mods_operations.insert("op".into(), ModAction::Update);
+        root.mods_progress = Some(ModProgressView {
+            mod_id: "op".into(),
+            name: "Op".into(),
+            version: "1".into(),
+            progress: resonite_mod::InstallProgress {
+                artifact_index: 0,
+                artifact_count: 0,
+                filename: "f".into(),
+                downloaded: 0,
+                total: None,
+            },
+        });
+        let mods_seq = root.mods_seq;
+        let mods_discover_seq = root.mods_discover_seq;
+        let mods_sync_seq = root.mods_sync_seq;
+        root.set_page(Page::Settings);
+        assert!(root.mods_map.is_empty());
+        assert!(root.mods_view_cache.is_none());
+        assert!(root.mods_detail_cache.is_none());
+        assert!(root.mods_path_cache.is_none());
+        assert!(!root.mods_loaded);
+        assert!(!root.mods_loading);
+        assert!(root.mods_error.is_none());
+        assert!(root.mods_seq > mods_seq);
+        assert!(root.mods_discover_seq > mods_discover_seq);
+        assert!(root.mods_sync_seq > mods_sync_seq);
+        assert_eq!(root.mods_query, "keep-mod");
+        assert_eq!(root.mods_filter, ModsFilter::Installed);
+        assert_eq!(root.mods_selected.as_deref(), Some("selected"));
+        assert!(root.mods_operations.contains_key("op"));
+        assert!(root.mods_progress.is_some());
+        root.set_page(Page::Mods);
+        assert!(!root.mods_map.is_empty());
+        assert!(root.mods_loaded);
+
+        // Status
+        root.page = Page::Status;
+        root.load_server_status();
+        assert!(root.status_data.is_some());
+        root.status_incidents_seen = Some(HashSet::from([7]));
+        let status_seq = root.status_seq;
+        root.set_page(Page::Settings);
+        assert!(root.status_data.is_none());
+        assert!(!root.status_loading);
+        assert!(root.status_error.is_none());
+        assert!(root.status_seq > status_seq);
+        assert!(root.status_incidents_seen.as_ref().unwrap().contains(&7));
+        root.set_page(Page::Status);
+        assert!(root.status_data.is_some());
+    }
+
+    #[test]
+    fn suspend_session_clears_heavy_state_and_resume_reloads_thread_and_events() {
+        let (mut root, _runtime) = quiet_root();
+        let me = root.me_id.clone();
+        root.me = Some(
+            serde_json::from_value(serde_json::json!({
+                "id": "U-Demo",
+                "username": "you",
+            }))
+            .unwrap(),
+        );
+        root.store.as_ref().unwrap().insert_outgoing_kind(
+            &me,
+            "U-friend",
+            "stored thread message",
+            "MSG-suspend",
+            Utc::now(),
+            Delivery::Sent,
+            "Text",
+        );
+        root.store
+            .as_ref()
+            .unwrap()
+            .log_event_row("presence", None, "stored event", None, None)
+            .unwrap();
+        root.on_net(net::Event::Contacts(vec![
+            contact("U-friend", "friend", "Friend", true),
+            contact("U-other", "other", "Other", true),
+        ]));
+        root.on_net(net::Event::Status(status("U-friend", "Online")));
+        root.on_net(net::Event::Status(status("U-invite", "Online")));
+        root.ensure_person("U-stranger");
+        root.on_net(net::Event::Status(status("U-stranger", "Online")));
+        root.people.get_mut("U-friend").unwrap().presence = Some(PresenceView {
+            status: OnlineStatus::Online,
+            online: true,
+            session_type: SessionType::Unknown,
+            session: None,
+            app_version: None,
+        });
+        root.selected_peer = Some("U-friend".into());
+        root.page = Page::Chats;
+        root.reload_thread();
+        root.asset_cache.insert(
+            "https://example.invalid/a.png",
+            asset_entry(AssetVariant::Original),
+        );
+        root.avatar_pending
+            .insert("U-friend".into(), "https://example.invalid/a.png".into());
+        root.avatars
+            .insert("U-friend", "https://example.invalid/a.png", bitmap());
+        root.audio.playing = Some("MSG-audio".into());
+        root.audio.request = 9;
+        root.voice_seq = 3;
+        root.voice_pending = Some(3);
+        root.voice_peer = Some("U-friend".into());
+        root.threads = vec![ThreadView {
+            peer_id: "U-friend".into(),
+            name: "Friend".into(),
+            preview: "hi".into(),
+            at: Utc::now(),
+            unread: 1,
+            pinned: false,
+        }];
+        root.store
+            .as_ref()
+            .unwrap()
+            .log_event_row("presence", None, "stored event", None, None)
+            .unwrap();
+        root.events = vec![EventRow {
+            id: 1,
+            at: Utc::now(),
+            kind: "presence".into(),
+            user_id: None,
+            detail: "event".into(),
+            i18n_key: None,
+            i18n_args: None,
+        }];
+        root.mods_operations.insert("op".into(), ModAction::Install);
+        let asset_gen = root.asset_generation;
+        let avatar_gen = root.avatar_generation;
+        let audio_seq = root.audio_request_seq;
+        let prefs_appearance = root.prefs.appearance.clone();
+
+        root.window_hidden = true;
+        root.suspend_session();
+
+        assert!(root.asset_cache.is_empty());
+        assert!(root.avatar_pending.is_empty());
+        assert!(root.avatars.is_empty());
+        assert!(root.asset_generation > asset_gen);
+        assert!(root.avatar_generation > avatar_gen);
+        assert!(root.audio.playing.is_none());
+        assert_eq!(root.audio.request, 0);
+        assert_eq!(root.audio_request_seq, audio_seq + 1);
+        assert!(root.voice_pending.is_none());
+        assert!(root.voice_peer.is_none());
+        assert!(root.voice_seq > 3);
+        assert!(root.threads.is_empty());
+        assert!(root.threads_dirty);
+        assert_eq!(root.threads.capacity(), 0);
+        assert!(root.thread_messages.messages.is_empty());
+        assert!(root.events.is_empty());
+        assert!(root.events_dirty);
+        assert!(!root.activity_dirty);
+        assert!(root.community_events.is_empty());
+        assert!(root.status_data.is_none());
+        assert!(root.mods_map.is_empty());
+        assert!(root.mods_operations.contains_key("op"));
+        assert!(root.profile_worlds.is_empty());
+        assert!(root.fetched_threads.is_empty());
+        assert!(root.sessions.is_empty());
+        assert!(root.sessions_list.is_empty());
+
+        // Contacts, people, prefs and store survive; non-contact placeholders and
+        // statuses are pruned (the selected chat peer is retained).
+        assert_eq!(root.contacts.len(), 2);
+        assert!(root.people.contains_key("U-friend"));
+        assert!(!root.people.contains_key("U-stranger"));
+        assert!(!root.people.contains_key("U-invite"));
+        assert!(root.statuses.contains_key("U-friend"));
+        assert!(!root.statuses.contains_key("U-invite"));
+        assert!(root.store.is_some());
+        assert!(root.me.is_some());
+        assert_eq!(root.prefs.appearance, prefs_appearance);
+
+        // Restoring reloads the current thread and thread list.
+        root.window_hidden = false;
+        root.page = Page::Chats;
+        root.resume_session();
+        assert!(!root.threads_dirty);
+        assert!(!root.thread_messages.messages.is_empty());
+        assert!(
+            root.threads
+                .iter()
+                .any(|thread| thread.peer_id == "U-friend")
+        );
+        assert!(root.store.is_some());
+
+        // Restoring on Activity reloads events from SQLite.
+        root.page = Page::Activity;
+        root.activity_tab = ActivityTab::Feed;
+        root.window_hidden = true;
+        root.suspend_session();
+        assert!(root.events_dirty);
+        root.window_hidden = false;
+        root.resume_session();
+        assert!(
+            root.events
+                .iter()
+                .any(|event| event.detail == "stored event")
+        );
+        assert!(!root.events_dirty);
+    }
+
+    #[test]
+    fn flush_deferred_work_stays_pending_while_hidden() {
+        let (mut root, _runtime) = quiet_root();
+        root.window_hidden = true;
+        root.threads_dirty = true;
+        root.activity_dirty = true;
+        root.flush_deferred_work();
+        assert!(root.threads_dirty);
+        assert!(root.activity_dirty);
+        root.window_hidden = false;
+        root.flush_deferred_work();
+        assert!(!root.threads_dirty);
+        assert!(!root.activity_dirty);
+    }
+
+    #[test]
+    fn log_event_persists_but_only_populates_visible_activity_feed() {
+        let (mut root, _runtime) = quiet_root();
+        root.page = Page::Chats;
+        root.log_event("presence", Some("U-A"), "event-online", &[]);
+        assert!(root.events.is_empty());
+        assert!(root.events_dirty);
+        assert!(!root.activity_dirty);
+        assert_eq!(root.store.as_ref().unwrap().events(200).len(), 1);
+
+        root.page = Page::Activity;
+        root.activity_tab = ActivityTab::Events;
+        root.log_event("presence", Some("U-A"), "event-offline", &[]);
+        assert!(
+            root.events.is_empty(),
+            "Events tab must not populate feed rows"
+        );
+        assert_eq!(root.store.as_ref().unwrap().events(200).len(), 2);
+
+        root.activity_tab = ActivityTab::Feed;
+        root.events_dirty = false;
+        root.log_event("presence", Some("U-A"), "event-online", &[]);
+        assert_eq!(root.events.len(), 1);
+        assert!(root.activity_dirty);
+        assert_eq!(root.store.as_ref().unwrap().events(200).len(), 3);
+
+        root.window_hidden = true;
+        root.events.clear();
+        root.log_event("presence", Some("U-A"), "event-offline", &[]);
+        assert!(root.events.is_empty());
+        assert!(root.events_dirty);
+        assert_eq!(root.store.as_ref().unwrap().events(200).len(), 4);
+    }
+
+    #[test]
+    fn hidden_and_off_page_incoming_persists_without_patching_until_restore() {
+        let (mut root, _runtime) = quiet_root();
+        let me = root.me_id.clone();
+        root.store.as_ref().unwrap().insert_outgoing_kind(
+            &me,
+            "U-peer",
+            "old message",
+            "MSG-old",
+            Utc::now() - chrono::Duration::seconds(10),
+            Delivery::Sent,
+            "Text",
+        );
+        root.page = Page::Chats;
+        root.selected_peer = Some("U-peer".into());
+        root.window_active = true;
+        root.reload_thread();
+        let before_len = root.thread_messages.messages.len();
+
+        root.window_hidden = true;
+        let incoming = message("MSG-hidden", "U-peer", &me, "while hidden", Utc::now());
+        root.on_net(net::Event::Incoming(incoming));
+        assert_eq!(
+            root.thread_messages.messages.len(),
+            before_len,
+            "hidden incoming must not patch the open thread"
+        );
+        assert!(root.threads_dirty);
+        assert!(
+            root.store
+                .as_ref()
+                .unwrap()
+                .messages_between("U-peer", 10)
+                .iter()
+                .any(|message| message.id == "MSG-hidden")
+        );
+        assert!(!root.profile_requested.contains("U-peer"));
+        assert!(
+            !root
+                .store
+                .as_ref()
+                .unwrap()
+                .unread_ids_from("U-peer", &me)
+                .is_empty(),
+            "hidden incoming must not be marked read"
+        );
+
+        root.window_hidden = false;
+        root.resume_session();
+        assert!(
+            root.thread_messages
+                .messages
+                .iter()
+                .any(|message| message.id == "MSG-hidden")
+        );
+        assert!(
+            root.store
+                .as_ref()
+                .unwrap()
+                .unread_ids_from("U-peer", &me)
+                .is_empty(),
+            "restoring the chat marks the thread read"
+        );
+
+        // Off-page incoming also persists without patching or marking read.
+        root.set_page(Page::Contacts);
+        let off_page = message("MSG-offpage", "U-peer", &me, "while away", Utc::now());
+        root.on_net(net::Event::Incoming(off_page));
+        assert!(
+            root.store
+                .as_ref()
+                .unwrap()
+                .messages_between("U-peer", 10)
+                .iter()
+                .any(|message| message.id == "MSG-offpage")
+        );
+        assert!(root.thread_messages.messages.is_empty());
+        assert!(root.threads.iter().any(|thread| thread.peer_id == "U-peer"));
+    }
+
+    #[test]
+    fn stale_async_results_are_dropped_after_leave_hide_reset() {
+        let (mut root, _runtime) = quiet_root();
+        let generation = root.data_generation;
+
+        // UserWorlds: hidden/page/profile guards and sequence.
+        root.page = Page::Contacts;
+        root.page_contact = Some("U-A".into());
+        root.profile_worlds_for = Some("U-A".into());
+        root.profile_worlds_seq = 5;
+        root.profile_worlds_loading = true;
+        root.window_hidden = true;
+        root.on_net(net::Event::UserWorlds {
+            seq: 5,
+            user_id: "U-A".into(),
+            records: vec![world("R-1", None)],
+        });
+        assert!(root.profile_worlds.is_empty());
+        assert!(!root.profile_worlds_loading);
+        root.window_hidden = false;
+        root.profile_worlds_seq = 6;
+        root.profile_worlds_loading = true;
+        root.on_net(net::Event::UserWorlds {
+            seq: 5,
+            user_id: "U-A".into(),
+            records: vec![world("R-1", None)],
+        });
+        assert!(
+            root.profile_worlds_loading,
+            "stale seq must not reset loading"
+        );
+        assert!(root.profile_worlds.is_empty());
+        root.page = Page::Chats;
+        root.on_net(net::Event::UserWorlds {
+            seq: 6,
+            user_id: "U-A".into(),
+            records: vec![world("R-1", None)],
+        });
+        assert!(root.profile_worlds.is_empty());
+        assert!(!root.profile_worlds_loading);
+
+        // Worlds / Sessions / details with sequence, page, hidden guards.
+        root.page = Page::Worlds;
+        root.worlds_seq = 10;
+        root.worlds_loading = true;
+        root.window_hidden = true;
+        root.on_net(net::Event::Worlds {
+            seq: 10,
+            records: vec![world("R-1", Some("https://example.invalid/w.png"))],
+            has_more_results: false,
+            append: false,
+        });
+        assert!(root.worlds.is_empty());
+        assert!(!root.worlds_loading);
+        root.window_hidden = false;
+        root.worlds_seq = 11;
+        root.worlds_loading = true;
+        root.on_net(net::Event::Worlds {
+            seq: 10,
+            records: vec![world("R-1", Some("https://example.invalid/w.png"))],
+            has_more_results: false,
+            append: false,
+        });
+        assert!(root.worlds_loading);
+        assert!(root.worlds.is_empty());
+        root.on_net(net::Event::Worlds {
+            seq: 11,
+            records: vec![world("R-1", Some("https://example.invalid/w.png"))],
+            has_more_results: false,
+            append: false,
+        });
+        assert_eq!(root.worlds.len(), 1);
+        assert!(
+            root.asset_image_pending.is_empty(),
+            "Worlds must not prefetch"
+        );
+        root.sessions_seq = 20;
+        root.sessions_loading = true;
+        root.window_hidden = true;
+        root.on_net(net::Event::Sessions {
+            seq: 20,
+            sessions: vec![session("S-1", Some("https://example.invalid/s.png"))],
+        });
+        assert!(root.sessions_list.is_empty());
+        assert!(!root.sessions_loading);
+        root.window_hidden = false;
+        root.sessions_seq = 21;
+        root.sessions_loading = true;
+        root.on_net(net::Event::Sessions {
+            seq: 21,
+            sessions: vec![session("S-1", Some("https://example.invalid/s.png"))],
+        });
+        assert_eq!(root.sessions_list.len(), 1);
+        assert!(
+            root.asset_image_pending.is_empty(),
+            "Sessions must not prefetch"
+        );
+        root.world_detail_seq = 30;
+        root.world_detail_loading = true;
+        root.selected_world = None;
+        root.window_hidden = true;
+        root.on_net(net::Event::WorldDetail {
+            seq: 30,
+            record: world("R-2", None),
+        });
+        assert!(root.selected_world.is_none());
+        assert!(!root.world_detail_loading);
+        root.window_hidden = false;
+        root.session_detail_seq = 31;
+        root.session_detail_loading = true;
+        root.set_page(Page::Settings);
+        root.on_net(net::Event::SessionDetail {
+            seq: 31,
+            session: session("S-2", None),
+        });
+        assert!(root.selected_session.is_none());
+        assert!(!root.session_detail_loading);
+
+        // Inventory stale seq/payload and no prefetch.
+        root.page = Page::Inventory;
+        root.inventory_owner = root.me_id.clone();
+        root.inventory_path = "Inventory".into();
+        root.inventory_seq = 40;
+        root.inventory_loading = true;
+        root.window_hidden = true;
+        let inv_record = record("R-inv", Some("https://example.invalid/i.png"));
+        root.on_net(net::Event::Inventory {
+            seq: 40,
+            owner: root.inventory_owner.clone(),
+            path: root.inventory_path.clone(),
+            records: vec![inv_record.clone()],
+        });
+        assert!(root.inventory_records.is_empty());
+        assert!(!root.inventory_loading);
+        root.window_hidden = false;
+        root.inventory_seq = 41;
+        root.inventory_loading = true;
+        root.on_net(net::Event::Inventory {
+            seq: 40,
+            owner: root.inventory_owner.clone(),
+            path: root.inventory_path.clone(),
+            records: vec![inv_record.clone()],
+        });
+        assert!(root.inventory_loading);
+        assert!(root.inventory_records.is_empty());
+        root.on_net(net::Event::Inventory {
+            seq: 41,
+            owner: root.inventory_owner.clone(),
+            path: root.inventory_path.clone(),
+            records: vec![inv_record],
+        });
+        assert_eq!(root.inventory_records.len(), 1);
+        assert!(
+            root.asset_image_pending.is_empty(),
+            "Inventory must not prefetch"
+        );
+
+        // Events: hidden/off-page drop and stale generation/seq guards.
+        root.page = Page::Activity;
+        root.activity_tab = ActivityTab::Events;
+        root.community_events_seq = 50;
+        root.community_events_loading = true;
+        root.window_hidden = true;
+        root.on_ui_event(UiEvent::Events {
+            seq: 50,
+            generation: generation,
+            result: Ok(vec![community_event("E-hidden", None)]),
+        });
+        assert!(root.community_events.is_empty());
+        assert!(!root.community_events_loading);
+        root.window_hidden = false;
+        root.community_events_seq = 51;
+        root.community_events_loading = true;
+        root.on_ui_event(UiEvent::Events {
+            seq: 51,
+            generation: generation.wrapping_sub(1),
+            result: Ok(vec![community_event("E-stale-generation", None)]),
+        });
+        assert!(root.community_events_loading);
+        assert!(root.community_events.is_empty());
+        root.on_ui_event(UiEvent::Events {
+            seq: 51,
+            generation: generation,
+            result: Ok(vec![community_event("E-ok", None)]),
+        });
+        assert_eq!(root.community_events.len(), 1);
+        assert_eq!(root.community_events[0].id, "E-ok");
+        root.activity_tab = ActivityTab::Feed;
+        root.community_events_seq = 52;
+        root.community_events_loading = true;
+        root.on_ui_event(UiEvent::Events {
+            seq: 52,
+            generation: generation,
+            result: Ok(vec![community_event("E-feed", None)]),
+        });
+        assert!(
+            root.community_events
+                .iter()
+                .all(|event| event.id != "E-feed")
+        );
+        assert!(!root.community_events_loading);
+
+        // Status hidden still computes incident notifications/dedupe but drops
+        // the payload; stale status sequences are dropped.
+        root.page = Page::Status;
+        root.window_hidden = true;
+        root.status_incidents_seen = Some(HashSet::new());
+        root.status_seq = 60;
+        root.status_loading = true;
+        root.on_net(net::Event::ServerStatus {
+            seq: 60,
+            status: server_status_with_incident(101),
+        });
+        assert!(root.status_data.is_none());
+        assert!(!root.status_loading);
+        assert!(root.status_incidents_seen.as_ref().unwrap().contains(&101));
+        root.status_seq = 61;
+        root.status_loading = true;
+        root.on_net(net::Event::ServerStatus {
+            seq: 60,
+            status: server_status_with_incident(102),
+        });
+        assert!(
+            root.status_loading,
+            "stale status seq must not reset loading"
+        );
+        assert!(!root.status_incidents_seen.as_ref().unwrap().contains(&102));
+        root.status_seq = 61;
+        root.status_loading = true;
+        root.on_net(net::Event::ServerStatus {
+            seq: 61,
+            status: server_status_with_incident(102),
+        });
+        assert!(root.status_data.is_none());
+        assert_eq!(root.status_incidents_seen.as_ref().unwrap().len(), 2);
+        root.window_hidden = false;
+        root.status_seq = 62;
+        root.status_loading = true;
+        root.on_net(net::Event::ServerStatus {
+            seq: 62,
+            status: server_status_with_incident(103),
+        });
+        assert!(root.status_data.is_some());
+        assert!(root.status_incidents_seen.as_ref().unwrap().contains(&103));
+    }
+
+    #[test]
+    fn reset_data_releases_capacities_and_preserves_active_mod_operations() {
+        let (mut root, _runtime) = quiet_root();
+        cache_small_input(&mut root);
+        root.threads.reserve(16);
+        root.people.reserve(16);
+        root.contacts.reserve(16);
+        root.events.reserve(16);
+        root.inventory_records = Vec::with_capacity(32);
+        root.worlds = Arc::new(Vec::with_capacity(16));
+        root.thread_messages = Arc::new(ThreadMessages {
+            messages: Vec::with_capacity(16),
+            payloads: Vec::with_capacity(16),
+        });
+        root.mods_operations
+            .insert("active".into(), ModAction::Install);
+        root.mods_progress = Some(ModProgressView {
+            mod_id: "active".into(),
+            name: "Active".into(),
+            version: "1".into(),
+            progress: resonite_mod::InstallProgress {
+                artifact_index: 0,
+                artifact_count: 0,
+                filename: "f".into(),
+                downloaded: 0,
+                total: None,
+            },
+        });
+        root.mods_batch_updating = true;
+        root.mods_batch_ids.insert("active".into());
+        let worlds_seq = root.worlds_seq;
+        let sessions_seq = root.sessions_seq;
+        let detail_seq = root.world_detail_seq;
+        let session_detail_seq = root.session_detail_seq;
+        let status_seq = root.status_seq;
+        let discover_seq = root.discover_seq;
+        let community_seq = root.community_events_seq;
+        let mods_seq = root.mods_seq;
+        let mods_discover_seq = root.mods_discover_seq;
+        let mods_sync_seq = root.mods_sync_seq;
+        let inventory_seq = root.inventory_seq;
+
+        root.reset_data();
+
+        assert!(root.mods_operations.contains_key("active"));
+        assert!(root.mods_progress.is_none());
+        assert!(!root.mods_batch_updating);
+        assert!(root.mods_batch_ids.is_empty());
+        assert!(root.worlds_seq > worlds_seq);
+        assert!(root.sessions_seq > sessions_seq);
+        assert!(root.world_detail_seq > detail_seq);
+        assert!(root.session_detail_seq > session_detail_seq);
+        assert!(root.status_seq > status_seq);
+        assert!(root.discover_seq > discover_seq);
+        assert!(root.community_events_seq > community_seq);
+        assert!(root.mods_seq > mods_seq);
+        assert!(root.mods_discover_seq > mods_discover_seq);
+        assert!(root.mods_sync_seq > mods_sync_seq);
+        assert!(root.inventory_seq > inventory_seq);
+
+        assert_eq!(root.events.capacity(), 0);
+        assert_eq!(root.threads.capacity(), 0);
+        assert_eq!(root.people.capacity(), 0);
+        assert_eq!(root.contacts.capacity(), 0);
+        assert_eq!(root.inventory_records.capacity(), 0);
+        assert_eq!(root.inventory_view_records.capacity(), 0);
+        assert_eq!(root.thread_messages.messages.capacity(), 0);
+        assert_eq!(root.thread_view_rows.capacity(), 0);
+        assert_eq!(root.worlds.capacity(), 0);
+        assert_eq!(root.discover_items.capacity(), 0);
+        assert_eq!(root.community_events.capacity(), 0);
+        assert_eq!(root.profile_worlds.capacity(), 0);
+        assert_eq!(root.sessions_list.capacity(), 0);
+        assert_eq!(root.fetched_threads.capacity(), 0);
+        assert_eq!(root.asset_cache.len_bytes(), 0);
+        assert_eq!(root.avatars.len_bytes(), 0);
+        assert!(!root.events_dirty);
+        assert!(!root.threads_dirty);
+        assert!(!root.activity_dirty);
+        assert!(root.mods_map.is_empty());
+        assert!(!root.mods_loaded);
+        assert!(!root.mods_loading);
+        assert!(!root.inventory_loading);
+        assert!(!root.worlds_loading);
+        assert!(!root.sessions_loading);
+        assert!(!root.discover_loading);
+        assert!(!root.status_loading);
+        assert!(root.inventory_upload.is_none());
+        assert!(root.media_progress.is_none());
+    }
+
+    #[test]
+    fn mods_off_page_and_hidden_events_drop_payloads_and_keep_finished_bookkeeping() {
+        let (mut root, _runtime) = quiet_root();
+        root.page = Page::Chats;
+        root.mods_loading = true;
+        root.mods_seq = 7;
+        root.mods_discover_seq = 8;
+        root.mods_sync_seq = 9;
+        root.on_mods_event(ModsEvent::Loaded {
+            seq: 7,
+            result: Err("ignored".into()),
+        });
+        assert!(!root.mods_loading);
+        assert!(!root.mods_loaded);
+        assert!(root.mods_error.is_none());
+        assert!(root.mods_map.is_empty());
+
+        root.mods_discovering = true;
+        root.mods_loaded = true;
+        root.mods_path_cache = Some(ModsPathCache {
+            effective: None,
+            valid: false,
+        });
+        root.on_mods_event(ModsEvent::Discovered {
+            seq: 8,
+            result: Err("ignored".into()),
+        });
+        assert!(!root.mods_discovering);
+        assert!(!root.mods_loaded);
+        assert!(root.mods_path_cache.is_none());
+
+        root.mods_syncing = true;
+        root.mods_loaded = true;
+        root.mods_path_cache = Some(ModsPathCache {
+            effective: None,
+            valid: true,
+        });
+        root.on_mods_event(ModsEvent::Synced {
+            seq: 9,
+            result: Err("ignored".into()),
+        });
+        assert!(!root.mods_syncing);
+        assert!(!root.mods_loaded);
+        assert!(root.mods_path_cache.is_none());
+
+        // Finished still removes operations and completes batch flags, but
+        // does not reload the mod index off-page.
+        root.mods_batch_updating = true;
+        root.mods_batch_ids = HashSet::from(["m".into()]);
+        root.mods_operations.insert("m".into(), ModAction::Update);
+        root.mods_folder_dirty = false;
+        let seq_before = root.mods_seq;
+        root.on_mods_event(ModsEvent::Finished {
+            mod_id: "m".into(),
+            name: "M".into(),
+            action: ModAction::Update,
+            version: Some("2.0.0".into()),
+            result: Ok(()),
+        });
+        assert!(!root.mods_operations.contains_key("m"));
+        assert!(!root.mods_batch_updating);
+        assert!(root.mods_batch_ids.is_empty());
+        assert_eq!(root.mods_seq, seq_before);
+        assert!(!root.mods_loading);
+        assert!(!root.mods_loaded);
+        assert!(root.mods_folder_dirty);
+
+        // Same for hidden while on the Mods page.
+        root.page = Page::Mods;
+        root.window_hidden = true;
+        root.mods_loading = true;
+        root.mods_seq += 1;
+        let seq = root.mods_seq;
+        root.on_mods_event(ModsEvent::Loaded {
+            seq,
+            result: Err("ignored".into()),
+        });
+        assert!(!root.mods_loading);
+        assert!(!root.mods_loaded);
+        assert!(root.mods_map.is_empty());
+        assert!(root.mods_error.is_none());
+
+        // Stale mods responses must not reset the newer request's loading flag.
+        root.window_hidden = false;
+        root.mods_seq += 1;
+        root.mods_loading = true;
+        root.on_mods_event(ModsEvent::Loaded {
+            seq,
+            result: Err("stale".into()),
+        });
+        assert!(root.mods_loading);
+        assert!(root.mods_error.is_none());
+    }
+
+    #[test]
+    fn stop_audio_and_voice_invalidate_stale_completions_and_send_worker_commands() {
+        let (mut root, _runtime) = quiet_root();
+        let (tx, rx) = std::sync::mpsc::channel::<AudioCommand>();
+        root.audio.worker = Some(tx);
+        root.audio.request = 7;
+        root.audio.playing = Some("MSG-a".into());
+        root.audio.loading = Some("MSG-b".into());
+        root.audio.paused = true;
+        root.audio.duration = Some(Duration::from_secs(3));
+        root.audio.error = Some("err".into());
+        root.audio.error_id = Some("MSG-b".into());
+        root.audio_request_seq = 7;
+        root.voice_seq = 4;
+        root.voice_pending = Some(4);
+        root.voice_peer = Some("U-peer".into());
+
+        root.stop_audio_playback();
+        assert!(matches!(rx.try_recv().unwrap(), AudioCommand::Stop));
+        assert!(matches!(rx.try_recv().unwrap(), AudioCommand::Shutdown));
+        assert_eq!(root.audio.request, 0);
+        assert_eq!(root.audio_request_seq, 8);
+        assert_eq!(root.audio_latest.load(Ordering::Relaxed), 8);
+        assert!(root.audio.playing.is_none());
+        assert!(root.audio.loading.is_none());
+        assert!(!root.audio.paused);
+        assert!(root.audio.duration.is_none());
+        assert!(root.audio.error.is_none());
+        assert!(root.audio.error_id.is_none());
+        assert!(root.audio.worker.is_none());
+
+        root.stop_voice_recording();
+        assert_eq!(root.voice_seq, 5);
+        assert!(root.voice_pending.is_none());
+        assert!(root.voice_peer.is_none());
+        assert!(!root.voice_peer.as_deref().is_some_and(|_| true));
+
+        // Audio events require request match, Chats page and visible window.
+        root.page = Page::Chats;
+        root.audio.request = 9;
+        root.audio.loading = Some("MSG-x".into());
+        let (tx, rx) = std::sync::mpsc::channel::<AudioCommand>();
+        root.audio.worker = Some(tx);
+        root.window_hidden = true;
+        root.on_ui_event(UiEvent::AudioReady {
+            request: 9,
+            id: "MSG-x".into(),
+            url: "https://example.invalid/a.ogg".into(),
+            bytes: vec![1, 2, 3],
+        });
+        assert!(rx.try_recv().is_err(), "hidden AudioReady must drop bytes");
+        assert_eq!(root.audio.loading.as_deref(), Some("MSG-x"));
+        root.window_hidden = false;
+        root.page = Page::Activity;
+        root.on_ui_event(UiEvent::AudioStarted {
+            request: 9,
+            id: "MSG-x".into(),
+            duration: Some(Duration::from_secs(1)),
+        });
+        assert!(root.audio.playing.is_none());
+        assert_eq!(root.audio.loading.as_deref(), Some("MSG-x"));
+        root.page = Page::Chats;
+        root.on_ui_event(UiEvent::AudioStarted {
+            request: 9,
+            id: "MSG-x".into(),
+            duration: Some(Duration::from_secs(1)),
+        });
+        assert_eq!(root.audio.playing.as_deref(), Some("MSG-x"));
+        root.on_ui_event(UiEvent::AudioEnded {
+            request: 8,
+            id: "MSG-x".into(),
+        });
+        assert_eq!(root.audio.playing.as_deref(), Some("MSG-x"));
+        root.page = Page::Activity;
+        root.on_ui_event(UiEvent::AudioEnded {
+            request: 9,
+            id: "MSG-x".into(),
+        });
+        assert_eq!(root.audio.playing.as_deref(), Some("MSG-x"));
+        root.page = Page::Chats;
+        root.window_hidden = true;
+        root.on_ui_event(UiEvent::AudioEnded {
+            request: 9,
+            id: "MSG-x".into(),
+        });
+        assert_eq!(root.audio.playing.as_deref(), Some("MSG-x"));
+        root.window_hidden = false;
+        root.on_ui_event(UiEvent::AudioEnded {
+            request: 9,
+            id: "MSG-x".into(),
+        });
+        assert!(root.audio.playing.is_none());
+
+        // Voice events are stale when hidden, off-page or token mismatched.
+        root.page = Page::Chats;
+        root.selected_peer = Some("U-peer".into());
+        root.data_generation = root.data_generation.wrapping_add(1);
+        let generation = root.data_generation;
+        root.voice_seq = 11;
+        root.voice_pending = Some(11);
+        root.voice_peer = Some("U-peer".into());
+        root.window_hidden = true;
+        root.banner = None;
+        root.on_ui_event(UiEvent::VoiceStarted {
+            generation: generation,
+            token: 11,
+            peer_id: "U-peer".into(),
+            result: Err("hidden mic".into()),
+        });
+        assert_eq!(root.voice_pending, Some(11));
+        assert!(root.banner.is_none());
+        root.window_hidden = false;
+        root.page = Page::Activity;
+        root.on_ui_event(UiEvent::VoiceStarted {
+            generation: generation,
+            token: 11,
+            peer_id: "U-peer".into(),
+            result: Err("off-page mic".into()),
+        });
+        assert_eq!(root.voice_pending, Some(11));
+        assert!(root.banner.is_none());
+        root.page = Page::Chats;
+        root.on_ui_event(UiEvent::VoiceStarted {
+            generation: generation,
+            token: 10,
+            peer_id: "U-peer".into(),
+            result: Err("stale token".into()),
+        });
+        assert_eq!(root.voice_pending, Some(11));
+        assert!(root.banner.is_none());
+        root.on_ui_event(UiEvent::VoiceStarted {
+            generation: generation,
+            token: 11,
+            peer_id: "U-peer".into(),
+            result: Err("mic failed".into()),
+        });
+        assert!(root.voice_pending.is_none());
+        assert!(root.banner.is_some());
+
+        root.banner = None;
+        root.voice_seq = 12;
+        root.media_progress = None;
+        root.window_hidden = true;
+        root.on_ui_event(UiEvent::VoiceClip {
+            generation: generation,
+            token: 12,
+            peer_id: "U-peer".into(),
+            result: Err(crate::voice::VoiceError::TooLong),
+        });
+        assert!(root.banner.is_none());
+        root.window_hidden = false;
+        root.page = Page::Activity;
+        root.on_ui_event(UiEvent::VoiceClip {
+            generation: generation,
+            token: 12,
+            peer_id: "U-peer".into(),
+            result: Err(crate::voice::VoiceError::TooLong),
+        });
+        assert!(root.banner.is_none());
+        root.page = Page::Chats;
+        root.on_ui_event(UiEvent::VoiceClip {
+            generation: generation,
+            token: 11,
+            peer_id: "U-peer".into(),
+            result: Err(crate::voice::VoiceError::TooLong),
+        });
+        assert!(root.banner.is_none());
+        assert!(root.media_progress.is_none());
+
+        // Leaving a page or suspending stops active playback/recording state.
+        root.window_hidden = false;
+        root.page = Page::Chats;
+        let (tx, rx) = std::sync::mpsc::channel::<AudioCommand>();
+        root.audio.worker = Some(tx);
+        root.audio.request = 13;
+        root.audio.playing = Some("MSG-p".into());
+        root.voice_seq = 20;
+        root.voice_pending = Some(20);
+        root.voice_peer = Some("U-peer".into());
+        root.set_page(Page::Settings);
+        assert!(matches!(rx.try_recv().unwrap(), AudioCommand::Stop));
+        assert!(matches!(rx.try_recv().unwrap(), AudioCommand::Shutdown));
+        assert!(root.audio.playing.is_none());
+        assert!(root.voice_pending.is_none());
+        assert!(root.voice_peer.is_none());
+        assert!(root.voice_seq > 20);
+
+        root.page = Page::Chats;
+        let (tx, rx) = std::sync::mpsc::channel::<AudioCommand>();
+        root.audio.worker = Some(tx);
+        root.audio.request = 14;
+        root.audio.playing = Some("MSG-h".into());
+        root.voice_seq = 30;
+        root.voice_pending = Some(30);
+        root.voice_peer = Some("U-peer".into());
+        root.window_hidden = true;
+        root.suspend_session();
+        assert!(matches!(rx.try_recv().unwrap(), AudioCommand::Stop));
+        assert!(matches!(rx.try_recv().unwrap(), AudioCommand::Shutdown));
+        assert!(root.audio.playing.is_none());
+        assert!(root.voice_pending.is_none());
+        assert!(root.voice_peer.is_none());
+        assert!(root.voice_seq > 30);
+    }
+
+    #[test]
+    fn upload_preview_decodes_only_original_and_never_saves_to_store() {
+        let runtime = runtime();
+        let base = std::env::temp_dir().join(format!(
+            "resonitex-upload-preview-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let store_path = base.join("store.sqlite3");
+        let store = Store::open(&store_path).expect("store");
+        let mut root = root_with_store(&runtime, store);
+        root.selected_peer = Some("U-peer".into());
+        root.prepare_media_async(
+            "U-peer".into(),
+            "pic.png".into(),
+            "image/png".into(),
+            RED_PNG.to_vec(),
+            None,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            root.drain_ui_events(None);
+            if root
+                .store
+                .as_ref()
+                .is_some_and(|store| !store.messages_between("U-peer", 10).is_empty())
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "media was not prepared"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let messages = root.store.as_ref().unwrap().messages_between("U-peer", 10);
+        let record = parse_record(&messages[0].body).expect("record body");
+        let url = record
+            .image_url()
+            .or_else(|| record.thumbnail_url())
+            .expect("preview url");
+        assert!(root.has_asset_image(&url, AssetVariant::Original));
+        assert!(!root.has_asset_image(&url, AssetVariant::Cover));
+        assert!(!root.has_asset_image(&url, AssetVariant::Contain));
+        assert!(root.asset_cache.len() == 1);
+        assert!(
+            root.session_cache
+                .read_asset(&url, AssetVariant::Original)
+                .is_some()
+        );
+        assert!(
+            root.session_cache
+                .read_asset(&url, AssetVariant::Cover)
+                .is_none()
+        );
+        assert!(
+            root.store.as_ref().unwrap().cached_image(&url).is_none(),
+            "upload preview source must not be saved to the account store"
+        );
+        drop(root);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn panorama_requests_original_variant() {
+        let (mut root, _runtime) = quiet_root();
+        root.page = Page::Worlds;
+        let url = "https://example.invalid/pano.png".to_string();
+        root.selected_world = Some(world("R-pano", Some(&url)));
+        root.panorama_url = None;
+        root.asset_image_pending.clear();
+        root.prepare_panorama();
+        assert!(
+            root.asset_image_pending
+                .contains(&(url.clone(), AssetVariant::Original))
+        );
+        assert!(!root.has_asset_image(&url, AssetVariant::Cover));
+        assert!(!root.has_asset_image(&url, AssetVariant::Contain));
     }
 }

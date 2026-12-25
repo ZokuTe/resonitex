@@ -621,15 +621,23 @@ impl Root {
                                                 selected.as_deref() == Some(id.as_str());
                                             let thumb_url = record.thumbnail_url();
                                             if let Some(url) = &thumb_url {
-                                                self.ensure_asset_image(url);
+                                                self.ensure_asset_image(
+                                                    url,
+                                                    crate::media::AssetVariant::Contain,
+                                                );
                                             }
-                                            let image = thumb_url
-                                                .as_ref()
-                                                .and_then(|url| self.asset_contains.get(url))
-                                                .cloned();
+                                            let image = thumb_url.as_ref().and_then(|url| {
+                                                self.asset_image(
+                                                    url,
+                                                    crate::media::AssetVariant::Contain,
+                                                )
+                                            });
                                             let loading = thumb_url.as_ref().is_some_and(|url| {
                                                 !self.asset_image_failed.contains(url)
-                                                    && !self.asset_contains.contains_key(url)
+                                                    && !self.has_asset_image(
+                                                        url,
+                                                        crate::media::AssetVariant::Contain,
+                                                    )
                                             });
                                             let name =
                                                 plain_text(&record.name).replace(['\n', '\r'], " ");
@@ -759,16 +767,14 @@ impl Root {
         let tags = record.tags.clone();
         let preview_uri = record.image_url().or_else(|| record.thumbnail_url());
         if let Some(url) = &preview_uri {
-            self.ensure_asset_image(url);
+            self.ensure_asset_image(url, crate::media::AssetVariant::Original);
         }
         let preview_image = preview_uri
             .as_ref()
-            .and_then(|url| self.asset_images.get(url))
-            .cloned();
+            .and_then(|url| self.asset_image(url, crate::media::AssetVariant::Original));
         let preview_dims = preview_uri
             .as_ref()
-            .and_then(|url| self.asset_image_dims.get(url))
-            .copied();
+            .and_then(|url| self.asset_image_dims(url));
         ui.column().w_fill().p(16).gap(12).children(|ui| {
             ui.row().w_fill().justify_end().children(|ui| {
                 if icon_button(ui, "x", self.l10n.text("common-cancel")) {

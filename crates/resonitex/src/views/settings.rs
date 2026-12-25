@@ -6,7 +6,7 @@ use crate::prefs::{CloseAction, FriendOnlineThreshold, NotificationSetting, Wind
 use crate::state::{Dialog, Root, SettingsTab};
 use crate::theme::{self, Accent};
 use crate::ui::widgets::{
-    avatar, divider_h, dot_bitmap, icon_button, pane_frame_style, pane_style, section_label,
+    divider_h, dot_bitmap, icon_button, pane_frame_style, pane_style, section_label,
     surface_card_style,
 };
 
@@ -233,7 +233,7 @@ impl Root {
             .children(|ui| {
                 ui.row().w_fill().gap(12).items_center().children(|ui| {
                     if let Some(person) = &me {
-                        avatar(ui, &self.avatars, person, 44.0, true);
+                        crate::ui::widgets::avatar_cache(ui, &self.avatars, person, 44.0, true);
                     }
                     ui.column().w_fill().min_w(0).gap(2).children(|ui| {
                         ui.row()

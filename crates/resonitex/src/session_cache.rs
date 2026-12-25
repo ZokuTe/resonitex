@@ -22,7 +22,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use cpui::Bitmap;
 use sha2::{Digest, Sha256};
@@ -31,8 +31,23 @@ use crate::media::AssetVariant;
 
 const ASSET_MAGIC: &[u8; 4] = b"RAS1";
 const AVATAR_MAGIC: &[u8; 4] = b"RAV1";
+const TEMP_MAGIC: &[u8; 4] = b"RTP1";
+const STATE_MAGIC: &[u8; 4] = b"RPS1";
+const ENVELOPE_HEADER: usize = 4 + 4 + 32;
 const STALE_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_SESSION_RGBA_BYTES: usize = 4 * 1024 * 1024;
+/// Default total budget for page spill temp files, separate from decoded media.
+pub const PAGE_SPILL_MAX_BYTES: u64 = 32 * 1024 * 1024;
+/// Default entry cap for page spill temp files.
+pub const PAGE_SPILL_MAX_ENTRIES: usize = 2048;
+/// Per-file cap for page spill temp files.
+pub const PAGE_SPILL_MAX_ITEM_BYTES: usize = 8 * 1024 * 1024;
+/// Time-to-live for page spill temp files, enforced from file mtime.
+pub const PAGE_SPILL_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Per-file cap for private state/draft files.
+pub const PRIVATE_STATE_MAX_BYTES: usize = 1024 * 1024;
+const PRIVATE_STATE_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
+const PRIVATE_STATE_MAX_ENTRIES: usize = 64;
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static PENDING_CLEANUP: Mutex<usize> = Mutex::new(0);
 static CLEANUP_DONE: Condvar = Condvar::new();
@@ -101,6 +116,57 @@ impl Default for CacheIndex {
     }
 }
 
+/// Limits and TTL for the temporary page spill area.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PagePolicy {
+    pub max_bytes: u64,
+    pub max_entries: usize,
+    pub max_item_bytes: usize,
+    pub ttl: Duration,
+}
+
+impl Default for PagePolicy {
+    fn default() -> Self {
+        Self {
+            max_bytes: PAGE_SPILL_MAX_BYTES,
+            max_entries: PAGE_SPILL_MAX_ENTRIES,
+            max_item_bytes: PAGE_SPILL_MAX_ITEM_BYTES,
+            ttl: PAGE_SPILL_TTL,
+        }
+    }
+}
+
+impl PagePolicy {
+    fn from_env_or_default() -> Self {
+        let mut policy = Self::default();
+        if let Ok(value) = std::env::var("RESONITEX_PAGE_SPILL_MAX_BYTES")
+            && let Ok(parsed) = value.parse::<u64>()
+            && parsed > 0
+        {
+            policy.max_bytes = parsed;
+        }
+        if let Ok(value) = std::env::var("RESONITEX_PAGE_SPILL_MAX_ENTRIES")
+            && let Ok(parsed) = value.parse::<usize>()
+            && parsed > 0
+        {
+            policy.max_entries = parsed;
+        }
+        if let Ok(value) = std::env::var("RESONITEX_PAGE_SPILL_MAX_ITEM_BYTES")
+            && let Ok(parsed) = value.parse::<usize>()
+            && parsed > 0
+        {
+            policy.max_item_bytes = parsed;
+        }
+        if let Ok(value) = std::env::var("RESONITEX_PAGE_SPILL_TTL_SECS")
+            && let Ok(parsed) = value.parse::<u64>()
+            && parsed > 0
+        {
+            policy.ttl = Duration::from_secs(parsed);
+        }
+        policy
+    }
+}
+
 pub struct SessionCache {
     base: PathBuf,
     root: PathBuf,
@@ -108,6 +174,7 @@ pub struct SessionCache {
     closed: RwLock<bool>,
     index: Mutex<CacheIndex>,
     limits: [KindLimit; 3],
+    page_policy: PagePolicy,
 }
 
 impl SessionCache {
@@ -127,6 +194,19 @@ impl SessionCache {
     }
 
     pub fn new_at_with_kind_limits(base: &Path, limits: [KindLimit; 3]) -> Self {
+        Self::new_at_internal(base, limits, PagePolicy::from_env_or_default())
+    }
+
+    #[allow(dead_code)]
+    pub fn new_at_with_page_policy(
+        base: &Path,
+        limits: [KindLimit; 3],
+        page_policy: PagePolicy,
+    ) -> Self {
+        Self::new_at_internal(base, limits, page_policy)
+    }
+
+    fn new_at_internal(base: &Path, limits: [KindLimit; 3], page_policy: PagePolicy) -> Self {
         let _ = ensure_private_dir(base);
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         let root = base.join(format!("s-{}-{}", std::process::id(), &nonce[..12]));
@@ -135,6 +215,8 @@ impl SessionCache {
             &root.join("assets"),
             &root.join("avatars"),
             &root.join("audio"),
+            &root.join("pages"),
+            &root.join("state"),
         ] {
             let _ = ensure_private_dir(dir);
         }
@@ -146,6 +228,7 @@ impl SessionCache {
             closed: RwLock::new(false),
             index: Mutex::new(CacheIndex::default()),
             limits,
+            page_policy,
         };
         spawn_cleanup_stale(base.to_path_buf());
         cache
@@ -365,6 +448,210 @@ impl SessionCache {
         self.touch(&path);
         drop(closed);
         Some(bytes)
+    }
+
+    /// Writes opaque page spill bytes under an isolated hashed namespace/key.
+    /// The data is bounded by the page-spill policy and never counted against
+    /// decoded image/avatar/audio budgets.
+    pub fn write_temp(&self, namespace: &str, key: &str, bytes: &[u8]) -> Option<()> {
+        let closed = self.closed.read().ok()?;
+        if *closed {
+            return None;
+        }
+        if bytes.len() > self.page_policy.max_item_bytes {
+            return None;
+        }
+        let payload_len = ENVELOPE_HEADER.checked_add(bytes.len())?;
+        if payload_len as u64 > self.page_policy.max_bytes {
+            return None;
+        }
+        let path = self.temp_path(namespace, key);
+        let header = envelope_header(TEMP_MAGIC, bytes)?;
+        write_atomic_parts(&path, &[&header, bytes])?;
+        self.enforce_page_budget(&path);
+        drop(closed);
+        Some(())
+    }
+
+    pub fn read_temp(&self, namespace: &str, key: &str) -> Option<Vec<u8>> {
+        let closed = self.closed.read().ok()?;
+        if *closed {
+            return None;
+        }
+        let path = self.temp_path(namespace, key);
+        let bytes = read_envelope(
+            &path,
+            TEMP_MAGIC,
+            self.page_policy.max_item_bytes,
+            Some(self.page_policy.ttl),
+        )?;
+        drop(closed);
+        Some(bytes)
+    }
+
+    pub fn remove_temp(&self, namespace: &str, key: &str) {
+        let path = self.temp_path(namespace, key);
+        let _ = remove_file_if_exists(&path);
+    }
+
+    pub fn has_temp(&self, namespace: &str, key: &str) -> bool {
+        let Ok(closed) = self.closed.read() else {
+            return false;
+        };
+        if *closed {
+            return false;
+        }
+        let path = self.temp_path(namespace, key);
+        let valid = read_envelope(
+            &path,
+            TEMP_MAGIC,
+            self.page_policy.max_item_bytes,
+            Some(self.page_policy.ttl),
+        )
+        .is_some();
+        drop(closed);
+        valid
+    }
+
+    /// Removes every temp file in a namespace without closing the cache, for
+    /// example when leaving an account or clearing drafts for a page.
+    pub fn clear_namespace(&self, namespace: &str) {
+        let Ok(closed) = self.closed.read() else {
+            return;
+        };
+        if *closed {
+            return;
+        }
+        let dir = self.root.join("pages").join(key(namespace));
+        let _ = fs::remove_dir_all(&dir);
+        drop(closed);
+    }
+
+    /// Writes a small private state/draft blob under `root/state`.
+    pub fn write_private_state(&self, name: &str, bytes: &[u8]) -> Option<()> {
+        let closed = self.closed.read().ok()?;
+        if *closed {
+            return None;
+        }
+        if bytes.len() > PRIVATE_STATE_MAX_BYTES {
+            return None;
+        }
+        let payload_len = ENVELOPE_HEADER.checked_add(bytes.len())?;
+        if payload_len as u64 > PRIVATE_STATE_MAX_TOTAL_BYTES {
+            return None;
+        }
+        let path = self.state_path(name);
+        let header = envelope_header(STATE_MAGIC, bytes)?;
+        write_atomic_parts(&path, &[&header, bytes])?;
+        self.enforce_state_budget(&path);
+        drop(closed);
+        Some(())
+    }
+
+    pub fn read_private_state(&self, name: &str) -> Option<Vec<u8>> {
+        let closed = self.closed.read().ok()?;
+        if *closed {
+            return None;
+        }
+        let path = self.state_path(name);
+        let bytes = read_envelope(&path, STATE_MAGIC, PRIVATE_STATE_MAX_BYTES, None)?;
+        drop(closed);
+        Some(bytes)
+    }
+
+    pub fn remove_private_state(&self, name: &str) {
+        let path = self.state_path(name);
+        let _ = remove_file_if_exists(&path);
+    }
+
+    /// Removes every private state/draft file without closing the cache.
+    #[allow(dead_code)]
+    pub fn clear_private_state(&self) {
+        let Ok(closed) = self.closed.read() else {
+            return;
+        };
+        if *closed {
+            return;
+        }
+        let _ = fs::remove_dir_all(self.root.join("state"));
+        drop(closed);
+    }
+
+    fn temp_path(&self, namespace: &str, key_value: &str) -> PathBuf {
+        self.root
+            .join("pages")
+            .join(key(namespace))
+            .join(key(key_value))
+    }
+
+    fn state_path(&self, name: &str) -> PathBuf {
+        self.root.join("state").join(key(name))
+    }
+
+    fn enforce_page_budget(&self, protected: &Path) {
+        let root = self.root.join("pages");
+        let entries = scan_files(&root);
+        let now = SystemTime::now();
+        let ttl = self.page_policy.ttl;
+        let mut kept: Vec<(SystemTime, PathBuf, u64)> = Vec::new();
+        let mut total: u64 = 0;
+        for (path, len, modified) in entries {
+            let expired = modified.elapsed().map(|age| age > ttl).unwrap_or_else(|_| {
+                now.duration_since(modified)
+                    .map(|age| age > ttl)
+                    .unwrap_or(false)
+            });
+            if expired && path != protected {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            total = total.saturating_add(len);
+            kept.push((modified, path, len));
+        }
+        if total <= self.page_policy.max_bytes && kept.len() <= self.page_policy.max_entries {
+            return;
+        }
+        kept.sort_by_key(|(modified, _, _)| *modified);
+        let mut count = kept.len();
+        for (_, path, len) in kept {
+            if total <= self.page_policy.max_bytes && count <= self.page_policy.max_entries {
+                break;
+            }
+            if path == protected {
+                continue;
+            }
+            if fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(len);
+                count = count.saturating_sub(1);
+            }
+        }
+    }
+
+    fn enforce_state_budget(&self, protected: &Path) {
+        let root = self.root.join("state");
+        let entries = scan_files(&root);
+        let mut kept: Vec<(SystemTime, PathBuf, u64)> = entries
+            .into_iter()
+            .map(|(path, len, modified)| (modified, path, len))
+            .collect();
+        let mut total: u64 = kept.iter().map(|(_, _, len)| *len).sum();
+        if total <= PRIVATE_STATE_MAX_TOTAL_BYTES && kept.len() <= PRIVATE_STATE_MAX_ENTRIES {
+            return;
+        }
+        kept.sort_by_key(|(modified, _, _)| *modified);
+        let mut count = kept.len();
+        for (_, path, len) in kept {
+            if total <= PRIVATE_STATE_MAX_TOTAL_BYTES && count <= PRIVATE_STATE_MAX_ENTRIES {
+                break;
+            }
+            if path == protected {
+                continue;
+            }
+            if fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(len);
+                count = count.saturating_sub(1);
+            }
+        }
     }
 
     fn write_tracked(&self, path: &Path, kind: CacheKind, parts: &[&[u8]]) -> Option<()> {
@@ -689,6 +976,122 @@ fn stale_directories(base: &Path) -> Vec<PathBuf> {
         }
     }
     stale
+}
+
+fn envelope_header(magic: &[u8; 4], data: &[u8]) -> Option<Vec<u8>> {
+    let len = u32::try_from(data.len()).ok()?;
+    let mut digest = Sha256::new();
+    digest.update(data);
+    let hash = digest.finalize();
+    let mut header = Vec::with_capacity(ENVELOPE_HEADER);
+    header.extend_from_slice(magic);
+    header.extend_from_slice(&len.to_le_bytes());
+    header.extend_from_slice(&hash);
+    Some(header)
+}
+
+fn decode_envelope(magic: &[u8; 4], bytes: &[u8], max_item_bytes: usize) -> Option<Vec<u8>> {
+    if bytes.len() < ENVELOPE_HEADER {
+        return None;
+    }
+    if &bytes[0..4] != magic {
+        return None;
+    }
+    let len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    if len > max_item_bytes {
+        return None;
+    }
+    if bytes.len() != ENVELOPE_HEADER.checked_add(len)? {
+        return None;
+    }
+    let expected = &bytes[8..40];
+    let payload = &bytes[ENVELOPE_HEADER..];
+    let mut digest = Sha256::new();
+    digest.update(payload);
+    let hash = digest.finalize();
+    if hash.as_slice() != expected {
+        return None;
+    }
+    Some(payload.to_vec())
+}
+
+fn read_bounded(path: &Path, max_len: u64) -> Option<Vec<u8>> {
+    let file = File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(max_len.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > max_len {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn read_envelope(
+    path: &Path,
+    magic: &[u8; 4],
+    max_item_bytes: usize,
+    ttl: Option<Duration>,
+) -> Option<Vec<u8>> {
+    let metadata = fs::metadata(path).ok()?;
+    if let Some(ttl) = ttl
+        && let Ok(modified) = metadata.modified()
+        && modified.elapsed().is_ok_and(|age| age > ttl)
+    {
+        let _ = remove_file_if_exists(path);
+        return None;
+    }
+    let max_file_len = ENVELOPE_HEADER
+        .checked_add(max_item_bytes)?
+        .try_into()
+        .ok()?;
+    if metadata.len() > max_file_len || metadata.len() < ENVELOPE_HEADER as u64 {
+        let _ = remove_file_if_exists(path);
+        return None;
+    }
+    let Some(bytes) = read_bounded(path, max_file_len) else {
+        let _ = remove_file_if_exists(path);
+        return None;
+    };
+    let decoded = decode_envelope(magic, &bytes, max_item_bytes);
+    if decoded.is_none() {
+        let _ = remove_file_if_exists(path);
+    }
+    decoded
+}
+
+fn scan_files(root: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(root) else {
+        return out;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            out.extend(scan_files(&path));
+            continue;
+        }
+        if !kind.is_file() {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        out.push((path, metadata.len(), modified));
+    }
+    out
+}
+
+fn remove_file_if_exists(path: &Path) -> std::io::Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn key(input: &str) -> String {
@@ -1351,6 +1754,209 @@ mod tests {
         );
         assert_eq!(mode(&cache.avatar_path("U-1", "avatar")), 0o600);
 
+        drop(cache);
+        finish(&base);
+    }
+
+    #[test]
+    fn temp_spill_roundtrip_namespaces_hashes_and_clear() {
+        let base = temp_base("temp-roundtrip");
+        let cache = SessionCache::new_at(&base);
+        let payload = b"page spill \x00\x01 payload";
+        assert_eq!(
+            cache.write_temp("inventory:user\0U-1", "grid:page=1", payload),
+            Some(())
+        );
+        assert!(cache.has_temp("inventory:user\0U-1", "grid:page=1"));
+        assert_eq!(
+            cache
+                .read_temp("inventory:user\0U-1", "grid:page=1")
+                .as_deref(),
+            Some(payload.as_slice())
+        );
+        assert!(!cache.has_temp("other-namespace", "grid:page=1"));
+        assert!(cache.read_temp("other-namespace", "grid:page=1").is_none());
+
+        // Hashed paths must not expose raw namespace or key strings.
+        let path = cache.temp_path("inventory:user\0U-1", "grid:page=1");
+        let rendered = path.to_string_lossy();
+        assert!(!rendered.contains("inventory"));
+        assert!(!rendered.contains("grid"));
+        assert!(path.starts_with(cache.root().join("pages")));
+
+        assert_eq!(
+            cache.write_temp("other-namespace", "grid:page=1", b"other"),
+            Some(())
+        );
+        cache.clear_namespace("inventory:user\0U-1");
+        assert!(!cache.has_temp("inventory:user\0U-1", "grid:page=1"));
+        assert!(
+            cache
+                .read_temp("inventory:user\0U-1", "grid:page=1")
+                .is_none()
+        );
+        assert_eq!(
+            cache.read_temp("other-namespace", "grid:page=1").as_deref(),
+            Some(b"other".as_slice()),
+            "clearing one namespace must keep other namespaces"
+        );
+        assert!(
+            cache.root().exists(),
+            "clear_namespace must not close the cache"
+        );
+
+        cache.remove_temp("other-namespace", "grid:page=1");
+        assert!(!cache.has_temp("other-namespace", "grid:page=1"));
+        assert_eq!(
+            cache.write_temp("other-namespace", "grid:page=1", b"again"),
+            Some(())
+        );
+        drop(cache);
+        finish(&base);
+    }
+
+    #[test]
+    fn temp_spill_ttl_expires_on_read_and_removes_file() {
+        let base = temp_base("temp-ttl");
+        let policy = PagePolicy {
+            max_bytes: 1024 * 1024,
+            max_entries: 64,
+            max_item_bytes: 4096,
+            ttl: Duration::from_millis(80),
+        };
+        let cache = SessionCache::new_at_internal(&base, PRODUCTION_LIMITS, policy);
+        assert_eq!(cache.write_temp("page", "key", b"expiring"), Some(()));
+        let path = cache.temp_path("page", "key");
+        assert!(cache.has_temp("page", "key"));
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(cache.read_temp("page", "key").is_none());
+        assert!(!path.exists(), "expired spill file must be removed on read");
+        assert!(!cache.has_temp("page", "key"));
+
+        assert_eq!(cache.write_temp("page", "key2", b"expiring"), Some(()));
+        let path2 = cache.temp_path("page", "key2");
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(!cache.has_temp("page", "key2"));
+        assert!(
+            !path2.exists(),
+            "expired spill file must be removed on has_temp"
+        );
+        drop(cache);
+        finish(&base);
+    }
+
+    #[test]
+    fn temp_spill_rejects_oversized_corrupt_and_enforces_budget() {
+        let base = temp_base("temp-limits");
+        let policy = PagePolicy {
+            max_bytes: 120,
+            max_entries: 3,
+            max_item_bytes: 48,
+            ttl: PAGE_SPILL_TTL,
+        };
+        let cache = SessionCache::new_at_internal(&base, PRODUCTION_LIMITS, policy);
+        // Envelope adds 40 bytes, so 48 bytes payload is 88 bytes total.
+        assert_eq!(cache.write_temp("ns", "a", &[1u8; 48]), Some(()));
+        assert_eq!(
+            cache.write_temp("ns", "oversized", &[2u8; 49]),
+            None,
+            "oversized payload must be rejected"
+        );
+        assert!(!cache.has_temp("ns", "oversized"));
+        // A second entry exceeds the 120-byte budget and evicts the oldest.
+        assert_eq!(cache.write_temp("ns", "b", &[3u8; 48]), Some(()));
+        assert!(!cache.has_temp("ns", "a"));
+        assert!(cache.has_temp("ns", "b"));
+
+        // Corrupt magic/checksum and truncation are rejected and removed.
+        let path = cache.temp_path("ns", "b");
+        let mut corrupt = fs::read(&path).unwrap();
+        corrupt[0] ^= 0xff;
+        fs::write(&path, &corrupt).unwrap();
+        assert!(cache.read_temp("ns", "b").is_none());
+        assert!(!path.exists());
+
+        assert_eq!(cache.write_temp("ns", "c", b"checksum"), Some(()));
+        let path = cache.temp_path("ns", "c");
+        let mut corrupt = fs::read(&path).unwrap();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0x55;
+        fs::write(&path, &corrupt).unwrap();
+        assert!(cache.read_temp("ns", "c").is_none());
+
+        assert_eq!(cache.write_temp("ns", "d", b"truncated"), Some(()));
+        let path = cache.temp_path("ns", "d");
+        let bytes = fs::read(&path).unwrap();
+        fs::write(&path, &bytes[..bytes.len() - 2]).unwrap();
+        assert!(cache.read_temp("ns", "d").is_none());
+
+        // Entry cap eviction.
+        let base2 = temp_base("temp-entries");
+        let policy = PagePolicy {
+            max_bytes: 4096,
+            max_entries: 2,
+            max_item_bytes: 128,
+            ttl: PAGE_SPILL_TTL,
+        };
+        let cache2 = SessionCache::new_at_internal(&base2, PRODUCTION_LIMITS, policy);
+        assert_eq!(cache2.write_temp("ns", "one", b"1"), Some(()));
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(cache2.write_temp("ns", "two", b"2"), Some(()));
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(cache2.write_temp("ns", "three", b"3"), Some(()));
+        assert!(!cache2.has_temp("ns", "one"));
+        assert!(cache2.has_temp("ns", "two"));
+        assert!(cache2.has_temp("ns", "three"));
+        drop(cache2);
+        drop(cache);
+        finish(&base);
+        finish(&base2);
+    }
+
+    #[test]
+    fn private_state_roundtrip_validates_bounds_and_drop_removes_state() {
+        let base = temp_base("private-state");
+        let cache = SessionCache::new_at(&base);
+        let payload = b"drafts: {}\n";
+        assert_eq!(cache.write_private_state("drafts", payload), Some(()));
+        assert_eq!(
+            cache.read_private_state("drafts").as_deref(),
+            Some(payload.as_slice())
+        );
+        let path = cache.state_path("drafts");
+        assert!(path.starts_with(cache.root().join("state")));
+        assert!(!path.to_string_lossy().contains("drafts"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            let dir_mode = fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+        }
+
+        assert_eq!(
+            cache.write_private_state("too-big", &vec![0u8; PRIVATE_STATE_MAX_BYTES + 1]),
+            None
+        );
+        assert!(cache.read_private_state("too-big").is_none());
+
+        // Corrupt/truncated state is rejected.
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[45] ^= 0x33;
+        fs::write(&path, &bytes).unwrap();
+        assert!(cache.read_private_state("drafts").is_none());
+
+        assert_eq!(cache.write_private_state("drafts", payload), Some(()));
+        cache.remove_private_state("drafts");
+        assert!(cache.read_private_state("drafts").is_none());
+        assert_eq!(cache.write_private_state("drafts", payload), Some(()));
+        cache.clear_private_state();
+        assert!(cache.read_private_state("drafts").is_none());
         drop(cache);
         finish(&base);
     }

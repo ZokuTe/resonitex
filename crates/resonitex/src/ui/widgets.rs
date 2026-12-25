@@ -350,6 +350,7 @@ pub fn dot_bitmap(color: Color) -> Bitmap {
     })
 }
 
+#[allow(dead_code)]
 pub fn avatar(
     ui: &mut Ui<'_>,
     avatars: &HashMap<String, cpui::Bitmap>,
@@ -361,7 +362,6 @@ pub fn avatar(
 }
 
 /// Avatar widget backed by the bounded [`crate::media::AvatarCache`].
-#[allow(dead_code)]
 pub fn avatar_cache(
     ui: &mut Ui<'_>,
     avatars: &crate::media::AvatarCache,

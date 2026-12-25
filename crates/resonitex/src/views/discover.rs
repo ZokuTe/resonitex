@@ -195,21 +195,19 @@ impl Root {
 
     fn render_discover_card(&mut self, ui: &mut Ui<'_>, item: &DiscoverItem, active: bool) {
         if let Some(url) = item.thumbnail.as_ref() {
-            self.ensure_asset_image(url);
+            self.ensure_asset_image(url, crate::media::AssetVariant::Contain);
         }
         let image = item
             .thumbnail
             .as_ref()
-            .and_then(|url| self.asset_contains.get(url))
-            .cloned();
+            .and_then(|url| self.asset_image(url, crate::media::AssetVariant::Contain));
         let failed = item
             .thumbnail
             .as_ref()
             .is_some_and(|url| self.asset_image_failed.contains(url));
-        let loading = item
-            .thumbnail
-            .as_ref()
-            .is_some_and(|url| !failed && !self.asset_contains.contains_key(url));
+        let loading = item.thumbnail.as_ref().is_some_and(|url| {
+            !failed && !self.has_asset_image(url, crate::media::AssetVariant::Contain)
+        });
         let title = plain_text(&item.title);
         let owner = plain_text(&item.owner_name);
         let category = category_label(&self.l10n, item.category());
@@ -253,13 +251,12 @@ impl Root {
 
     fn render_discover_detail(&mut self, ui: &mut Ui<'_>, item: &DiscoverItem) {
         if let Some(url) = item.thumbnail.as_ref() {
-            self.ensure_asset_image(url);
+            self.ensure_asset_image(url, crate::media::AssetVariant::Contain);
         }
         let image = item
             .thumbnail
             .as_ref()
-            .and_then(|url| self.asset_contains.get(url))
-            .cloned();
+            .and_then(|url| self.asset_image(url, crate::media::AssetVariant::Contain));
         ui.column().w_fill().h_fill().children(|ui| {
             ui.row().w_fill().p(8).items_center().children(|ui| {
                 ui.text(self.l10n.text("discover-details")).font_medium();

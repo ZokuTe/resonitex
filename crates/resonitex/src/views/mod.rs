@@ -11,7 +11,7 @@ use crate::i18n::{Language, Localizer};
 use crate::prefs::{CloseAction, FriendOnlineThreshold};
 use crate::state::{BannerTone, ConnState, Dialog, FileDialogRequest, Page, Root, UiEvent};
 use crate::theme;
-use crate::ui::widgets::{avatar, icon_button, map_icon, pane_style};
+use crate::ui::widgets::{avatar_cache, icon_button, map_icon, pane_style};
 
 const PAGE_KEYS: [&str; 9] = [
     "chats-title",
@@ -163,6 +163,7 @@ impl App for Root {
 
     fn update(&mut self, app: &mut AppControl<'_>) {
         *self.waker_set.lock().unwrap() = Some(app.waker());
+        let hidden_before = self.window_hidden;
         self.update_calls = self.update_calls.saturating_add(1);
         self.flush_deferred_work();
 
@@ -208,6 +209,8 @@ impl App for Root {
                 }
                 crate::tray::TrayCommand::Quit => {
                     self.flush_game_options();
+                    self.stop_audio_playback();
+                    self.stop_voice_recording();
                     self.session_cache.clear();
                     app.quit();
                     return;
@@ -242,23 +245,28 @@ impl App for Root {
                 }
             } else if self.prefs.close_action != CloseAction::Tray || self.tray.is_none() {
                 self.flush_game_options();
+                self.stop_audio_playback();
+                self.stop_voice_recording();
                 self.session_cache.clear();
                 app.quit();
             } else {
                 if !self.window_hidden {
                     self.flush_game_options();
-                    self.suspend_media_caches();
+                    self.window_hidden = true;
+                    self.suspend_session();
                 }
-                self.window_hidden = true;
             }
         } else {
             let visible = app.is_window_visible(CpuiWindow::MAIN)
                 && !app.is_window_minimized(CpuiWindow::MAIN);
-            if !visible && !self.window_hidden {
+            if !visible && !self.window_hidden && !showing && self.update_calls > 1 {
                 self.flush_game_options();
-                self.suspend_media_caches();
+                self.window_hidden = true;
+                self.suspend_session();
             }
-            self.window_hidden = !visible;
+            if !showing {
+                self.window_hidden = !visible;
+            }
             if !visible {
                 let was_active = self.window_active;
                 self.window_active = false;
@@ -266,6 +274,9 @@ impl App for Root {
                     self.flush_game_options();
                 }
             }
+        }
+        if hidden_before && !self.window_hidden {
+            self.resume_session();
         }
     }
 
@@ -852,7 +863,7 @@ impl Root {
                 )
                 .children(|ui| {
                     if let Some(person) = &person {
-                        avatar(ui, &self.avatars, person, 28.0, false);
+                        avatar_cache(ui, &self.avatars, person, 28.0, false);
                     } else {
                         ui.container(Style::default().w(28).h(28).rounded(999.0).bg(t.muted));
                     }
@@ -869,7 +880,7 @@ impl Root {
                     );
                 });
             } else if let Some(person) = &person {
-                avatar(ui, &self.avatars, person, 28.0, true);
+                avatar_cache(ui, &self.avatars, person, 28.0, true);
             } else {
                 ui.container(Style::default().w(28).h(28).rounded(999.0).bg(t.muted));
             }

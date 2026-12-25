@@ -359,18 +359,17 @@ impl Root {
         let sessions = self.session_count_for_world(world);
         let thumb_url = world.thumbnail_url();
         if let Some(url) = &thumb_url {
-            self.ensure_asset_image(url);
+            self.ensure_asset_image(url, crate::media::AssetVariant::Cover);
         }
         let image = thumb_url
             .as_ref()
-            .and_then(|url| self.asset_covers.get(url))
-            .cloned();
+            .and_then(|url| self.asset_image(url, crate::media::AssetVariant::Cover));
         let failed = thumb_url
             .as_ref()
             .is_some_and(|url| self.asset_image_failed.contains(url));
-        let loading = thumb_url
-            .as_ref()
-            .is_some_and(|url| !failed && !self.asset_covers.contains_key(url));
+        let loading = thumb_url.as_ref().is_some_and(|url| {
+            !failed && !self.has_asset_image(url, crate::media::AssetVariant::Cover)
+        });
         let name = plain_text(&world.name);
         let t = ui.theme();
         let card = card_shell(ui, active, |ui| {
@@ -410,14 +409,14 @@ impl Root {
         let active = selected == Some(id.as_str());
         let thumb_url = session.thumbnail();
         if let Some(url) = &thumb_url {
-            self.ensure_asset_image(url);
+            self.ensure_asset_image(url, crate::media::AssetVariant::Cover);
         }
         let image = thumb_url
             .as_ref()
-            .and_then(|url| self.asset_covers.get(url))
-            .cloned();
+            .and_then(|url| self.asset_image(url, crate::media::AssetVariant::Cover));
         let loading = thumb_url.as_ref().is_some_and(|url| {
-            !self.asset_image_failed.contains(url) && !self.asset_covers.contains_key(url)
+            !self.asset_image_failed.contains(url)
+                && !self.has_asset_image(url, crate::media::AssetVariant::Cover)
         });
         let users = session.user_count();
         let name = plain_text(session.name());

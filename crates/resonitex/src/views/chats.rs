@@ -8,7 +8,7 @@ use crate::state::{MessagePayload, Root, parse_record};
 use crate::store::{Delivery, MessageKind, StoredMessage};
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
-use crate::ui::widgets::{avatar, icon_button, pane_style};
+use crate::ui::widgets::{icon_button, pane_style};
 
 impl Root {
     pub(crate) fn render_thread_list(&mut self, ui: &mut Ui<'_>) {
@@ -81,7 +81,13 @@ impl Root {
                                     .children_with_response(|ui| {
                                         self.ensure_person_avatar_by_id(&thread.peer_id);
                                         if let Some(person) = self.people.get(&thread.peer_id) {
-                                            avatar(ui, &self.avatars, person, 36.0, true);
+                                            crate::ui::widgets::avatar_cache(
+                                                ui,
+                                                &self.avatars,
+                                                person,
+                                                36.0,
+                                                true,
+                                            );
                                         }
                                         ui.column().w_fill().gap(2).children(|ui| {
                                             ui.row().w_fill().gap(4).items_center().children(
@@ -205,7 +211,7 @@ impl Root {
             .items_center()
             .children(|ui| {
                 if let Some(person) = self.people.get(peer) {
-                    avatar(ui, &self.avatars, person, 36.0, true);
+                    crate::ui::widgets::avatar_cache(ui, &self.avatars, person, 36.0, true);
                 }
                 ui.column().w_fill().min_w(0).gap(1).children(|ui| {
                     ui.row().w_fill().gap(6).items_center().children(|ui| {
@@ -353,7 +359,7 @@ impl Root {
                 } else if grouped {
                     ui.container(Style::default().w(28).h(1));
                 } else if let Some(person) = self.people.get(peer) {
-                    avatar(ui, &self.avatars, person, 28.0, false);
+                    crate::ui::widgets::avatar_cache(ui, &self.avatars, person, 28.0, false);
                 }
                 let card_bg = t.surface;
                 let card_border = t.border;
@@ -714,14 +720,11 @@ impl Root {
         };
         let thumbnail_url = object.preview_url.as_deref();
         if let Some(url) = thumbnail_url {
-            self.ensure_asset_image(url);
+            self.ensure_asset_image(url, crate::media::AssetVariant::Original);
         }
         let image = thumbnail_url
-            .and_then(|url| self.asset_images.get(url))
-            .cloned();
-        let dims = thumbnail_url
-            .and_then(|url| self.asset_image_dims.get(url))
-            .copied();
+            .and_then(|url| self.asset_image(url, crate::media::AssetVariant::Original));
+        let dims = thumbnail_url.and_then(|url| self.asset_image_dims(url));
         let (mut display_w, mut display_h) = image_size(dims);
         if display_w > max_w {
             let scale = max_w / display_w;
