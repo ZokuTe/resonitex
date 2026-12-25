@@ -7,9 +7,7 @@ use crate::i18n::Language;
 use crate::state::{ActivityFilter, ActivityTab, Root};
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
-use crate::ui::widgets::{
-    avatar, card_media_state, card_shell, icon_button, pane_style, section_label,
-};
+use crate::ui::widgets::{card_media_state, card_shell, icon_button, pane_style, section_label};
 
 pub(crate) enum ActivityFeedRow {
     Day(DateTime<Utc>),
@@ -354,7 +352,7 @@ impl Root {
                                                         .w(44);
                                                     if let Some(person) = &person {
                                                         self.ensure_person_avatar(person);
-                                                        avatar(
+                                                        crate::ui::widgets::avatar_cache(
                                                             ui,
                                                             &self.avatars,
                                                             person,
@@ -484,15 +482,15 @@ impl Root {
             .iter()
             .any(|value| value == &card.id);
         if let Some(url) = card.image_url.as_deref() {
-            self.ensure_asset_image(url);
+            self.ensure_asset_image(url, crate::media::AssetVariant::Cover);
         }
         let image = card
             .image_url
             .as_deref()
-            .and_then(|url| self.asset_covers.get(url))
-            .cloned();
+            .and_then(|url| self.asset_image(url, crate::media::AssetVariant::Cover));
         let loading = card.image_url.as_deref().is_some_and(|url| {
-            !self.asset_image_failed.contains(url) && !self.asset_covers.contains_key(url)
+            !self.asset_image_failed.contains(url)
+                && !self.has_asset_image(url, crate::media::AssetVariant::Cover)
         });
         let t = ui.theme();
         let response = card_shell(ui, false, |ui| {

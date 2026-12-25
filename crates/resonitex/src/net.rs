@@ -81,6 +81,7 @@ pub enum Command {
     SetOnlineStatus(OnlineStatus),
     HeartbeatStatus,
     LoadInventory {
+        seq: u64,
         owner: String,
         path: String,
     },
@@ -216,9 +217,15 @@ pub enum Event {
         error: ApiError,
     },
     Inventory {
+        seq: u64,
         owner: String,
         path: String,
         records: Vec<Record>,
+    },
+    InventoryLoadFailed {
+        seq: u64,
+        path: String,
+        error: ApiError,
     },
     InventoryLink {
         owner: String,
@@ -1072,11 +1079,12 @@ impl Actor {
                     }
                 });
             }
-            Command::LoadInventory { owner, path } => {
+            Command::LoadInventory { seq, owner, path } => {
                 self.spawn_bg(move |client, bg| async move {
                     match client.records_for(&owner, Some(&path)).await {
                         Ok(records) => bg.finish(move |actor| {
                             actor.emit(Event::Inventory {
+                                seq,
                                 owner,
                                 path,
                                 records,
@@ -1086,7 +1094,7 @@ impl Actor {
                             bg.finish(|actor| actor.clear_session())
                         }
                         Err(error) => bg.finish(move |actor| {
-                            actor.emit(Event::InventoryFailed { path, error })
+                            actor.emit(Event::InventoryLoadFailed { seq, path, error })
                         }),
                     }
                 });

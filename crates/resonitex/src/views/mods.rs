@@ -20,6 +20,15 @@ impl Root {
                     return;
                 }
                 self.mods_loading = false;
+                if self.window_hidden || self.page != Page::Mods {
+                    self.mods_map = resonite_mod::ModIndex::new();
+                    self.mods_view_cache = None;
+                    self.mods_detail_cache = None;
+                    self.mods_path_cache = None;
+                    self.mods_loaded = false;
+                    self.mods_error = None;
+                    return;
+                }
                 match result {
                     Ok(loaded) => {
                         self.mods_map = loaded.mods;
@@ -51,6 +60,14 @@ impl Root {
                     return;
                 }
                 self.mods_discovering = false;
+                if self.window_hidden || self.page != Page::Mods {
+                    self.mods_map = resonite_mod::ModIndex::new();
+                    self.mods_view_cache = None;
+                    self.mods_detail_cache = None;
+                    self.mods_path_cache = None;
+                    self.mods_loaded = false;
+                    return;
+                }
                 match result {
                     Ok(discovered) => {
                         let count = discovered.len().to_string();
@@ -72,6 +89,10 @@ impl Root {
             }
             ModsEvent::FolderChanged => {
                 self.mods_path_cache = None;
+                if self.window_hidden || self.page != Page::Mods {
+                    self.mods_folder_dirty = true;
+                    return;
+                }
                 self.sync_mods_folder();
             }
             ModsEvent::Synced { seq, result } => {
@@ -79,6 +100,19 @@ impl Root {
                     return;
                 }
                 self.mods_syncing = false;
+                if self.window_hidden || self.page != Page::Mods {
+                    self.mods_map = resonite_mod::ModIndex::new();
+                    self.mods_view_cache = None;
+                    self.mods_detail_cache = None;
+                    self.mods_path_cache = None;
+                    self.mods_loaded = false;
+                    if result.is_ok() {
+                        self.mods_folder_dirty = true;
+                    } else if let Err(error) = result {
+                        tracing::warn!(%error, "mod folder sync failed");
+                    }
+                    return;
+                }
                 match result {
                     Ok(loaded) => {
                         self.mods_map = loaded.mods;
@@ -159,15 +193,28 @@ impl Root {
                         ));
                     }
                 }
+                let visible = !self.window_hidden && self.page == Page::Mods;
                 if self.mods_batch_updating {
                     if self.mods_batch_ids.remove(&mod_id) && self.mods_batch_ids.is_empty() {
                         self.mods_batch_updating = false;
-                        self.reload_mods(false);
+                        if visible {
+                            self.reload_mods(false);
+                        } else {
+                            self.mods_loaded = false;
+                            self.mods_folder_dirty = true;
+                        }
                     }
                 } else if success {
-                    self.reload_mods(false);
+                    if visible {
+                        self.reload_mods(false);
+                    } else {
+                        self.mods_loaded = false;
+                        self.mods_folder_dirty = true;
+                    }
                 }
-                self.sync_dirty_mods_folder();
+                if visible {
+                    self.sync_dirty_mods_folder();
+                }
             }
         }
     }
@@ -1597,7 +1644,6 @@ mod tests {
     use crate::mods::ModsHandle;
     use crate::net::Net;
     use crate::prefs::Prefs;
-    use crate::session_cache::SessionCache;
     use crate::state::{Backend, UiEvent};
 
     fn demo_root() -> (Root, tokio::runtime::Runtime) {
@@ -1620,7 +1666,7 @@ mod tests {
             prefs: Prefs::for_demo(),
             demo: true,
             wake: Arc::new(Mutex::new(None)),
-            session_cache: Arc::new(SessionCache::new()),
+            session_cache: crate::state::test_session_cache(),
         };
         (Root::demo(backend), runtime)
     }
@@ -2058,6 +2104,7 @@ mod tests {
     fn finished_events_only_complete_matching_batch_members() {
         let (mut root, _runtime) = demo_root();
         root.demo = false;
+        root.page = Page::Mods;
         root.mods_loaded = true;
         root.mods_map = ModIndex::new();
         root.mods_folder_dirty = false;

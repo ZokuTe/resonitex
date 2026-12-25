@@ -6,7 +6,7 @@ use crate::format;
 use crate::state::{Dialog, Person, Root};
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
-use crate::ui::widgets::{avatar, divider_h, icon_button, pane_style, section_label};
+use crate::ui::widgets::{divider_h, icon_button, pane_style, section_label};
 
 impl Root {
     fn cached_contact_rows(
@@ -172,7 +172,13 @@ impl Root {
                                             .hover(move |s| s.bg(hover_bg))
                                             .children_with_response(|ui| {
                                                 self.ensure_person_avatar(person);
-                                                avatar(ui, &self.avatars, person, 36.0, true);
+                                                crate::ui::widgets::avatar_cache(
+                                                    ui,
+                                                    &self.avatars,
+                                                    person,
+                                                    36.0,
+                                                    true,
+                                                );
                                                 ui.column().w_fill().gap(1).children(|ui| {
                                                     ui.row()
                                                         .w_fill()
@@ -293,7 +299,8 @@ impl Root {
 
         ui.column().w_fill().p(16).gap(12).children(|ui| {
             ui.row().w_fill().items_start().gap(14).children(|ui| {
-                avatar(ui, &self.avatars, person, 62.0, true);
+                self.ensure_person_avatar(person);
+                crate::ui::widgets::avatar_cache(ui, &self.avatars, person, 62.0, true);
                 ui.column().w_fill().gap(3).children(|ui| {
                     rtf_label(
                         ui,
