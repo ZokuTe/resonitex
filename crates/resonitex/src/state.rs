@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -443,6 +444,48 @@ pub struct PresenceView {
     pub app_version: Option<String>,
 }
 
+fn contact_flags(contact: &Contact) -> (bool, bool, bool) {
+    (
+        contact.is_friend(),
+        contact.is_incoming_request(),
+        contact.is_outgoing_request(),
+    )
+}
+
+fn session_identity(
+    session: Option<&Session>,
+) -> Option<(
+    Option<&str>,
+    Option<&str>,
+    Option<&str>,
+    Option<&str>,
+    Option<&str>,
+)> {
+    session.map(|session| {
+        (
+            session.session_id.as_deref(),
+            session.name.as_deref(),
+            session.host_username.as_deref(),
+            session.host_user_id.as_deref(),
+            session.thumbnail_url.as_deref(),
+        )
+    })
+}
+
+fn presence_changed(old: Option<&PresenceView>, new: Option<&PresenceView>) -> bool {
+    match (old, new) {
+        (None, None) => false,
+        (Some(old), Some(new)) => {
+            old.status != new.status
+                || old.online != new.online
+                || old.session_type != new.session_type
+                || old.app_version != new.app_version
+                || session_identity(old.session.as_ref()) != session_identity(new.session.as_ref())
+        }
+        _ => true,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Person {
     pub id: String,
@@ -592,16 +635,42 @@ pub struct ThreadMessages {
 
 impl ThreadMessages {
     pub fn new(messages: Vec<StoredMessage>) -> Self {
-        let payloads = messages
-            .iter()
-            .map(|message| match message.kind() {
-                MessageKind::Invite => MessagePayload::Invite(parse_invite_payload(&message.body)),
-                MessageKind::Sound => MessagePayload::Sound(parse_record(&message.body)),
-                MessageKind::Object => MessagePayload::Object(parse_record(&message.body)),
-                _ => MessagePayload::Other,
-            })
-            .collect();
+        let payloads = messages.iter().map(Self::payload_for).collect();
         Self { messages, payloads }
+    }
+
+    fn payload_for(message: &StoredMessage) -> MessagePayload {
+        match message.kind() {
+            MessageKind::Invite => MessagePayload::Invite(parse_invite_payload(&message.body)),
+            MessageKind::Sound => MessagePayload::Sound(parse_record(&message.body)),
+            MessageKind::Object => MessagePayload::Object(parse_record(&message.body)),
+            _ => MessagePayload::Other,
+        }
+    }
+
+    /// Update or insert one message while keeping payloads aligned, order by
+    /// `sent_at`, and the page capped to the newest messages.
+    pub(crate) fn upsert(&mut self, message: StoredMessage) {
+        if let Some(index) = self
+            .messages
+            .iter()
+            .position(|known| known.id == message.id)
+        {
+            self.payloads[index] = Self::payload_for(&message);
+            self.messages[index] = message;
+            return;
+        }
+        let payload = Self::payload_for(&message);
+        let index = self
+            .messages
+            .partition_point(|existing| existing.sent_at <= message.sent_at);
+        self.messages.insert(index, message);
+        self.payloads.insert(index, payload);
+        if self.messages.len() > MESSAGE_LIMIT as usize {
+            let excess = self.messages.len() - MESSAGE_LIMIT as usize;
+            self.messages.drain(..excess);
+            self.payloads.drain(..excess);
+        }
     }
 }
 
@@ -672,6 +741,7 @@ pub struct Banner {
 }
 
 pub(crate) struct CachedSnapshot {
+    generation: u64,
     user_id: String,
     contacts: Vec<Contact>,
     events: Vec<EventRow>,
@@ -692,15 +762,18 @@ pub enum UiEvent {
     Net(net::Event),
     CachedLoaded(CachedSnapshot),
     Avatar {
+        generation: u64,
         user_id: String,
         url: String,
         image: Option<Bitmap>,
     },
     AssetImage {
+        generation: u64,
         url: String,
         entry: AssetEntry,
     },
     AssetImageFailed {
+        generation: u64,
         url: String,
     },
     UploadPicked(Option<PathBuf>),
@@ -709,6 +782,7 @@ pub enum UiEvent {
         path: PathBuf,
     },
     MediaReady {
+        generation: u64,
         peer_id: String,
         filename: String,
         mime: String,
@@ -716,18 +790,30 @@ pub enum UiEvent {
         duration_ms: Option<u64>,
     },
     MediaPrepared {
+        generation: u64,
         peer_id: String,
         id: String,
         at: DateTime<Utc>,
         result: Result<Box<PreparedMedia>, String>,
     },
-    VoiceStarted(Result<crate::voice::VoiceRecorder, String>),
-    VoiceClip(Result<(Vec<u8>, u64), crate::voice::VoiceError>),
+    VoiceStarted {
+        generation: u64,
+        token: u64,
+        peer_id: String,
+        result: Result<crate::voice::VoiceRecorder, String>,
+    },
+    VoiceClip {
+        generation: u64,
+        peer_id: String,
+        result: Result<(Vec<u8>, u64), crate::voice::VoiceError>,
+    },
     AudioStarted {
+        request: u64,
         id: String,
         duration: Option<Duration>,
     },
     AudioEnded {
+        request: u64,
         id: String,
     },
     PanoramaSource {
@@ -751,11 +837,13 @@ pub enum UiEvent {
         error: Option<String>,
     },
     AudioReady {
+        request: u64,
         id: String,
         url: String,
         bytes: Vec<u8>,
     },
     AudioFailed {
+        request: u64,
         id: String,
         error: String,
     },
@@ -892,6 +980,7 @@ pub struct PreparedMedia {
 
 pub(crate) enum AudioCommand {
     Play {
+        request: u64,
         id: String,
         url: String,
         bytes: Vec<u8>,
@@ -903,6 +992,7 @@ pub(crate) enum AudioCommand {
 
 #[derive(Default)]
 pub struct AudioState {
+    pub request: u64,
     pub playing: Option<String>,
     pub loading: Option<String>,
     pub paused: bool,
@@ -978,7 +1068,7 @@ pub(crate) struct VisibleSessionsCache {
     pub search: String,
     pub filters: SessionFilters,
     pub sessions_revision: u64,
-    pub people_revision: u64,
+    pub contacts_revision: u64,
     pub sessions: Arc<Vec<Session>>,
 }
 
@@ -993,7 +1083,9 @@ pub struct Root {
     pub(crate) screen: Screen,
     pub(crate) window_active: bool,
     pub(crate) window_hidden: bool,
-    started: bool,
+    pub(crate) started: bool,
+    handler_depth: usize,
+    in_drain: bool,
     pub(crate) pending_clipboard: Option<String>,
     pub(crate) focus_window_requested: bool,
     pub(crate) tray: Option<cpui_desktop::Tray>,
@@ -1031,6 +1123,7 @@ pub struct Root {
     pub(crate) ui_tx: Sender<UiEvent>,
     pub(crate) ui_rx: Option<Receiver<UiEvent>>,
 
+    pub(crate) data_generation: u64,
     pub(crate) me: Option<User>,
     pub(crate) me_id: String,
     pub(crate) telemetry: Option<(u64, u64)>,
@@ -1043,6 +1136,7 @@ pub struct Root {
     pub(crate) statuses: HashMap<String, Status>,
     pub(crate) sessions: HashMap<String, Session>,
     live_statuses: HashSet<String>,
+    presence_session_cache: HashMap<(u64, String, String), Option<Session>>,
     pub(crate) threads: Vec<ThreadView>,
     pub(crate) contact_state: HashMap<String, (bool, bool, bool)>,
     pub(crate) loaded_once: bool,
@@ -1076,11 +1170,13 @@ pub struct Root {
     pub(crate) inventory_view_records: Arc<Vec<Record>>,
     pub(crate) inventory_layout_cache: Option<crate::views::inventory::InventoryLayoutCache>,
     pub(crate) threads_revision: u64,
+    threads_dirty: bool,
     pub(crate) thread_view_key: Option<(String, u64)>,
     pub(crate) thread_view_rows: Arc<Vec<ThreadView>>,
     pub(crate) page_labels: Option<Arc<crate::views::PageLabels>>,
     pub(crate) badge_cache: crate::views::BadgeCache,
     pub(crate) people_revision: u64,
+    pub(crate) contacts_revision: u64,
     pub(crate) contact_view_key: Option<(String, u64, u64)>,
     pub(crate) contact_view_rows: Arc<Vec<crate::views::contacts::ContactListRow>>,
     pub(crate) contact_view_unread: Arc<HashMap<String, u32>>,
@@ -1088,6 +1184,7 @@ pub struct Root {
     pub(crate) mods_view_cache: Option<ModsViewCache>,
     pub(crate) mods_detail_cache: Option<ModsDetailCache>,
     pub(crate) activity_revision: u64,
+    activity_dirty: bool,
     pub(crate) activity_view_cache: Option<ActivityViewCache>,
     pub(crate) community_events_cache: Option<crate::views::activity::CommunityEventsCache>,
     pub(crate) sessions_revision: u64,
@@ -1110,10 +1207,15 @@ pub struct Root {
     asset_image_retries: HashMap<String, u8>,
     asset_image_retry_at: HashMap<String, std::time::Instant>,
     pub(crate) audio: AudioState,
+    audio_request_seq: u64,
+    audio_latest: Arc<AtomicU64>,
     pub(crate) media_progress: Option<MediaProgressView>,
     pub(crate) media_pending_id: Option<String>,
     media_deadline: Option<std::time::Instant>,
     pub(crate) voice_recorder: Option<crate::voice::VoiceRecorder>,
+    voice_pending: Option<u64>,
+    voice_peer: Option<String>,
+    voice_seq: u64,
 
     pub(crate) mods: ModsHandle,
     pub(crate) mods_map: resonite_mod::ModIndex,
@@ -1252,7 +1354,7 @@ pub struct Root {
 
     pub(crate) avatars: HashMap<String, Bitmap>,
     pub(crate) avatar_pending: HashSet<String>,
-    avatar_failed: HashSet<String>,
+    avatar_failed: HashMap<String, String>,
 }
 
 impl Root {
@@ -1338,6 +1440,8 @@ impl Root {
             window_active: false,
             window_hidden: false,
             started: false,
+            handler_depth: 0,
+            in_drain: false,
             pending_clipboard: None,
             focus_window_requested: false,
             tray: None,
@@ -1395,6 +1499,7 @@ impl Root {
             runtime: backend.runtime.clone(),
             ui_tx: backend.tx.clone(),
             ui_rx: backend.rx.clone(),
+            data_generation: 0,
             me: None,
             me_id: me_id.clone(),
             telemetry: None,
@@ -1406,6 +1511,7 @@ impl Root {
             statuses: HashMap::new(),
             sessions: HashMap::new(),
             live_statuses: HashSet::new(),
+            presence_session_cache: HashMap::new(),
             threads: Vec::new(),
             contact_state: HashMap::new(),
             loaded_once: false,
@@ -1457,11 +1563,13 @@ impl Root {
             inventory_view_records: Arc::new(Vec::new()),
             inventory_layout_cache: None,
             threads_revision: 0,
+            threads_dirty: false,
             thread_view_key: None,
             thread_view_rows: Arc::new(Vec::new()),
             page_labels: None,
             badge_cache: crate::views::BadgeCache::default(),
             people_revision: 0,
+            contacts_revision: 0,
             contact_view_key: None,
             contact_view_rows: Arc::new(Vec::new()),
             contact_view_unread: Arc::new(HashMap::new()),
@@ -1469,6 +1577,7 @@ impl Root {
             mods_view_cache: None,
             mods_detail_cache: None,
             activity_revision: 0,
+            activity_dirty: false,
             activity_view_cache: None,
             community_events_cache: None,
             sessions_revision: 0,
@@ -1487,10 +1596,15 @@ impl Root {
             asset_image_retries: HashMap::new(),
             asset_image_retry_at: HashMap::new(),
             audio: AudioState::default(),
+            audio_request_seq: 0,
+            audio_latest: Arc::new(AtomicU64::new(0)),
             media_progress: None,
             media_pending_id: None,
             media_deadline: None,
             voice_recorder: None,
+            voice_pending: None,
+            voice_peer: None,
+            voice_seq: 0,
             update: crate::update::UpdateState::default(),
             status_data: None,
             status_loading: false,
@@ -1620,7 +1734,7 @@ impl Root {
             profile_requested: HashSet::new(),
             avatars: HashMap::new(),
             avatar_pending: HashSet::new(),
-            avatar_failed: HashSet::new(),
+            avatar_failed: HashMap::new(),
         };
         if debug {
             root.banner = Some(Banner {
@@ -1715,6 +1829,8 @@ impl Root {
     pub(crate) fn drain_ui_events(&mut self, budget: Option<usize>) -> bool {
         let mut processed = 0usize;
         let mut more = false;
+        let was_draining = self.in_drain;
+        self.in_drain = true;
         loop {
             if budget.is_some_and(|limit| processed >= limit) {
                 more = true;
@@ -1727,7 +1843,25 @@ impl Root {
             self.on_ui_event(event);
             processed += 1;
         }
+        self.in_drain = was_draining;
+        if processed > 0 && !self.in_drain {
+            self.flush_deferred_work();
+        }
         more
+    }
+
+    pub(crate) fn request_threads_refresh(&mut self) {
+        self.threads_dirty = true;
+    }
+
+    pub(crate) fn flush_deferred_work(&mut self) {
+        if self.threads_dirty {
+            self.refresh_threads();
+        }
+        if self.activity_dirty {
+            self.activity_dirty = false;
+            self.activity_revision = self.activity_revision.wrapping_add(1);
+        }
     }
 
     /// Runs periodic UI work (banner expiry, audio completion, recording clock)
@@ -1753,10 +1887,16 @@ impl Root {
             .is_some_and(|r| r.is_finished())
         {
             if let Some(recorder) = self.voice_recorder.take() {
+                let generation = self.data_generation;
+                let peer_id = self.voice_peer.take().unwrap_or_default();
                 let tx = self.ui_tx.clone();
                 std::thread::spawn(move || {
                     let result = recorder.stop();
-                    let _ = tx.send_blocking(UiEvent::VoiceClip(result));
+                    let _ = tx.send_blocking(UiEvent::VoiceClip {
+                        generation,
+                        peer_id,
+                        result,
+                    });
                 });
             }
         }
@@ -1771,6 +1911,15 @@ impl Root {
     }
 
     pub(crate) fn on_ui_event(&mut self, event: UiEvent) {
+        self.handler_depth += 1;
+        self.handle_ui_event(event);
+        self.handler_depth -= 1;
+        if self.handler_depth == 0 && !self.in_drain {
+            self.flush_deferred_work();
+        }
+    }
+
+    fn handle_ui_event(&mut self, event: UiEvent) {
         match event {
             UiEvent::Net(event) => self.on_net(event),
             UiEvent::CachedLoaded(snapshot) => self.apply_cached_snapshot(snapshot),
@@ -1856,6 +2005,7 @@ impl Root {
                 }
             }
             UiEvent::MediaPicked { peer_id, path } => {
+                let generation = self.data_generation;
                 let tx = self.ui_tx.clone();
                 std::thread::spawn(move || {
                     let filename = path
@@ -1873,6 +2023,7 @@ impl Root {
                     match std::fs::read(&path) {
                         Ok(data) => {
                             let _ = tx.send_blocking(UiEvent::MediaReady {
+                                generation,
                                 peer_id,
                                 filename,
                                 mime,
@@ -1887,38 +2038,67 @@ impl Root {
                 });
             }
             UiEvent::MediaReady {
+                generation,
                 peer_id,
                 filename,
                 mime,
                 data,
                 duration_ms,
             } => {
+                if generation != self.data_generation {
+                    return;
+                }
                 self.prepare_media_async(peer_id, filename, mime, data, duration_ms);
             }
             UiEvent::MediaPrepared {
+                generation,
                 peer_id,
                 id,
                 at,
                 result,
             } => {
+                if generation != self.data_generation {
+                    return;
+                }
                 self.finish_prepared_media(peer_id, id, at, result);
             }
-            UiEvent::VoiceStarted(result) => match result {
-                Ok(recorder) => {
-                    self.voice_recorder = Some(recorder);
-                    self.notify_info(self.l10n.text("media-recording"));
+            UiEvent::VoiceStarted {
+                generation,
+                token,
+                peer_id,
+                result,
+            } => {
+                if generation != self.data_generation || self.voice_pending != Some(token) {
+                    if let Ok(recorder) = result {
+                        std::thread::spawn(move || recorder.cancel());
+                    }
+                    return;
                 }
-                Err(error) => {
-                    tracing::warn!(%error, "could not start the microphone");
-                    self.notify_error(self.l10n.text("media-mic-unavailable"));
+                self.voice_pending = None;
+                match result {
+                    Ok(recorder) => {
+                        self.voice_recorder = Some(recorder);
+                        self.voice_peer = Some(peer_id);
+                        self.notify_info(self.l10n.text("media-recording"));
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not start the microphone");
+                        self.notify_error(self.l10n.text("media-mic-unavailable"));
+                    }
                 }
-            },
-            UiEvent::VoiceClip(result) => {
-                let peer = self.selected_peer.clone().unwrap_or_default();
+            }
+            UiEvent::VoiceClip {
+                generation,
+                peer_id,
+                result,
+            } => {
+                if generation != self.data_generation {
+                    return;
+                }
                 match result {
                     Ok((data, duration_ms)) => {
                         self.prepare_media_async(
-                            peer,
+                            peer_id,
                             "voice.wav".into(),
                             "audio/wav".into(),
                             data,
@@ -1936,31 +2116,46 @@ impl Root {
                 }
             }
             UiEvent::Avatar {
+                generation,
                 user_id,
                 url,
                 image,
             } => {
+                if generation != self.data_generation {
+                    return;
+                }
                 self.avatar_pending.remove(&user_id);
                 match image {
                     Some(image) => {
+                        self.avatar_failed.remove(&user_id);
                         if !self.window_hidden {
                             self.avatars.insert(user_id, image);
                         }
                     }
                     None => {
                         if !self.window_hidden {
-                            self.avatar_failed.insert(format!("{user_id}\0{url}"));
+                            self.avatar_failed.insert(user_id, url);
                         }
                     }
                 }
             }
-            UiEvent::AssetImageFailed { url } => {
+            UiEvent::AssetImageFailed { generation, url } => {
+                if generation != self.data_generation {
+                    return;
+                }
                 self.asset_image_pending.remove(&url);
                 if !self.window_hidden && self.asset_image_is_relevant(&url) {
                     self.retry_asset_image(url);
                 }
             }
-            UiEvent::AssetImage { url, entry } => {
+            UiEvent::AssetImage {
+                generation,
+                url,
+                entry,
+            } => {
+                if generation != self.data_generation {
+                    return;
+                }
                 self.asset_image_pending.remove(&url);
                 self.asset_image_retries.remove(&url);
                 self.asset_image_retry_at.remove(&url);
@@ -2033,8 +2228,15 @@ impl Root {
                     );
                 }
             }
-            UiEvent::AudioReady { id, url, bytes } => {
-                if self.audio.loading.as_deref() != Some(id.as_str()) {
+            UiEvent::AudioReady {
+                request,
+                id,
+                url,
+                bytes,
+            } => {
+                if request != self.audio.request
+                    || self.audio.loading.as_deref() != Some(id.as_str())
+                {
                     return;
                 }
                 self.ensure_audio_worker();
@@ -2046,6 +2248,7 @@ impl Root {
                 };
                 if worker
                     .send(AudioCommand::Play {
+                        request,
                         id: id.clone(),
                         url,
                         bytes,
@@ -2057,8 +2260,14 @@ impl Root {
                     self.audio.error_id = Some(id);
                 }
             }
-            UiEvent::AudioStarted { id, duration } => {
-                if self.audio.loading.as_deref() != Some(id.as_str()) {
+            UiEvent::AudioStarted {
+                request,
+                id,
+                duration,
+            } => {
+                if request != self.audio.request
+                    || self.audio.loading.as_deref() != Some(id.as_str())
+                {
                     return;
                 }
                 self.audio.loading = None;
@@ -2068,14 +2277,20 @@ impl Root {
                 self.audio.error = None;
                 self.audio.error_id = None;
             }
-            UiEvent::AudioEnded { id } => {
+            UiEvent::AudioEnded { request, id } => {
+                if request != self.audio.request {
+                    return;
+                }
                 if self.audio.playing.as_deref() == Some(id.as_str()) {
                     self.audio.playing = None;
                     self.audio.paused = false;
                     self.audio.duration = None;
                 }
             }
-            UiEvent::AudioFailed { id, error } => {
+            UiEvent::AudioFailed { request, id, error } => {
+                if request != self.audio.request {
+                    return;
+                }
                 let loading = self.audio.loading.as_deref() == Some(id.as_str());
                 let playing = self.audio.playing.as_deref() == Some(id.as_str());
                 if !loading && !playing {
@@ -2216,12 +2431,12 @@ impl Root {
                     self.media_deadline = None;
                     self.media_progress = None;
                     self.reload_thread();
-                    self.refresh_threads();
+                    self.request_threads_refresh();
                 } else if failed && self.media_pending_id.is_none() {
                     self.media_deadline = None;
                     self.media_progress = None;
                     self.reload_thread();
-                    self.refresh_threads();
+                    self.request_threads_refresh();
                 }
             }
             UiEvent::SendTimeout(id) => {
@@ -2232,7 +2447,7 @@ impl Root {
                     .unwrap_or(false);
                 if failed {
                     self.reload_thread();
-                    self.refresh_threads();
+                    self.request_threads_refresh();
                 }
             }
             UiEvent::AddSearch { seq, query } => {
@@ -2244,6 +2459,15 @@ impl Root {
     }
 
     fn on_net(&mut self, event: net::Event) {
+        self.handler_depth += 1;
+        self.handle_net(event);
+        self.handler_depth -= 1;
+        if self.handler_depth == 0 && !self.in_drain {
+            self.flush_deferred_work();
+        }
+    }
+
+    fn handle_net(&mut self, event: net::Event) {
         match event {
             net::Event::LoginOk {
                 user_id,
@@ -2309,8 +2533,9 @@ impl Root {
             net::Event::LoggedOut => {
                 let was_signed_in = self.screen != Screen::Login;
                 self.prefs.clear_auth();
-                self.reset_data();
                 self.store = None;
+                self.me_id.clear();
+                self.reset_data();
                 self.screen = Screen::Login;
                 self.conn = ConnState::Offline;
                 self.login_busy = false;
@@ -2356,16 +2581,7 @@ impl Root {
                 self.apply_contacts(contacts, first_load, self.window_active);
             }
             net::Event::ContactUpdated(contact) => {
-                if let Some(store) = &self.store {
-                    store.upsert_contacts(std::slice::from_ref(&contact));
-                }
-                let mut contacts = self.contacts.clone();
-                if let Some(existing) = contacts.iter_mut().find(|c| c.id == contact.id) {
-                    *existing = contact;
-                } else {
-                    contacts.push(contact);
-                }
-                self.apply_contacts(contacts, false, self.window_active);
+                self.apply_contact_update(contact, self.window_active);
             }
             net::Event::ContactsDone => {
                 self.loaded_once = true;
@@ -2389,7 +2605,7 @@ impl Root {
                 let active_thread =
                     self.window_active && self.selected_peer.as_deref() == Some(peer.as_str());
                 if self.selected_peer.as_deref() == Some(peer.as_str()) {
-                    self.reload_thread();
+                    self.patch_open_thread(&message);
                     if self.window_active {
                         self.mark_selected_read();
                     }
@@ -2409,24 +2625,32 @@ impl Root {
                     };
                     self.desktop_notify_message(kind, summary, body, &peer, self.window_active);
                 }
-                self.refresh_threads();
+                self.request_threads_refresh();
             }
             net::Event::Sent(message) => {
                 if let Some(store) = &self.store {
                     store.upsert_messages(&self.me_id, std::slice::from_ref(&message));
                 }
                 if self.selected_peer.as_deref() == Some(message.counter_party(&self.me_id)) {
-                    self.reload_thread();
+                    self.patch_open_thread(&message);
                 }
-                self.refresh_threads();
+                self.request_threads_refresh();
             }
             net::Event::Read { ids, recipient } => {
                 if let Some(store) = &self.store {
                     store.mark_read(&ids);
                 }
-                if self.selected_peer.as_deref() == Some(recipient.as_str()) {
+                let selected = self.selected_peer.as_deref() == Some(recipient.as_str());
+                let in_current = !selected
+                    && self
+                        .thread_messages
+                        .messages
+                        .iter()
+                        .any(|message| ids.iter().any(|id| id == &message.id));
+                if selected || in_current {
                     self.reload_thread();
                 }
+                self.request_threads_refresh();
             }
             net::Event::Status(status) => {
                 self.apply_status(status, self.window_active);
@@ -2440,26 +2664,27 @@ impl Root {
                     let known = position.is_some();
                     if let Some(index) = position {
                         self.sessions_list[index] = session.clone();
-                        self.sessions_revision = self.sessions_revision.wrapping_add(1);
                     } else if session.is_live() {
                         self.sessions_list.push(session.clone());
-                        self.sessions_revision = self.sessions_revision.wrapping_add(1);
                     }
                     if !known && session.is_live() {
                         self.log_session_event("event-session-opened", &session);
                     }
-                    self.sessions.insert(id, session);
-                    self.recompute_presence();
+                    self.sessions.insert(id.clone(), session);
+                    self.bump_sessions_revision();
+                    let affected = self.presence_affected_by_session(&id, true);
+                    self.recompute_presence_ids(&affected);
                 }
             }
             net::Event::SessionRemoved(id) => {
+                let mut sessions_changed = false;
                 if let Some(index) = self
                     .sessions_list
                     .iter()
                     .position(|session| session.session_id.as_deref() == Some(id.as_str()))
                 {
                     let session = self.sessions_list.remove(index);
-                    self.sessions_revision = self.sessions_revision.wrapping_add(1);
+                    sessions_changed = true;
                     self.log_session_event("event-session-ended", &session);
                 }
                 if self
@@ -2469,8 +2694,14 @@ impl Root {
                 {
                     self.selected_session = None;
                 }
-                self.sessions.remove(&id);
-                self.recompute_presence();
+                if self.sessions.remove(&id).is_some() {
+                    sessions_changed = true;
+                }
+                if sessions_changed {
+                    self.bump_sessions_revision();
+                }
+                let affected = self.presence_affected_by_session(&id, false);
+                self.recompute_presence_ids(&affected);
             }
             net::Event::Thread { peer_id, messages } => {
                 if let Some(store) = &self.store {
@@ -2487,7 +2718,7 @@ impl Root {
                     }
                 }
                 if peer_id.is_empty() {
-                    self.refresh_threads();
+                    self.request_threads_refresh();
                     if self.selected_peer.is_some() {
                         self.reload_thread();
                     }
@@ -2503,7 +2734,7 @@ impl Root {
                         self.reload_thread();
                         self.mark_selected_read();
                     }
-                    self.refresh_threads();
+                    self.request_threads_refresh();
                 }
             }
             net::Event::ThreadFailed { peer_id, error } => {
@@ -2566,7 +2797,7 @@ impl Root {
                     store.mark_delivery(&id, Delivery::Failed);
                 }
                 self.reload_thread();
-                self.refresh_threads();
+                self.request_threads_refresh();
                 self.notify_error(self.l10n.text("notice-message-failed"));
                 self.desktop_notify(
                     NotificationKind::MessageFailed,
@@ -2592,6 +2823,7 @@ impl Root {
                 self.media_deadline = None;
                 self.media_progress = None;
                 self.reload_thread();
+                self.request_threads_refresh();
                 self.notify_error(self.l10n.text("media-failed"));
             }
             net::Event::MediaSent { id, thumbnail } => {
@@ -2610,6 +2842,7 @@ impl Root {
                 if self.selected_peer.is_some() {
                     self.reload_thread();
                 }
+                self.request_threads_refresh();
             }
             net::Event::ProfileUpdated {
                 tagline,
@@ -2677,10 +2910,13 @@ impl Root {
                             .iter()
                             .find_map(|record| record.owner_name.clone());
                     }
-                    for record in self.inventory_records.clone() {
-                        if let Some(url) = record.thumbnail_url() {
-                            self.ensure_asset_image(&url);
-                        }
+                    let thumbnails: Vec<String> = self
+                        .inventory_records
+                        .iter()
+                        .filter_map(Record::thumbnail_url)
+                        .collect();
+                    for url in thumbnails {
+                        self.ensure_asset_image(&url);
                     }
                     if let Some(id) = self.inventory_selected.clone() {
                         if !self.inventory_records.iter().any(|record| record.id == id) {
@@ -2883,7 +3119,7 @@ impl Root {
                 self.sessions_loading = false;
                 self.sessions_error = None;
                 self.sessions_list = sessions;
-                self.sessions_revision = self.sessions_revision.wrapping_add(1);
+                self.bump_sessions_revision();
                 let thumbnails: Vec<String> = self
                     .sessions_list
                     .iter()
@@ -3002,22 +3238,60 @@ impl Root {
     }
 
     fn reset_data(&mut self) {
+        self.data_generation = self.data_generation.wrapping_add(1);
+        self.threads_dirty = false;
+        self.activity_dirty = false;
+        self.me = None;
+        self.profile_tagline.clear();
+        self.profile_bio.clear();
+        self.profile_saving = false;
+        self.profile_requested.clear();
+        self.profile_worlds.clear();
+        self.profile_worlds_for = None;
+        self.profile_worlds_loading = false;
+        self.profile_worlds_error = None;
+        self.profile_worlds_seq = self.profile_worlds_seq.wrapping_add(1);
         self.contacts.clear();
         self.people.clear();
         self.people_revision = self.people_revision.wrapping_add(1);
+        self.contacts_revision = self.contacts_revision.wrapping_add(1);
         self.statuses.clear();
         self.sessions.clear();
         self.live_statuses.clear();
+        self.presence_session_cache.clear();
         self.threads.clear();
         self.threads_revision = self.threads_revision.wrapping_add(1);
         self.thread_messages = Arc::new(ThreadMessages::default());
+        self.thread_loading = false;
         self.selected_peer = None;
         self.page_contact = None;
         self.clear_person_editors();
+        self.note_input.clear();
+        self.folder_input.clear();
+        self.delete_confirm.clear();
+        self.composer_drafts.clear();
+        self.composer.clear();
+        self.add_results.clear();
+        self.add_search.clear();
+        self.add_busy = false;
+        self.add_seq = self.add_seq.wrapping_add(1);
+        self.dialog = Dialog::None;
+        self.dialog_shown = None;
+        self.file_dialog_request = None;
+        self.file_dialog_active = None;
         self.fetched_threads.clear();
         self.loaded_once = false;
         self.contact_state.clear();
+        self.contact_view_key = None;
+        self.contact_view_rows = Arc::new(Vec::new());
+        self.contact_view_unread = Arc::new(HashMap::new());
+        self.visible_sessions_cache = None;
+        self.world_session_counts = None;
+        self.world_sessions_cache = None;
         self.events.clear();
+        self.activity_revision = self.activity_revision.wrapping_add(1);
+        self.activity_view_cache = None;
+        self.community_events_cache = None;
         self.avatars.clear();
         self.avatar_pending.clear();
         self.avatar_failed.clear();
@@ -3045,6 +3319,17 @@ impl Root {
         self.inventory_error = None;
         self.inventory_storage = None;
         self.inventory_upload = None;
+        self.voice_pending = None;
+        self.voice_peer = None;
+        if let Some(recorder) = self.voice_recorder.take() {
+            std::thread::spawn(move || recorder.cancel());
+        }
+        self.audio_request_seq = self.audio_request_seq.wrapping_add(1);
+        self.audio_latest
+            .store(self.audio_request_seq, Ordering::Relaxed);
+        if let Some(worker) = &self.audio.worker {
+            let _ = worker.send(AudioCommand::Stop);
+        }
         self.audio = AudioState::default();
         self.media_progress = None;
         self.media_pending_id = None;
@@ -3062,13 +3347,12 @@ impl Root {
         self.world_preview_open = false;
         self.world_detail_loading = false;
         self.sessions_list.clear();
-        self.sessions_revision = self.sessions_revision.wrapping_add(1);
+        self.bump_sessions_revision();
         self.sessions_loading = false;
         self.sessions_error = None;
         self.selected_session = None;
         self.session_detail_loading = false;
         self.reset_panorama_state();
-        self.profile_requested.clear();
     }
 
     fn load_cached(&mut self) {
@@ -3076,6 +3360,7 @@ impl Root {
             return;
         };
         if let Some(path) = store.path().map(PathBuf::from) {
+            let generation = self.data_generation;
             let me_id = self.me_id.clone();
             let user_id = me_id.clone();
             let tx = self.ui_tx.clone();
@@ -3092,6 +3377,7 @@ impl Root {
                         store.threads(&me_id)
                     };
                     Some(CachedSnapshot {
+                        generation,
                         user_id,
                         contacts,
                         events,
@@ -3118,7 +3404,9 @@ impl Root {
             store.threads(&self.me_id)
         };
         let user_id = self.me_id.clone();
+        let generation = self.data_generation;
         self.apply_cached_snapshot(CachedSnapshot {
+            generation,
             user_id,
             contacts,
             events,
@@ -3129,47 +3417,183 @@ impl Root {
 
     fn apply_cached_snapshot(&mut self, snapshot: CachedSnapshot) {
         let CachedSnapshot {
+            generation,
             user_id,
             contacts,
             events,
             meta,
             threads,
         } = snapshot;
-        if self.me_id.is_empty() || self.me_id != user_id {
+        if generation != self.data_generation || self.me_id.is_empty() || self.me_id != user_id {
             return;
         }
         if !self.loaded_once {
             self.contacts = contacts;
+            self.contacts_revision = self.contacts_revision.wrapping_add(1);
             self.rebuild_people_with(meta);
             self.refresh_threads_from(threads);
             self.ensure_contact_selection();
         }
         if self.events.is_empty() {
             self.events = events;
+            self.activity_dirty = false;
+            self.activity_revision = self.activity_revision.wrapping_add(1);
+        } else {
+            let mut merged = std::mem::take(&mut self.events);
+            let mut known: HashSet<i64> = merged.iter().map(|event| event.id).collect();
+            for event in events {
+                if known.insert(event.id) {
+                    merged.push(event);
+                }
+            }
+            merged.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| b.id.cmp(&a.id)));
+            merged.truncate(200);
+            self.events = merged;
+            self.activity_dirty = false;
             self.activity_revision = self.activity_revision.wrapping_add(1);
         }
-        for contact in self.contacts.clone() {
-            if let Some(url) = contact.profile.as_ref().and_then(|p| p.icon_asset_url()) {
-                self.ensure_avatar(&contact.id, &url);
-            }
+        let avatars: Vec<(String, String)> = self
+            .contacts
+            .iter()
+            .filter_map(|contact| {
+                contact
+                    .profile
+                    .as_ref()
+                    .and_then(|profile| profile.icon_asset_url())
+                    .map(|url| (contact.id.clone(), url))
+            })
+            .collect();
+        for (id, url) in avatars {
+            self.ensure_avatar(&id, &url);
         }
     }
 
     fn apply_contacts(&mut self, contacts: Vec<Contact>, first_load: bool, window_active: bool) {
-        let previous = self.contact_state.clone();
+        let previous = std::mem::take(&mut self.contact_state);
         self.contacts = contacts;
-        self.rebuild_people();
-        self.refresh_threads();
-        if !first_load && !previous.is_empty() {
-            self.log_contact_changes(&previous, window_active);
-        }
-        for contact in self.contacts.clone() {
-            if let Some(url) = contact.profile.as_ref().and_then(|p| p.icon_asset_url()) {
-                self.ensure_avatar(&contact.id, &url);
+        self.contacts_revision = self.contacts_revision.wrapping_add(1);
+        let mut state = HashMap::with_capacity(self.contacts.len());
+        let mut transitions = Vec::new();
+        for contact in &self.contacts {
+            let flags = contact_flags(contact);
+            if !first_load
+                && let Some(&old) = previous.get(&contact.id)
+                && old != flags
+            {
+                transitions.push((contact.id.clone(), old, flags));
             }
+            state.insert(contact.id.clone(), flags);
+        }
+        self.contact_state = state;
+        self.rebuild_people();
+        self.request_threads_refresh();
+        for (id, old, new) in transitions {
+            let name = self
+                .people
+                .get(&id)
+                .map(|person| person.display_name.clone())
+                .unwrap_or_else(|| id.clone());
+            self.log_contact_transition(&id, old, new, name, window_active);
+        }
+        let avatars: Vec<(String, String)> = self
+            .contacts
+            .iter()
+            .filter_map(|contact| {
+                contact
+                    .profile
+                    .as_ref()
+                    .and_then(|profile| profile.icon_asset_url())
+                    .map(|url| (contact.id.clone(), url))
+            })
+            .collect();
+        for (id, url) in avatars {
+            self.ensure_avatar(&id, &url);
         }
         self.loaded_once = true;
         self.ensure_contact_selection();
+    }
+
+    fn apply_contact_update(&mut self, contact: Contact, window_active: bool) {
+        if let Some(store) = &self.store {
+            store.upsert_contacts(std::slice::from_ref(&contact));
+        }
+        let id = contact.id.clone();
+        let old_flags = self.contact_state.get(&id).copied();
+        let old_person = self.people.get(&id).cloned();
+        let old_presence = old_person
+            .as_ref()
+            .and_then(|person| person.presence.clone());
+        if let Some(existing) = self.contacts.iter_mut().find(|known| known.id == id) {
+            *existing = contact.clone();
+        } else {
+            self.contacts.push(contact.clone());
+        }
+        let flags = contact_flags(&contact);
+        self.contact_state.insert(id.clone(), flags);
+        self.contacts_revision = self.contacts_revision.wrapping_add(1);
+        let (meta, presence, registered_at) = match &old_person {
+            Some(existing) => (
+                existing.meta.clone(),
+                existing.presence.clone(),
+                existing.registered_at,
+            ),
+            None => (
+                self.store
+                    .as_ref()
+                    .map(|store| store.contact_meta(&id))
+                    .unwrap_or_default(),
+                None,
+                None,
+            ),
+        };
+        let mut person = Person::from_contact(&contact, meta);
+        person.presence = presence;
+        person.registered_at = registered_at;
+        if person.presence.is_none() {
+            if let Some(status) = &contact.user_status {
+                self.statuses.insert(id.clone(), status.clone());
+            }
+        }
+        let new_username = person.username.clone();
+        let new_display_name = person.display_name.clone();
+        let new_icon_url = person.icon_url.clone();
+        self.people.insert(id.clone(), person);
+        let resolved = self.resolve_presence(&id);
+        let mut changed = old_person.is_none()
+            || old_flags != Some(flags)
+            || presence_changed(old_presence.as_ref(), resolved.as_ref());
+        if let Some(old) = &old_person {
+            changed |= old.username != new_username
+                || old.display_name != new_display_name
+                || old.icon_url != new_icon_url
+                || old.registered_at != registered_at
+                || old.contact.as_ref().is_none_or(|old_contact| {
+                    old_contact.contact_status != contact.contact_status
+                        || old_contact.is_accepted != contact.is_accepted
+                });
+        }
+        if let Some(current) = self.people.get_mut(&id) {
+            current.presence = resolved;
+        }
+        if changed {
+            self.people_revision = self.people_revision.wrapping_add(1);
+        }
+        if let Some(old) = old_flags
+            && old != flags
+        {
+            let name = self
+                .people
+                .get(&id)
+                .map(|person| person.display_name.clone())
+                .unwrap_or_else(|| id.clone());
+            self.log_contact_transition(&id, old, flags, name, window_active);
+        }
+        if let Some(url) = contact.profile.as_ref().and_then(|p| p.icon_asset_url()) {
+            self.ensure_avatar(&id, &url);
+        }
+        self.loaded_once = true;
+        self.ensure_contact_selection();
+        self.request_threads_refresh();
     }
 
     pub(crate) fn rebuild_people(&mut self) {
@@ -3208,7 +3632,9 @@ impl Root {
         }
         for (id, person) in &self.people {
             if !people.contains_key(id) {
-                people.insert(id.clone(), person.clone());
+                let mut carried = person.clone();
+                carried.contact = None;
+                people.insert(id.clone(), carried);
             }
         }
         self.people = people;
@@ -3221,68 +3647,59 @@ impl Root {
         self.contact_state = self
             .contacts
             .iter()
-            .map(|c| {
-                (
-                    c.id.clone(),
-                    (
-                        c.is_friend(),
-                        c.is_incoming_request(),
-                        c.is_outgoing_request(),
-                    ),
-                )
-            })
+            .map(|c| (c.id.clone(), contact_flags(c)))
             .collect();
     }
 
-    fn log_contact_changes(
+    fn log_contact_transition(
         &mut self,
-        previous: &HashMap<String, (bool, bool, bool)>,
+        id: &str,
+        old_flags: (bool, bool, bool),
+        new_flags: (bool, bool, bool),
+        name: String,
         window_active: bool,
     ) {
-        let mut changes = Vec::new();
-        let mut notifications = Vec::new();
-        for (id, &(friend, incoming, outgoing)) in &self.contact_state {
-            let Some(&(old_friend, old_incoming, old_outgoing)) = previous.get(id) else {
-                continue;
+        let (old_friend, old_incoming, old_outgoing) = old_flags;
+        let (friend, incoming, _outgoing) = new_flags;
+        if incoming && !old_incoming {
+            self.log_event(
+                "contact",
+                Some(id),
+                "event-contact-request",
+                &[("name", name.clone())],
+            );
+            let body = self.l10n.text("notifications-contact-request-body");
+            self.desktop_notify(
+                NotificationKind::ContactRequest,
+                name.clone(),
+                body,
+                window_active,
+            );
+        }
+        if friend && !old_friend {
+            let key = if old_incoming {
+                "event-contact-accepted-incoming"
+            } else if old_outgoing {
+                "event-contact-accepted-outgoing"
+            } else {
+                "event-contact-added"
             };
-            let name = self
-                .people
-                .get(id)
-                .map(|p| p.display_name.clone())
-                .unwrap_or_else(|| id.clone());
-            if incoming && !old_incoming {
-                changes.push(("contact", id.clone(), "event-contact-request", name.clone()));
-                notifications.push((
-                    NotificationKind::ContactRequest,
-                    name.clone(),
-                    self.l10n.text("notifications-contact-request-body"),
-                ));
-            }
-            if friend && !old_friend {
-                let key = if old_incoming {
-                    "event-contact-accepted-incoming"
-                } else if old_outgoing {
-                    "event-contact-accepted-outgoing"
-                } else {
-                    "event-contact-added"
-                };
-                changes.push(("contact", id.clone(), key, name.clone()));
-                notifications.push((
-                    NotificationKind::ContactAccepted,
-                    name.clone(),
-                    self.l10n.text("notifications-contact-accepted-body"),
-                ));
-            }
-            if old_friend && !friend {
-                changes.push(("contact", id.clone(), "event-contact-removed", name.clone()));
-            }
-            let _ = outgoing;
+            self.log_event("contact", Some(id), key, &[("name", name.clone())]);
+            let body = self.l10n.text("notifications-contact-accepted-body");
+            self.desktop_notify(
+                NotificationKind::ContactAccepted,
+                name.clone(),
+                body,
+                window_active,
+            );
         }
-        for (kind, id, key, name) in changes {
-            self.log_event(kind, Some(&id), key, &[("name", name)]);
-        }
-        for (kind, summary, body) in notifications {
-            self.desktop_notify(kind, summary, body, window_active);
+        if old_friend && !friend {
+            self.log_event(
+                "contact",
+                Some(id),
+                "event-contact-removed",
+                &[("name", name)],
+            );
         }
     }
 
@@ -3290,13 +3707,18 @@ impl Root {
         if self.people.contains_key(id) {
             return;
         }
-        if let Some(contact) = self.contacts.iter().find(|c| c.id == id) {
+        let contact = self
+            .contacts
+            .iter()
+            .find(|contact| contact.id == id)
+            .cloned();
+        if let Some(contact) = contact {
             let meta = self
                 .store
                 .as_ref()
                 .map(|s| s.contact_meta(id))
                 .unwrap_or_default();
-            let mut person = Person::from_contact(contact, meta);
+            let mut person = Person::from_contact(&contact, meta);
             person.presence = self.resolve_presence(id);
             self.people.insert(id.to_string(), person);
         } else {
@@ -3324,10 +3746,9 @@ impl Root {
     fn apply_status(&mut self, status: Status, window_active: bool) {
         let id = status.user_id.clone();
         let previous_online = self.statuses.get(&id).map(|s| s.online_status.is_online());
-        let previous_session = self
-            .people
-            .get(&id)
-            .and_then(|p| p.presence.as_ref())
+        let old_presence = self.people.get(&id).and_then(|p| p.presence.clone());
+        let previous_session = old_presence
+            .as_ref()
             .and_then(|p| p.session.as_ref())
             .and_then(|s| s.session_id.clone());
         self.statuses.insert(id.clone(), status);
@@ -3335,8 +3756,13 @@ impl Root {
         // keeps cached contact snapshots from filling the log on every launch.
         let first_live = self.live_statuses.insert(id.clone());
         let presence = self.resolve_presence(&id);
+        let mut presence_diff = false;
         if let Some(person) = self.people.get_mut(&id) {
+            presence_diff = presence_changed(person.presence.as_ref(), presence.as_ref());
             person.presence = presence.clone();
+        }
+        if presence_diff {
+            self.people_revision = self.people_revision.wrapping_add(1);
         }
         if let Some(presence) = &presence {
             let now_online = presence.online;
@@ -3370,11 +3796,6 @@ impl Root {
                             self.l10n.text("notifications-offline-body")
                         };
                         self.desktop_notify(kind, friend_name, body, window_active);
-                        if now_online {
-                            if let Some(store) = &self.store {
-                                store.touch_seen_online(&id, Utc::now());
-                            }
-                        }
                     }
                 } else if now_online && !first_live {
                     let session_id = presence.session.as_ref().and_then(|s| s.session_id.clone());
@@ -3414,13 +3835,21 @@ impl Root {
                     }
                 }
             }
-            if now_online {
-                if let Some(store) = &self.store {
-                    store.touch_seen_online(&id, Utc::now());
-                }
+        }
+        let is_contact = self
+            .people
+            .get(&id)
+            .and_then(|person| person.contact.as_ref())
+            .is_some();
+        let now_online = presence.as_ref().is_some_and(|presence| presence.online);
+        if is_contact
+            && ((now_online && previous_online != Some(true))
+                || (!now_online && previous_online == Some(true)))
+        {
+            if let Some(store) = &self.store {
+                store.touch_seen_online(&id, Utc::now());
             }
         }
-        self.people_revision = self.people_revision.wrapping_add(1);
     }
 
     fn recompute_presence(&mut self) {
@@ -3429,38 +3858,107 @@ impl Root {
 
     fn recompute_presence_inner(&mut self) {
         let ids: Vec<String> = self.people.keys().cloned().collect();
-        for id in ids {
-            let presence = self.resolve_presence(&id);
-            if let Some(person) = self.people.get_mut(&id) {
-                person.presence = presence;
-            }
-        }
-        self.people_revision = self.people_revision.wrapping_add(1);
+        self.recompute_presence_ids(&ids);
     }
 
-    fn resolve_presence(&self, user_id: &str) -> Option<PresenceView> {
-        let status = self.statuses.get(user_id)?;
-        let mut session = None;
-        if status.current_session_index >= 0 {
-            if let Some(meta) = status.sessions.get(status.current_session_index as usize) {
-                for candidate in self.sessions.values() {
-                    if let Some(session_id) = candidate.session_id.as_deref() {
-                        if session_hash(session_id, &status.hash_salt)
-                            .eq_ignore_ascii_case(&meta.session_hash)
-                        {
-                            session = Some(candidate.clone());
-                            break;
-                        }
-                    }
+    fn recompute_presence_ids(&mut self, ids: &[String]) {
+        let mut changed = false;
+        for id in ids {
+            let presence = self.resolve_presence(id);
+            if let Some(person) = self.people.get_mut(id) {
+                if presence_changed(person.presence.as_ref(), presence.as_ref()) {
+                    person.presence = presence;
+                    changed = true;
                 }
             }
         }
+        if changed {
+            self.people_revision = self.people_revision.wrapping_add(1);
+        }
+    }
+
+    fn bump_sessions_revision(&mut self) {
+        self.sessions_revision = self.sessions_revision.wrapping_add(1);
+        self.presence_session_cache.clear();
+    }
+
+    fn presence_affected_by_session(&self, session_id: &str, include_added: bool) -> Vec<String> {
+        let mut ids = Vec::new();
+        for (id, person) in &self.people {
+            let current = person
+                .presence
+                .as_ref()
+                .and_then(|presence| presence.session.as_ref())
+                .and_then(|session| session.session_id.as_deref());
+            if current == Some(session_id) {
+                ids.push(id.clone());
+                continue;
+            }
+            if include_added && current.is_none() {
+                let Some(status) = self.statuses.get(id) else {
+                    continue;
+                };
+                if status.current_session_index < 0 {
+                    continue;
+                }
+                let Some(meta) = status.sessions.get(status.current_session_index as usize) else {
+                    continue;
+                };
+                if session_hash(session_id, &status.hash_salt)
+                    .eq_ignore_ascii_case(&meta.session_hash)
+                {
+                    ids.push(id.clone());
+                }
+            }
+        }
+        ids
+    }
+
+    fn resolve_presence(&mut self, user_id: &str) -> Option<PresenceView> {
+        let (online_status, session_type, app_version, session_request) = {
+            let status = self.statuses.get(user_id)?;
+            let session_request = if status.current_session_index >= 0 {
+                status
+                    .sessions
+                    .get(status.current_session_index as usize)
+                    .map(|meta| (status.hash_salt.clone(), meta.session_hash.clone()))
+            } else {
+                None
+            };
+            (
+                status.online_status,
+                status.session_type,
+                status.app_version.clone(),
+                session_request,
+            )
+        };
+        let session = if let Some((hash_salt, expected_hash)) = session_request {
+            let key = (
+                self.sessions_revision,
+                hash_salt.clone(),
+                expected_hash.clone(),
+            );
+            if let Some(cached) = self.presence_session_cache.get(&key) {
+                cached.clone()
+            } else {
+                let found = self.sessions.values().find_map(|candidate| {
+                    let session_id = candidate.session_id.as_deref()?;
+                    session_hash(session_id, &hash_salt)
+                        .eq_ignore_ascii_case(&expected_hash)
+                        .then(|| candidate.clone())
+                });
+                self.presence_session_cache.insert(key, found.clone());
+                found
+            }
+        } else {
+            None
+        };
         Some(PresenceView {
-            status: status.online_status,
-            online: status.online_status.is_online(),
-            session_type: status.session_type,
+            status: online_status,
+            online: online_status.is_online(),
+            session_type,
             session,
-            app_version: status.app_version.clone(),
+            app_version,
         })
     }
 
@@ -3468,11 +3966,13 @@ impl Root {
         let Some(store) = &self.store else {
             self.threads.clear();
             self.threads_revision = self.threads_revision.wrapping_add(1);
+            self.threads_dirty = false;
             return;
         };
         if self.me_id.is_empty() {
             self.threads.clear();
             self.threads_revision = self.threads_revision.wrapping_add(1);
+            self.threads_dirty = false;
             return;
         }
         let rows: Vec<ThreadRow> = store.threads(&self.me_id);
@@ -3509,8 +4009,9 @@ impl Root {
 
     fn refresh_threads_from(&mut self, rows: Vec<ThreadRow>) {
         self.threads_revision = self.threads_revision.wrapping_add(1);
+        self.threads_dirty = false;
         self.message_count = None;
-        let mut threads: Vec<ThreadView> = rows
+        let mut threads: Vec<(String, ThreadView)> = rows
             .into_iter()
             .map(|row| {
                 let person = self.people.get(&row.peer_id);
@@ -3547,27 +4048,27 @@ impl Root {
                 } else {
                     preview
                 };
-                ThreadView {
-                    peer_id: row.peer_id,
-                    name,
-                    preview,
-                    at: row.last_at,
-                    unread: row.unread,
-                    pinned: person.map(|p| p.meta.pinned).unwrap_or(false),
-                }
+                let sort_name = crate::ui::rtf::plain_text(&name).to_lowercase();
+                (
+                    sort_name,
+                    ThreadView {
+                        peer_id: row.peer_id,
+                        name,
+                        preview,
+                        at: row.last_at,
+                        unread: row.unread,
+                        pinned: person.map(|p| p.meta.pinned).unwrap_or(false),
+                    },
+                )
             })
             .collect();
         threads.sort_by(|a, b| {
-            b.pinned
-                .cmp(&a.pinned)
-                .then_with(|| b.at.cmp(&a.at))
-                .then_with(|| {
-                    crate::ui::rtf::plain_text(&a.name)
-                        .to_lowercase()
-                        .cmp(&crate::ui::rtf::plain_text(&b.name).to_lowercase())
-                })
+            b.1.pinned
+                .cmp(&a.1.pinned)
+                .then_with(|| b.1.at.cmp(&a.1.at))
+                .then_with(|| a.0.cmp(&b.0))
         });
-        self.threads = threads;
+        self.threads = threads.into_iter().map(|(_, thread)| thread).collect();
     }
 
     pub(crate) fn select_peer(&mut self, peer: String) {
@@ -3619,6 +4120,29 @@ impl Root {
         self.thread_messages = Arc::new(ThreadMessages::new(
             store.messages_between(&peer, MESSAGE_LIMIT),
         ));
+    }
+
+    fn patch_open_thread(&mut self, message: &Message) {
+        let Some(selected) = self.selected_peer.as_deref() else {
+            return;
+        };
+        if selected != message.counter_party(&self.me_id) {
+            return;
+        }
+        let body = match &message.content {
+            serde_json::Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        let stored = StoredMessage {
+            id: message.id.clone(),
+            sender_id: message.sender_id.clone(),
+            kind: crate::store::wire_kind(&message.message_type).to_string(),
+            body,
+            sent_at: message.sent_at().unwrap_or_else(Utc::now),
+            read_at: message.read_time,
+            delivery: Delivery::Sent,
+        };
+        Arc::make_mut(&mut self.thread_messages).upsert(stored);
     }
 
     pub(crate) fn mark_selected_read(&mut self) -> bool {
@@ -3758,19 +4282,42 @@ impl Root {
     pub(crate) fn toggle_voice(&mut self) {
         let tx = self.ui_tx.clone();
         if let Some(recorder) = self.voice_recorder.take() {
+            let generation = self.data_generation;
+            let peer_id = self.voice_peer.take().unwrap_or_default();
             std::thread::spawn(move || {
                 let result = recorder.stop();
-                let _ = tx.send_blocking(UiEvent::VoiceClip(result));
+                let _ = tx.send_blocking(UiEvent::VoiceClip {
+                    generation,
+                    peer_id,
+                    result,
+                });
             });
-        } else {
-            std::thread::spawn(move || {
-                let result = crate::voice::VoiceRecorder::start();
-                let _ = tx.send_blocking(UiEvent::VoiceStarted(result));
-            });
+            return;
         }
+        if self.voice_pending.is_some() {
+            return;
+        }
+        let Some(peer_id) = self.selected_peer.clone() else {
+            return;
+        };
+        self.voice_seq = self.voice_seq.wrapping_add(1);
+        let token = self.voice_seq;
+        self.voice_pending = Some(token);
+        let generation = self.data_generation;
+        std::thread::spawn(move || {
+            let result = crate::voice::VoiceRecorder::start();
+            let _ = tx.send_blocking(UiEvent::VoiceStarted {
+                generation,
+                token,
+                peer_id,
+                result,
+            });
+        });
     }
 
     pub(crate) fn cancel_voice(&mut self) {
+        self.voice_pending = None;
+        self.voice_peer = None;
         if let Some(recorder) = self.voice_recorder.take() {
             std::thread::spawn(move || recorder.cancel());
         }
@@ -3798,6 +4345,7 @@ impl Root {
         }
         let id = format!("MSG-{}", uuid::Uuid::new_v4());
         let at = Utc::now();
+        let generation = self.data_generation;
         let id_for_worker = id.clone();
         let machine_id = resonite_api::device_uid(&self.prefs.machine_id);
         let me_id = self.me_id.clone();
@@ -3860,6 +4408,7 @@ impl Root {
             };
             let _ = tx
                 .send(UiEvent::MediaPrepared {
+                    generation,
                     peer_id,
                     id,
                     at,
@@ -4183,7 +4732,7 @@ impl Root {
     fn load_sessions(&mut self, clear: bool) {
         if clear {
             self.sessions_list.clear();
-            self.sessions_revision = self.sessions_revision.wrapping_add(1);
+            self.bump_sessions_revision();
         }
         self.sessions_seq += 1;
         let seq = self.sessions_seq;
@@ -4201,13 +4750,13 @@ impl Root {
 
     pub(crate) fn visible_sessions(&mut self) -> Arc<Vec<Session>> {
         let revision = self.sessions_revision;
-        let people_revision = self.people_revision;
+        let contacts_revision = self.contacts_revision;
         if let Some(cache) = &self.visible_sessions_cache
             && cache.category == self.world_category
             && cache.search == self.world_search
             && cache.filters == self.session_filters
             && cache.sessions_revision == revision
-            && cache.people_revision == people_revision
+            && cache.contacts_revision == contacts_revision
         {
             return cache.sessions.clone();
         }
@@ -4267,7 +4816,7 @@ impl Root {
             search: self.world_search.clone(),
             filters: self.session_filters,
             sessions_revision: revision,
-            people_revision,
+            contacts_revision,
             sessions: sessions.clone(),
         });
         sessions
@@ -4677,10 +5226,10 @@ impl Root {
         self.worlds_has_more = false;
         if self.world_category.is_sessions() {
             self.sessions_list = crate::demo::sessions();
-            self.sessions_revision = self.sessions_revision.wrapping_add(1);
+            self.bump_sessions_revision();
         } else {
             self.sessions_list = crate::demo::sessions();
-            self.sessions_revision = self.sessions_revision.wrapping_add(1);
+            self.bump_sessions_revision();
         }
         let world_thumbs: Vec<String> = self
             .worlds
@@ -5166,6 +5715,7 @@ impl Root {
             return;
         }
         self.asset_image_pending.insert(url.to_string());
+        let generation = self.data_generation;
         let runtime = self.runtime.clone();
         let tx = self.ui_tx.clone();
         let cache = self.session_cache.clone();
@@ -5190,7 +5740,13 @@ impl Root {
             .ok()
             .flatten();
             if let Some(entry) = cached {
-                let _ = tx.send(UiEvent::AssetImage { url, entry }).await;
+                let _ = tx
+                    .send(UiEvent::AssetImage {
+                        generation,
+                        url,
+                        entry,
+                    })
+                    .await;
                 return;
             }
             match crate::media::fetch_asset_image(&url).await {
@@ -5213,16 +5769,22 @@ impl Root {
                     .flatten();
                     match decoded {
                         Some(entry) => {
-                            let _ = tx.send(UiEvent::AssetImage { url, entry }).await;
+                            let _ = tx
+                                .send(UiEvent::AssetImage {
+                                    generation,
+                                    url,
+                                    entry,
+                                })
+                                .await;
                         }
                         None => {
                             tracing::debug!(%url, "asset image could not be decoded");
-                            let _ = tx.send(UiEvent::AssetImageFailed { url }).await;
+                            let _ = tx.send(UiEvent::AssetImageFailed { generation, url }).await;
                         }
                     }
                 }
                 None => {
-                    let _ = tx.send(UiEvent::AssetImageFailed { url }).await;
+                    let _ = tx.send(UiEvent::AssetImageFailed { generation, url }).await;
                 }
             }
         });
@@ -5260,6 +5822,10 @@ impl Root {
             self.notify_error(self.l10n.text("message-audio-unavailable"));
             return;
         };
+        self.audio_request_seq = self.audio_request_seq.wrapping_add(1);
+        let request = self.audio_request_seq;
+        self.audio.request = request;
+        self.audio_latest.store(request, Ordering::Relaxed);
         self.audio.playing = None;
         self.audio.paused = false;
         self.audio.duration = None;
@@ -5296,11 +5862,19 @@ impl Root {
             }
             match bytes {
                 Some(bytes) => {
-                    let _ = tx.send(UiEvent::AudioReady { id, url, bytes }).await;
+                    let _ = tx
+                        .send(UiEvent::AudioReady {
+                            request,
+                            id,
+                            url,
+                            bytes,
+                        })
+                        .await;
                 }
                 None => {
                     let _ = tx
                         .send(UiEvent::AudioFailed {
+                            request,
                             id,
                             error: "Audio could not be downloaded.".into(),
                         })
@@ -5316,9 +5890,10 @@ impl Root {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let ui_tx = self.ui_tx.clone();
+        let latest = self.audio_latest.clone();
         match std::thread::Builder::new()
             .name("resonitex-audio".into())
-            .spawn(move || audio_worker_thread(rx, ui_tx))
+            .spawn(move || audio_worker_thread(rx, ui_tx, latest))
         {
             Ok(_) => self.audio.worker = Some(tx),
             Err(error) => {
@@ -5601,12 +6176,16 @@ impl Root {
         if self.window_hidden
             || self.avatars.contains_key(user_id)
             || self.avatar_pending.contains(user_id)
-            || self.avatar_failed.contains(&format!("{user_id}\0{url}"))
+            || self
+                .avatar_failed
+                .get(user_id)
+                .is_some_and(|failed| failed == url)
             || self.avatar_pending.len() >= AVATAR_CONCURRENCY
         {
             return;
         }
         self.avatar_pending.insert(user_id.to_string());
+        let generation = self.data_generation;
         let runtime = self.runtime.clone();
         let tx = self.ui_tx.clone();
         let cache = self.session_cache.clone();
@@ -5636,6 +6215,7 @@ impl Root {
             if let Some(image) = cached {
                 let _ = tx
                     .send(UiEvent::Avatar {
+                        generation,
                         user_id,
                         url,
                         image: Some(image),
@@ -5665,6 +6245,7 @@ impl Root {
                     .flatten();
                     let _ = tx
                         .send(UiEvent::Avatar {
+                            generation,
                             user_id,
                             url,
                             image: decoded,
@@ -5674,6 +6255,7 @@ impl Root {
                 None => {
                     let _ = tx
                         .send(UiEvent::Avatar {
+                            generation,
                             user_id,
                             url,
                             image: None,
@@ -5779,10 +6361,16 @@ impl Root {
         let detail = self.l10n.text_with(key, &pairs);
         let map: HashMap<&str, &str> = pairs.iter().copied().collect();
         let json = serde_json::to_string(&map).ok();
-        if let Some(store) = &self.store {
-            store.log_event(kind, user_id, &detail, Some(key), json.as_deref());
-            self.events = store.events(200);
-            self.activity_revision = self.activity_revision.wrapping_add(1);
+        let row = self.store.as_ref().and_then(|store| {
+            store.log_event_row(kind, user_id, &detail, Some(key), json.as_deref())
+        });
+        if let Some(row) = row {
+            let position = self.events.partition_point(|existing| {
+                existing.at > row.at || (existing.at == row.at && existing.id > row.id)
+            });
+            self.events.insert(position, row);
+            self.events.truncate(200);
+            self.activity_dirty = true;
         }
     }
 
@@ -5829,8 +6417,10 @@ impl Root {
     }
 
     pub(crate) fn refresh_events(&mut self) {
-        if let Some(store) = &self.store {
-            self.events = store.events(200);
+        let events = self.store.as_ref().map(|store| store.events(200));
+        if let Some(events) = events {
+            self.events = events;
+            self.activity_dirty = false;
             self.activity_revision = self.activity_revision.wrapping_add(1);
         }
     }
@@ -6620,6 +7210,8 @@ impl Root {
         }
         self.thread_messages = Arc::new(ThreadMessages::default());
         self.events.clear();
+        self.activity_dirty = false;
+        self.activity_revision = self.activity_revision.wrapping_add(1);
         self.message_count = None;
         self.refresh_threads();
         self.notify_info(self.l10n.text("notice-history-cleared"));
@@ -6652,8 +7244,9 @@ impl Root {
     pub(crate) fn logout_stored(&mut self) {
         self.prefs.clear_auth();
         self.net.send(Command::Logout);
-        self.reset_data();
         self.store = None;
+        self.me_id.clear();
+        self.reset_data();
         self.screen = Screen::Login;
         self.conn = ConnState::Offline;
         self.login_busy = false;
@@ -6729,8 +7322,12 @@ fn open_playback(url: &str, bytes: Vec<u8>) -> Result<(AudioPlayback, Option<Dur
     ))
 }
 
-fn audio_worker_thread(rx: std::sync::mpsc::Receiver<AudioCommand>, tx: Sender<UiEvent>) {
-    let mut active: Option<(String, AudioPlayback)> = None;
+fn audio_worker_thread(
+    rx: std::sync::mpsc::Receiver<AudioCommand>,
+    tx: Sender<UiEvent>,
+    latest: Arc<AtomicU64>,
+) {
+    let mut active: Option<(u64, String, AudioPlayback)> = None;
     loop {
         let command = if active.is_some() {
             match rx.recv_timeout(Duration::from_millis(100)) {
@@ -6738,10 +7335,10 @@ fn audio_worker_thread(rx: std::sync::mpsc::Receiver<AudioCommand>, tx: Sender<U
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if active
                         .as_ref()
-                        .is_some_and(|(_, playback)| playback.player.empty())
+                        .is_some_and(|(_, _, playback)| playback.player.empty())
                     {
-                        let (id, _) = active.take().expect("active playback");
-                        let _ = tx.send_blocking(UiEvent::AudioEnded { id });
+                        let (request, id, _) = active.take().expect("active playback");
+                        let _ = tx.send_blocking(UiEvent::AudioEnded { request, id });
                     }
                     continue;
                 }
@@ -6754,28 +7351,40 @@ fn audio_worker_thread(rx: std::sync::mpsc::Receiver<AudioCommand>, tx: Sender<U
             }
         };
         match command {
-            Some(AudioCommand::Play { id, url, bytes }) => {
+            Some(AudioCommand::Play {
+                request,
+                id,
+                url,
+                bytes,
+            }) => {
                 active = None;
                 match open_playback(&url, bytes) {
                     Ok((playback, duration)) => {
+                        if latest.load(Ordering::Relaxed) != request {
+                            continue;
+                        }
                         let _ = tx.send_blocking(UiEvent::AudioStarted {
+                            request,
                             id: id.clone(),
                             duration,
                         });
-                        active = Some((id, playback));
+                        active = Some((request, id, playback));
                     }
                     Err(error) => {
-                        let _ = tx.send_blocking(UiEvent::AudioFailed { id, error });
+                        if latest.load(Ordering::Relaxed) != request {
+                            continue;
+                        }
+                        let _ = tx.send_blocking(UiEvent::AudioFailed { request, id, error });
                     }
                 }
             }
             Some(AudioCommand::Pause) => {
-                if let Some((_, playback)) = active.as_ref() {
+                if let Some((_, _, playback)) = active.as_ref() {
                     playback.player.pause();
                 }
             }
             Some(AudioCommand::Resume) => {
-                if let Some((_, playback)) = active.as_ref() {
+                if let Some((_, _, playback)) = active.as_ref() {
                     playback.player.play();
                 }
             }
@@ -8294,6 +8903,7 @@ mod discover_asset_tests {
             .insert(stale_url.clone(), Instant::now());
         root.asset_image_failed.insert(stale_url.clone());
         root.on_ui_event(UiEvent::AssetImage {
+            generation: root.data_generation,
             url: stale_url.clone(),
             entry: asset_entry(),
         });
@@ -8312,6 +8922,7 @@ mod discover_asset_tests {
             .insert(current_url.clone(), Instant::now());
         root.asset_image_failed.insert(current_url.clone());
         root.on_ui_event(UiEvent::AssetImage {
+            generation: root.data_generation,
             url: current_url.clone(),
             entry: asset_entry(),
         });
@@ -8326,6 +8937,7 @@ mod discover_asset_tests {
 
         root.asset_image_pending.insert(stale_url.clone());
         root.on_ui_event(UiEvent::AssetImageFailed {
+            generation: root.data_generation,
             url: stale_url.clone(),
         });
         assert!(!root.asset_image_pending.contains(&stale_url));
@@ -8344,6 +8956,7 @@ mod discover_asset_tests {
         root.asset_image_retry_at
             .insert(current_url.clone(), Instant::now());
         root.on_ui_event(UiEvent::AssetImage {
+            generation: root.data_generation,
             url: current_url.clone(),
             entry: asset_entry(),
         });
@@ -8530,5 +9143,1441 @@ mod media_state_tests {
         assert!(!root.inventory_loading);
         assert_eq!(root.inventory_error.as_deref(), Some("link loop"));
         assert!(root.inventory_upload.is_none());
+    }
+}
+
+#[cfg(test)]
+mod optimization_tests {
+    use super::*;
+    use std::sync::atomic::Ordering as AtomicOrdering;
+
+    fn runtime_multi() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn runtime_quiet() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn root_with(runtime: &tokio::runtime::Runtime) -> Root {
+        let handle = runtime.handle().clone();
+        let (raw_tx, raw_rx) = async_channel::unbounded::<UiEvent>();
+        let mods = ModsHandle::new(handle.clone(), raw_tx.clone(), true);
+        let backend = Backend {
+            runtime: handle,
+            net: Net::offline(),
+            mods,
+            tx: raw_tx,
+            rx: Some(raw_rx),
+            prefs: Prefs::for_demo(),
+            demo: true,
+            wake: Arc::new(Mutex::new(None)),
+            session_cache: Arc::new(SessionCache::new()),
+        };
+        let mut root = Root::demo(backend);
+        root.l10n = Localizer::new(Language::En);
+        root
+    }
+
+    fn demo_root() -> (Root, tokio::runtime::Runtime) {
+        let runtime = runtime_multi();
+        let root = root_with(&runtime);
+        (root, runtime)
+    }
+
+    fn quiet_root() -> (Root, tokio::runtime::Runtime) {
+        let runtime = runtime_quiet();
+        let root = root_with(&runtime);
+        (root, runtime)
+    }
+
+    fn user(id: &str, username: &str) -> User {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "username": username,
+        }))
+        .expect("user")
+    }
+
+    fn contact(
+        id: &str,
+        username: &str,
+        display_name: &str,
+        status: &str,
+        accepted: bool,
+        icon: Option<&str>,
+    ) -> Contact {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "ownerId": "U-Demo",
+            "contactUsername": username,
+            "contactStatus": status,
+            "isAccepted": accepted,
+            "profile": {
+                "displayName": display_name,
+                "iconUrl": icon,
+            },
+        }))
+        .expect("contact")
+    }
+
+    fn status(user_id: &str, online: &str, salt: &str, hashes: &[&str], current: i32) -> Status {
+        serde_json::from_value(serde_json::json!({
+            "userId": user_id,
+            "onlineStatus": online,
+            "sessionType": "GraphicalClient",
+            "hashSalt": salt,
+            "currentSessionIndex": current,
+            "sessions": hashes
+                .iter()
+                .map(|hash| serde_json::json!({ "sessionHash": hash }))
+                .collect::<Vec<_>>(),
+        }))
+        .expect("status")
+    }
+
+    fn session(id: &str, host: &str, name: &str) -> Session {
+        serde_json::from_value(serde_json::json!({
+            "sessionId": id,
+            "name": name,
+            "hostUserId": host,
+            "hostUsername": host,
+            "hasEnded": false,
+            "isValid": true,
+        }))
+        .expect("session")
+    }
+
+    fn world(id: &str, owner: &str) -> Record {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "ownerId": owner,
+            "name": id,
+            "recordType": "world",
+        }))
+        .expect("world")
+    }
+
+    fn message(
+        id: &str,
+        sender: &str,
+        recipient: &str,
+        kind: &str,
+        content: serde_json::Value,
+        at: DateTime<Utc>,
+        read: Option<DateTime<Utc>>,
+    ) -> Message {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "senderId": sender,
+            "recipientId": recipient,
+            "messageType": kind,
+            "content": content,
+            "sendTime": at.to_rfc3339(),
+            "readTime": read.map(|time| time.to_rfc3339()),
+        }))
+        .expect("message")
+    }
+
+    fn bitmap() -> Bitmap {
+        Bitmap::from_rgba(2, 2, vec![128; 16]).unwrap()
+    }
+
+    fn asset_entry() -> AssetEntry {
+        let bitmap = bitmap();
+        AssetEntry {
+            original: bitmap.clone(),
+            cover: bitmap.clone(),
+            contain: bitmap,
+            dims: Some((2, 2)),
+        }
+    }
+
+    #[test]
+    fn reset_data_clears_account_state_and_bumps_generation() {
+        let (mut root, _runtime) = quiet_root();
+        let me = root.me_id.clone();
+        let gen_before = root.data_generation;
+        root.me = Some(user("U-Demo", "you"));
+        root.profile_tagline = "tagline".into();
+        root.profile_bio = "bio".into();
+        root.profile_saving = true;
+        root.profile_requested.insert("U-A".into());
+        root.profile_worlds = vec![world("R-1", "U-Demo")];
+        root.profile_worlds_for = Some("U-A".into());
+        root.profile_worlds_loading = true;
+        root.profile_worlds_error = Some("worlds failed".into());
+        let worlds_seq = root.profile_worlds_seq;
+        root.composer_drafts.insert("U-A".into(), "draft".into());
+        root.composer = "hello".into();
+        root.add_results = vec![user("U-A", "a")];
+        root.add_search = "a".into();
+        root.add_busy = true;
+        let add_seq = root.add_seq;
+        root.page = Page::Contacts;
+        root.page_contact = Some("U-A".into());
+        root.note_editing = true;
+        root.note_edit_peer = Some("U-A".into());
+        root.note_input = "note".into();
+        root.tag_input = "tag".into();
+        root.folder_input = "folder".into();
+        root.delete_confirm = "DELETE".into();
+        root.dialog = Dialog::NewFolder;
+        root.dialog_shown = Some("new-folder");
+        root.file_dialog_request = Some(FileDialogRequest::ModsPath);
+        root.file_dialog_active = Some(FileDialogRequest::ModsPath);
+        root.media_progress = Some(MediaProgressView {
+            stage: UploadStage::Reading,
+            done: 0,
+            total: 1,
+        });
+        root.media_pending_id = Some("MSG-1".into());
+        root.media_deadline = Some(std::time::Instant::now() + Duration::from_secs(30));
+        root.voice_pending = Some(3);
+        root.voice_peer = Some("U-A".into());
+        root.threads_dirty = true;
+        root.activity_dirty = true;
+        root.activity_view_cache = Some(ActivityViewCache {
+            filter: ActivityFilter::All,
+            language: Language::En,
+            revision: 0,
+            offset_seconds: 0,
+            rows: Arc::new(Vec::new()),
+            feed: Arc::new(Vec::new()),
+        });
+        root.community_events_cache = Some(crate::views::activity::CommunityEventsCache {
+            source: Arc::new(Vec::new()),
+            language: Language::En,
+            offset_seconds: 0,
+            cards: Arc::new(Vec::new()),
+        });
+        root.contact_view_key = Some(("q".into(), 0, 0));
+        root.contact_view_unread = Arc::new(HashMap::from([("U-A".into(), 2)]));
+        root.visible_sessions_cache = Some(VisibleSessionsCache {
+            category: WorldCategory::All,
+            search: "q".into(),
+            filters: SessionFilters::default(),
+            sessions_revision: 1,
+            contacts_revision: 1,
+            sessions: Arc::new(Vec::new()),
+        });
+        root.world_session_counts = Some((1, HashMap::new()));
+        root.world_sessions_cache = Some(WorldSessionsCache {
+            owner: "U-Demo".into(),
+            world_id: "R-1".into(),
+            revision: 1,
+            sessions: Arc::new(Vec::new()),
+        });
+        root.presence_session_cache
+            .insert((0, "salt".into(), "hash".into()), None);
+        root.contacts = vec![contact("U-A", "a", "A", "Accepted", true, None)];
+        root.people.insert("U-A".into(), Person::placeholder("U-A"));
+        root.contacts_revision = 7;
+        root.audio.request = 5;
+        let audio_seq = root.audio_request_seq;
+        root.prefs.appearance = Some("dark".into());
+        root.prefs.theme = Some("flexoki".into());
+        let applied_theme = (Some("dark".into()), None, Some("flexoki".into()));
+        root.applied_theme_key = Some(applied_theme.clone());
+
+        root.reset_data();
+
+        assert_eq!(root.data_generation, gen_before.wrapping_add(1));
+        assert_eq!(root.me_id, me);
+        assert!(root.me.is_none());
+        assert!(root.profile_tagline.is_empty());
+        assert!(root.profile_bio.is_empty());
+        assert!(!root.profile_saving);
+        assert!(root.profile_requested.is_empty());
+        assert!(root.profile_worlds.is_empty());
+        assert!(root.profile_worlds_for.is_none());
+        assert!(!root.profile_worlds_loading);
+        assert!(root.profile_worlds_error.is_none());
+        assert_eq!(root.profile_worlds_seq, worlds_seq.wrapping_add(1));
+        assert!(root.composer_drafts.is_empty());
+        assert!(root.composer.is_empty());
+        assert!(root.add_results.is_empty());
+        assert!(root.add_search.is_empty());
+        assert!(!root.add_busy);
+        assert_eq!(root.add_seq, add_seq.wrapping_add(1));
+        assert!(root.page_contact.is_none());
+        assert!(!root.note_editing);
+        assert!(root.note_edit_peer.is_none());
+        assert!(root.note_input.is_empty());
+        assert!(root.tag_input.is_empty());
+        assert!(root.folder_input.is_empty());
+        assert!(root.delete_confirm.is_empty());
+        assert!(matches!(root.dialog, Dialog::None));
+        assert!(root.dialog_shown.is_none());
+        assert!(root.file_dialog_request.is_none());
+        assert!(root.file_dialog_active.is_none());
+        assert!(root.media_progress.is_none());
+        assert!(root.media_pending_id.is_none());
+        assert!(root.media_deadline.is_none());
+        assert!(root.voice_pending.is_none());
+        assert!(root.voice_peer.is_none());
+        assert!(!root.threads_dirty);
+        assert!(!root.activity_dirty);
+        assert!(root.activity_view_cache.is_none());
+        assert!(root.community_events_cache.is_none());
+        assert!(root.contact_view_key.is_none());
+        assert!(root.contact_view_unread.is_empty());
+        assert!(root.visible_sessions_cache.is_none());
+        assert!(root.world_session_counts.is_none());
+        assert!(root.world_sessions_cache.is_none());
+        assert!(root.presence_session_cache.is_empty());
+        assert!(root.contacts.is_empty());
+        assert!(root.people.is_empty());
+        assert_eq!(root.contacts_revision, 8);
+        assert_eq!(root.audio.request, 0);
+        assert_eq!(root.audio_request_seq, audio_seq.wrapping_add(1));
+        assert_eq!(
+            root.audio_latest.load(AtomicOrdering::Relaxed),
+            root.audio_request_seq
+        );
+        assert_eq!(root.prefs.appearance.as_deref(), Some("dark"));
+        assert_eq!(root.prefs.theme.as_deref(), Some("flexoki"));
+        assert_eq!(root.applied_theme_key, Some(applied_theme));
+    }
+
+    #[test]
+    fn logged_out_clears_account_identity_and_bumps_generation() {
+        let (mut root, _runtime) = quiet_root();
+        root.prefs.set_auth("U-user", "token", "user");
+        assert!(root.prefs.resolved_auth().is_some());
+        root.me_id = "U-user".into();
+        let generation = root.data_generation;
+        root.on_net(net::Event::LoggedOut);
+        assert!(root.me_id.is_empty());
+        assert!(root.store.is_none());
+        assert!(root.prefs.resolved_auth().is_none());
+        assert_eq!(root.screen, Screen::Login);
+        assert!(matches!(root.conn, ConnState::Offline));
+        assert_eq!(root.data_generation, generation.wrapping_add(1));
+    }
+
+    #[test]
+    fn stale_generation_events_are_dropped() {
+        let (mut root, _runtime) = quiet_root();
+        let old_gen = root.data_generation;
+        let current_gen = old_gen.wrapping_add(1);
+        root.data_generation = current_gen;
+        let bitmap = bitmap();
+        let entry = asset_entry();
+
+        root.avatar_pending.insert("U-stale".into());
+        root.on_ui_event(UiEvent::Avatar {
+            generation: old_gen,
+            user_id: "U-stale".into(),
+            url: "https://example.invalid/stale.png".into(),
+            image: Some(bitmap.clone()),
+        });
+        assert!(root.avatars.is_empty());
+        assert!(root.avatar_pending.contains("U-stale"));
+        root.on_ui_event(UiEvent::Avatar {
+            generation: current_gen,
+            user_id: "U-stale".into(),
+            url: "https://example.invalid/stale.png".into(),
+            image: Some(bitmap),
+        });
+        assert!(root.avatars.contains_key("U-stale"));
+        assert!(!root.avatar_pending.contains("U-stale"));
+
+        let url = "https://example.invalid/stale-asset.png".to_string();
+        root.asset_image_pending.insert(url.clone());
+        root.asset_image_retries.insert(url.clone(), 1);
+        root.on_ui_event(UiEvent::AssetImage {
+            generation: old_gen,
+            url: url.clone(),
+            entry: entry.clone(),
+        });
+        assert!(root.asset_images.is_empty());
+        assert!(root.asset_image_pending.contains(&url));
+        assert_eq!(root.asset_image_retries.get(&url), Some(&1));
+        root.on_ui_event(UiEvent::AssetImage {
+            generation: current_gen,
+            url: url.clone(),
+            entry,
+        });
+        assert!(root.asset_images.contains_key(&url));
+        assert!(!root.asset_image_pending.contains(&url));
+
+        let failed_url = "https://example.invalid/stale-failed.png".to_string();
+        root.asset_image_pending.insert(failed_url.clone());
+        root.on_ui_event(UiEvent::AssetImageFailed {
+            generation: old_gen,
+            url: failed_url.clone(),
+        });
+        assert!(root.asset_image_pending.contains(&failed_url));
+        assert!(!root.asset_image_retries.contains_key(&failed_url));
+        assert!(!root.asset_image_retry_at.contains_key(&failed_url));
+
+        root.selected_peer = Some("U-peer".into());
+        root.media_progress = None;
+        root.on_ui_event(UiEvent::MediaReady {
+            generation: old_gen,
+            peer_id: "U-peer".into(),
+            filename: "attachment.txt".into(),
+            mime: "text/plain".into(),
+            data: vec![1, 2, 3],
+            duration_ms: None,
+        });
+        assert!(root.media_progress.is_none());
+        assert_eq!(root.store.as_ref().unwrap().message_count(), 0);
+
+        root.media_progress = Some(MediaProgressView {
+            stage: UploadStage::Reading,
+            done: 0,
+            total: 1,
+        });
+        root.banner = None;
+        root.on_ui_event(UiEvent::MediaPrepared {
+            generation: old_gen,
+            peer_id: "U-peer".into(),
+            id: "MSG-stale".into(),
+            at: Utc::now(),
+            result: Err("stale failure".into()),
+        });
+        assert!(root.media_progress.is_some());
+        assert!(root.banner.is_none());
+        assert_eq!(root.store.as_ref().unwrap().message_count(), 0);
+
+        root.on_ui_event(UiEvent::VoiceClip {
+            generation: old_gen,
+            peer_id: "U-peer".into(),
+            result: Err(crate::voice::VoiceError::TooLong),
+        });
+        assert!(root.banner.is_none());
+        root.on_ui_event(UiEvent::VoiceClip {
+            generation: current_gen,
+            peer_id: "U-peer".into(),
+            result: Err(crate::voice::VoiceError::TooLong),
+        });
+        assert_eq!(
+            root.banner.as_ref().map(|banner| banner.text.as_str()),
+            Some(root.l10n.text("media-too-large").as_str())
+        );
+
+        root.loaded_once = false;
+        root.contacts.clear();
+        let user_id = root.me_id.clone();
+        let snapshot = |generation| CachedSnapshot {
+            generation,
+            user_id: user_id.clone(),
+            contacts: vec![contact(
+                "U-cached", "cached", "Cached", "Accepted", true, None,
+            )],
+            events: Vec::new(),
+            meta: HashMap::new(),
+            threads: Vec::new(),
+        };
+        root.on_ui_event(UiEvent::CachedLoaded(snapshot(old_gen)));
+        assert!(root.contacts.is_empty());
+        root.on_ui_event(UiEvent::CachedLoaded(snapshot(current_gen)));
+        assert_eq!(root.contacts.len(), 1);
+        assert_eq!(root.contacts[0].id, "U-cached");
+    }
+
+    #[test]
+    fn voice_pending_tokens_and_cancel_and_captured_peer() {
+        let (mut root, _runtime) = quiet_root();
+        root.selected_peer = None;
+        root.toggle_voice();
+        assert_eq!(root.voice_seq, 0);
+        assert!(root.voice_pending.is_none());
+
+        root.selected_peer = Some("U-peer".into());
+        root.voice_seq = 4;
+        root.voice_pending = Some(4);
+        root.toggle_voice();
+        assert_eq!(root.voice_pending, Some(4));
+        assert_eq!(root.voice_seq, 4);
+
+        root.banner = None;
+        root.data_generation = root.data_generation.wrapping_add(1);
+        let current_gen = root.data_generation;
+        root.on_ui_event(UiEvent::VoiceStarted {
+            generation: current_gen,
+            token: 3,
+            peer_id: "U-peer".into(),
+            result: Err("stale token".into()),
+        });
+        assert_eq!(root.voice_pending, Some(4));
+        assert!(root.banner.is_none());
+        root.on_ui_event(UiEvent::VoiceStarted {
+            generation: current_gen.wrapping_sub(1),
+            token: 4,
+            peer_id: "U-peer".into(),
+            result: Err("stale generation".into()),
+        });
+        assert_eq!(root.voice_pending, Some(4));
+        assert!(root.banner.is_none());
+        root.on_ui_event(UiEvent::VoiceStarted {
+            generation: current_gen,
+            token: 4,
+            peer_id: "U-peer".into(),
+            result: Err("microphone failed".into()),
+        });
+        assert!(root.voice_pending.is_none());
+        assert!(root.banner.is_some());
+
+        root.banner = None;
+        root.voice_pending = Some(7);
+        root.voice_peer = Some("U-peer".into());
+        root.cancel_voice();
+        assert!(root.voice_pending.is_none());
+        assert!(root.voice_peer.is_none());
+
+        let (mut root, _runtime) = demo_root();
+        root.selected_peer = Some("U-other".into());
+        root.media_progress = None;
+        root.on_ui_event(UiEvent::VoiceClip {
+            generation: root.data_generation.wrapping_sub(1),
+            peer_id: "U-captured".into(),
+            result: Ok((vec![1, 2, 3, 4], 42)),
+        });
+        assert!(root.media_progress.is_none());
+        root.on_ui_event(UiEvent::VoiceClip {
+            generation: root.data_generation,
+            peer_id: "U-captured".into(),
+            result: Ok((vec![1, 2, 3, 4], 42)),
+        });
+        assert!(root.media_progress.is_some());
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if root
+                .store
+                .as_ref()
+                .is_some_and(|store| !store.messages_between("U-captured", 10).is_empty())
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "voice clip was not prepared"
+            );
+            root.drain_ui_events(None);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        root.drain_ui_events(None);
+        assert!(
+            root.store
+                .as_ref()
+                .unwrap()
+                .messages_between("U-other", 10)
+                .is_empty()
+        );
+        let messages = root
+            .store
+            .as_ref()
+            .unwrap()
+            .messages_between("U-captured", 10);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].kind, "Sound");
+        assert!(
+            root.threads
+                .iter()
+                .any(|thread| thread.peer_id == "U-captured")
+        );
+    }
+
+    #[test]
+    fn patch_open_thread_updates_in_order_and_caps() {
+        let (mut root, _runtime) = quiet_root();
+        let me = root.me_id.clone();
+        root.selected_peer = Some("U-peer".into());
+        let base = Utc::now() - chrono::Duration::seconds(10);
+        root.store.as_ref().unwrap().insert_outgoing_kind(
+            &me,
+            "U-peer",
+            "pending body",
+            "MSG-opt",
+            base,
+            Delivery::Pending,
+            "Text",
+        );
+        root.reload_thread();
+        assert_eq!(root.thread_messages.messages.len(), 1);
+        assert_eq!(root.thread_messages.messages[0].delivery, Delivery::Pending);
+
+        let echo = message(
+            "MSG-opt",
+            &me,
+            "U-peer",
+            "Text",
+            serde_json::json!("sent body"),
+            base,
+            Some(base + chrono::Duration::seconds(1)),
+        );
+        root.on_net(net::Event::Sent(echo));
+        let patched = &root.thread_messages.messages[0];
+        assert_eq!(patched.id, "MSG-opt");
+        assert_eq!(patched.body, "sent body");
+        assert_eq!(patched.delivery, Delivery::Sent);
+        assert_eq!(patched.read_at, Some(base + chrono::Duration::seconds(1)));
+        assert_eq!(root.thread_messages.payloads.len(), 1);
+
+        let invite = serde_json::json!({
+            "name": "Driftwood Station",
+            "hostUsername": "aster",
+            "activeUsers": 2,
+            "maxUsers": 8,
+        })
+        .to_string();
+        let incoming = message(
+            "MSG-invite",
+            "U-peer",
+            &me,
+            "SessionInvite",
+            serde_json::json!(invite),
+            base + chrono::Duration::seconds(2),
+            None,
+        );
+        root.on_net(net::Event::Incoming(incoming));
+        assert_eq!(root.thread_messages.messages.len(), 2);
+        assert_eq!(root.thread_messages.payloads.len(), 2);
+        assert_eq!(root.thread_messages.messages[0].id, "MSG-opt");
+        assert_eq!(root.thread_messages.messages[1].id, "MSG-invite");
+        assert!(matches!(
+            &root.thread_messages.payloads[1],
+            MessagePayload::Invite(Some(payload)) if payload.name.as_deref() == Some("Driftwood Station")
+        ));
+
+        root.selected_peer = Some("U-other".into());
+        let other = message(
+            "MSG-other",
+            "U-peer",
+            &me,
+            "Text",
+            serde_json::json!("not selected"),
+            base + chrono::Duration::seconds(3),
+            None,
+        );
+        root.on_net(net::Event::Incoming(other));
+        assert_eq!(root.thread_messages.messages.len(), 2);
+
+        // Exercise ordering, payload alignment, and cap in ThreadMessages.
+        let mut thread = ThreadMessages::new(
+            (0..600)
+                .map(|index| StoredMessage {
+                    id: format!("m-{index}"),
+                    sender_id: "U-peer".into(),
+                    kind: "Text".into(),
+                    body: format!("body {index}"),
+                    sent_at: base + chrono::Duration::milliseconds(index),
+                    read_at: None,
+                    delivery: Delivery::Sent,
+                })
+                .collect(),
+        );
+        let mut updated = thread
+            .messages
+            .iter()
+            .find(|message| message.id == "m-300")
+            .unwrap()
+            .clone();
+        updated.kind = "Sound".into();
+        updated.body = "{".into();
+        updated.delivery = Delivery::Sent;
+        thread.upsert(updated);
+        let index = thread
+            .messages
+            .iter()
+            .position(|message| message.id == "m-300")
+            .unwrap();
+        assert!(matches!(
+            thread.payloads[index],
+            MessagePayload::Sound(None)
+        ));
+        let newest = StoredMessage {
+            id: "m-new".into(),
+            sender_id: "U-peer".into(),
+            kind: "Text".into(),
+            body: "newest".into(),
+            sent_at: base + chrono::Duration::seconds(1),
+            read_at: None,
+            delivery: Delivery::Sent,
+        };
+        thread.upsert(newest);
+        assert_eq!(thread.messages.len(), MESSAGE_LIMIT as usize);
+        assert_eq!(thread.payloads.len(), MESSAGE_LIMIT as usize);
+        assert_eq!(thread.messages.first().unwrap().id, "m-1");
+        assert_eq!(thread.messages.last().unwrap().id, "m-new");
+        let middle = StoredMessage {
+            id: "m-middle".into(),
+            sender_id: "U-peer".into(),
+            kind: "Text".into(),
+            body: "middle".into(),
+            sent_at: base + chrono::Duration::milliseconds(2) + chrono::Duration::microseconds(500),
+            read_at: None,
+            delivery: Delivery::Sent,
+        };
+        thread.upsert(middle);
+        assert_eq!(thread.messages.len(), MESSAGE_LIMIT as usize);
+        assert_eq!(thread.payloads.len(), MESSAGE_LIMIT as usize);
+        assert!(
+            thread
+                .messages
+                .windows(2)
+                .all(|pair| pair[0].sent_at <= pair[1].sent_at)
+        );
+        let middle_index = thread
+            .messages
+            .iter()
+            .position(|message| message.id == "m-middle")
+            .unwrap();
+        assert!(matches!(
+            thread.payloads[middle_index],
+            MessagePayload::Other
+        ));
+        assert_eq!(thread.messages.first().unwrap().id, "m-2");
+    }
+
+    #[test]
+    fn coalesced_thread_refresh_and_read_reload() {
+        let (mut root, _runtime) = quiet_root();
+        let me = root.me_id.clone();
+        let at = Utc::now();
+        let first = message(
+            "m1",
+            &me,
+            "U-peer",
+            "Text",
+            serde_json::json!("one"),
+            at,
+            None,
+        );
+        let second = message(
+            "m2",
+            &me,
+            "U-peer",
+            "Text",
+            serde_json::json!("two"),
+            at + chrono::Duration::seconds(1),
+            None,
+        );
+        root.selected_peer = Some("U-peer".into());
+        root.reload_thread();
+        let threads_before = root.threads_revision;
+        let activity_before = root.activity_revision;
+        root.ui_tx
+            .send_blocking(UiEvent::Net(net::Event::Sent(first)))
+            .unwrap();
+        root.ui_tx
+            .send_blocking(UiEvent::Net(net::Event::Sent(second)))
+            .unwrap();
+        root.drain_ui_events(None);
+        assert_eq!(root.threads_revision, threads_before + 1);
+        assert_eq!(root.activity_revision, activity_before);
+        assert!(!root.threads_dirty);
+        assert_eq!(root.thread_messages.messages.len(), 2);
+        assert_eq!(root.thread_messages.messages[0].id, "m1");
+        assert_eq!(root.thread_messages.messages[1].id, "m2");
+        assert_eq!(root.thread_messages.payloads.len(), 2);
+        assert_eq!(root.threads.len(), 1);
+        assert_eq!(root.threads[0].peer_id, "U-peer");
+
+        let unread = message(
+            "m3",
+            "U-peer",
+            &me,
+            "Text",
+            serde_json::json!("unread"),
+            at + chrono::Duration::seconds(2),
+            None,
+        );
+        root.store
+            .as_ref()
+            .unwrap()
+            .upsert_messages(&me, std::slice::from_ref(&unread));
+        root.reload_thread();
+        assert_eq!(root.thread_messages.messages.len(), 3);
+        assert!(
+            root.thread_messages
+                .messages
+                .iter()
+                .find(|message| message.id == "m3")
+                .unwrap()
+                .read_at
+                .is_none()
+        );
+        let threads_before_read = root.threads_revision;
+        root.on_net(net::Event::Read {
+            ids: vec!["m3".into()],
+            recipient: "U-other".into(),
+        });
+        assert!(
+            root.thread_messages
+                .messages
+                .iter()
+                .find(|message| message.id == "m3")
+                .unwrap()
+                .read_at
+                .is_some()
+        );
+        assert_eq!(root.threads_revision, threads_before_read + 1);
+        assert_eq!(root.threads[0].unread, 0);
+    }
+
+    #[test]
+    fn coalesced_activity_logging_bumps_revision_once() {
+        let (mut root, _runtime) = quiet_root();
+        root.on_net(net::Event::Contacts(vec![contact(
+            "U-friend", "friend", "Friend", "Accepted", true, None,
+        )]));
+        root.on_net(net::Event::Status(status(
+            "U-friend",
+            "Online",
+            "",
+            &[],
+            -1,
+        )));
+        assert!(root.events.is_empty());
+        let activity_before = root.activity_revision;
+        let people_before = root.people_revision;
+        root.ui_tx
+            .send_blocking(UiEvent::Net(net::Event::Status(status(
+                "U-friend",
+                "Offline",
+                "",
+                &[],
+                -1,
+            ))))
+            .unwrap();
+        root.ui_tx
+            .send_blocking(UiEvent::Net(net::Event::Status(status(
+                "U-friend",
+                "Online",
+                "",
+                &[],
+                -1,
+            ))))
+            .unwrap();
+        root.drain_ui_events(None);
+        assert_eq!(root.events.len(), 2);
+        assert_eq!(root.activity_revision, activity_before + 1);
+        assert!(!root.activity_dirty);
+        assert!(root.people_revision > people_before);
+        assert_eq!(root.events[0].i18n_key.as_deref(), Some("event-online"));
+        assert_eq!(root.events[1].i18n_key.as_deref(), Some("event-offline"));
+    }
+
+    #[test]
+    fn contact_updated_is_incremental_and_snapshot_clears_removed_contacts() {
+        let (mut root, _runtime) = quiet_root();
+        let store = root.store.as_ref().unwrap();
+        store
+            .set_meta_fields("U-A", Some("note A"), Some(&["tag a".into()]), Some(true))
+            .unwrap();
+        store
+            .set_meta_fields("U-B", Some("note B"), Some(&["tag b".into()]), Some(false))
+            .unwrap();
+        let a_old = contact("U-A", "a", "A old", "Requested", true, None);
+        let b_old = contact("U-B", "b", "B", "Accepted", true, None);
+        root.on_net(net::Event::Contacts(vec![a_old, b_old]));
+        let registered = Utc::now() - chrono::Duration::days(5);
+        root.on_net(net::Event::Status(status("U-A", "Online", "", &[], -1)));
+        root.on_net(net::Event::Status(status("U-B", "Online", "", &[], -1)));
+        root.people.get_mut("U-A").unwrap().registered_at = Some(registered);
+        root.people.get_mut("U-B").unwrap().registered_at = Some(registered);
+        root.ensure_person("U-C");
+        let b_before = root.people["U-B"].clone();
+        let c_before = root.people["U-C"].clone();
+        root.avatar_pending.clear();
+        assert_eq!(root.people["U-A"].meta.note, "note A");
+        assert!(root.people["U-A"].meta.pinned);
+        assert!(
+            root.people["U-A"]
+                .presence
+                .as_ref()
+                .is_some_and(|p| p.online)
+        );
+
+        let rev_before = root.people_revision;
+        let contacts_rev_before = root.contacts_revision;
+        let a_new = contact(
+            "U-A",
+            "a",
+            "A new",
+            "Accepted",
+            true,
+            Some("resdb:///aaaa.png"),
+        );
+        root.on_net(net::Event::ContactUpdated(a_new));
+        let a = &root.people["U-A"];
+        assert_eq!(a.display_name, "A new");
+        assert_eq!(a.meta.note, "note A");
+        assert_eq!(a.meta.tags, vec!["tag a".to_string()]);
+        assert!(a.meta.pinned);
+        assert_eq!(a.registered_at, Some(registered));
+        assert!(a.presence.as_ref().is_some_and(|p| p.online));
+        assert_eq!(
+            a.contact.as_ref().unwrap().contact_status,
+            ContactStatus::Accepted
+        );
+        assert!(root.people_revision > rev_before);
+        assert_eq!(root.contacts_revision, contacts_rev_before + 1);
+        assert!(root.avatar_pending.contains("U-A"));
+        assert!(!root.avatar_pending.contains("U-B"));
+        assert_eq!(root.events.len(), 1);
+        assert_eq!(
+            root.events[0].i18n_key.as_deref(),
+            Some("event-contact-accepted-incoming")
+        );
+        let b_after = &root.people["U-B"];
+        assert_eq!(b_after.display_name, b_before.display_name);
+        assert_eq!(b_after.registered_at, b_before.registered_at);
+        assert_eq!(b_after.meta.note, "note B");
+        assert_eq!(b_after.meta.tags, b_before.meta.tags);
+        assert!(b_after.presence.as_ref().is_some_and(|p| p.online));
+        let c_after = &root.people["U-C"];
+        assert_eq!(c_after.display_name, c_before.display_name);
+        assert!(c_after.contact.is_none());
+
+        root.store
+            .as_ref()
+            .unwrap()
+            .set_meta_fields("U-D", Some("note D"), Some(&["tag d".into()]), Some(false))
+            .unwrap();
+        let mut d = contact("U-D", "d", "D", "Accepted", true, None);
+        d.user_status = Some(status("U-D", "Online", "", &[], -1));
+        let events_before = root.events.len();
+        root.on_net(net::Event::ContactUpdated(d));
+        assert_eq!(root.events.len(), events_before);
+        let d_person = &root.people["U-D"];
+        assert_eq!(d_person.meta.note, "note D");
+        assert_eq!(d_person.meta.tags, vec!["tag d".to_string()]);
+        assert!(d_person.presence.as_ref().is_some_and(|p| p.online));
+
+        let keep = contact(
+            "U-A",
+            "a",
+            "A new",
+            "Accepted",
+            true,
+            Some("resdb:///aaaa.png"),
+        );
+        root.on_net(net::Event::Contacts(vec![keep]));
+        assert_eq!(root.contacts.len(), 1);
+        let b_after_snapshot = &root.people["U-B"];
+        assert!(b_after_snapshot.contact.is_none());
+        assert!(!b_after_snapshot.is_friend());
+        assert_eq!(b_after_snapshot.display_name, b_before.display_name);
+        assert_eq!(b_after_snapshot.meta.note, "note B");
+        assert_eq!(b_after_snapshot.registered_at, b_before.registered_at);
+        assert!(b_after_snapshot.presence.as_ref().is_some_and(|p| p.online));
+        let d_after_snapshot = &root.people["U-D"];
+        assert!(d_after_snapshot.contact.is_none());
+        assert_eq!(d_after_snapshot.meta.note, "note D");
+        assert!(d_after_snapshot.presence.as_ref().is_some_and(|p| p.online));
+        assert!(root.people["U-C"].contact.is_none());
+        assert!(root.people["U-A"].is_friend());
+    }
+
+    #[test]
+    fn visible_sessions_cache_tracks_contact_revision() {
+        let (mut root, _runtime) = quiet_root();
+        root.contacts = vec![contact(
+            "U-friend", "friend", "Friend", "Accepted", true, None,
+        )];
+        root.rebuild_people();
+        root.contacts_revision = root.contacts_revision.wrapping_add(1);
+        let mut hosted = session("S-1", "U-friend", "Hosted");
+        hosted.host_user_id = Some("U-friend".into());
+        root.sessions_list = vec![hosted];
+        root.world_category = WorldCategory::FriendSessions;
+        assert_eq!(root.visible_sessions().len(), 1);
+        root.on_net(net::Event::ContactUpdated(contact(
+            "U-friend", "friend", "Friend", "None", false, None,
+        )));
+        assert_eq!(root.visible_sessions().len(), 0);
+    }
+
+    #[test]
+    fn presence_cache_and_status_transitions_are_incremental() {
+        let (mut root, _runtime) = quiet_root();
+        root.on_net(net::Event::Contacts(vec![
+            contact("U-A", "a", "A", "Accepted", true, None),
+            contact("U-B", "b", "B", "Accepted", true, None),
+        ]));
+        let salt = "salt";
+        let hash_a = session_hash("S-1", salt);
+        let hash_b = session_hash("S-2", salt);
+        root.on_net(net::Event::Status(status(
+            "U-A",
+            "Online",
+            salt,
+            &[&hash_a],
+            0,
+        )));
+        root.on_net(net::Event::Status(status(
+            "U-B",
+            "Online",
+            salt,
+            &[&hash_b],
+            0,
+        )));
+        let old_seen = Utc::now() - chrono::Duration::hours(1);
+        root.store
+            .as_ref()
+            .unwrap()
+            .touch_seen_online("U-A", old_seen);
+
+        root.on_net(net::Event::Session(session("S-1", "U-A", "One")));
+        root.on_net(net::Event::Session(session("S-2", "U-B", "Two")));
+        assert_eq!(
+            root.people["U-A"]
+                .presence
+                .as_ref()
+                .unwrap()
+                .session
+                .as_ref()
+                .unwrap()
+                .name(),
+            "One"
+        );
+        let key = (root.sessions_revision, salt.to_string(), hash_a.clone());
+        let resolved = root.resolve_presence("U-A").unwrap();
+        assert_eq!(resolved.session.unwrap().name(), "One");
+        assert!(root.presence_session_cache.contains_key(&key));
+        let cached_len = root.presence_session_cache.len();
+        let resolved = root.resolve_presence("U-A").unwrap();
+        assert_eq!(resolved.session.unwrap().name(), "One");
+        assert_eq!(root.presence_session_cache.len(), cached_len);
+
+        root.sessions.get_mut("S-2").unwrap().name = Some("Two map".into());
+        if let Some(name) = root
+            .people
+            .get_mut("U-B")
+            .and_then(|person| person.presence.as_mut())
+            .and_then(|presence| presence.session.as_mut())
+            .and_then(|session| session.name.as_mut())
+        {
+            *name = "Two before".into();
+        }
+        let rev = root.people_revision;
+        root.on_net(net::Event::Session(session("S-1", "U-A", "One renamed")));
+        assert_eq!(
+            root.people["U-A"]
+                .presence
+                .as_ref()
+                .unwrap()
+                .session
+                .as_ref()
+                .unwrap()
+                .name(),
+            "One renamed"
+        );
+        assert_eq!(
+            root.people["U-B"]
+                .presence
+                .as_ref()
+                .unwrap()
+                .session
+                .as_ref()
+                .unwrap()
+                .name(),
+            "Two before"
+        );
+        assert!(root.people_revision > rev);
+
+        let rev = root.people_revision;
+        root.on_net(net::Event::SessionRemoved("S-missing".into()));
+        assert_eq!(root.people_revision, rev);
+
+        root.on_net(net::Event::SessionRemoved("S-1".into()));
+        assert!(
+            root.people["U-A"]
+                .presence
+                .as_ref()
+                .unwrap()
+                .session
+                .is_none()
+        );
+        assert_eq!(root.people_revision, rev.wrapping_add(1));
+        assert_eq!(
+            root.people["U-B"]
+                .presence
+                .as_ref()
+                .unwrap()
+                .session
+                .as_ref()
+                .unwrap()
+                .name(),
+            "Two before"
+        );
+
+        let seen = root
+            .store
+            .as_ref()
+            .unwrap()
+            .contact_meta("U-A")
+            .last_seen_online;
+        assert_eq!(
+            seen.map(|time| time.timestamp_millis()),
+            Some(old_seen.timestamp_millis())
+        );
+        let rev = root.people_revision;
+        root.on_net(net::Event::Status(status(
+            "U-A",
+            "Online",
+            salt,
+            &[&hash_a],
+            0,
+        )));
+        assert_eq!(
+            root.store
+                .as_ref()
+                .unwrap()
+                .contact_meta("U-A")
+                .last_seen_online
+                .map(|time| time.timestamp_millis()),
+            Some(old_seen.timestamp_millis())
+        );
+        assert_eq!(root.people_revision, rev);
+
+        let events_before = root.events.len();
+        let rev = root.people_revision;
+        root.on_net(net::Event::Status(status(
+            "U-A",
+            "Offline",
+            salt,
+            &[&hash_a],
+            0,
+        )));
+        let offline_seen = root
+            .store
+            .as_ref()
+            .unwrap()
+            .contact_meta("U-A")
+            .last_seen_online
+            .unwrap();
+        assert!(offline_seen > old_seen);
+        assert!(root.people_revision > rev);
+        assert_eq!(root.events.len(), events_before + 1);
+        assert_eq!(root.events[0].i18n_key.as_deref(), Some("event-offline"));
+
+        let rev = root.people_revision;
+        root.on_net(net::Event::Status(status(
+            "U-A",
+            "Offline",
+            salt,
+            &[&hash_a],
+            0,
+        )));
+        assert_eq!(
+            root.store
+                .as_ref()
+                .unwrap()
+                .contact_meta("U-A")
+                .last_seen_online,
+            Some(offline_seen)
+        );
+        assert_eq!(root.people_revision, rev);
+
+        root.ensure_person("U-Non");
+        root.on_net(net::Event::Status(status("U-Non", "Online", "", &[], -1)));
+        assert!(
+            root.store
+                .as_ref()
+                .unwrap()
+                .contact_meta("U-Non")
+                .last_seen_online
+                .is_none()
+        );
+        root.on_net(net::Event::Status(status(
+            "U-B",
+            "Online",
+            salt,
+            &[&hash_b],
+            0,
+        )));
+        assert_eq!(
+            root.people["U-B"]
+                .presence
+                .as_ref()
+                .unwrap()
+                .session
+                .as_ref()
+                .unwrap()
+                .name(),
+            "Two map"
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        root.on_net(net::Event::Status(status(
+            "U-A",
+            "Online",
+            salt,
+            &[&hash_a],
+            0,
+        )));
+        assert!(
+            root.store
+                .as_ref()
+                .unwrap()
+                .contact_meta("U-A")
+                .last_seen_online
+                .unwrap()
+                > offline_seen
+        );
+    }
+
+    #[test]
+    fn cached_snapshot_merges_events_without_duplicates_and_truncates() {
+        let (mut root, _runtime) = quiet_root();
+        let user_id = root.me_id.clone();
+        let generation = root.data_generation;
+        let base = Utc::now() - chrono::Duration::seconds(100);
+        let row = |id: i64, seconds: i64| EventRow {
+            id,
+            at: base + chrono::Duration::seconds(seconds),
+            kind: "presence".into(),
+            user_id: Some("U-A".into()),
+            detail: format!("detail {id}"),
+            i18n_key: None,
+            i18n_args: None,
+        };
+        root.loaded_once = true;
+        root.events = vec![row(2, 2), row(1, 1)];
+        let revision = root.activity_revision;
+        root.apply_cached_snapshot(CachedSnapshot {
+            generation,
+            user_id: user_id.clone(),
+            contacts: Vec::new(),
+            events: vec![row(1, 1), row(3, 3), row(2, 2)],
+            meta: HashMap::new(),
+            threads: Vec::new(),
+        });
+        assert_eq!(
+            root.events.iter().map(|event| event.id).collect::<Vec<_>>(),
+            vec![3, 2, 1]
+        );
+        assert_eq!(root.activity_revision, revision + 1);
+        assert!(!root.activity_dirty);
+
+        root.apply_cached_snapshot(CachedSnapshot {
+            generation: generation.wrapping_sub(1),
+            user_id: user_id.clone(),
+            contacts: Vec::new(),
+            events: vec![row(4, 4)],
+            meta: HashMap::new(),
+            threads: Vec::new(),
+        });
+        assert_eq!(
+            root.events.iter().map(|event| event.id).collect::<Vec<_>>(),
+            vec![3, 2, 1]
+        );
+
+        let mut many: Vec<EventRow> = (0..205).map(|index| row(1000 + index, index)).collect();
+        many.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| b.id.cmp(&a.id)));
+        root.events = many;
+        root.apply_cached_snapshot(CachedSnapshot {
+            generation,
+            user_id,
+            contacts: Vec::new(),
+            events: vec![row(2000, 2000)],
+            meta: HashMap::new(),
+            threads: Vec::new(),
+        });
+        assert_eq!(root.events.len(), 200);
+        assert_eq!(root.events[0].id, 2000);
+    }
+
+    #[test]
+    fn in_memory_log_event_inserts_and_caps_without_reloading() {
+        let (mut root, _runtime) = quiet_root();
+        let base = Utc::now() - chrono::Duration::days(1);
+        let mut old: Vec<EventRow> = (0..200)
+            .map(|index| EventRow {
+                id: 1000 + index,
+                at: base + chrono::Duration::milliseconds(index),
+                kind: "presence".into(),
+                user_id: None,
+                detail: "old".into(),
+                i18n_key: None,
+                i18n_args: None,
+            })
+            .collect();
+        old.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| b.id.cmp(&a.id)));
+        root.events = old;
+        let name = "A".to_string();
+        root.log_event(
+            "presence",
+            Some("U-A"),
+            "event-online",
+            &[("name", name.clone())],
+        );
+        assert_eq!(root.events.len(), 200);
+        assert_eq!(root.events[0].i18n_key.as_deref(), Some("event-online"));
+        assert_eq!(
+            root.events[0].detail,
+            root.l10n
+                .text_with("event-online", &[("name", name.as_str())])
+        );
+        assert_eq!(root.store.as_ref().unwrap().events(200).len(), 1);
+        assert!(root.activity_dirty);
+        let revision = root.activity_revision;
+        root.flush_deferred_work();
+        assert_eq!(root.activity_revision, revision + 1);
+        assert!(!root.activity_dirty);
+    }
+
+    #[test]
+    fn audio_request_sequencing_ignores_stale_events() {
+        let (mut root, _runtime) = quiet_root();
+        let body = serde_json::json!({
+            "id": "R-audio",
+            "name": "Clip",
+            "recordType": "audio",
+            "assetUri": "resdb:///abc.ogg",
+        })
+        .to_string();
+        let seq_before = root.audio_request_seq;
+        root.toggle_audio_message("MSG-a", &body);
+        let request_a = root.audio_request_seq;
+        assert_eq!(request_a, seq_before.wrapping_add(1));
+        assert_eq!(root.audio.request, request_a);
+        assert_eq!(root.audio_latest.load(AtomicOrdering::Relaxed), request_a);
+        assert_eq!(root.audio.loading.as_deref(), Some("MSG-a"));
+        assert!(root.audio.playing.is_none());
+        assert!(root.audio.duration.is_none());
+        assert!(root.audio.error.is_none());
+        assert!(root.audio.error_id.is_none());
+
+        root.toggle_audio_message("MSG-a", &body);
+        assert_eq!(root.audio_request_seq, request_a);
+
+        root.toggle_audio_message("MSG-b", &body);
+        let request_b = root.audio_request_seq;
+        assert_eq!(request_b, request_a.wrapping_add(1));
+        assert_eq!(root.audio.request, request_b);
+        assert_eq!(root.audio_latest.load(AtomicOrdering::Relaxed), request_b);
+        assert_eq!(root.audio.loading.as_deref(), Some("MSG-b"));
+        assert!(root.banner.is_none());
+
+        root.on_ui_event(UiEvent::AudioReady {
+            request: request_a,
+            id: "MSG-a".into(),
+            url: "https://example.invalid/a.ogg".into(),
+            bytes: vec![1, 2, 3],
+        });
+        assert_eq!(root.audio.loading.as_deref(), Some("MSG-b"));
+        root.on_ui_event(UiEvent::AudioStarted {
+            request: request_a,
+            id: "MSG-b".into(),
+            duration: Some(Duration::from_secs(2)),
+        });
+        assert_eq!(root.audio.loading.as_deref(), Some("MSG-b"));
+        assert!(root.audio.playing.is_none());
+        root.on_ui_event(UiEvent::AudioFailed {
+            request: request_a,
+            id: "MSG-b".into(),
+            error: "stale failure".into(),
+        });
+        assert!(root.audio.error.is_none());
+        assert!(root.banner.is_none());
+
+        root.on_ui_event(UiEvent::AudioStarted {
+            request: request_b,
+            id: "MSG-b".into(),
+            duration: Some(Duration::from_secs(2)),
+        });
+        assert!(root.audio.loading.is_none());
+        assert_eq!(root.audio.playing.as_deref(), Some("MSG-b"));
+        assert_eq!(root.audio.duration, Some(Duration::from_secs(2)));
+        root.on_ui_event(UiEvent::AudioEnded {
+            request: request_a,
+            id: "MSG-b".into(),
+        });
+        assert_eq!(root.audio.playing.as_deref(), Some("MSG-b"));
+        root.on_ui_event(UiEvent::AudioEnded {
+            request: request_b,
+            id: "MSG-b".into(),
+        });
+        assert!(root.audio.playing.is_none());
+        assert!(root.audio.duration.is_none());
+
+        root.audio.loading = Some("MSG-b".into());
+        let banner_before = root.banner_seq;
+        root.on_ui_event(UiEvent::AudioFailed {
+            request: request_a,
+            id: "MSG-b".into(),
+            error: "stale failure".into(),
+        });
+        assert!(root.audio.error.is_none());
+        assert_eq!(root.banner_seq, banner_before);
+        root.on_ui_event(UiEvent::AudioFailed {
+            request: request_b,
+            id: "MSG-b".into(),
+            error: "speaker unavailable".into(),
+        });
+        assert!(root.audio.loading.is_none());
+        assert_eq!(root.audio.error.as_deref(), Some("speaker unavailable"));
+        assert_eq!(root.audio.error_id.as_deref(), Some("MSG-b"));
+        assert!(root.banner.is_some());
+
+        let seq = root.audio_request_seq;
+        root.reset_data();
+        assert_eq!(root.audio_request_seq, seq.wrapping_add(1));
+        assert_eq!(
+            root.audio_latest.load(AtomicOrdering::Relaxed),
+            root.audio_request_seq
+        );
+        assert_eq!(root.audio.request, 0);
+        assert!(root.audio.loading.is_none());
+        assert!(root.audio.error.is_none());
+        root.dismiss_banner();
+        root.on_ui_event(UiEvent::AudioStarted {
+            request: request_b,
+            id: "MSG-b".into(),
+            duration: None,
+        });
+        assert!(root.audio.playing.is_none());
+        root.on_ui_event(UiEvent::AudioFailed {
+            request: request_b,
+            id: "MSG-b".into(),
+            error: "stale failure".into(),
+        });
+        assert!(root.audio.error.is_none());
+        assert!(root.banner.is_none());
+    }
+
+    #[test]
+    fn avatar_failed_map_is_per_user_url() {
+        let (mut root, _runtime) = quiet_root();
+        let generation = root.data_generation;
+        root.avatar_pending.insert("U-1".into());
+        root.on_ui_event(UiEvent::Avatar {
+            generation,
+            user_id: "U-1".into(),
+            url: "url-1".into(),
+            image: None,
+        });
+        assert_eq!(
+            root.avatar_failed.get("U-1").map(String::as_str),
+            Some("url-1")
+        );
+        assert!(!root.avatar_pending.contains("U-1"));
+        root.ensure_avatar("U-1", "url-1");
+        assert!(!root.avatar_pending.contains("U-1"));
+        root.ensure_avatar("U-1", "url-2");
+        assert!(root.avatar_pending.contains("U-1"));
+        root.on_ui_event(UiEvent::Avatar {
+            generation,
+            user_id: "U-1".into(),
+            url: "url-2".into(),
+            image: Some(bitmap()),
+        });
+        assert!(root.avatar_failed.get("U-1").is_none());
+        assert!(root.avatars.contains_key("U-1"));
+        assert!(!root.avatar_pending.contains("U-1"));
     }
 }

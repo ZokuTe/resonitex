@@ -105,6 +105,7 @@ impl App for Root {
             top: 12.0,
             bottom: 32.0,
         });
+        self.flush_deferred_work();
         if self.drain_ui_events(Some(128)) {
             ui.request_repaint_after(Duration::from_millis(1));
         }
@@ -163,6 +164,7 @@ impl App for Root {
     fn update(&mut self, app: &mut AppControl<'_>) {
         *self.waker_set.lock().unwrap() = Some(app.waker());
         self.update_calls = self.update_calls.saturating_add(1);
+        self.flush_deferred_work();
 
         let mut activation_token = None;
         if let Some(instance) = &self.single_instance {
@@ -448,6 +450,7 @@ impl Root {
     }
 
     fn render_root(&mut self, ui: &mut Ui<'_>) {
+        self.flush_deferred_work();
         let t = ui.theme();
         // Only the outermost backdrop is translucent; panes and cards stay
         // opaque so content never stacks faded layers on top of each other.

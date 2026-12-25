@@ -1074,22 +1074,40 @@ impl Store {
         i18n_key: Option<&str>,
         i18n_args: Option<&str>,
     ) {
+        let _ = self.log_event_row(kind, user_id, detail, i18n_key, i18n_args);
+    }
+
+    /// Inserts one event and returns the stored row so the UI can update its
+    /// in-memory feed without querying SQLite again.
+    pub fn log_event_row(
+        &self,
+        kind: &str,
+        user_id: Option<&str>,
+        detail: &str,
+        i18n_key: Option<&str>,
+        i18n_args: Option<&str>,
+    ) -> Option<EventRow> {
+        let at = Utc::now();
+        let at_ms = at.timestamp_millis();
         if let Err(error) = self.conn.execute(
             "INSERT INTO events(at, kind, user_id, detail, i18n_key, i18n_args)
              VALUES(?, ?, ?, ?, ?, ?)",
-            params![
-                Utc::now().timestamp_millis(),
-                kind,
-                user_id,
-                detail,
-                i18n_key,
-                i18n_args
-            ],
+            params![at_ms, kind, user_id, detail, i18n_key, i18n_args],
         ) {
-            warn_store("log_event", &error);
-            return;
+            warn_store("log_event_row", &error);
+            return None;
         }
+        let id = self.conn.last_insert_rowid();
         self.after_event_write();
+        Some(EventRow {
+            id,
+            at: from_millis(at_ms).unwrap_or(at),
+            kind: kind.to_string(),
+            user_id: user_id.map(str::to_string),
+            detail: detail.to_string(),
+            i18n_key: i18n_key.map(str::to_string),
+            i18n_args: i18n_args.map(str::to_string),
+        })
     }
 
     pub fn log_event_at_localized(
@@ -1289,7 +1307,7 @@ fn prune_events(conn: &Connection, retention: i64) {
     }
 }
 
-fn wire_kind(kind: &MessageType) -> &'static str {
+pub(crate) fn wire_kind(kind: &MessageType) -> &'static str {
     match kind {
         MessageType::Text => "Text",
         MessageType::SessionInvite => "SessionInvite",
