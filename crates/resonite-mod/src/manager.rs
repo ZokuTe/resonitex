@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -24,6 +25,9 @@ const PROGRESS_TIME_STEP: Duration = Duration::from_millis(50);
 /// Accumulate downloaded bytes into batches of this size before hashing on a
 /// blocking worker.
 const HASH_BATCH_BYTES: usize = 256 * 1024;
+const ARTIFACT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+const ARTIFACT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoadedMods {
@@ -42,10 +46,57 @@ pub struct InstallProgress {
     pub total: Option<u64>,
 }
 
-struct PendingArtifact {
+struct ManagerLocks {
+    mutation: tokio::sync::Mutex<()>,
+    downloads: tokio::sync::Semaphore,
+    staging_seq: AtomicU64,
+}
+
+impl ManagerLocks {
+    fn new() -> Self {
+        Self {
+            mutation: tokio::sync::Mutex::new(()),
+            downloads: tokio::sync::Semaphore::new(3),
+            staging_seq: AtomicU64::new(0),
+        }
+    }
+}
+
+struct ArtifactPlan {
+    index: usize,
+    filename: String,
     final_dest: PathBuf,
-    tmp_dest: PathBuf,
     old_dest: PathBuf,
+}
+
+struct PreparedArtifact {
+    final_dest: PathBuf,
+    old_dest: PathBuf,
+    staged_path: Option<PathBuf>,
+    staging_dir: Option<PathBuf>,
+    skipped: bool,
+    expected_sha256: String,
+}
+
+#[derive(Default)]
+struct PreparedInstall {
+    artifacts: Vec<PreparedArtifact>,
+}
+
+impl PreparedInstall {
+    async fn cleanup(&self) {
+        for item in self.artifacts.iter().rev() {
+            if let Some(path) = item.staged_path.as_ref() {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+            if let Some(dir) = item.staging_dir.as_ref()
+                && let Err(error) = tokio::fs::remove_dir(dir).await
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                debug!(path = %dir.display(), %error, "unable to remove staging directory");
+            }
+        }
+    }
 }
 
 struct AppliedArtifact {
@@ -54,13 +105,15 @@ struct AppliedArtifact {
 }
 
 /// Mod manager with a machine-level store, transactional installer, and
-/// discovery. Callers are responsible for serializing operations that mutate
-/// files for the same Resonite directory.
+/// discovery. Clones share the store and synchronization primitives while
+/// keeping their own base path and manifest configuration snapshot.
+#[derive(Clone)]
 pub struct ModManager {
     base_dest: PathBuf,
     http: reqwest::Client,
     store: Arc<ModStore>,
     manifest: ManifestConfig,
+    locks: Arc<ManagerLocks>,
 }
 
 impl ModManager {
@@ -75,6 +128,7 @@ impl ModManager {
             http,
             store: Arc::new(store),
             manifest,
+            locks: Arc::new(ManagerLocks::new()),
         }
     }
 
@@ -130,6 +184,8 @@ impl ModManager {
             client.retrieve().await?
         };
         let store = Arc::clone(&self.store);
+        let locks = Arc::clone(&self.locks);
+        let _mutation = locks.mutation.lock().await;
         // Parsing, manifest model construction, store reads, and the merge all
         // touch JSON/SQLite and are moved off the async worker in one hop.
         run_blocking(move || {
@@ -175,14 +231,15 @@ impl ModManager {
             .ok_or_else(|| Error::UnknownVersion {
                 id: rmod.id.clone(),
                 version: version.clone(),
-            })?;
+            })?
+            .clone();
         if version_data.is_unrecognized() {
             return Err(Error::Artifact(
                 "cannot install an unrecognized mod version".to_owned(),
             ));
         }
-        let applied = self
-            .apply_version_files(version_data, &progress, cancel)
+        let prepared = self
+            .prepare_version_files(&version_data, &progress, cancel)
             .await?;
         let mut installed = rmod.clone();
         installed.installed_version = Some(version.clone());
@@ -190,14 +247,9 @@ impl ModManager {
         if let Some(version_data) = installed.versions.get(version).cloned() {
             installed.versions.insert(version.clone(), version_data);
         }
-        let installed_id = installed.id.clone();
-        let store = Arc::clone(&self.store);
-        if let Err(error) = run_blocking(move || store.save(&installed)).await {
-            rollback_applied(&applied).await;
-            return Err(error);
-        }
-        delete_old_files(&applied).await;
-        info!(id = %installed_id, %version, "installed mod version");
+        self.commit_install(&installed, prepared, cancel, None)
+            .await?;
+        info!(id = %installed.id, %version, "installed mod version");
         Ok(())
     }
 
@@ -211,14 +263,15 @@ impl ModManager {
     where
         F: Fn(InstallProgress) + Send + Sync,
     {
-        let base = self.require_base().await?;
+        let base = self.require_base().await?.to_path_buf();
         let old = rmod
             .installed_version
             .as_ref()
-            .ok_or_else(|| Error::NotInstalled(rmod.id.clone()))?;
+            .ok_or_else(|| Error::NotInstalled(rmod.id.clone()))?
+            .clone();
         let old_version = rmod
             .versions
-            .get(old)
+            .get(&old)
             .ok_or_else(|| Error::UnknownVersion {
                 id: rmod.id.clone(),
                 version: old.clone(),
@@ -229,7 +282,8 @@ impl ModManager {
             .ok_or_else(|| Error::UnknownVersion {
                 id: rmod.id.clone(),
                 version: version.clone(),
-            })?;
+            })?
+            .clone();
         if new_version.is_unrecognized() {
             return Err(Error::Artifact(
                 "cannot update to an unrecognized mod version".to_owned(),
@@ -237,28 +291,46 @@ impl ModManager {
         }
         let old_artifacts = old_version.artifacts.clone();
         let new_artifacts = new_version.artifacts.clone();
-        self.install(rmod, version, progress, cancel).await?;
-        delete_diff(base, &old_artifacts, &new_artifacts).await?;
+        let prepared = self
+            .prepare_version_files(&new_version, &progress, cancel)
+            .await?;
+        let mut installed = rmod.clone();
+        installed.installed_version = Some(version.clone());
+        installed.active = true;
+        if let Some(version_data) = installed.versions.get(version).cloned() {
+            installed.versions.insert(version.clone(), version_data);
+        }
+        self.commit_install(
+            &installed,
+            prepared,
+            cancel,
+            Some((&base, old_artifacts.as_slice(), new_artifacts.as_slice())),
+        )
+        .await?;
         info!(id = %rmod.id, from = %old, to = %version, "updated mod version");
         Ok(())
     }
 
     pub async fn uninstall(&self, rmod: &Mod) -> Result<()> {
-        let base = self.require_base().await?;
+        let base = self.require_base().await?.to_path_buf();
         let version = rmod
             .installed_version
             .as_ref()
-            .ok_or_else(|| Error::NotInstalled(rmod.id.clone()))?;
+            .ok_or_else(|| Error::NotInstalled(rmod.id.clone()))?
+            .clone();
         let version_data = rmod
             .versions
-            .get(version)
+            .get(&version)
             .ok_or_else(|| Error::UnknownVersion {
                 id: rmod.id.clone(),
                 version: version.clone(),
-            })?;
+            })?
+            .clone();
+        let locks = Arc::clone(&self.locks);
+        let _mutation = locks.mutation.lock().await;
         let mut failures = Vec::new();
         for artifact in &version_data.artifacts {
-            let path = match artifact.dest_within(base) {
+            let path = match artifact.dest_within(&base) {
                 Ok(path) => path,
                 Err(error) => {
                     failures.push(error.to_string());
@@ -298,20 +370,25 @@ impl ModManager {
 
     async fn sync_discovered(&self) -> Result<(ModIndex, LoadedMods)> {
         let base = self.require_base().await?.to_path_buf();
-        let LoadedMods { mods, mut removed } = self.load_all(false).await?;
+        let client = ManifestClient::new(self.manifest.clone(), self.http.clone());
+        let json = client.retrieve().await?;
         let store = Arc::clone(&self.store);
-        // Filesystem scanning/hashing and the reconciliation writes are one
-        // contained blocking section.
-        let (mods, discovered, stale_removed) = run_blocking(move || {
-            let mut mods = mods;
+        let locks = Arc::clone(&self.locks);
+        let _mutation = locks.mutation.lock().await;
+        // Parsing, store reads, merging, filesystem scanning/hashing, and the
+        // reconciliation writes are one contained blocking section.
+        run_blocking(move || {
+            let data = client.parse(&json)?;
+            let mut mods = manifest::load_manifest(data);
+            let stored = store.load_all()?;
+            let mut removed = merge_stored_into(&store, &mut mods, stored)?;
             let scan_index = mods.clone();
             let discovered = discover_mods(&base, &scan_index)?;
             let stale_removed = reconcile_discovered_into(&store, &mut mods, &discovered)?;
-            Ok((mods, discovered, stale_removed))
+            removed.extend(stale_removed);
+            Ok((discovered, LoadedMods { mods, removed }))
         })
-        .await?;
-        removed.extend(stale_removed);
-        Ok((discovered, LoadedMods { mods, removed }))
+        .await
     }
 
     #[cfg(test)]
@@ -323,52 +400,179 @@ impl ModManager {
         crate::discover::hash_file(path).await
     }
 
-    async fn apply_version_files<F>(
+    async fn prepare_version_files<F>(
         &self,
         version: &ModVersion,
         progress: &F,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Vec<AppliedArtifact>>
+    ) -> Result<PreparedInstall>
     where
         F: Fn(InstallProgress) + Send + Sync,
     {
-        let base = self.ensure_base()?;
+        let base = self.require_base().await?.to_path_buf();
+        let mut prepared = PreparedInstall::default();
+        let result = self
+            .prepare_artifacts(&base, version, progress, cancel, &mut prepared)
+            .await;
+        if let Err(error) = result {
+            prepared.cleanup().await;
+            return Err(error);
+        }
+        Ok(prepared)
+    }
+
+    async fn prepare_artifacts<F>(
+        &self,
+        base: &Path,
+        version: &ModVersion,
+        progress: &F,
+        cancel: Option<&AtomicBool>,
+        prepared: &mut PreparedInstall,
+    ) -> Result<()>
+    where
+        F: Fn(InstallProgress) + Send + Sync,
+    {
         let count = version.artifacts.len();
-        let mut pending = Vec::new();
+        let mut plans = Vec::with_capacity(count);
         for (index, artifact) in version.artifacts.iter().enumerate() {
-            if is_cancelled(cancel) {
-                cleanup_pending(&pending).await;
-                return Err(Error::Cancelled);
-            }
-            let final_dest = artifact.dest_within(base)?;
-            let tmp_dest = ModArtifact::tmp_dest(&final_dest)?;
-            let old_dest = ModArtifact::old_dest(&final_dest)?;
-            if let Some(parent) = tmp_dest.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
             let filename = artifact.usable_filename()?;
-            let result = self
-                .download_artifact(
-                    artifact, index, count, &filename, &tmp_dest, progress, cancel,
-                )
-                .await;
-            if let Err(error) = result {
-                let _ = tokio::fs::remove_file(&tmp_dest).await;
-                cleanup_pending(&pending).await;
-                return Err(error);
-            }
-            pending.push(PendingArtifact {
+            let final_dest = artifact.dest_within(base)?;
+            let old_dest = ModArtifact::old_dest(&final_dest)?;
+            plans.push(ArtifactPlan {
+                index,
+                filename,
                 final_dest,
-                tmp_dest,
                 old_dest,
             });
         }
 
+        for plan in plans {
+            if is_cancelled(cancel) {
+                return Err(Error::Cancelled);
+            }
+            let ArtifactPlan {
+                index,
+                filename,
+                final_dest,
+                old_dest,
+            } = plan;
+            let artifact = &version.artifacts[index];
+            let expected_sha256 = artifact.sha256.clone();
+            if existing_file_matches(&final_dest, &expected_sha256).await? {
+                prepared.artifacts.push(PreparedArtifact {
+                    final_dest,
+                    old_dest,
+                    staged_path: None,
+                    staging_dir: None,
+                    skipped: true,
+                    expected_sha256,
+                });
+                continue;
+            }
+
+            let _permit = self.acquire_download_permit(cancel).await?;
+            if is_cancelled(cancel) {
+                return Err(Error::Cancelled);
+            }
+            let parent = final_dest.parent().ok_or_else(|| {
+                Error::Path(format!(
+                    "artifact destination has no parent directory: {}",
+                    final_dest.display()
+                ))
+            })?;
+            tokio::fs::create_dir_all(parent).await?;
+            let staging_dir = self.create_staging_dir(parent).await?;
+            let staged_path = staging_dir.join(&filename);
+            prepared.artifacts.push(PreparedArtifact {
+                final_dest,
+                old_dest,
+                staged_path: Some(staged_path.clone()),
+                staging_dir: Some(staging_dir),
+                skipped: false,
+                expected_sha256,
+            });
+            self.download_artifact(
+                artifact,
+                index,
+                count,
+                &filename,
+                &staged_path,
+                progress,
+                cancel,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn acquire_download_permit(
+        &self,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>> {
+        tokio::select! {
+            biased;
+            _ = wait_for_cancel(cancel) => Err(Error::Cancelled),
+            permit = self.locks.downloads.acquire() => permit
+                .map_err(|_| Error::Task("download semaphore closed".to_owned())),
+        }
+    }
+
+    async fn create_staging_dir(&self, parent: &Path) -> Result<PathBuf> {
+        loop {
+            let seq = self.locks.staging_seq.fetch_add(1, Ordering::Relaxed);
+            let dir = parent.join(format!(".resonitex-tmp-{}-{}", std::process::id(), seq));
+            match tokio::fs::create_dir(&dir).await {
+                Ok(()) => return Ok(dir),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(Error::Io(error)),
+            }
+        }
+    }
+
+    async fn commit_install(
+        &self,
+        installed: &Mod,
+        prepared: PreparedInstall,
+        cancel: Option<&AtomicBool>,
+        delete_diff_artifacts: Option<(&Path, &[ModArtifact], &[ModArtifact])>,
+    ) -> Result<()> {
+        let locks = Arc::clone(&self.locks);
+        let _mutation = locks.mutation.lock().await;
+        if is_cancelled(cancel) {
+            prepared.cleanup().await;
+            return Err(Error::Cancelled);
+        }
+
+        for item in prepared.artifacts.iter().filter(|item| item.skipped) {
+            let matches = match existing_file_matches(&item.final_dest, &item.expected_sha256).await
+            {
+                Ok(matches) => matches,
+                Err(error) => {
+                    debug!(
+                        path = %item.final_dest.display(),
+                        %error,
+                        "unable to verify skipped artifact"
+                    );
+                    false
+                }
+            };
+            if !matches {
+                prepared.cleanup().await;
+                return Err(Error::Artifact(format!(
+                    "artifact destination changed during install: {}",
+                    item.final_dest.display()
+                )));
+            }
+        }
+
         let mut applied: Vec<AppliedArtifact> = Vec::new();
-        for item in &pending {
+        for item in &prepared.artifacts {
+            let Some(staged_path) = item.staged_path.as_ref() else {
+                continue;
+            };
             if is_cancelled(cancel) {
                 rollback_applied(&applied).await;
-                cleanup_pending(&pending).await;
+                prepared.cleanup().await;
                 return Err(Error::Cancelled);
             }
             let mut backup = None;
@@ -378,17 +582,17 @@ impl ModManager {
             {
                 if let Err(error) = tokio::fs::rename(&item.final_dest, &item.old_dest).await {
                     rollback_applied(&applied).await;
-                    cleanup_pending(&pending).await;
+                    prepared.cleanup().await;
                     return Err(Error::Io(error));
                 }
                 backup = Some(item.old_dest.clone());
             }
-            if let Err(error) = tokio::fs::rename(&item.tmp_dest, &item.final_dest).await {
+            if let Err(error) = tokio::fs::rename(staged_path, &item.final_dest).await {
                 if let Some(old_dest) = backup.as_ref() {
                     let _ = tokio::fs::rename(old_dest, &item.final_dest).await;
                 }
                 rollback_applied(&applied).await;
-                cleanup_pending(&pending).await;
+                prepared.cleanup().await;
                 return Err(Error::Io(error));
             }
             applied.push(AppliedArtifact {
@@ -396,7 +600,23 @@ impl ModManager {
                 old_dest: backup,
             });
         }
-        Ok(applied)
+        prepared.cleanup().await;
+        if is_cancelled(cancel) {
+            rollback_applied(&applied).await;
+            return Err(Error::Cancelled);
+        }
+
+        let store = Arc::clone(&self.store);
+        let installed = installed.clone();
+        if let Err(error) = run_blocking(move || store.save(&installed)).await {
+            rollback_applied(&applied).await;
+            return Err(error);
+        }
+        delete_old_files(&applied).await;
+        if let Some((base, old_artifacts, new_artifacts)) = delete_diff_artifacts {
+            delete_diff(base, old_artifacts, new_artifacts).await?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -414,7 +634,19 @@ impl ModManager {
         F: Fn(InstallProgress) + Send + Sync,
     {
         debug!(url = %artifact.url, path = %dest.display(), "downloading mod artifact");
-        let response = self.http.get(&artifact.url).send().await?;
+        let response = with_idle_timeout(
+            async {
+                self.http
+                    .get(&artifact.url)
+                    .send()
+                    .await
+                    .map_err(Error::from)
+            },
+            ARTIFACT_RESPONSE_TIMEOUT,
+            cancel,
+            "artifact response",
+        )
+        .await?;
         let status = response.status();
         if !status.is_success() {
             return Err(Error::Http(status));
@@ -441,11 +673,23 @@ impl ModManager {
         let mut reported_any = false;
 
         let transfer = async {
-            while let Some(chunk) = stream.next().await {
+            loop {
+                let next = with_idle_timeout(
+                    async {
+                        Ok::<_, Error>(stream.next().await.map(|chunk| chunk.map_err(Error::from)))
+                    },
+                    ARTIFACT_IDLE_TIMEOUT,
+                    cancel,
+                    "artifact download",
+                )
+                .await?;
+                let Some(chunk) = next else {
+                    break;
+                };
+                let chunk = chunk?;
                 if is_cancelled(cancel) {
                     return Err(Error::Cancelled);
                 }
-                let chunk = chunk?;
                 file.write_all(&chunk).await?;
                 batch.extend_from_slice(&chunk);
                 if batch.len() >= HASH_BATCH_BYTES {
@@ -562,11 +806,30 @@ fn merge_stored_into(
         }
     }
 
+    if unrecognized.is_empty() {
+        return Ok(Vec::new());
+    }
+
     // Keep unrecognized records visible unless they are repaired into a
     // known manifest mod below.
     for rmod in &unrecognized {
         mods.insert(rmod.id.clone(), rmod.clone());
     }
+
+    let unrecognized_names: Vec<HashSet<String>> = unrecognized
+        .iter()
+        .map(|umod| {
+            umod.latest_version()
+                .map(|version| {
+                    version
+                        .artifacts
+                        .iter()
+                        .filter_map(|artifact| artifact.usable_filename().ok())
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .collect();
 
     let mut removed = Vec::new();
     let mut replaced: HashSet<String> = HashSet::new();
@@ -593,19 +856,12 @@ fn merge_stored_into(
         }
         let matches: Vec<Mod> = unrecognized
             .iter()
-            .filter(|umod| !replaced.contains(&umod.id))
-            .filter(|umod| {
-                let Some(version) = umod.latest_version() else {
-                    return false;
-                };
-                let names: Vec<String> = version
-                    .artifacts
-                    .iter()
-                    .filter_map(|artifact| artifact.usable_filename().ok())
-                    .collect();
+            .zip(unrecognized_names.iter())
+            .filter(|(umod, _)| !replaced.contains(&umod.id))
+            .filter(|(_, names)| {
                 !names.is_empty() && names.iter().all(|name| expected.contains(name))
             })
-            .cloned()
+            .map(|(umod, _)| umod.clone())
             .collect();
         if matches.is_empty() {
             continue;
@@ -642,12 +898,16 @@ fn reconcile_discovered_into(
     mods: &mut ModIndex,
     discovered: &ModIndex,
 ) -> Result<Vec<Mod>> {
-    for rmod in discovered.values() {
-        store.save(rmod)?;
-        mods.insert(rmod.id.clone(), rmod.clone());
+    let mut upserts = Vec::new();
+    for (id, rmod) in discovered {
+        if mods.get(id) != Some(rmod) {
+            upserts.push(rmod.clone());
+        }
+        mods.insert(id.clone(), rmod.clone());
     }
 
     let mut removed = Vec::new();
+    let mut deletes = Vec::new();
     let stale_unrecognized: Vec<String> = mods
         .values()
         .filter(|rmod| rmod.is_unrecognized() && !discovered.contains_key(&rmod.id))
@@ -655,7 +915,7 @@ fn reconcile_discovered_into(
         .collect();
     for id in stale_unrecognized {
         if let Some(rmod) = mods.remove(&id) {
-            store.remove(&id)?;
+            deletes.push(id);
             removed.push(rmod);
         }
     }
@@ -677,19 +937,69 @@ fn reconcile_discovered_into(
             rmod.installed_version = None;
             rmod.active = false;
         }
-        store.remove(&id)?;
+        deletes.push(id);
+    }
+
+    if !upserts.is_empty() || !deletes.is_empty() {
+        store.apply_changes(&upserts, &deletes)?;
     }
     Ok(removed)
 }
 
-fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
-    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+async fn wait_for_cancel(cancel: Option<&AtomicBool>) {
+    let Some(cancel) = cancel else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
+    }
 }
 
-async fn cleanup_pending(pending: &[PendingArtifact]) {
-    for item in pending {
-        let _ = tokio::fs::remove_file(&item.tmp_dest).await;
+async fn with_idle_timeout<T, F>(
+    future: F,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    label: &str,
+) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    tokio::select! {
+        biased;
+        _ = wait_for_cancel(cancel) => Err(Error::Cancelled),
+        result = tokio::time::timeout(timeout, future) => match result {
+            Ok(result) => result,
+            Err(_) => Err(Error::Timeout(format!(
+                "{label} timed out after {:.1}s",
+                timeout.as_secs_f64()
+            ))),
+        },
     }
+}
+
+async fn existing_file_matches(path: &Path, expected_sha256: &str) -> Result<bool> {
+    let meta = match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(Error::Io(error)),
+    };
+    if !meta.file_type().is_file() {
+        return Ok(false);
+    }
+    let actual = match crate::discover::hash_file(path.to_path_buf()).await {
+        Ok(hash) => hash,
+        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    Ok(actual.eq_ignore_ascii_case(expected_sha256))
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
 async fn rollback_applied(applied: &[AppliedArtifact]) {
@@ -815,6 +1125,101 @@ mod tests {
         }
     }
 
+    fn artifact_for(url: &str, data: &[u8], filename: &str) -> ModArtifact {
+        ModArtifact {
+            url: url.to_owned(),
+            sha256: sha256(data),
+            filename: Some(filename.to_owned()),
+            install_location: None,
+        }
+    }
+
+    fn mod_with_artifacts(id: &str, artifacts: Vec<ModArtifact>) -> Mod {
+        let semver = Version::parse("1.0.0").unwrap();
+        let version = ModVersion {
+            semver: semver.clone(),
+            artifacts,
+            ..Default::default()
+        };
+        let mut versions = BTreeMap::new();
+        versions.insert(semver, version);
+        Mod {
+            id: id.into(),
+            name: id.into(),
+            versions,
+            authors: vec![ModAuthor::unknown()],
+            ..Default::default()
+        }
+    }
+
+    fn collect_temp_paths(dir: &Path, found: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(".resonitex-tmp-")
+                || name.ends_with(".new")
+                || name.ends_with(".old")
+            {
+                found.push(path.clone());
+            }
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                collect_temp_paths(&path, found);
+            }
+        }
+    }
+
+    fn assert_no_temp_artifacts(base: &Path) {
+        let mut found = Vec::new();
+        collect_temp_paths(base, &mut found);
+        assert!(found.is_empty(), "leftover temporary artifacts: {found:?}");
+    }
+
+    fn serve_barrier(bodies: Vec<Vec<u8>>) -> Vec<String> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = bodies.len();
+        let bodies = std::sync::Arc::new(bodies);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(count));
+        thread::spawn(move || {
+            let mut handles = Vec::with_capacity(count);
+            for _ in 0..count {
+                let (mut stream, _) = listener.accept().unwrap();
+                let barrier = barrier.clone();
+                let bodies = bodies.clone();
+                handles.push(thread::spawn(move || {
+                    let mut request = [0u8; 2048];
+                    let read = stream.read(&mut request).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&request[..read]);
+                    let path = head.split_whitespace().nth(1).unwrap_or("");
+                    let index = path
+                        .strip_prefix("/mod-")
+                        .and_then(|rest| rest.split('.').next())
+                        .and_then(|digits| digits.parse::<usize>().ok())
+                        .unwrap_or(0)
+                        .min(bodies.len().saturating_sub(1));
+                    barrier.wait();
+                    let body = &bodies[index];
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                }));
+            }
+            for handle in handles {
+                let _ = handle.join();
+            }
+        });
+        (0..count)
+            .map(|index| format!("http://{addr}/mod-{index}.dll"))
+            .collect()
+    }
+
     #[test]
     fn reconcile_prunes_deleted_files_and_clears_missing_installed_state() {
         let base = temp_base("reconcile");
@@ -870,6 +1275,7 @@ mod tests {
         assert_eq!(std::fs::read(&final_path).unwrap(), body);
         assert!(!base.join("rml_mods/Example.dll.new").exists());
         assert!(!base.join("rml_mods/Example.dll.old").exists());
+        assert_no_temp_artifacts(&base);
         let stored = manager.store().get("com.example.mod").unwrap().unwrap();
         assert_eq!(stored.installed_version.unwrap(), version);
         let _ = std::fs::remove_dir_all(base);
@@ -898,6 +1304,7 @@ mod tests {
         assert_eq!(std::fs::read(&final_path).unwrap(), b"old content");
         assert!(!base.join("rml_mods/Example.dll.new").exists());
         assert!(!base.join("rml_mods/Example.dll.old").exists());
+        assert_no_temp_artifacts(&base);
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -921,6 +1328,7 @@ mod tests {
         assert!(matches!(error, Err(Error::Cancelled)));
         assert!(!base.join("rml_mods/Example.dll").exists());
         assert!(!base.join("rml_mods/Example.dll.new").exists());
+        assert_no_temp_artifacts(&base);
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -1036,5 +1444,423 @@ mod tests {
             "0.0.0-unknown"
         );
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn artifact_validation_failure_leaves_no_staging_or_files() {
+        let base = temp_base("validation");
+        let first = artifact_for("http://127.0.0.1:1/First.dll", b"first", "First.dll");
+        let mut second = artifact_for("http://127.0.0.1:1/Second.dll", b"second", "Second.dll");
+        second.install_location = Some("../escape".into());
+        let rmod = mod_with_artifacts("com.example.validation", vec![first, second]);
+        let manager = ModManager::new(
+            &base,
+            ModStore::open_in_memory().unwrap(),
+            reqwest::Client::new(),
+            ManifestConfig::default(),
+        );
+        let version = Version::parse("1.0.0").unwrap();
+        let error = manager.install(&rmod, &version, |_| {}, None).await;
+        assert!(matches!(error, Err(Error::Path(_))));
+        assert!(!base.join("rml_mods").exists());
+        assert_no_temp_artifacts(&base);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn second_artifact_download_failure_cleans_first_staging() {
+        let base = temp_base("stage-cleanup");
+        let first_body = b"first staged bytes".to_vec();
+        let first_url = serve_once(first_body.clone());
+        let first = artifact_for(&first_url, &first_body, "First.dll");
+        let second = artifact_for("http://127.0.0.1:1/Second.dll", b"second", "Second.dll");
+        let rmod = mod_with_artifacts("com.example.partial", vec![first, second]);
+        let manager = ModManager::new(
+            &base,
+            ModStore::open_in_memory().unwrap(),
+            reqwest::Client::new(),
+            ManifestConfig::default(),
+        );
+        let version = Version::parse("1.0.0").unwrap();
+        let error = manager.install(&rmod, &version, |_| {}, None).await;
+        assert!(error.is_err());
+        assert!(!base.join("rml_mods/First.dll").exists());
+        assert!(!base.join("rml_mods/Second.dll").exists());
+        assert_no_temp_artifacts(&base);
+        assert!(
+            manager
+                .store()
+                .get("com.example.partial")
+                .unwrap()
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn concurrent_installs_to_shared_manager_both_succeed() {
+        let base = temp_base("concurrent");
+        let body_a = b"first mod bytes".to_vec();
+        let body_b = b"second mod bytes".to_vec();
+        let urls = serve_barrier(vec![body_a.clone(), body_b.clone()]);
+        let mod_a = mod_with_artifacts(
+            "com.example.a",
+            vec![artifact_for(&urls[0], &body_a, "ExampleA.dll")],
+        );
+        let mod_b = mod_with_artifacts(
+            "com.example.b",
+            vec![artifact_for(&urls[1], &body_b, "ExampleB.dll")],
+        );
+        let manager = ModManager::new(
+            &base,
+            ModStore::open_in_memory().unwrap(),
+            reqwest::Client::new(),
+            ManifestConfig::default(),
+        );
+        let manager_a = manager.clone();
+        let manager_b = manager.clone();
+        let version = Version::parse("1.0.0").unwrap();
+        let (a, b) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                manager_a.install(&mod_a, &version, |_| {}, None),
+                manager_b.install(&mod_b, &version, |_| {}, None),
+            )
+        })
+        .await
+        .expect("concurrent installs timed out");
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(
+            std::fs::read(base.join("rml_mods/ExampleA.dll")).unwrap(),
+            body_a
+        );
+        assert_eq!(
+            std::fs::read(base.join("rml_mods/ExampleB.dll")).unwrap(),
+            body_b
+        );
+        assert!(manager.store().get("com.example.a").unwrap().is_some());
+        assert!(manager.store().get("com.example.b").unwrap().is_some());
+        assert_no_temp_artifacts(&base);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn skip_existing_matching_file_succeeds_without_network() {
+        let base = temp_base("skip-existing");
+        std::fs::create_dir_all(base.join("rml_mods")).unwrap();
+        let body = b"already installed".to_vec();
+        let file = base.join("rml_mods/Example.dll");
+        std::fs::write(&file, &body).unwrap();
+        let artifact = ModArtifact {
+            url: "http://127.0.0.1:1/Example.dll".into(),
+            sha256: sha256(&body).to_uppercase(),
+            filename: Some("Example.dll".into()),
+            install_location: None,
+        };
+        let rmod = mod_with_artifacts("com.example.mod", vec![artifact]);
+        let manager = ModManager::new(
+            &base,
+            ModStore::open_in_memory().unwrap(),
+            reqwest::Client::new(),
+            ManifestConfig::default(),
+        );
+        let progress_calls = std::sync::Arc::new(AtomicU64::new(0));
+        let progress_cb = progress_calls.clone();
+        let version = Version::parse("1.0.0").unwrap();
+        manager
+            .install(
+                &rmod,
+                &version,
+                move |_| {
+                    progress_cb.fetch_add(1, AtomicOrdering::Relaxed);
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(progress_calls.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(std::fs::read(&file).unwrap(), body);
+        assert_no_temp_artifacts(&base);
+        let stored = manager.store().get("com.example.mod").unwrap().unwrap();
+        assert_eq!(stored.installed_version.unwrap(), version);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn mismatched_existing_file_is_replaced_by_download() {
+        let base = temp_base("mismatch-existing");
+        std::fs::create_dir_all(base.join("rml_mods")).unwrap();
+        let file = base.join("rml_mods/Example.dll");
+        std::fs::write(&file, b"old content").unwrap();
+        let body = b"new content".to_vec();
+        let url = serve_once(body.clone());
+        let rmod = one_artifact_mod(&url, &body);
+        let manager = ModManager::new(
+            &base,
+            ModStore::open_in_memory().unwrap(),
+            reqwest::Client::new(),
+            ManifestConfig::default(),
+        );
+        let version = Version::parse("1.0.0").unwrap();
+        manager
+            .install(&rmod, &version, |_| {}, None)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), body);
+        assert_no_temp_artifacts(&base);
+        let stored = manager.store().get("com.example.mod").unwrap().unwrap();
+        assert_eq!(stored.installed_version.unwrap(), version);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_matching_existing_file_is_not_skipped() {
+        let base = temp_base("symlink");
+        std::fs::create_dir_all(base.join("rml_mods")).unwrap();
+        let body = b"matching target bytes".to_vec();
+        let target = base.join("target.dll");
+        std::fs::write(&target, &body).unwrap();
+        let link = base.join("rml_mods/Example.dll");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let url = serve_once(body.clone());
+        let rmod = mod_with_artifacts(
+            "com.example.symlink",
+            vec![artifact_for(&url, &body, "Example.dll")],
+        );
+        let manager = ModManager::new(
+            &base,
+            ModStore::open_in_memory().unwrap(),
+            reqwest::Client::new(),
+            ManifestConfig::default(),
+        );
+        let version = Version::parse("1.0.0").unwrap();
+        manager
+            .install(&rmod, &version, |_| {}, None)
+            .await
+            .unwrap();
+        let meta = std::fs::symlink_metadata(&link).unwrap();
+        assert!(meta.file_type().is_file());
+        assert!(!meta.file_type().is_symlink());
+        assert_eq!(std::fs::read(&link).unwrap(), body);
+        assert_eq!(std::fs::read(&target).unwrap(), body);
+        assert_no_temp_artifacts(&base);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn changed_skipped_file_at_commit_errors_and_cleans_staging() {
+        let base = temp_base("changed-skip");
+        std::fs::create_dir_all(base.join("rml_mods")).unwrap();
+        let skipped_body = b"skipped original".to_vec();
+        let skipped_file = base.join("rml_mods/First.dll");
+        std::fs::write(&skipped_file, &skipped_body).unwrap();
+        let second_body = b"second downloaded".to_vec();
+        let served_second_body = second_body.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mutator = skipped_file.clone();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request);
+            std::fs::write(&mutator, b"changed after prepare").unwrap();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                served_second_body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&served_second_body);
+        });
+        let url = format!("http://{addr}/Second.dll");
+        let first = artifact_for("http://127.0.0.1:1/First.dll", &skipped_body, "First.dll");
+        let second = artifact_for(&url, &second_body, "Second.dll");
+        let rmod = mod_with_artifacts("com.example.changed", vec![first, second]);
+        let manager = ModManager::new(
+            &base,
+            ModStore::open_in_memory().unwrap(),
+            reqwest::Client::new(),
+            ManifestConfig::default(),
+        );
+        let version = Version::parse("1.0.0").unwrap();
+        let error = manager
+            .install(&rmod, &version, |_| {}, None)
+            .await
+            .unwrap_err();
+        match error {
+            Error::Artifact(message) => {
+                assert!(message.contains("artifact destination changed during install"));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(&skipped_file).unwrap(),
+            b"changed after prepare".to_vec()
+        );
+        assert!(!base.join("rml_mods/Second.dll").exists());
+        assert_no_temp_artifacts(&base);
+        assert!(
+            manager
+                .store()
+                .get("com.example.changed")
+                .unwrap()
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn update_installs_new_version_and_deletes_removed_artifacts() {
+        let base = temp_base("update");
+        std::fs::create_dir_all(base.join("rml_mods")).unwrap();
+        std::fs::write(base.join("rml_mods/Old.dll"), b"old removal").unwrap();
+        std::fs::write(base.join("rml_mods/Shared.dll"), b"old shared").unwrap();
+        let old_semver = Version::parse("1.0.0").unwrap();
+        let new_semver = Version::parse("2.0.0").unwrap();
+        let old_artifacts = vec![
+            artifact_for("https://example.com/Old.dll", b"old removal", "Old.dll"),
+            artifact_for(
+                "https://example.com/Shared.dll",
+                b"old shared",
+                "Shared.dll",
+            ),
+        ];
+        let shared_body = b"new shared".to_vec();
+        let new_body = b"new artifact".to_vec();
+        let shared_url = serve_once(shared_body.clone());
+        let new_url = serve_once(new_body.clone());
+        let new_artifacts = vec![
+            artifact_for(&shared_url, &shared_body, "Shared.dll"),
+            artifact_for(&new_url, &new_body, "New.dll"),
+        ];
+        let mut versions = BTreeMap::new();
+        versions.insert(
+            old_semver.clone(),
+            ModVersion {
+                semver: old_semver.clone(),
+                artifacts: old_artifacts,
+                ..Default::default()
+            },
+        );
+        versions.insert(
+            new_semver.clone(),
+            ModVersion {
+                semver: new_semver.clone(),
+                artifacts: new_artifacts,
+                ..Default::default()
+            },
+        );
+        let mut rmod = Mod {
+            id: "com.example.updater".into(),
+            name: "Updater".into(),
+            versions,
+            installed_version: Some(old_semver),
+            authors: vec![ModAuthor::unknown()],
+            ..Default::default()
+        };
+        rmod.active = true;
+        let manager = ModManager::new(
+            &base,
+            ModStore::open_in_memory().unwrap(),
+            reqwest::Client::new(),
+            ManifestConfig::default(),
+        );
+        manager
+            .update(&rmod, &new_semver, |_| {}, None)
+            .await
+            .unwrap();
+        assert!(!base.join("rml_mods/Old.dll").exists());
+        assert_eq!(
+            std::fs::read(base.join("rml_mods/Shared.dll")).unwrap(),
+            shared_body
+        );
+        assert_eq!(
+            std::fs::read(base.join("rml_mods/New.dll")).unwrap(),
+            new_body
+        );
+        assert_no_temp_artifacts(&base);
+        let stored = manager.store().get("com.example.updater").unwrap().unwrap();
+        assert_eq!(stored.installed_version.unwrap(), new_semver);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn reconcile_unchanged_discovered_mods_do_not_write_again() {
+        let base = temp_base("reconcile-batch");
+        let manager = ModManager::new(
+            &base,
+            ModStore::open_in_memory().unwrap(),
+            reqwest::Client::new(),
+            ManifestConfig::default(),
+        );
+        let semver = Version::parse("1.0.0").unwrap();
+        let mut rmod = one_artifact_mod("https://example.com/Example.dll", b"body");
+        rmod.installed_version = Some(semver);
+        rmod.active = true;
+        let mut discovered = ModIndex::new();
+        discovered.insert(rmod.id.clone(), rmod.clone());
+        let mut mods = ModIndex::new();
+
+        let before = manager.store().total_changes();
+        assert!(
+            manager
+                .reconcile_discovered(&mut mods, &discovered)
+                .unwrap()
+                .is_empty()
+        );
+        let after_first = manager.store().total_changes();
+        assert!(after_first > before);
+        assert_eq!(manager.store().get(&rmod.id).unwrap().unwrap(), rmod);
+
+        assert!(
+            manager
+                .reconcile_discovered(&mut mods, &discovered)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(manager.store().total_changes(), after_first);
+
+        let mut changed = rmod.clone();
+        changed.active = false;
+        let mut changed_discovered = ModIndex::new();
+        changed_discovered.insert(changed.id.clone(), changed.clone());
+        assert!(
+            manager
+                .reconcile_discovered(&mut mods, &changed_discovered)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(manager.store().total_changes() > after_first);
+        assert_eq!(manager.store().get(&rmod.id).unwrap().unwrap(), changed);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn with_idle_timeout_maps_elapsed_time_and_cancellation() {
+        let timeout_error = with_idle_timeout(
+            std::future::pending::<Result<()>>(),
+            Duration::from_millis(10),
+            None,
+            "test",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(timeout_error, Error::Timeout(_)));
+
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let setter = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            setter.store(true, Ordering::Relaxed);
+        });
+        let cancel_error = with_idle_timeout(
+            std::future::pending::<Result<()>>(),
+            Duration::from_secs(5),
+            Some(cancel.as_ref()),
+            "test",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(cancel_error, Error::Cancelled));
     }
 }

@@ -40,6 +40,7 @@ impl Root {
                         self.mods_loaded = true;
                     }
                 }
+                self.sync_dirty_mods_folder();
             }
             ModsEvent::Discovered { seq, result } => {
                 if seq != self.mods_discover_seq {
@@ -63,6 +64,7 @@ impl Root {
                         );
                     }
                 }
+                self.sync_dirty_mods_folder();
             }
             ModsEvent::FolderChanged => {
                 self.sync_mods_folder();
@@ -86,6 +88,7 @@ impl Root {
                         tracing::warn!(%error, "mod folder sync failed");
                     }
                 }
+                self.sync_dirty_mods_folder();
             }
             ModsEvent::Progress {
                 mod_id,
@@ -162,6 +165,7 @@ impl Root {
                 } else if success {
                     self.reload_mods(false);
                 }
+                self.sync_dirty_mods_folder();
             }
         }
     }
@@ -213,22 +217,33 @@ impl Root {
     }
 
     fn sync_mods_folder(&mut self) {
-        if self.demo
-            || self.mods_syncing
+        if self.demo {
+            return;
+        }
+        if self.mods_syncing
             || self.mods_loading
             || self.mods_discovering
             || !self.mods_operations.is_empty()
         {
+            self.mods_folder_dirty = true;
             return;
         }
         let Some(base) = self.mods_effective_path().filter(|path| path.is_dir()) else {
+            self.mods_folder_dirty = false;
             return;
         };
+        self.mods_folder_dirty = false;
         self.mods_syncing = true;
         self.mods_sync_seq = self.mods_sync_seq.wrapping_add(1);
         let seq = self.mods_sync_seq;
         let manifest = self.mods_manifest_url();
         self.mods.sync(Some(base), manifest, seq);
+    }
+
+    fn sync_dirty_mods_folder(&mut self) {
+        if self.mods_folder_dirty {
+            self.sync_mods_folder();
+        }
     }
 
     pub(crate) fn discover_mods(&mut self) {
