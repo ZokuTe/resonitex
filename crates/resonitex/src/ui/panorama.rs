@@ -11,9 +11,7 @@ use cpui::Bitmap;
 
 /// Decoded RGBA image, kept around for repeated drag frames.
 pub struct Equirect {
-    width: u32,
-    height: u32,
-    pixels: Vec<u8>,
+    bitmap: Bitmap,
 }
 
 impl Equirect {
@@ -23,9 +21,7 @@ impl Equirect {
             return None;
         }
         Some(Self {
-            width,
-            height,
-            pixels: bitmap.rgba().to_vec(),
+            bitmap: bitmap.clone(),
         })
     }
 }
@@ -80,9 +76,11 @@ pub fn render(
     let width = width.clamp(2, 4096);
     let height = height.clamp(2, 4096);
     let mut output = vec![0u8; width as usize * height as usize * 4];
-    let sw = source.width as usize;
-    let sh = source.height as usize;
-    if sw < 2 || sh < 2 || source.pixels.len() < sw * sh * 4 {
+    let (source_width, source_height) = source.bitmap.size();
+    let sw = source_width as usize;
+    let sh = source_height as usize;
+    let source_pixels = source.bitmap.rgba();
+    if sw < 2 || sh < 2 || source_pixels.len() < sw * sh * 4 {
         return Bitmap::from_rgba(width, height, output).expect("panorama buffer");
     }
 
@@ -117,7 +115,6 @@ pub fn render(
     let row_step = -2.0 * tan_half / height as f32;
     let y_max_f = (sh - 1) as f32;
     let row_bytes = width as usize * 4;
-    let source_pixels = &source.pixels;
 
     let mut by = tan_half + 0.5 * row_step;
     for y in 0..height as usize {
@@ -185,6 +182,22 @@ pub fn render(
 mod tests {
     use super::*;
 
+    fn equirect(width: u32, height: u32, pixels: Vec<u8>) -> Equirect {
+        Equirect {
+            bitmap: Bitmap::from_rgba(width, height, pixels).expect("test bitmap"),
+        }
+    }
+
+    #[test]
+    fn equirect_shares_bitmap_pixels() {
+        let bitmap = Bitmap::from_rgba(4, 2, vec![150u8; 4 * 2 * 4]).unwrap();
+        let source = Equirect::from_bitmap(&bitmap).unwrap();
+        assert_eq!(source.bitmap.size(), (4, 2));
+        assert_eq!(source.bitmap.rgba().as_ptr(), bitmap.rgba().as_ptr());
+        let tiny = Bitmap::from_rgba(1, 2, vec![0u8; 8]).unwrap();
+        assert!(Equirect::from_bitmap(&tiny).is_none());
+    }
+
     #[test]
     #[ignore = "performance benchmark; run with --release --ignored --nocapture"]
     fn benchmark_render() {
@@ -199,11 +212,7 @@ mod tests {
                 pixels[i + 3] = 255;
             }
         }
-        let source = Equirect {
-            width,
-            height,
-            pixels,
-        };
+        let source = equirect(width, height, pixels);
         for (out_w, out_h, iterations) in [(256u32, 138u32, 120usize), (640, 345, 40)] {
             let _ = render(&source, 10.0, 5.0, 82.0, out_w, out_h);
             let mut samples = Vec::with_capacity(iterations);
@@ -242,8 +251,10 @@ mod tests {
         let aspect = width as f32 / height as f32;
         let (sin_yaw, cos_yaw) = yaw.sin_cos();
         let (sin_pitch, cos_pitch) = pitch.sin_cos();
-        let sw = source.width as f32;
-        let sh = source.height as f32;
+        let (source_width, source_height) = source.bitmap.size();
+        let pixels = source.bitmap.rgba();
+        let sw = source_width as f32;
+        let sh = source_height as f32;
         let mut output = vec![0u8; (width * height * 4) as usize];
         for y in 0..height {
             let ndc_y = 1.0 - 2.0 * (y as f32 + 0.5) / height as f32;
@@ -273,18 +284,13 @@ mod tests {
                 let fy = v.floor() as i64;
                 let tx = u - fx as f32;
                 let ty = v - fy as f32;
-                let x0 = fx.rem_euclid(source.width as i64) as usize;
-                let x1 = (fx + 1).rem_euclid(source.width as i64) as usize;
-                let y0 = fy.clamp(0, source.height as i64 - 1) as usize;
-                let y1 = (fy + 1).clamp(0, source.height as i64 - 1) as usize;
+                let x0 = fx.rem_euclid(source_width as i64) as usize;
+                let x1 = (fx + 1).rem_euclid(source_width as i64) as usize;
+                let y0 = fy.clamp(0, source_height as i64 - 1) as usize;
+                let y1 = (fy + 1).clamp(0, source_height as i64 - 1) as usize;
                 let at = |x: usize, y: usize| -> [u8; 4] {
-                    let i = (y * source.width as usize + x) * 4;
-                    [
-                        source.pixels[i],
-                        source.pixels[i + 1],
-                        source.pixels[i + 2],
-                        source.pixels[i + 3],
-                    ]
+                    let i = (y * source_width as usize + x) * 4;
+                    [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
                 };
                 let p00 = at(x0, y0);
                 let p10 = at(x1, y0);
@@ -328,11 +334,7 @@ mod tests {
                 pixels[i + 3] = 255;
             }
         }
-        let source = Equirect {
-            width,
-            height,
-            pixels,
-        };
+        let source = equirect(width, height, pixels);
         for (yaw, pitch) in [(0.0, 0.0), (37.0, 12.0), (180.0, -30.0), (359.0, 50.0)] {
             let optimized = render(&source, yaw, pitch, 82.0, 96, 52);
             let reference = reference_render(&source, yaw, pitch, 82.0, 96, 52);
@@ -349,18 +351,10 @@ mod tests {
 
     #[test]
     fn render_handles_degenerate_inputs() {
-        let small = Equirect {
-            width: 2,
-            height: 2,
-            pixels: vec![200u8; 2 * 2 * 4],
-        };
+        let small = equirect(2, 2, vec![200u8; 2 * 2 * 4]);
         let frame = render(&small, f32::NAN, f32::INFINITY, 82.0, 0, 0);
         assert_eq!(frame.size(), (2, 2));
-        let empty = Equirect {
-            width: 0,
-            height: 0,
-            pixels: Vec::new(),
-        };
+        let empty = equirect(0, 0, Vec::new());
         let frame = render(&empty, 0.0, 0.0, 82.0, 8, 4);
         assert_eq!(frame.size(), (8, 4));
         assert!(frame.rgba().iter().all(|&value| value == 0));
@@ -368,11 +362,7 @@ mod tests {
 
     #[test]
     fn projects_a_full_equirectangular_image() {
-        let source = Equirect {
-            width: 8,
-            height: 4,
-            pixels: vec![120u8; 8 * 4 * 4],
-        };
+        let source = equirect(8, 4, vec![120u8; 8 * 4 * 4]);
         for (yaw, pitch) in [(0.0, 0.0), (90.0, 20.0), (355.0, -20.0)] {
             let frame = render(&source, yaw, pitch, 82.0, 64, 34);
             assert_eq!(frame.size(), (64, 34));
