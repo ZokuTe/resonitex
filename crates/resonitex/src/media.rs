@@ -194,17 +194,23 @@ pub fn image_client() -> &'static reqwest::Client {
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(20))
             .pool_max_idle_per_host(16)
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= 3 {
-                    attempt.error("too many redirects")
-                } else if redirect_allowed(attempt.url()) {
-                    attempt.follow()
-                } else {
-                    attempt.error("redirect target is not allowed")
-                }
-            }))
+            .redirect(media_redirect_policy())
             .build()
             .expect("image client configuration is valid")
+    })
+}
+
+/// Shared redirect policy for media clients: only follow https redirects to
+/// the known media hosts, for at most three hops.
+pub(crate) fn media_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 3 {
+            attempt.error("too many redirects")
+        } else if redirect_allowed(attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.error("redirect target is not allowed")
+        }
     })
 }
 
@@ -261,11 +267,17 @@ fn media_url(url: &str) -> Option<reqwest::Url> {
 }
 
 fn image_fetch_url(url: &str) -> Option<String> {
+    validated_media_url(url)
+}
+
+/// Canonical URL for a fetchable media resource, or `None` when the URL is
+/// not on the known https media allow-list or has an invalid asset path.
+pub(crate) fn validated_media_url(url: &str) -> Option<String> {
     media_url(url).map(|url| url.to_string())
 }
 
 /// Redirects must land on the same https media allow-list as direct fetches.
-fn redirect_allowed(url: &reqwest::Url) -> bool {
+pub(crate) fn redirect_allowed(url: &reqwest::Url) -> bool {
     media_url(url.as_str()).is_some()
 }
 
