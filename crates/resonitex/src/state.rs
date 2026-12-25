@@ -13983,5 +13983,6 @@ mod lifecycle_tests {
 }
 
 #[cfg(test)]
-mod ram_social_tests;
 mod ram_secondary_tests;
+#[cfg(test)]
+mod ram_social_tests;
