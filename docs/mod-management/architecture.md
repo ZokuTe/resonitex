@@ -174,6 +174,10 @@ Artifact final path:
 Rules:
 
 - A leading `/` in `installLocation` is stripped.
+- The location's first component must be `rml_mods`, `rml_libs`, or `Libraries`
+  (exact spelling; nested subdirectories are allowed). Empty, `.`-only,
+  traversal, absolute/prefix, and other top-level roots are rejected with
+  `Error::Path`.
 - Paths are cleaned with `path-clean` and must still start with `base_dest`;
   otherwise `Error::Path`.
 - Temporary file: `<final>.new`; old backup: `<final>.old`.
