@@ -306,8 +306,13 @@ fn sanitize_message(document: &mut RtfDocument) {
     document.line_height = None;
 }
 
+pub fn with_plain_text<R>(text: &str, render: impl FnOnce(&str) -> R) -> R {
+    let document = cached_document(text, RtfMode::Plain, false);
+    render(&document.text)
+}
+
 pub fn plain_text(text: &str) -> String {
-    cached_document(text, RtfMode::Plain, false).text.clone()
+    with_plain_text(text, |plain| plain.to_owned())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

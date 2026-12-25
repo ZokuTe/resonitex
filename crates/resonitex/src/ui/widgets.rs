@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fmt::{Display, Write as _};
 
 use cpui::{Bitmap, Color, FontWeight, IconName, Response, Ui};
 
@@ -267,13 +268,12 @@ pub fn icon(ui: &mut Ui, name: &str, size: f32, color: Color) {
 
 /// A borderless icon button; returns true when clicked. The visible label stays
 /// the accessible name of the button, as CPUI recommends for icon-only buttons.
-pub fn icon_button(ui: &mut Ui, name: &str, label: impl Into<String>) -> bool {
-    let label = label.into();
-    ui.button(label.clone())
+pub fn icon_button(ui: &mut Ui, name: &str, label: impl Display) -> bool {
+    ui.button(&label)
         .ghost()
         .icon(map_icon(name))
         .icon_only()
-        .tooltip(label)
+        .tooltip(&label)
         .clicked()
 }
 
@@ -324,16 +324,26 @@ pub fn avatar(
     size: f32,
     show_dot: bool,
 ) -> Response {
-    let image = avatars.get(&person.id).cloned();
-    let name = crate::ui::rtf::plain_text(&person.display_name);
+    let image = avatars.get(&person.id);
     let tint = theme::avatar_tint(&person.id);
     let build = |ui: &mut Ui<'_>| {
-        let foreground = ui.theme().foreground;
-        let mut a = ui.avatar(name).size(size).bg(tint).text_color(foreground);
-        if let Some(bitmap) = image.as_ref() {
-            a = a.image(bitmap);
-        }
-        a.response()
+        crate::ui::rtf::with_plain_text(&person.display_name, |name| {
+            let name = if name.trim().is_empty() {
+                if person.username.trim().is_empty() {
+                    "?"
+                } else {
+                    person.username.as_str()
+                }
+            } else {
+                name
+            };
+            let foreground = ui.theme().foreground;
+            let mut a = ui.avatar(name).size(size).bg(tint).text_color(foreground);
+            if let Some(bitmap) = image {
+                a = a.image(bitmap);
+            }
+            a.response()
+        })
     };
     if !show_dot {
         return build(ui);
@@ -368,9 +378,22 @@ pub fn avatar(
     response
 }
 
+struct Uppercase<'a>(&'a str);
+
+impl Display for Uppercase<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for character in self.0.chars() {
+            for upper in character.to_uppercase() {
+                f.write_char(upper)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn section_label(ui: &mut Ui, text: &str) {
     let color = ui.theme().muted_foreground;
-    ui.text(text.to_uppercase())
+    ui.text(Uppercase(text))
         .text_size(11.5)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(color);
@@ -388,17 +411,15 @@ pub fn divider_h(ui: &mut Ui) {
 /// on the accent icon/text plus a slim indicator rather than a solid fill.
 
 /// A settings row with a right-aligned switch and a visible label.
-pub fn switch_row(ui: &mut Ui, label: impl Into<String>, value: &mut bool) -> bool {
-    let label = label.into();
-    let aria = label.clone();
+pub fn switch_row(ui: &mut Ui, label: impl Display, value: &mut bool) -> bool {
     let mut changed = false;
     ui.row()
         .w_fill()
         .items_center()
         .justify_between()
         .children(|ui| {
-            ui.text(label).text_size(13.0);
-            let response = ui.switch(value, "").aria_label(aria);
+            ui.text(&label).text_size(13.0);
+            let response = ui.switch(value, "").aria_label(&label);
             if response.changed() {
                 changed = true;
             }
@@ -470,5 +491,69 @@ mod card_media_tests {
             (drawn_w / drawn_h - 1.0).abs() < 0.03,
             "square content stretched: {drawn_w} x {drawn_h}"
         );
+    }
+}
+
+#[cfg(test)]
+mod widget_tests {
+    use super::*;
+    use cpui::{App, Ui};
+    use cpui_test::{Harness, Role, Setup};
+
+    #[test]
+    fn uppercase_matches_str_to_uppercase() {
+        let samples = ["", "grüße", "ß", "σ ς", "ﬃ", "İi", "hello world", "العربية"];
+        for sample in samples {
+            assert_eq!(
+                Uppercase(sample).to_string(),
+                sample.to_uppercase(),
+                "uppercase mismatch for {sample:?}"
+            );
+        }
+    }
+
+    fn person(id: &str, username: &str, display_name: &str) -> Person {
+        Person {
+            id: id.to_string(),
+            username: username.to_string(),
+            display_name: display_name.to_string(),
+            icon_url: None,
+            registered_at: None,
+            contact: None,
+            meta: crate::store::ContactMeta::default(),
+            presence: None,
+        }
+    }
+
+    struct AvatarApp {
+        avatars: HashMap<String, cpui::Bitmap>,
+        people: Vec<Person>,
+    }
+
+    impl App for AvatarApp {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            for person in &self.people {
+                avatar(ui, &self.avatars, person, 32.0, false);
+            }
+        }
+    }
+
+    #[test]
+    fn avatar_labels_use_plain_display_name_with_fallbacks() {
+        let app = AvatarApp {
+            avatars: HashMap::new(),
+            people: vec![
+                person("a", "ada", "<b></b>"),
+                person("b", "   ", "<b></b>"),
+                person("c", "ada", "<b>Ada</b> Lovelace"),
+            ],
+        };
+        let harness = Harness::with(Setup::new(), app);
+        let labels = harness
+            .all(Role::Image)
+            .into_iter()
+            .filter_map(|element| element.name().map(str::to_owned))
+            .collect::<Vec<_>>();
+        assert_eq!(labels, vec!["ada", "?", "Ada Lovelace"]);
     }
 }
