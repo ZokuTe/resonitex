@@ -71,7 +71,9 @@ impl Root {
                                 ui.heading(self.l10n.text("worlds-loading"));
                                 ui.text(self.l10n.text("worlds-loading-body")).muted();
                             });
-                    } else if let Some(error) = error {
+                    } else if let Some(error) =
+                        error.filter(|_| worlds.is_empty() && sessions.is_empty())
+                    {
                         ui.column()
                             .fill()
                             .justify_center()
@@ -143,7 +145,7 @@ impl Root {
                                             },
                                         );
                                     });
-                                if self.worlds_scroll_to_top {
+                                if self.worlds_scroll_to_top && !self.worlds_loading {
                                     ui.set_scroll_offset(&list, 0.0);
                                     self.worlds_scroll_to_top = false;
                                 }

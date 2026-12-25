@@ -1525,6 +1525,7 @@ pub struct Root {
     pub(crate) worlds_loading: bool,
     pub(crate) worlds_error: Option<String>,
     pub(crate) worlds_offset: u32,
+    pub(crate) worlds_pending_offset: Option<u32>,
     pub(crate) worlds_has_more: bool,
     pub(crate) worlds_scroll_to_top: bool,
     worlds_seq: u64,
@@ -1906,6 +1907,7 @@ impl Root {
             worlds_loading: false,
             worlds_error: None,
             worlds_offset: 0,
+            worlds_pending_offset: None,
             worlds_has_more: false,
             worlds_scroll_to_top: false,
             worlds_seq: 0,
@@ -3531,6 +3533,7 @@ impl Root {
                 }
                 if self.window_hidden || self.page != Page::Worlds {
                     self.worlds_loading = false;
+                    self.worlds_pending_offset = None;
                     return;
                 }
                 self.worlds_loading = false;
@@ -3546,7 +3549,20 @@ impl Root {
                         }
                     }
                 } else {
-                    self.worlds = Arc::new(records);
+                    self.worlds_offset = self
+                        .worlds_pending_offset
+                        .take()
+                        .unwrap_or(self.worlds_offset);
+                    let records = Arc::new(records);
+                    let current_id = self.selected_world.as_ref().map(|world| world.id.clone());
+                    if let Some(current_id) = current_id {
+                        self.selected_world = records
+                            .iter()
+                            .find(|record| record.id == current_id)
+                            .cloned()
+                            .map(Arc::new);
+                    }
+                    self.worlds = records;
                 }
                 self.finish_worlds_loaded();
             }
@@ -3575,6 +3591,7 @@ impl Root {
                     return;
                 }
                 self.worlds_loading = false;
+                self.worlds_pending_offset = None;
                 self.sessions_loading = false;
                 if self.window_hidden || self.page != Page::Worlds {
                     return;
@@ -3870,6 +3887,7 @@ impl Root {
         self.worlds_loading = false;
         self.worlds_error = None;
         self.worlds_offset = 0;
+        self.worlds_pending_offset = None;
         self.worlds_has_more = false;
         self.worlds_scroll_to_top = false;
         self.worlds_seq = self.worlds_seq.wrapping_add(1);
@@ -5281,6 +5299,7 @@ impl Root {
         self.asset_image_retries.clear();
         self.asset_image_retry_at.clear();
         self.worlds_offset = 0;
+        self.worlds_pending_offset = None;
         self.worlds_has_more = false;
         self.worlds_scroll_to_top = false;
         self.worlds_error = None;
@@ -5312,19 +5331,22 @@ impl Root {
             });
         } else {
             self.load_sessions(false);
-            self.request_worlds(0);
+            self.request_worlds(0, false);
         }
     }
 
-    fn request_worlds(&mut self, offset: u32) {
+    fn request_worlds(&mut self, offset: u32, keep_previous: bool) {
         self.worlds_seq += 1;
-        self.worlds_offset = offset;
-        self.worlds = Arc::new(Vec::new());
+        self.worlds_pending_offset = Some(offset);
+        if !keep_previous {
+            self.worlds_offset = offset;
+            self.worlds = Arc::new(Vec::new());
+            self.selected_world = None;
+            self.world_preview_open = false;
+        }
         self.worlds_loading = true;
         self.worlds_error = None;
         self.worlds_scroll_to_top = true;
-        self.selected_world = None;
-        self.world_preview_open = false;
         let search = self.world_search_request(offset);
         self.net.send(Command::LoadWorlds {
             seq: self.worlds_seq,
@@ -5337,7 +5359,7 @@ impl Root {
         if self.worlds_loading || self.worlds_offset == 0 {
             return;
         }
-        self.request_worlds(self.worlds_offset.saturating_sub(WORLD_PAGE_SIZE));
+        self.request_worlds(self.worlds_offset.saturating_sub(WORLD_PAGE_SIZE), true);
     }
 
     pub(crate) fn next_worlds_page(&mut self) {
@@ -5349,7 +5371,7 @@ impl Root {
         {
             return;
         }
-        self.request_worlds(self.worlds_offset.saturating_add(WORLD_PAGE_SIZE));
+        self.request_worlds(self.worlds_offset.saturating_add(WORLD_PAGE_SIZE), true);
     }
 
     fn finish_worlds_loaded(&mut self) {
@@ -10602,23 +10624,29 @@ mod view_scope_tests {
         root.worlds_loading = false;
         root.worlds_has_more = true;
         root.worlds_offset = 60;
-        root.worlds = Arc::new(vec![world("R-old", "U-o")]);
+        let old = world("R-old", "U-o");
+        root.worlds = Arc::new(vec![old.clone()]);
+        root.selected_world = Some(Arc::new(old));
         root.worlds_scroll_to_top = false;
         let seq_before = root.worlds_seq;
 
         root.next_worlds_page();
         assert_eq!(root.worlds_seq, seq_before + 1);
-        assert_eq!(root.worlds_offset, 120);
-        assert!(root.worlds.is_empty(), "next page must not append old rows");
+        assert_eq!(root.worlds_pending_offset, Some(120));
+        assert_eq!(
+            root.worlds_offset, 60,
+            "offset updates only when page arrives"
+        );
+        assert_eq!(
+            root.worlds.len(),
+            1,
+            "previous page stays visible while loading"
+        );
+        assert!(
+            root.selected_world.is_some(),
+            "preview stays visible while loading"
+        );
         assert!(root.worlds_loading);
-        assert!(root.worlds_scroll_to_top);
-        assert!(root.selected_world.is_none());
-        assert!(!root.world_preview_open);
-
-        root.worlds_loading = false;
-        root.previous_worlds_page();
-        assert_eq!(root.worlds_offset, 60);
-        assert!(root.worlds.is_empty());
         assert!(root.worlds_scroll_to_top);
 
         root.worlds_loading = true;
@@ -10629,11 +10657,26 @@ mod view_scope_tests {
             has_more_results: false,
             append: false,
         });
+        assert_eq!(root.worlds_offset, 120);
         assert_eq!(root.worlds.len(), 1);
         assert_eq!(root.worlds[0].id, "R-new");
-        assert_eq!(root.worlds_offset, 60);
+        assert_eq!(
+            root.selected_world.as_ref().map(|world| world.id.as_str()),
+            Some("R-new"),
+            "new page selects its first preview"
+        );
         assert!(!root.worlds_has_more);
         assert!(!root.worlds_loading);
+        assert!(
+            root.worlds_scroll_to_top,
+            "scroll reset waits for loaded page"
+        );
+
+        root.previous_worlds_page();
+        assert_eq!(root.worlds_pending_offset, Some(60));
+        assert_eq!(root.worlds_offset, 120);
+        assert_eq!(root.worlds.len(), 1);
+        assert!(root.worlds_loading);
     }
 
     #[test]
