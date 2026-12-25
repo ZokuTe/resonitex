@@ -9,7 +9,7 @@ use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
 use crate::ui::widgets::{divider_h, icon_button, pane_style, section_label};
 
 impl Root {
-    fn cached_contact_rows(
+    pub(crate) fn cached_contact_rows(
         &mut self,
     ) -> (
         Arc<Vec<ContactListRow>>,
@@ -33,7 +33,7 @@ impl Root {
             threads_revision,
         );
         let query = self.contact_search.trim().to_lowercase();
-        let mut people: Vec<Person> = self
+        let mut people: Vec<Arc<Person>> = self
             .people
             .values()
             .filter(|p| {
@@ -70,14 +70,14 @@ impl Root {
                 (3, "contacts-group-blocked"),
             ];
             for (group, label_key) in groups {
-                let members: Vec<&Person> =
+                let members: Vec<&Arc<Person>> =
                     people.iter().filter(|p| section_of(p) == group).collect();
                 if members.is_empty() {
                     continue;
                 }
                 rows.push(ContactListRow::Header(label_key));
                 for person in members {
-                    rows.push(ContactListRow::Person(person.clone()));
+                    rows.push(ContactListRow::Person(Arc::clone(person)));
                 }
             }
         }
@@ -171,11 +171,11 @@ impl Root {
                                             .when(is_active, move |c| c.bg(selected_bg))
                                             .hover(move |s| s.bg(hover_bg))
                                             .children_with_response(|ui| {
-                                                self.ensure_person_avatar(person);
+                                                self.ensure_person_avatar(person.as_ref());
                                                 crate::ui::widgets::avatar_cache(
                                                     ui,
                                                     &self.avatars,
-                                                    person,
+                                                    person.as_ref(),
                                                     36.0,
                                                     true,
                                                 );
@@ -252,7 +252,7 @@ impl Root {
             ui.scroll().fill().children(|ui| {
                 ui.row().w_fill().justify_center().children(|ui| {
                     ui.column().w_fill().max_w(720).children(|ui| {
-                        self.render_person_panel(ui, &person, true);
+                        self.render_person_panel(ui, person.as_ref(), true);
                     });
                 });
             });
@@ -664,7 +664,7 @@ fn request_rank(person: &Person) -> u8 {
 
 pub(crate) enum ContactListRow {
     Header(&'static str),
-    Person(Person),
+    Person(Arc<Person>),
     Empty,
 }
 

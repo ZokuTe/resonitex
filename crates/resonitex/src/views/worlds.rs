@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use cpui::{CursorIcon, FontWeight, Style, Ui};
 use resonite_api::models::{Record, Session};
 
@@ -18,19 +20,20 @@ impl Root {
         let sessions = if sessions_mode {
             self.visible_sessions()
         } else {
-            std::sync::Arc::new(Vec::new())
+            Arc::new(Vec::new())
         };
         let worlds = if sessions_mode {
-            std::sync::Arc::new(Vec::new())
+            Arc::new(Vec::new())
         } else {
             self.worlds.clone()
         };
-        let selected_world_id = self.selected_world.as_ref().map(|world| world.id.clone());
-        let selected_session_id = self
-            .selected_session
+        let selected_world = self.selected_world.clone();
+        let selected_session = self.selected_session.clone();
+        let selected_world_id = selected_world.as_ref().map(|world| world.id.clone());
+        let selected_session_id = selected_session
             .as_ref()
             .and_then(|session| session.session_id.clone());
-        let has_detail = self.selected_world.is_some() || self.selected_session.is_some();
+        let has_detail = selected_world.is_some() || selected_session.is_some();
         let compact = ui.available_width() < 1080.0;
         let show_compact_detail = compact && has_detail && self.world_preview_open;
         let t = ui.theme();
@@ -39,10 +42,10 @@ impl Root {
             if show_compact_detail {
                 ui.container(pane_style(&t).w_fill().min_w(0))
                     .children(|ui| {
-                        if let Some(record) = self.selected_world.clone() {
-                            self.render_world_panel(ui, &record);
-                        } else if let Some(session) = self.selected_session.clone() {
-                            self.render_session_panel(ui, &session);
+                        if let Some(record) = &selected_world {
+                            self.render_world_panel(ui, record.as_ref());
+                        } else if let Some(session) = &selected_session {
+                            self.render_session_panel(ui, session.as_ref());
                         }
                     });
                 return;
@@ -143,10 +146,10 @@ impl Root {
                 });
             if has_detail && !compact {
                 ui.container(pane_style(&t).w(380)).children(|ui| {
-                    if let Some(record) = self.selected_world.clone() {
-                        self.render_world_panel(ui, &record);
-                    } else if let Some(session) = self.selected_session.clone() {
-                        self.render_session_panel(ui, &session);
+                    if let Some(record) = &selected_world {
+                        self.render_world_panel(ui, record.as_ref());
+                    } else if let Some(session) = &selected_session {
+                        self.render_session_panel(ui, session.as_ref());
                     }
                 });
             }
@@ -404,7 +407,12 @@ impl Root {
         }
     }
 
-    fn render_session_card(&mut self, ui: &mut Ui<'_>, session: &Session, selected: Option<&str>) {
+    fn render_session_card(
+        &mut self,
+        ui: &mut Ui<'_>,
+        session: &Arc<Session>,
+        selected: Option<&str>,
+    ) {
         let id = session.session_id.clone().unwrap_or_default();
         let active = selected == Some(id.as_str());
         let thumb_url = session.thumbnail();
@@ -458,7 +466,7 @@ impl Root {
                 });
         });
         if card.clicked() {
-            self.open_session(session.clone());
+            self.open_session(Arc::clone(session));
         }
     }
 
@@ -596,7 +604,7 @@ impl Root {
                                         .muted();
                                     });
                                 if row.clicked() {
-                                    self.open_session(session.clone());
+                                    self.open_session(Arc::clone(session));
                                 }
                             }
                         }

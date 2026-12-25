@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
@@ -32,6 +32,8 @@ use crate::store::{
 use crate::theme;
 
 const MESSAGE_LIMIT: u32 = 600;
+pub(crate) const THREAD_PREVIEW_MAX_CHARS: usize = 160;
+pub(crate) const THREAD_NAME_MAX_CHARS: usize = 128;
 const WORLD_PAGE_SIZE: u32 = 60;
 const ASSET_IMAGE_CONCURRENCY: usize = 8;
 const AVATAR_CONCURRENCY: usize = 8;
@@ -440,7 +442,7 @@ pub struct PresenceView {
     pub status: OnlineStatus,
     pub online: bool,
     pub session_type: SessionType,
-    pub session: Option<Session>,
+    pub session: Option<Arc<Session>>,
     pub app_version: Option<String>,
 }
 
@@ -453,7 +455,7 @@ fn contact_flags(contact: &Contact) -> (bool, bool, bool) {
 }
 
 fn session_identity(
-    session: Option<&Session>,
+    session: Option<&Arc<Session>>,
 ) -> Option<(
     Option<&str>,
     Option<&str>,
@@ -493,20 +495,24 @@ pub struct Person {
     pub display_name: String,
     pub icon_url: Option<String>,
     pub registered_at: Option<DateTime<Utc>>,
-    pub contact: Option<Contact>,
+    pub contact: Option<Arc<Contact>>,
     pub meta: ContactMeta,
     pub presence: Option<PresenceView>,
 }
 
 impl Person {
-    fn from_contact(contact: &Contact, meta: ContactMeta) -> Self {
+    pub(crate) fn from_contact(contact: Arc<Contact>, meta: ContactMeta) -> Self {
+        let id = contact.id.clone();
+        let username = contact.username().to_string();
+        let display_name = contact.display_name().to_string();
+        let icon_url = contact.profile.as_ref().and_then(|p| p.icon_asset_url());
         Self {
-            id: contact.id.clone(),
-            username: contact.username().to_string(),
-            display_name: contact.display_name().to_string(),
-            icon_url: contact.profile.as_ref().and_then(|p| p.icon_asset_url()),
+            id,
+            username,
+            display_name,
+            icon_url,
             registered_at: None,
-            contact: Some(contact.clone()),
+            contact: Some(contact),
             meta,
             presence: None,
         }
@@ -527,21 +533,21 @@ impl Person {
 
     pub fn is_friend(&self) -> bool {
         self.contact
-            .as_ref()
+            .as_deref()
             .map(Contact::is_friend)
             .unwrap_or(false)
     }
 
     pub fn is_incoming(&self) -> bool {
         self.contact
-            .as_ref()
+            .as_deref()
             .map(Contact::is_incoming_request)
             .unwrap_or(false)
     }
 
     pub fn is_outgoing(&self) -> bool {
         self.contact
-            .as_ref()
+            .as_deref()
             .map(Contact::is_outgoing_request)
             .unwrap_or(false)
     }
@@ -651,16 +657,21 @@ pub enum MessagePayload {
 #[derive(Debug, Clone, Default)]
 pub struct ThreadMessages {
     pub messages: Vec<StoredMessage>,
-    pub payloads: Vec<MessagePayload>,
+    pub payloads: Vec<OnceLock<MessagePayload>>,
 }
 
 impl ThreadMessages {
     pub fn new(messages: Vec<StoredMessage>) -> Self {
-        let payloads = messages.iter().map(Self::payload_for).collect();
+        let payloads = (0..messages.len()).map(|_| OnceLock::new()).collect();
         Self { messages, payloads }
     }
 
-    fn payload_for(message: &StoredMessage) -> MessagePayload {
+    /// Returns the parsed payload for a message, parsing it on first use.
+    pub fn payload(&self, index: usize) -> &MessagePayload {
+        self.payloads[index].get_or_init(|| Self::payload_for(&self.messages[index]))
+    }
+
+    pub(crate) fn payload_for(message: &StoredMessage) -> MessagePayload {
         match message.kind() {
             MessageKind::Invite => MessagePayload::Invite(parse_invite_payload(&message.body)),
             MessageKind::Sound => {
@@ -681,16 +692,15 @@ impl ThreadMessages {
             .iter()
             .position(|known| known.id == message.id)
         {
-            self.payloads[index] = Self::payload_for(&message);
             self.messages[index] = message;
+            self.payloads[index] = OnceLock::new();
             return;
         }
-        let payload = Self::payload_for(&message);
         let index = self
             .messages
             .partition_point(|existing| existing.sent_at <= message.sent_at);
         self.messages.insert(index, message);
-        self.payloads.insert(index, payload);
+        self.payloads.insert(index, OnceLock::new());
         if self.messages.len() > MESSAGE_LIMIT as usize {
             let excess = self.messages.len() - MESSAGE_LIMIT as usize;
             self.messages.drain(..excess);
@@ -739,6 +749,23 @@ pub struct ThreadView {
     pub at: DateTime<Utc>,
     pub unread: u32,
     pub pinned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProfileWorldLink {
+    pub id: String,
+    pub name: String,
+    pub owner_id: Option<String>,
+}
+
+impl ProfileWorldLink {
+    pub(crate) fn from_record(record: Record) -> Self {
+        Self {
+            id: record.id,
+            name: record.name,
+            owner_id: record.owner_id,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1094,14 +1121,14 @@ pub(crate) struct WorldSessionsCache {
     pub owner: String,
     pub world_id: String,
     pub revision: u64,
-    pub sessions: Arc<Vec<Session>>,
+    pub sessions: Arc<Vec<Arc<Session>>>,
 }
 
 struct PresenceSessionCacheEntry {
     revision: u64,
     hash_salt: String,
     expected_hash: String,
-    session: Option<Session>,
+    session: Option<Arc<Session>>,
 }
 
 pub(crate) struct VisibleSessionsCache {
@@ -1110,7 +1137,7 @@ pub(crate) struct VisibleSessionsCache {
     pub filters: SessionFilters,
     pub sessions_revision: u64,
     pub contacts_revision: u64,
-    pub sessions: Arc<Vec<Session>>,
+    pub sessions: Arc<Vec<Arc<Session>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1172,13 +1199,13 @@ pub struct Root {
     banner_deadline: Option<std::time::Instant>,
     pub(crate) banner_seq: u64,
 
-    pub(crate) contacts: Vec<Contact>,
-    pub(crate) people: HashMap<String, Person>,
+    pub(crate) contacts: Vec<Arc<Contact>>,
+    pub(crate) people: HashMap<String, Arc<Person>>,
     pub(crate) statuses: HashMap<String, Status>,
-    pub(crate) sessions: HashMap<String, Session>,
+    pub(crate) sessions: HashMap<String, Arc<Session>>,
     live_statuses: HashSet<String>,
     presence_session_cache: HashMap<String, PresenceSessionCacheEntry>,
-    pub(crate) threads: Vec<ThreadView>,
+    pub(crate) threads: Vec<Arc<ThreadView>>,
     pub(crate) contact_state: HashMap<String, (bool, bool, bool)>,
     pub(crate) loaded_once: bool,
 
@@ -1214,7 +1241,7 @@ pub struct Root {
     pub(crate) threads_revision: u64,
     threads_dirty: bool,
     pub(crate) thread_view_key: Option<(String, u64)>,
-    pub(crate) thread_view_rows: Arc<Vec<ThreadView>>,
+    pub(crate) thread_view_rows: Arc<Vec<Arc<ThreadView>>>,
     pub(crate) page_labels: Option<Arc<crate::views::PageLabels>>,
     pub(crate) badge_cache: crate::views::BadgeCache,
     pub(crate) people_revision: u64,
@@ -1292,16 +1319,16 @@ pub struct Root {
     pub(crate) worlds_offset: u32,
     pub(crate) worlds_has_more: bool,
     worlds_seq: u64,
-    pub(crate) selected_world: Option<Record>,
+    pub(crate) selected_world: Option<Arc<Record>>,
     pub(crate) world_preview_open: bool,
     pub(crate) world_detail_loading: bool,
     world_detail_seq: u64,
-    pub(crate) sessions_list: Vec<Session>,
+    pub(crate) sessions_list: Vec<Arc<Session>>,
     pub(crate) sessions_loading: bool,
     pub(crate) sessions_error: Option<String>,
     sessions_seq: u64,
     pub(crate) session_filters: SessionFilters,
-    pub(crate) selected_session: Option<Session>,
+    pub(crate) selected_session: Option<Arc<Session>>,
     pub(crate) session_detail_loading: bool,
     session_detail_seq: u64,
     pub(crate) panorama_yaw: f32,
@@ -1335,7 +1362,7 @@ pub struct Root {
     pub(crate) discover_selected: Option<String>,
     discover_seq: u64,
 
-    pub(crate) profile_worlds: Vec<Record>,
+    pub(crate) profile_worlds: Vec<ProfileWorldLink>,
     pub(crate) profile_worlds_for: Option<String>,
     pub(crate) profile_worlds_loading: bool,
     pub(crate) profile_worlds_error: Option<String>,
@@ -2002,6 +2029,9 @@ impl Root {
             }
             UiEvent::NotificationClicked { peer_id } => {
                 self.clear_person_editors();
+                if self.selected_peer.as_deref() != Some(peer_id.as_str()) {
+                    self.clear_profile_worlds();
+                }
                 self.selected_peer = Some(peer_id.clone());
                 self.fetched_threads.remove(&peer_id);
                 self.set_page(Page::Chats);
@@ -2667,7 +2697,7 @@ impl Root {
                 self.people_revision = self.people_revision.wrapping_add(1);
                 self.people.insert(
                     user.id.clone(),
-                    Person {
+                    Arc::new(Person {
                         id: user.id.clone(),
                         username: user.username.clone(),
                         display_name: user.display_name().to_string(),
@@ -2676,7 +2706,7 @@ impl Root {
                         contact: None,
                         meta: ContactMeta::default(),
                         presence: None,
-                    },
+                    }),
                 );
                 if let Some(profile) = user.profile.as_ref() {
                     self.profile_tagline = profile.tagline.clone().unwrap_or_default();
@@ -2784,6 +2814,7 @@ impl Root {
                 self.apply_status(status, self.window_active);
             }
             net::Event::Session(session) => {
+                let session = Arc::new(session);
                 if let Some(id) = session.session_id.clone() {
                     let position = self
                         .sessions_list
@@ -2791,9 +2822,9 @@ impl Root {
                         .position(|known| known.session_id.as_deref() == Some(id.as_str()));
                     let known = position.is_some();
                     if let Some(index) = position {
-                        self.sessions_list[index] = session.clone();
+                        self.sessions_list[index] = Arc::clone(&session);
                     } else if session.is_live() {
-                        self.sessions_list.push(session.clone());
+                        self.sessions_list.push(Arc::clone(&session));
                     }
                     if !known && session.is_live() {
                         self.log_session_event("event-session-opened", &session);
@@ -3025,14 +3056,14 @@ impl Root {
                     return;
                 }
                 self.profile_worlds_loading = false;
-                if self.window_hidden
-                    || self.page != Page::Contacts
-                    || self.page_contact.as_deref() != Some(user_id.as_str())
-                {
+                if self.active_profile_id() != Some(user_id.as_str()) {
                     return;
                 }
                 self.profile_worlds_error = None;
-                self.profile_worlds = records;
+                self.profile_worlds = records
+                    .into_iter()
+                    .map(ProfileWorldLink::from_record)
+                    .collect();
             }
             net::Event::UserWorldsFailed {
                 seq,
@@ -3045,10 +3076,7 @@ impl Root {
                     return;
                 }
                 self.profile_worlds_loading = false;
-                if self.window_hidden
-                    || self.page != Page::Contacts
-                    || self.page_contact.as_deref() != Some(user_id.as_str())
-                {
+                if self.active_profile_id() != Some(user_id.as_str()) {
                     return;
                 }
                 self.profile_worlds_error = Some(error.to_string());
@@ -3289,7 +3317,7 @@ impl Root {
                 if self.window_hidden || self.page != Page::Worlds {
                     return;
                 }
-                self.selected_world = Some(record);
+                self.selected_world = Some(Arc::new(record));
             }
             net::Event::WorldDetailFailed { seq, error } => {
                 if seq != self.world_detail_seq {
@@ -3315,6 +3343,11 @@ impl Root {
                     return;
                 }
                 self.sessions_error = None;
+                let sessions: Vec<Arc<Session>> = sessions.into_iter().map(Arc::new).collect();
+                self.sessions = sessions
+                    .iter()
+                    .filter_map(|session| Some((session.session_id.clone()?, Arc::clone(session))))
+                    .collect();
                 self.sessions_list = sessions;
                 self.bump_sessions_revision();
                 if self.world_category.is_sessions()
@@ -3351,7 +3384,7 @@ impl Root {
                 if self.window_hidden || self.page != Page::Worlds {
                     return;
                 }
-                self.selected_session = Some(session);
+                self.selected_session = Some(Arc::new(session));
             }
             net::Event::SessionDetailFailed { seq, error } => {
                 if seq != self.session_detail_seq {
@@ -3456,11 +3489,7 @@ impl Root {
         self.profile_bio = String::new();
         self.profile_saving = false;
         self.profile_requested = HashSet::new();
-        self.profile_worlds = Vec::new();
-        self.profile_worlds_for = None;
-        self.profile_worlds_loading = false;
-        self.profile_worlds_error = None;
-        self.profile_worlds_seq = self.profile_worlds_seq.wrapping_add(1);
+        self.clear_profile_worlds();
         self.contacts = Vec::new();
         self.people = HashMap::new();
         self.people_revision = self.people_revision.wrapping_add(1);
@@ -3680,7 +3709,7 @@ impl Root {
             return;
         }
         if !self.loaded_once {
-            self.contacts = contacts;
+            self.contacts = contacts.into_iter().map(Arc::new).collect();
             self.contacts_revision = self.contacts_revision.wrapping_add(1);
             self.rebuild_people_with(meta);
             if self.window_hidden {
@@ -3718,6 +3747,7 @@ impl Root {
 
     fn apply_contacts(&mut self, contacts: Vec<Contact>, first_load: bool, window_active: bool) {
         let previous = std::mem::take(&mut self.contact_state);
+        let contacts: Vec<Arc<Contact>> = contacts.into_iter().map(Arc::new).collect();
         self.contacts = contacts;
         self.contacts_revision = self.contacts_revision.wrapping_add(1);
         let mut state = HashMap::with_capacity(self.contacts.len());
@@ -3748,8 +3778,9 @@ impl Root {
     }
 
     fn apply_contact_update(&mut self, contact: Contact, window_active: bool) {
+        let contact = Arc::new(contact);
         if let Some(store) = &self.store {
-            store.upsert_contacts(std::slice::from_ref(&contact));
+            store.upsert_contacts(std::slice::from_ref(contact.as_ref()));
         }
         let id = contact.id.clone();
         let old_flags = self.contact_state.get(&id).copied();
@@ -3758,9 +3789,9 @@ impl Root {
             .as_ref()
             .and_then(|person| person.presence.clone());
         if let Some(existing) = self.contacts.iter_mut().find(|known| known.id == id) {
-            *existing = contact.clone();
+            *existing = Arc::clone(&contact);
         } else {
-            self.contacts.push(contact.clone());
+            self.contacts.push(Arc::clone(&contact));
         }
         let flags = contact_flags(&contact);
         self.contact_state.insert(id.clone(), flags);
@@ -3780,7 +3811,7 @@ impl Root {
                 None,
             ),
         };
-        let mut person = Person::from_contact(&contact, meta);
+        let mut person = Person::from_contact(Arc::clone(&contact), meta);
         person.presence = presence;
         person.registered_at = registered_at;
         if person.presence.is_none() {
@@ -3791,7 +3822,7 @@ impl Root {
         let new_username = person.username.clone();
         let new_display_name = person.display_name.clone();
         let new_icon_url = person.icon_url.clone();
-        self.people.insert(id.clone(), person);
+        self.people.insert(id.clone(), Arc::new(person));
         let resolved = self.resolve_presence(&id);
         let mut changed = old_person.is_none()
             || old_flags != Some(flags)
@@ -3807,7 +3838,7 @@ impl Root {
                 });
         }
         if let Some(current) = self.people.get_mut(&id) {
-            current.presence = resolved;
+            Arc::make_mut(current).presence = resolved;
         }
         if changed {
             self.people_revision = self.people_revision.wrapping_add(1);
@@ -3837,38 +3868,66 @@ impl Root {
     }
 
     fn rebuild_people_with(&mut self, stored_meta: HashMap<String, ContactMeta>) {
-        let mut people: HashMap<String, Person> = HashMap::new();
+        let old_people = std::mem::take(&mut self.people);
+        let mut people: HashMap<String, Arc<Person>> = HashMap::with_capacity(self.contacts.len());
+        let mut contact_ids: HashSet<String> = HashSet::with_capacity(self.contacts.len());
         for contact in &self.contacts {
-            let (meta, presence, registered_at) = match self.people.get(&contact.id) {
+            let id = contact.id.clone();
+            contact_ids.insert(id.clone());
+            let (meta, presence, registered_at) = match old_people.get(&id) {
                 Some(existing) => (
                     existing.meta.clone(),
                     existing.presence.clone(),
                     existing.registered_at,
                 ),
                 None => (
-                    stored_meta.get(&contact.id).cloned().unwrap_or_default(),
+                    stored_meta.get(&id).cloned().unwrap_or_default(),
                     None,
                     None,
                 ),
             };
-            let mut person = Person::from_contact(contact, meta);
+            let mut person = Person::from_contact(Arc::clone(contact), meta);
             person.presence = presence;
             person.registered_at = registered_at;
             if person.presence.is_none() {
                 if let Some(status) = &contact.user_status {
-                    self.statuses.insert(contact.id.clone(), status.clone());
+                    self.statuses.insert(id.clone(), status.clone());
                 }
             }
-            people.insert(contact.id.clone(), person);
+            people.insert(id, Arc::new(person));
         }
-        for (id, person) in &self.people {
-            if !people.contains_key(id) {
-                let mut carried = person.clone();
-                carried.contact = None;
-                people.insert(id.clone(), carried);
+        let thread_peers: HashSet<&str> = self.threads.iter().map(|t| t.peer_id.as_str()).collect();
+        let active_profile = self.active_profile_id().map(str::to_string);
+        for (id, person) in &old_people {
+            if people.contains_key(id) {
+                continue;
             }
+            let keep = *id == self.me_id
+                || self.selected_peer.as_deref() == Some(id.as_str())
+                || self.page_contact.as_deref() == Some(id.as_str())
+                || active_profile.as_deref() == Some(id.as_str())
+                || thread_peers.contains(id.as_str());
+            if !keep {
+                continue;
+            }
+            let carried = Person {
+                id: person.id.clone(),
+                username: person.username.clone(),
+                display_name: person.display_name.clone(),
+                icon_url: person.icon_url.clone(),
+                registered_at: person.registered_at,
+                contact: None,
+                meta: person.meta.clone(),
+                presence: person.presence.clone(),
+            };
+            people.insert(id.clone(), Arc::new(carried));
         }
+        drop(thread_peers);
         self.people = people;
+        self.statuses
+            .retain(|id, _| contact_ids.contains(id) || *id == self.me_id);
+        let status_ids: HashSet<String> = self.statuses.keys().cloned().collect();
+        self.live_statuses.retain(|id| status_ids.contains(id));
         self.people_revision = self.people_revision.wrapping_add(1);
         self.recompute_presence_inner();
         self.update_contact_state();
@@ -3949,11 +4008,12 @@ impl Root {
                 .as_ref()
                 .map(|s| s.contact_meta(id))
                 .unwrap_or_default();
-            let mut person = Person::from_contact(&contact, meta);
+            let mut person = Person::from_contact(contact, meta);
             person.presence = self.resolve_presence(id);
-            self.people.insert(id.to_string(), person);
+            self.people.insert(id.to_string(), Arc::new(person));
         } else {
-            self.people.insert(id.to_string(), Person::placeholder(id));
+            self.people
+                .insert(id.to_string(), Arc::new(Person::placeholder(id)));
         }
         self.people_revision = self.people_revision.wrapping_add(1);
     }
@@ -3961,6 +4021,7 @@ impl Root {
     fn apply_user_profile(&mut self, user: &User) {
         self.ensure_person(&user.id);
         if let Some(person) = self.people.get_mut(&user.id) {
+            let person = Arc::make_mut(person);
             person.registered_at = user.registration_date;
             if person.contact.is_none() {
                 person.username = user.username.clone();
@@ -3984,10 +4045,13 @@ impl Root {
         // keeps cached contact snapshots from filling the log on every launch.
         let first_live = self.live_statuses.insert(id.clone());
         let presence = self.resolve_presence(&id);
+        if !self.people.contains_key(&id) {
+            self.presence_session_cache.remove(&id);
+        }
         let mut presence_diff = false;
         if let Some(person) = self.people.get_mut(&id) {
             presence_diff = presence_changed(person.presence.as_ref(), presence.as_ref());
-            person.presence = presence.clone();
+            Arc::make_mut(person).presence = presence.clone();
         }
         if presence_diff {
             self.people_revision = self.people_revision.wrapping_add(1);
@@ -4083,15 +4147,21 @@ impl Root {
     fn recompute_presence_inner(&mut self) {
         let ids: Vec<String> = self.people.keys().cloned().collect();
         self.recompute_presence_ids(&ids);
+        self.presence_session_cache
+            .retain(|id, _| self.people.contains_key(id));
     }
 
     fn recompute_presence_ids(&mut self, ids: &[String]) {
         let mut changed = false;
         for id in ids {
+            if !self.people.contains_key(id) {
+                self.presence_session_cache.remove(id);
+                continue;
+            }
             let presence = self.resolve_presence(id);
             if let Some(person) = self.people.get_mut(id) {
                 if presence_changed(person.presence.as_ref(), presence.as_ref()) {
-                    person.presence = presence;
+                    Arc::make_mut(person).presence = presence;
                     changed = true;
                 }
             }
@@ -4139,23 +4209,30 @@ impl Root {
     }
 
     fn resolve_presence(&mut self, user_id: &str) -> Option<PresenceView> {
-        let (online_status, session_type, app_version, session_request) = {
-            let status = self.statuses.get(user_id)?;
-            let session_request = if status.current_session_index >= 0 {
-                status
-                    .sessions
-                    .get(status.current_session_index as usize)
-                    .map(|meta| (status.hash_salt.clone(), meta.session_hash.clone()))
-            } else {
-                None
+        let (online_status, session_type, app_version, session_request) =
+            match self.statuses.get(user_id) {
+                Some(status) => {
+                    let session_request =
+                        if status.online_status.is_online() && status.current_session_index >= 0 {
+                            status
+                                .sessions
+                                .get(status.current_session_index as usize)
+                                .map(|meta| (status.hash_salt.clone(), meta.session_hash.clone()))
+                        } else {
+                            None
+                        };
+                    (
+                        status.online_status,
+                        status.session_type,
+                        status.app_version.clone(),
+                        session_request,
+                    )
+                }
+                None => {
+                    self.presence_session_cache.remove(user_id);
+                    return None;
+                }
             };
-            (
-                status.online_status,
-                status.session_type,
-                status.app_version.clone(),
-                session_request,
-            )
-        };
         let session = if let Some((hash_salt, expected_hash)) = session_request {
             let cached = self
                 .presence_session_cache
@@ -4173,7 +4250,7 @@ impl Root {
                     let session_id = candidate.session_id.as_deref()?;
                     session_hash(session_id, &hash_salt)
                         .eq_ignore_ascii_case(&expected_hash)
-                        .then(|| candidate.clone())
+                        .then(|| Arc::clone(candidate))
                 });
                 self.presence_session_cache.insert(
                     user_id.to_string(),
@@ -4187,6 +4264,7 @@ impl Root {
                 found
             }
         } else {
+            self.presence_session_cache.remove(user_id);
             None
         };
         Some(PresenceView {
@@ -4215,7 +4293,7 @@ impl Root {
         self.refresh_threads_from(rows);
     }
 
-    pub(crate) fn filtered_threads(&mut self) -> Arc<Vec<ThreadView>> {
+    pub(crate) fn filtered_threads(&mut self) -> Arc<Vec<Arc<ThreadView>>> {
         let revision = self.threads_revision;
         if let Some((query, cached_revision)) = &self.thread_view_key
             && *cached_revision == revision
@@ -4224,7 +4302,7 @@ impl Root {
             return self.thread_view_rows.clone();
         }
         let query = self.chat_search.trim().to_lowercase();
-        let rows: Vec<ThreadView> = self
+        let rows: Vec<Arc<ThreadView>> = self
             .threads
             .iter()
             .filter(|thread| {
@@ -4254,13 +4332,11 @@ impl Root {
                 let name = person
                     .map(|p| p.display_name.clone())
                     .unwrap_or_else(|| row.peer_id.clone());
+                let name = cap_thread_name(&name);
                 let preview = match MessageKind::from_wire(&row.last_kind) {
-                    MessageKind::Text => row
-                        .last_body
-                        .split('\n')
-                        .next()
-                        .unwrap_or_default()
-                        .to_string(),
+                    MessageKind::Text => {
+                        row.last_body.lines().next().unwrap_or_default().to_string()
+                    }
                     MessageKind::Invite => match invite_name(&row.last_body) {
                         Some(name) => self
                             .l10n
@@ -4284,6 +4360,10 @@ impl Root {
                 } else {
                     preview
                 };
+                let preview = truncate_chars(
+                    &crate::ui::rtf::plain_text(&preview),
+                    THREAD_PREVIEW_MAX_CHARS,
+                );
                 let sort_name = crate::ui::rtf::plain_text(&name).to_lowercase();
                 (
                     sort_name,
@@ -4304,12 +4384,16 @@ impl Root {
                 .then_with(|| b.1.at.cmp(&a.1.at))
                 .then_with(|| a.0.cmp(&b.0))
         });
-        self.threads = threads.into_iter().map(|(_, thread)| thread).collect();
+        self.threads = threads
+            .into_iter()
+            .map(|(_, thread)| Arc::new(thread))
+            .collect();
     }
 
     pub(crate) fn select_peer(&mut self, peer: String) {
         let changed = self.selected_peer.as_deref() != Some(peer.as_str());
         if changed {
+            self.clear_profile_worlds();
             self.stash_composer_draft();
             let draft = self.composer_drafts.get(&peer).cloned().unwrap_or_default();
             self.composer = draft;
@@ -4495,19 +4579,41 @@ impl Root {
         });
     }
 
+    pub(crate) fn clear_profile_worlds(&mut self) {
+        self.profile_worlds.clear();
+        self.profile_worlds_for = None;
+        self.profile_worlds_loading = false;
+        self.profile_worlds_error = None;
+        self.profile_worlds_seq = self.profile_worlds_seq.wrapping_add(1);
+    }
+
+    pub(crate) fn active_profile_id(&self) -> Option<&str> {
+        if self.window_hidden || self.screen != Screen::Main {
+            return None;
+        }
+        match self.page {
+            Page::Contacts => self.page_contact.as_deref(),
+            Page::Chats if self.detail_open => self.selected_peer.as_deref(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn ensure_profile_worlds(&mut self, user_id: &str) {
+        if self.active_profile_id() != Some(user_id) {
+            return;
+        }
         if self.profile_worlds_for.as_deref() == Some(user_id) {
             return;
         }
         self.profile_worlds_for = Some(user_id.to_string());
         self.profile_worlds.clear();
         self.profile_worlds_error = None;
+        self.profile_worlds_seq = self.profile_worlds_seq.wrapping_add(1);
         if self.demo {
             self.profile_worlds_loading = false;
             return;
         }
         self.profile_worlds_loading = true;
-        self.profile_worlds_seq += 1;
         self.net.send(Command::LoadUserWorlds {
             seq: self.profile_worlds_seq,
             user_id: user_id.to_string(),
@@ -4836,7 +4942,7 @@ impl Root {
             .unwrap_or(0)
     }
 
-    pub(crate) fn sessions_for_world(&mut self, world: &Record) -> Arc<Vec<Session>> {
+    pub(crate) fn sessions_for_world(&mut self, world: &Record) -> Arc<Vec<Arc<Session>>> {
         let Some(owner) = world.owner_id.as_deref() else {
             return Arc::new(Vec::new());
         };
@@ -4848,7 +4954,7 @@ impl Root {
         {
             return cache.sessions.clone();
         }
-        let sessions: Vec<Session> = self
+        let sessions: Vec<Arc<Session>> = self
             .sessions_list
             .iter()
             .filter(|session| {
@@ -5007,7 +5113,7 @@ impl Root {
         self.net.send(Command::LoadSessions { seq, query });
     }
 
-    pub(crate) fn visible_sessions(&mut self) -> Arc<Vec<Session>> {
+    pub(crate) fn visible_sessions(&mut self) -> Arc<Vec<Arc<Session>>> {
         let revision = self.sessions_revision;
         let contacts_revision = self.contacts_revision;
         if let Some(cache) = &self.visible_sessions_cache
@@ -5026,7 +5132,7 @@ impl Root {
             .filter(|contact| contact.is_friend())
             .map(|contact| contact.id.clone())
             .collect();
-        let mut sessions: Vec<Session> = self
+        let mut sessions: Vec<Arc<Session>> = self
             .sessions_list
             .iter()
             .filter(|session| session.is_live() || self.session_filters.include_ended)
@@ -5114,31 +5220,32 @@ impl Root {
         }
     }
 
-    pub(crate) fn open_world(&mut self, record: Record) {
+    pub(crate) fn open_world(&mut self, record: impl Into<Arc<Record>>) {
+        let record = record.into();
+        let owner = record.owner_id.clone();
+        let id = record.id.clone();
         self.selected_session = None;
         self.reset_panorama_state();
-        self.selected_world = Some(record.clone());
+        self.selected_world = Some(record);
         self.world_preview_open = true;
-        let Some(owner) = record.owner_id.clone() else {
+        let Some(owner) = owner else {
             return;
         };
         self.world_detail_seq += 1;
         let seq = self.world_detail_seq;
         self.world_detail_loading = !self.demo;
         if !self.demo {
-            self.net.send(Command::LoadWorldDetail {
-                seq,
-                owner,
-                id: record.id,
-            });
+            self.net.send(Command::LoadWorldDetail { seq, owner, id });
         }
     }
 
-    pub(crate) fn open_session(&mut self, session: Session) {
+    pub(crate) fn open_session(&mut self, session: impl Into<Arc<Session>>) {
+        let session = session.into();
+        let id = session.session_id.clone().filter(|id| !id.is_empty());
         self.selected_world = None;
         self.reset_panorama_state();
         self.world_preview_open = true;
-        let Some(id) = session.session_id.clone().filter(|id| !id.is_empty()) else {
+        let Some(id) = id else {
             self.selected_session = Some(session);
             return;
         };
@@ -5477,13 +5584,10 @@ impl Root {
         self.worlds = Arc::new(crate::demo::worlds());
         self.worlds_loading = false;
         self.worlds_has_more = false;
-        if self.world_category.is_sessions() {
-            self.sessions_list = crate::demo::sessions();
-            self.bump_sessions_revision();
-        } else {
-            self.sessions_list = crate::demo::sessions();
-            self.bump_sessions_revision();
-        }
+        let sessions: Vec<Arc<Session>> =
+            crate::demo::sessions().into_iter().map(Arc::new).collect();
+        self.sessions_list = sessions;
+        self.bump_sessions_revision();
         if self.world_category.is_sessions() {
             if let Some(session) = self.visible_sessions().first().cloned() {
                 self.open_session(session);
@@ -5945,6 +6049,7 @@ impl Root {
         self.thread_view_rows = Arc::new(Vec::new());
         self.fetched_threads = HashSet::new();
         self.thread_loading = false;
+        self.clear_profile_worlds();
     }
 
     pub(crate) fn clear_contacts_caches(&mut self) {
@@ -5952,11 +6057,7 @@ impl Root {
         self.contact_view_rows = Arc::new(Vec::new());
         self.contact_view_unread = Arc::new(HashMap::new());
         self.contacts_revision = self.contacts_revision.wrapping_add(1);
-        self.profile_worlds = Vec::new();
-        self.profile_worlds_for = None;
-        self.profile_worlds_loading = false;
-        self.profile_worlds_error = None;
-        self.profile_worlds_seq = self.profile_worlds_seq.wrapping_add(1);
+        self.clear_profile_worlds();
     }
 
     pub(crate) fn clear_worlds_caches(&mut self) {
@@ -6114,10 +6215,7 @@ impl Root {
         self.community_events_loading = false;
         self.community_events_error = None;
         self.status_data = None;
-        self.profile_worlds = Vec::new();
-        self.profile_worlds_for = None;
-        self.profile_worlds_loading = false;
-        self.profile_worlds_error = None;
+        self.clear_profile_worlds();
         self.fetched_threads = HashSet::new();
         self.sessions = HashMap::new();
         self.sessions_list = Vec::new();
@@ -6531,6 +6629,9 @@ impl Root {
 
     pub(crate) fn open_contact(&mut self, peer: String) {
         self.clear_person_editors();
+        if self.page_contact.as_deref() != Some(peer.as_str()) {
+            self.clear_profile_worlds();
+        }
         self.page_contact = Some(peer);
         self.set_page(Page::Contacts);
     }
@@ -6553,7 +6654,7 @@ impl Root {
             }
         }
         if let Some(person) = self.people.get_mut(&peer) {
-            person.meta.note = text;
+            Arc::make_mut(person).meta.note = text;
         }
         self.people_revision = self.people_revision.wrapping_add(1);
         self.end_note_edit();
@@ -6604,7 +6705,7 @@ impl Root {
             }
         }
         if let Some(person) = self.people.get_mut(&peer) {
-            person.meta.tags = tags;
+            Arc::make_mut(person).meta.tags = tags;
         }
         self.people_revision = self.people_revision.wrapping_add(1);
         self.tag_input.clear();
@@ -6624,7 +6725,7 @@ impl Root {
             }
         }
         if let Some(person) = self.people.get_mut(peer) {
-            person.meta.tags = tags;
+            Arc::make_mut(person).meta.tags = tags;
         }
         self.people_revision = self.people_revision.wrapping_add(1);
     }
@@ -6643,7 +6744,7 @@ impl Root {
             }
         }
         if let Some(person) = self.people.get_mut(peer) {
-            person.meta.pinned = pinned;
+            Arc::make_mut(person).meta.pinned = pinned;
         }
         self.people_revision = self.people_revision.wrapping_add(1);
         self.refresh_threads();
@@ -6658,11 +6759,13 @@ impl Root {
         if self.demo {
             if action == ContactAction::Block {
                 if let Some(contact) = self.contacts.iter_mut().find(|c| c.id == peer) {
+                    let contact = Arc::make_mut(contact);
                     contact.contact_status = ContactStatus::Blocked;
                     contact.is_accepted = false;
                 }
+                let updated = self.contacts.iter().find(|c| c.id == peer).cloned();
                 if let Some(person) = self.people.get_mut(peer) {
-                    person.contact = self.contacts.iter().find(|c| c.id == peer).cloned();
+                    Arc::make_mut(person).contact = updated;
                 }
                 self.people_revision = self.people_revision.wrapping_add(1);
                 self.notify_info(
@@ -6897,6 +7000,7 @@ impl Root {
         self.selected_peer
             .as_ref()
             .and_then(|id| self.people.get(id))
+            .map(Arc::as_ref)
     }
 
     pub(crate) fn unread_total(&self) -> u32 {
@@ -7039,24 +7143,17 @@ impl Root {
             return;
         }
         self.clear_person_editors();
-        let mut people: Vec<Person> = self
-            .people
-            .values()
-            .filter(|p| p.contact.is_some())
-            .cloned()
-            .collect();
-        people.sort_by(|a, b| {
-            b.meta
-                .pinned
-                .cmp(&a.meta.pinned)
-                .then_with(|| b.online().cmp(&a.online()))
-                .then_with(|| {
-                    crate::ui::rtf::plain_text(&a.display_name)
-                        .to_lowercase()
-                        .cmp(&crate::ui::rtf::plain_text(&b.display_name).to_lowercase())
-                })
-        });
-        self.page_contact = people.first().map(|p| p.id.clone());
+        let mut best: Option<&Arc<Person>> = None;
+        for person in self.people.values() {
+            if person.contact.is_none() {
+                continue;
+            }
+            if best.is_none_or(|current| contact_selection_cmp(person, current).is_lt()) {
+                best = Some(person);
+            }
+        }
+        let selected = best.map(|person| person.id.clone());
+        self.page_contact = selected;
     }
 
     pub(crate) fn refresh_current_page(&mut self) {
@@ -7938,6 +8035,35 @@ pub(crate) fn test_session_cache() -> Arc<SessionCache> {
     ));
     let _ = std::fs::remove_dir_all(&base);
     Arc::new(SessionCache::new_at(&base))
+}
+
+fn contact_selection_cmp(a: &Person, b: &Person) -> std::cmp::Ordering {
+    b.meta
+        .pinned
+        .cmp(&a.meta.pinned)
+        .then_with(|| b.online().cmp(&a.online()))
+        .then_with(|| {
+            crate::ui::rtf::plain_text(&a.display_name)
+                .to_lowercase()
+                .cmp(&crate::ui::rtf::plain_text(&b.display_name).to_lowercase())
+        })
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut output: String = text.chars().take(max.saturating_sub(1)).collect();
+    output.push('…');
+    output
+}
+
+fn cap_thread_name(name: &str) -> String {
+    if name.chars().count() <= THREAD_NAME_MAX_CHARS {
+        name.to_string()
+    } else {
+        truncate_chars(&crate::ui::rtf::plain_text(name), THREAD_NAME_MAX_CHARS)
+    }
 }
 
 fn notification_text(raw: &str, limit: usize) -> String {
@@ -9113,7 +9239,7 @@ mod cpui_harness_tests {
             variant_harness(Setup::new().size(1280.0, 900.0), Page::Worlds, None);
         let session_url = "https://example.invalid/session.png".to_string();
         harness.app.world_category = WorldCategory::ActiveSessions;
-        harness.app.sessions_list = vec![session_record("S-1", &session_url)];
+        harness.app.sessions_list = vec![Arc::new(session_record("S-1", &session_url))];
         harness.app.selected_world = None;
         harness.app.selected_session = None;
         harness.app.world_preview_open = false;
@@ -9230,8 +9356,10 @@ mod view_scope_tests {
     }
 
     fn seed_contacts(root: &mut Root) {
-        root.people.insert("U-A".into(), person("U-A", "note A"));
-        root.people.insert("U-B".into(), person("U-B", "note B"));
+        root.people
+            .insert("U-A".into(), Arc::new(person("U-A", "note A")));
+        root.people
+            .insert("U-B".into(), Arc::new(person("U-B", "note B")));
         root.page = Page::Contacts;
         root.page_contact = Some("U-A".into());
         root.tag_input = "draft-tag".into();
@@ -9333,8 +9461,10 @@ mod view_scope_tests {
     #[test]
     fn save_note_rejects_mismatched_edit_target() {
         let (mut root, _runtime) = demo_root();
-        root.people.insert("U-A".into(), person("U-A", "note A"));
-        root.people.insert("U-B".into(), person("U-B", "note B"));
+        root.people
+            .insert("U-A".into(), Arc::new(person("U-A", "note A")));
+        root.people
+            .insert("U-B".into(), Arc::new(person("U-B", "note B")));
         root.page = Page::Contacts;
         root.page_contact = Some("U-B".into());
         root.note_editing = true;
@@ -9348,7 +9478,8 @@ mod view_scope_tests {
     #[test]
     fn save_note_saves_matching_target_without_clearing_tags() {
         let (mut root, _runtime) = demo_root();
-        root.people.insert("U-A".into(), person("U-A", "note A"));
+        root.people
+            .insert("U-A".into(), Arc::new(person("U-A", "note A")));
         root.page = Page::Contacts;
         root.page_contact = Some("U-A".into());
         root.tag_input = "keep-tag".into();
@@ -9556,7 +9687,7 @@ mod thread_messages_tests {
         ];
         let thread = ThreadMessages::new(messages);
         assert_eq!(thread.payloads.len(), 7);
-        match &thread.payloads[0] {
+        match thread.payload(0) {
             MessagePayload::Invite(Some(invite)) => {
                 assert_eq!(invite.name.as_deref(), Some("Driftwood Station"));
                 assert_eq!(invite.description.as_deref(), Some("A quiet platform"));
@@ -9565,18 +9696,18 @@ mod thread_messages_tests {
             }
             other => panic!("expected parsed invite, got {other:?}"),
         }
-        assert!(matches!(&thread.payloads[1], MessagePayload::Invite(None)));
-        match &thread.payloads[2] {
+        assert!(matches!(thread.payload(1), MessagePayload::Invite(None)));
+        match thread.payload(2) {
             MessagePayload::Sound(Some(name)) => assert_eq!(name, "Voice memo"),
             other => panic!("expected parsed sound, got {other:?}"),
         }
-        assert!(matches!(&thread.payloads[3], MessagePayload::Sound(None)));
-        match &thread.payloads[4] {
+        assert!(matches!(thread.payload(3), MessagePayload::Sound(None)));
+        match thread.payload(4) {
             MessagePayload::Object(Some(payload)) => assert_eq!(payload.name, "Nox plush"),
             other => panic!("expected parsed object, got {other:?}"),
         }
-        assert!(matches!(&thread.payloads[5], MessagePayload::Object(None)));
-        assert!(matches!(&thread.payloads[6], MessagePayload::Other));
+        assert!(matches!(thread.payload(5), MessagePayload::Object(None)));
+        assert!(matches!(thread.payload(6), MessagePayload::Other));
     }
 }
 
@@ -10332,7 +10463,7 @@ mod optimization_tests {
         root.profile_bio = "bio".into();
         root.profile_saving = true;
         root.profile_requested.insert("U-A".into());
-        root.profile_worlds = vec![world("R-1", "U-Demo")];
+        root.profile_worlds = vec![ProfileWorldLink::from_record(world("R-1", "U-Demo"))];
         root.profile_worlds_for = Some("U-A".into());
         root.profile_worlds_loading = true;
         root.profile_worlds_error = Some("worlds failed".into());
@@ -10406,8 +10537,9 @@ mod optimization_tests {
                 session: None,
             },
         );
-        root.contacts = vec![contact("U-A", "a", "A", "Accepted", true, None)];
-        root.people.insert("U-A".into(), Person::placeholder("U-A"));
+        root.contacts = vec![Arc::new(contact("U-A", "a", "A", "Accepted", true, None))];
+        root.people
+            .insert("U-A".into(), Arc::new(Person::placeholder("U-A")));
         root.contacts_revision = 7;
         root.audio.request = 5;
         let audio_seq = root.audio_request_seq;
@@ -10793,7 +10925,7 @@ mod optimization_tests {
         assert_eq!(root.thread_messages.messages[0].id, "MSG-opt");
         assert_eq!(root.thread_messages.messages[1].id, "MSG-invite");
         assert!(matches!(
-            &root.thread_messages.payloads[1],
+            root.thread_messages.payload(1),
             MessagePayload::Invite(Some(payload)) if payload.name.as_deref() == Some("Driftwood Station")
         ));
 
@@ -10839,10 +10971,7 @@ mod optimization_tests {
             .iter()
             .position(|message| message.id == "m-300")
             .unwrap();
-        assert!(matches!(
-            thread.payloads[index],
-            MessagePayload::Sound(None)
-        ));
+        assert!(matches!(thread.payload(index), MessagePayload::Sound(None)));
         let newest = StoredMessage {
             id: "m-new".into(),
             sender_id: "U-peer".into(),
@@ -10881,7 +11010,7 @@ mod optimization_tests {
             .position(|message| message.id == "m-middle")
             .unwrap();
         assert!(matches!(
-            thread.payloads[middle_index],
+            thread.payload(middle_index),
             MessagePayload::Other
         ));
         assert_eq!(thread.messages.first().unwrap().id, "m-2");
@@ -11036,8 +11165,8 @@ mod optimization_tests {
         let registered = Utc::now() - chrono::Duration::days(5);
         root.on_net(net::Event::Status(status("U-A", "Online", "", &[], -1)));
         root.on_net(net::Event::Status(status("U-B", "Online", "", &[], -1)));
-        root.people.get_mut("U-A").unwrap().registered_at = Some(registered);
-        root.people.get_mut("U-B").unwrap().registered_at = Some(registered);
+        Arc::make_mut(root.people.get_mut("U-A").unwrap()).registered_at = Some(registered);
+        Arc::make_mut(root.people.get_mut("U-B").unwrap()).registered_at = Some(registered);
         root.ensure_person("U-C");
         let b_before = root.people["U-B"].clone();
         let c_before = root.people["U-C"].clone();
@@ -11117,34 +11246,38 @@ mod optimization_tests {
             true,
             Some("resdb:///aaaa.png"),
         );
+        // Keep U-B active (selected chat peer) so its placeholder name and
+        // metadata survive; inactive non-contact placeholders are pruned.
+        root.selected_peer = Some("U-B".into());
         root.on_net(net::Event::Contacts(vec![keep]));
         assert_eq!(root.contacts.len(), 1);
-        let b_after_snapshot = &root.people["U-B"];
+        let b_after_snapshot = root.people.get("U-B").expect("active placeholder kept");
         assert!(b_after_snapshot.contact.is_none());
         assert!(!b_after_snapshot.is_friend());
         assert_eq!(b_after_snapshot.display_name, b_before.display_name);
         assert_eq!(b_after_snapshot.meta.note, "note B");
         assert_eq!(b_after_snapshot.registered_at, b_before.registered_at);
-        assert!(b_after_snapshot.presence.as_ref().is_some_and(|p| p.online));
-        let d_after_snapshot = &root.people["U-D"];
-        assert!(d_after_snapshot.contact.is_none());
-        assert_eq!(d_after_snapshot.meta.note, "note D");
-        assert!(d_after_snapshot.presence.as_ref().is_some_and(|p| p.online));
-        assert!(root.people["U-C"].contact.is_none());
+        // Statuses and presence cache retain only contacts and the account.
+        assert!(b_after_snapshot.presence.is_none());
+        assert!(!root.statuses.contains_key("U-B"));
+        assert!(!root.presence_session_cache.contains_key("U-B"));
+        assert!(!root.people.contains_key("U-D"));
+        assert!(!root.people.contains_key("U-C"));
+        assert!(!root.statuses.contains_key("U-D"));
         assert!(root.people["U-A"].is_friend());
     }
 
     #[test]
     fn visible_sessions_cache_tracks_contact_revision() {
         let (mut root, _runtime) = quiet_root();
-        root.contacts = vec![contact(
+        root.contacts = vec![Arc::new(contact(
             "U-friend", "friend", "Friend", "Accepted", true, None,
-        )];
+        ))];
         root.rebuild_people();
         root.contacts_revision = root.contacts_revision.wrapping_add(1);
         let mut hosted = session("S-1", "U-friend", "Hosted");
         hosted.host_user_id = Some("U-friend".into());
-        root.sessions_list = vec![hosted];
+        root.sessions_list = vec![Arc::new(hosted)];
         root.world_category = WorldCategory::FriendSessions;
         assert_eq!(root.visible_sessions().len(), 1);
         root.on_net(net::Event::ContactUpdated(contact(
@@ -11206,13 +11339,13 @@ mod optimization_tests {
         assert_eq!(resolved.session.unwrap().name(), "One");
         assert_eq!(root.presence_session_cache.len(), cached_len);
 
-        root.sessions.get_mut("S-2").unwrap().name = Some("Two map".into());
+        Arc::make_mut(root.sessions.get_mut("S-2").unwrap()).name = Some("Two map".into());
         if let Some(name) = root
             .people
             .get_mut("U-B")
-            .and_then(|person| person.presence.as_mut())
+            .and_then(|person| Arc::make_mut(person).presence.as_mut())
             .and_then(|presence| presence.session.as_mut())
-            .and_then(|session| session.name.as_mut())
+            .and_then(|session| Arc::make_mut(session).name.as_mut())
         {
             *name = "Two before".into();
         }
@@ -11896,10 +12029,10 @@ mod lifecycle_tests {
         root.contact_search = "keep-contact".into();
         root.contact_view_key = Some(("q".into(), 1, 1));
         root.contact_view_rows = Arc::new(vec![crate::views::contacts::ContactListRow::Person(
-            Person::placeholder("U-A"),
+            Arc::new(Person::placeholder("U-A")),
         )]);
         root.contact_view_unread = Arc::new(HashMap::from([("U-A".into(), 2)]));
-        root.profile_worlds = vec![world("R-w", None)];
+        root.profile_worlds = vec![ProfileWorldLink::from_record(world("R-w", None))];
         root.profile_worlds_for = Some("U-A".into());
         root.profile_worlds_loading = true;
         root.profile_worlds_error = Some("err".into());
@@ -11922,10 +12055,11 @@ mod lifecycle_tests {
         root.world_search = "keep-world".into();
         root.session_filters.min_active_users = 2;
         root.worlds = Arc::new(vec![world("R-1", None)]);
-        root.sessions_list = vec![session("S-1", None)];
-        root.sessions.insert("S-1".into(), session("S-1", None));
-        root.selected_world = Some(world("R-1", None));
-        root.selected_session = Some(session("S-1", None));
+        root.sessions_list = vec![Arc::new(session("S-1", None))];
+        root.sessions
+            .insert("S-1".into(), Arc::new(session("S-1", None)));
+        root.selected_world = Some(Arc::new(world("R-1", None)));
+        root.selected_session = Some(Arc::new(session("S-1", None)));
         root.world_preview_open = true;
         root.worlds_loading = true;
         root.worlds_error = Some("err".into());
@@ -12162,7 +12296,7 @@ mod lifecycle_tests {
         root.on_net(net::Event::Status(status("U-invite", "Online")));
         root.ensure_person("U-stranger");
         root.on_net(net::Event::Status(status("U-stranger", "Online")));
-        root.people.get_mut("U-friend").unwrap().presence = Some(PresenceView {
+        Arc::make_mut(root.people.get_mut("U-friend").unwrap()).presence = Some(PresenceView {
             status: OnlineStatus::Online,
             online: true,
             session_type: SessionType::Unknown,
@@ -12185,14 +12319,14 @@ mod lifecycle_tests {
         root.voice_seq = 3;
         root.voice_pending = Some(3);
         root.voice_peer = Some("U-friend".into());
-        root.threads = vec![ThreadView {
+        root.threads = vec![Arc::new(ThreadView {
             peer_id: "U-friend".into(),
             name: "Friend".into(),
             preview: "hi".into(),
             at: Utc::now(),
             unread: 1,
             pinned: false,
-        }];
+        })];
         root.store
             .as_ref()
             .unwrap()
@@ -13118,7 +13252,7 @@ mod lifecycle_tests {
         let (mut root, _runtime) = quiet_root();
         root.page = Page::Worlds;
         let url = "https://example.invalid/pano.png".to_string();
-        root.selected_world = Some(world("R-pano", Some(&url)));
+        root.selected_world = Some(Arc::new(world("R-pano", Some(&url))));
         root.panorama_url = None;
         root.asset_image_pending.clear();
         root.prepare_panorama();
@@ -13130,3 +13264,6 @@ mod lifecycle_tests {
         assert!(!root.has_asset_image(&url, AssetVariant::Contain));
     }
 }
+
+#[cfg(test)]
+mod ram_social_tests;

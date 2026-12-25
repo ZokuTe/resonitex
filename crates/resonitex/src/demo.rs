@@ -4,6 +4,7 @@
 //! here talks to the network, and the data is never written to disk.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 use resonite_api::models::{
@@ -548,9 +549,12 @@ pub fn seed(root: &mut Root) {
     });
     root.me = Some(me);
     root.me_id = me_id.to_string();
-    root.contacts = contacts;
+    root.contacts = contacts.into_iter().map(Arc::new).collect();
     root.statuses = statuses;
-    root.sessions = sessions;
+    root.sessions = sessions
+        .into_iter()
+        .map(|(id, session)| (id, Arc::new(session)))
+        .collect();
 
     // Demo profiles are local; surface the registration dates the API would
     // normally return so the details panel has something to show.
@@ -560,7 +564,7 @@ pub fn seed(root: &mut Root) {
             continue;
         };
         if let Some(person) = root.people.get_mut(spec.id) {
-            person.registered_at = Some(at.with_timezone(&Utc));
+            Arc::make_mut(person).registered_at = Some(at.with_timezone(&Utc));
         }
     }
 }
