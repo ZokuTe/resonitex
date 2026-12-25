@@ -4,7 +4,8 @@ use std::sync::Arc;
 use resonite_mod::{Mod, ModVersion, unknown_version};
 use semver::Version;
 
-use crate::mods::{HARMONY_MOD_ID, ModAction, ModsEvent, PrereqState, RML_MOD_ID, prereq_state};
+use crate::i18n::Language;
+use crate::mods::{HARMONY_MOD_ID, ModAction, ModsEvent, PrereqState, RML_MOD_ID};
 use crate::state::{
     Dialog, ModProgressView, ModSearchEntry, ModsDetailCache, ModsDetailPrepared, ModsFilter,
     ModsPathCache, ModsSnapshot, ModsViewCache, Page, Root,
@@ -13,6 +14,32 @@ use crate::state::{
 // ---------------------------------------------------------------- actions
 
 impl Root {
+    pub(crate) fn refresh_mods_prereq_summary(&mut self) {
+        if self.mods_map.is_empty() {
+            return;
+        }
+        let summary = crate::state::ModsPrereqSummary::from_map(&self.mods_map);
+        if summary != self.mods_prereq {
+            self.mods_prereq = summary;
+            self.mods_revision = self.mods_revision.wrapping_add(1);
+        }
+    }
+
+    fn apply_mods_prereq_summary(&mut self, summary: crate::state::ModsPrereqSummary) {
+        if summary != self.mods_prereq {
+            self.mods_prereq = summary;
+            self.mods_revision = self.mods_revision.wrapping_add(1);
+        }
+    }
+
+    fn drop_mods_map_state(&mut self) {
+        self.mods_map = resonite_mod::ModIndex::new();
+        self.mods_view_cache = None;
+        self.mods_detail_cache = None;
+        self.mods_path_cache = None;
+        self.mods_loaded = false;
+    }
+
     pub(crate) fn on_mods_event(&mut self, event: ModsEvent) {
         match event {
             ModsEvent::Loaded { seq, result } => {
@@ -20,18 +47,18 @@ impl Root {
                     return;
                 }
                 self.mods_loading = false;
-                if self.window_hidden || self.page != Page::Mods {
-                    self.mods_map = resonite_mod::ModIndex::new();
-                    self.mods_view_cache = None;
-                    self.mods_detail_cache = None;
-                    self.mods_path_cache = None;
-                    self.mods_loaded = false;
-                    self.mods_error = None;
-                    return;
-                }
+                let visible = !self.window_hidden && self.page == Page::Mods;
                 match result {
                     Ok(loaded) => {
+                        let summary = crate::state::ModsPrereqSummary::from_map(&loaded.mods);
+                        if !visible {
+                            self.apply_mods_prereq_summary(summary);
+                            self.drop_mods_map_state();
+                            self.mods_error = None;
+                            return;
+                        }
                         self.mods_map = loaded.mods;
+                        self.apply_mods_prereq_summary(summary);
                         self.invalidate_game_derived();
                         self.mods_revision = self.mods_revision.wrapping_add(1);
                         self.mods_error = None;
@@ -46,30 +73,41 @@ impl Root {
                             self.prefs.save();
                             self.discover_mods();
                         }
+                        self.sync_dirty_mods_folder();
                     }
                     Err(error) => {
+                        if !visible {
+                            self.drop_mods_map_state();
+                            self.mods_error = None;
+                            return;
+                        }
                         tracing::warn!(%error, "mod index request failed");
                         self.mods_error = Some(error);
                         self.mods_loaded = true;
+                        self.sync_dirty_mods_folder();
                     }
                 }
-                self.sync_dirty_mods_folder();
             }
             ModsEvent::Discovered { seq, result } => {
                 if seq != self.mods_discover_seq {
                     return;
                 }
                 self.mods_discovering = false;
-                if self.window_hidden || self.page != Page::Mods {
-                    self.mods_map = resonite_mod::ModIndex::new();
-                    self.mods_view_cache = None;
-                    self.mods_detail_cache = None;
-                    self.mods_path_cache = None;
-                    self.mods_loaded = false;
+                let visible = !self.window_hidden && self.page == Page::Mods;
+                if !visible {
+                    if let Ok(discovered) = result {
+                        let summary =
+                            crate::state::ModsPrereqSummary::from_map(&discovered.loaded.mods);
+                        self.apply_mods_prereq_summary(summary);
+                    }
+                    self.drop_mods_map_state();
                     return;
                 }
                 match result {
                     Ok(discovered) => {
+                        let summary =
+                            crate::state::ModsPrereqSummary::from_map(&discovered.loaded.mods);
+                        self.apply_mods_prereq_summary(summary);
                         let count = discovered.len().to_string();
                         self.notify_info(
                             self.l10n
@@ -100,22 +138,18 @@ impl Root {
                     return;
                 }
                 self.mods_syncing = false;
-                if self.window_hidden || self.page != Page::Mods {
-                    self.mods_map = resonite_mod::ModIndex::new();
-                    self.mods_view_cache = None;
-                    self.mods_detail_cache = None;
-                    self.mods_path_cache = None;
-                    self.mods_loaded = false;
-                    if result.is_ok() {
-                        self.mods_folder_dirty = true;
-                    } else if let Err(error) = result {
-                        tracing::warn!(%error, "mod folder sync failed");
-                    }
-                    return;
-                }
+                let visible = !self.window_hidden && self.page == Page::Mods;
                 match result {
                     Ok(loaded) => {
+                        let summary = crate::state::ModsPrereqSummary::from_map(&loaded.mods);
+                        if !visible {
+                            self.apply_mods_prereq_summary(summary);
+                            self.drop_mods_map_state();
+                            self.mods_folder_dirty = true;
+                            return;
+                        }
                         self.mods_map = loaded.mods;
+                        self.apply_mods_prereq_summary(summary);
                         self.invalidate_game_derived();
                         self.mods_revision = self.mods_revision.wrapping_add(1);
                         self.mods_loaded = true;
@@ -123,12 +157,18 @@ impl Root {
                         self.drop_stale_mod_selection();
                         self.mods
                             .watch_folder(self.mods_effective_path(), self.demo);
+                        self.sync_dirty_mods_folder();
                     }
                     Err(error) => {
                         tracing::warn!(%error, "mod folder sync failed");
+                        if !visible {
+                            self.drop_mods_map_state();
+                            self.mods_folder_dirty = true;
+                        } else {
+                            self.sync_dirty_mods_folder();
+                        }
                     }
                 }
-                self.sync_dirty_mods_folder();
             }
             ModsEvent::Progress {
                 mod_id,
@@ -158,6 +198,13 @@ impl Root {
                     .is_some_and(|progress| progress.mod_id == mod_id)
                 {
                     self.mods_progress = None;
+                }
+                if self
+                    .mods_uninstall_target
+                    .as_ref()
+                    .is_some_and(|target| target.id == mod_id)
+                {
+                    self.mods_uninstall_target = None;
                 }
                 let success = result.is_ok();
                 match &result {
@@ -222,6 +269,7 @@ impl Root {
     pub(crate) fn load_demo_mods(&mut self) {
         self.mods.watch_folder(None, true);
         self.mods_map = crate::mods::demo_mods();
+        self.mods_prereq = crate::state::ModsPrereqSummary::from_map(&self.mods_map);
         self.invalidate_game_derived();
         self.mods_revision = self.mods_revision.wrapping_add(1);
         self.mods_loaded = true;
@@ -404,6 +452,12 @@ impl Root {
         }
     }
 
+    fn begin_uninstall_mod_dialog(&mut self, mod_id: String, target: Option<Arc<Mod>>) {
+        self.mods_uninstall_target =
+            target.or_else(|| self.mods_map.get(&mod_id).cloned().map(Arc::new));
+        self.dialog = Dialog::UninstallMod { mod_id };
+    }
+
     #[allow(dead_code)]
     fn request_uninstall_mod(&mut self, mod_id: String) {
         if self.demo {
@@ -414,7 +468,7 @@ impl Root {
             self.notify_info(self.l10n.text("mods-busy"));
             return;
         }
-        self.dialog = Dialog::UninstallMod { mod_id };
+        self.begin_uninstall_mod_dialog(mod_id, None);
     }
 
     pub(crate) fn uninstall_mod(&mut self, mod_id: &str) {
@@ -423,7 +477,12 @@ impl Root {
 
     fn confirm_uninstall_mod(&mut self, mod_id: String) {
         self.dialog = Dialog::None;
-        let Some(rmod) = self.mods_map.get(&mod_id).cloned() else {
+        let captured = self
+            .mods_uninstall_target
+            .take()
+            .filter(|target| target.id == mod_id);
+        let rmod = captured.or_else(|| self.mods_map.get(&mod_id).cloned().map(Arc::new));
+        let Some(rmod) = rmod else {
             return;
         };
         let Some(base) = self.mods_effective_path().filter(|path| path.is_dir()) else {
@@ -439,7 +498,8 @@ impl Root {
         self.mods_progress = None;
         self.mods_cancelling = false;
         let manifest = self.mods_manifest_url();
-        self.mods.uninstall(Some(base), manifest, rmod);
+        self.mods
+            .uninstall(Some(base), manifest, rmod.as_ref().clone());
     }
 
     pub(crate) fn cancel_mods_operation(&mut self) {
@@ -502,10 +562,7 @@ impl Root {
                 .is_file()
         } else {
             false
-        }) || self
-            .mods_map
-            .get(RML_MOD_ID)
-            .is_some_and(|rmod| rmod.is_installed());
+        }) || self.mods_prereq.rml.installed.is_some();
         self.rml_installed_cache = Some(installed);
         installed
     }
@@ -627,70 +684,87 @@ impl Root {
         let revision = self.mods_revision;
         let filter = self.mods_filter;
         let show_deprecated = self.prefs.mods_show_deprecated;
-        let normalized_query;
-        if let Some(cache) = self.mods_view_cache.as_mut()
-            && cache.revision == revision
-            && cache.filter == filter
-            && cache.show_deprecated == show_deprecated
-            && cache.category == self.mods_category
-        {
-            if cache.raw_query == self.mods_query {
-                return;
-            }
-            normalized_query = self.mods_query.trim().to_lowercase();
-            if cache.query == normalized_query {
+        let normalized_query = self.mods_query.trim().to_lowercase();
+        let cache_matches = self.mods_view_cache.as_ref().is_some_and(|cache| {
+            cache.revision == revision
+                && cache.filter == filter
+                && cache.show_deprecated == show_deprecated
+                && cache.category == self.mods_category
+                && cache.query == normalized_query
+                && (normalized_query.is_empty() || cache.search.is_some())
+        });
+        if cache_matches {
+            if let Some(cache) = self.mods_view_cache.as_mut() {
                 cache.raw_query = self.mods_query.clone();
-                return;
             }
-        } else {
-            normalized_query = self.mods_query.trim().to_lowercase();
+            return;
         }
 
         let snapshot = match self.mods_view_cache.as_ref() {
             Some(cache) if cache.revision == revision => cache.snapshot.clone(),
             _ => Arc::new(build_mods_snapshot(&self.mods_map)),
         };
+        let search = if normalized_query.is_empty() {
+            None
+        } else if let Some(cache) = self.mods_view_cache.as_ref()
+            && cache.revision == revision
+            && cache.search.is_some()
+        {
+            cache.search.clone()
+        } else {
+            Some(Arc::new(build_mods_search(&self.mods_map)))
+        };
         let category = self.mods_category.as_deref();
         let mut filtered = Vec::new();
         let mut visible_count = 0;
         let mut installed_count = 0;
         let mut updates_count = 0;
-        for (index, rmod) in snapshot.mods.iter().enumerate() {
-            if !show_deprecated && rmod.is_deprecated() && !rmod.is_installed() {
+        for (index, row) in snapshot.rows.iter().enumerate() {
+            if !show_deprecated && row.deprecated && !row.is_installed() {
                 continue;
             }
             visible_count += 1;
-            if rmod.is_installed() {
+            if row.is_installed() {
                 installed_count += 1;
             }
-            if rmod.has_update() {
+            if row.has_update {
                 updates_count += 1;
             }
             let matches_filter = match filter {
                 ModsFilter::All => true,
-                ModsFilter::Installed => rmod.is_installed(),
-                ModsFilter::Updates => rmod.has_update(),
+                ModsFilter::Installed => row.is_installed(),
+                ModsFilter::Updates => row.has_update,
             };
             if !matches_filter {
                 continue;
             }
-            if category.is_some_and(|category| rmod.category != category) {
+            if category.is_some_and(|category| row.category != category) {
                 continue;
             }
             if !normalized_query.is_empty()
-                && !snapshot.search[index]
-                    .fields
-                    .iter()
-                    .any(|field| field.contains(normalized_query.as_str()))
+                && !search.as_ref().is_some_and(|search| {
+                    search.get(index).is_some_and(|entry| {
+                        entry
+                            .fields
+                            .iter()
+                            .any(|field| field.contains(normalized_query.as_str()))
+                    })
+                })
             {
                 continue;
             }
             filtered.push(index);
         }
-        filtered.sort_by(|&a, &b| {
-            let a = &snapshot.search[a];
-            let b = &snapshot.search[b];
-            (a.rank, a.sort_name.as_str()).cmp(&(b.rank, b.sort_name.as_str()))
+        filtered.sort_by_cached_key(|&index| {
+            let row = &snapshot.rows[index];
+            let rank = if row.has_update {
+                0
+            } else if row.is_installed() {
+                1
+            } else {
+                2
+            };
+            (rank, row.name.to_lowercase())
         });
         self.mods_view_cache = Some(ModsViewCache {
             raw_query: self.mods_query.clone(),
@@ -700,6 +774,7 @@ impl Root {
             show_deprecated,
             revision,
             snapshot,
+            search,
             filtered: Arc::new(filtered),
             visible_count,
             installed_count,
@@ -735,23 +810,18 @@ impl Root {
         })
     }
 
-    fn ensure_mods_detail(&mut self, rmod: &Mod) -> Arc<ModsDetailPrepared> {
-        let revision = self.mods_revision;
-        let language = self.l10n.language();
-        if let Some(cache) = &self.mods_detail_cache
-            && cache.revision == revision
-            && cache.selected_id == rmod.id
-            && cache.language == language
-        {
-            return cache.prepared.clone();
-        }
+    fn prepare_mods_detail(
+        rmod: &Mod,
+        language: Language,
+        l10n: &crate::i18n::Localizer,
+    ) -> ModsDetailPrepared {
         let version_choices = rmod
             .versions
             .keys()
             .rev()
             .map(|v| {
                 let label = if v == &unknown_version() {
-                    self.l10n.text("mods-unknown-version")
+                    l10n.text("mods-unknown-version")
                 } else {
                     v.to_string()
                 };
@@ -777,63 +847,106 @@ impl Root {
         if let Some(platforms) = &rmod.platforms {
             tags_platforms.extend(platforms.iter().cloned());
         }
-        let prepared = Arc::new(ModsDetailPrepared {
+        let _ = language;
+        ModsDetailPrepared {
             version_choices,
             authors,
             tags_platforms,
+        }
+    }
+
+    fn ensure_mods_detail(&mut self, rmod: &Arc<Mod>) -> Arc<ModsDetailPrepared> {
+        let revision = self.mods_revision;
+        let language = self.l10n.language();
+        let cached_rmod = self.mods_detail_cache.as_ref().and_then(|cache| {
+            (cache.revision == revision && cache.selected_id == rmod.id).then(|| cache.rmod.clone())
         });
+        if let Some(cache) = &self.mods_detail_cache
+            && cache.revision == revision
+            && cache.selected_id == rmod.id
+            && cache.language == language
+        {
+            return cache.prepared.clone();
+        }
+        let prepared = Arc::new(Self::prepare_mods_detail(rmod, language, &self.l10n));
         self.mods_detail_cache = Some(ModsDetailCache {
             revision,
             selected_id: rmod.id.clone(),
             language,
+            rmod: cached_rmod.unwrap_or_else(|| rmod.clone()),
             prepared: prepared.clone(),
         });
         prepared
     }
+
+    fn ensure_selected_mod_detail(
+        &mut self,
+        id: &str,
+    ) -> Option<(Arc<Mod>, Arc<ModsDetailPrepared>)> {
+        let revision = self.mods_revision;
+        let rmod = self
+            .mods_detail_cache
+            .as_ref()
+            .filter(|cache| cache.revision == revision && cache.selected_id == id)
+            .map(|cache| cache.rmod.clone())
+            .or_else(|| self.mods_map.get(id).cloned().map(Arc::new))?;
+        let prepared = self.ensure_mods_detail(&rmod);
+        Some((rmod, prepared))
+    }
 }
 
 fn build_mods_snapshot(mods_map: &resonite_mod::ModIndex) -> ModsSnapshot {
-    let mut mods = Vec::with_capacity(mods_map.len());
-    let mut by_id = std::collections::HashMap::with_capacity(mods_map.len());
-    let mut search = Vec::with_capacity(mods_map.len());
+    let mut rows = Vec::with_capacity(mods_map.len());
     let mut categories = Vec::with_capacity(mods_map.len());
     for rmod in mods_map.values() {
-        let index = mods.len();
-        by_id.insert(rmod.id.clone(), index);
-        let mut fields =
-            Vec::with_capacity(4 + rmod.authors.len() + rmod.tags.as_ref().map_or(0, Vec::len));
-        fields.push(rmod.id.to_lowercase());
-        fields.push(rmod.name.to_lowercase());
-        fields.push(rmod.description.to_lowercase());
-        fields.push(rmod.category.to_lowercase());
-        fields.extend(rmod.authors.iter().map(|author| author.name.to_lowercase()));
-        if let Some(tags) = &rmod.tags {
-            fields.extend(tags.iter().map(|tag| tag.to_lowercase()));
-        }
-        let sort_name = rmod.name.to_lowercase();
-        let rank = if rmod.has_update() {
-            0
-        } else if rmod.is_installed() {
-            1
-        } else {
-            2
-        };
-        search.push(ModSearchEntry {
-            fields,
-            sort_name,
-            rank,
-        });
         categories.push(rmod.category.clone());
-        mods.push(rmod.clone());
+        rows.push(crate::state::ModsRow {
+            id: rmod.id.clone(),
+            name: rmod.name.clone(),
+            description_first_line: rmod.description.lines().next().unwrap_or("").to_string(),
+            first_author: rmod
+                .authors
+                .first()
+                .map(|author| author.name.clone())
+                .unwrap_or_else(|| "?".to_string()),
+            category: rmod.category.clone(),
+            tags_preview: rmod
+                .tags
+                .as_ref()
+                .map(|tags| tags.iter().take(2).cloned().collect())
+                .unwrap_or_default(),
+            latest: rmod.latest_semver().cloned(),
+            installed: rmod.installed_version.clone(),
+            has_update: rmod.has_update(),
+            unrecognized: rmod.is_unrecognized(),
+            deprecated: rmod.is_deprecated(),
+        });
     }
     categories.sort();
     categories.dedup();
     ModsSnapshot {
-        mods,
-        by_id,
-        search,
+        rows,
         categories: Arc::new(categories),
     }
+}
+
+fn build_mods_search(mods_map: &resonite_mod::ModIndex) -> Vec<ModSearchEntry> {
+    mods_map
+        .values()
+        .map(|rmod| {
+            let mut fields =
+                Vec::with_capacity(4 + rmod.authors.len() + rmod.tags.as_ref().map_or(0, Vec::len));
+            fields.push(rmod.id.to_lowercase());
+            fields.push(rmod.name.to_lowercase());
+            fields.push(rmod.description.to_lowercase());
+            fields.push(rmod.category.to_lowercase());
+            fields.extend(rmod.authors.iter().map(|author| author.name.to_lowercase()));
+            if let Some(tags) = &rmod.tags {
+                fields.extend(tags.iter().map(|tag| tag.to_lowercase()));
+            }
+            ModSearchEntry { fields }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -874,20 +987,22 @@ use crate::ui::widgets::{icon_button, pane_frame_style, pane_style, section_labe
 
 impl Root {
     fn mods_prereq_issues(&self) -> Vec<PrereqIssue> {
-        [(RML_MOD_ID, "mods-rlm"), (HARMONY_MOD_ID, "mods-harmony")]
-            .into_iter()
-            .filter_map(|(mod_id, label_key)| {
-                let rmod = self.mods_map.get(mod_id)?;
-                let latest = rmod.latest_semver()?.clone();
-                let state = prereq_state(rmod)?;
-                Some(PrereqIssue {
-                    mod_id,
-                    label_key,
-                    state,
-                    latest,
-                })
+        [
+            (RML_MOD_ID, "mods-rlm", &self.mods_prereq.rml),
+            (HARMONY_MOD_ID, "mods-harmony", &self.mods_prereq.harmony),
+        ]
+        .into_iter()
+        .filter_map(|(mod_id, label_key, info)| {
+            let latest = info.latest.clone()?;
+            let state = info.state.clone()?;
+            Some(PrereqIssue {
+                mod_id,
+                label_key,
+                state,
+                latest,
             })
-            .collect()
+        })
+        .collect()
     }
 
     pub(crate) fn mods_prereq_alert_count(&self) -> u32 {
@@ -895,25 +1010,24 @@ impl Root {
     }
 
     pub(crate) fn render_mods(&mut self, ui: &mut Ui<'_>) {
+        if !matches!(self.dialog, Dialog::UninstallMod { .. }) {
+            self.mods_uninstall_target = None;
+        }
         let t = ui.theme();
         let (snapshot, filtered) = self.mods_view();
         let selected_index = self
             .mods_selected
             .as_ref()
-            .and_then(|id| snapshot.by_id.get(id).copied());
-        let selected = selected_index.map(|index| &snapshot.mods[index]);
-        let selected_prepared =
-            selected_index.map(|index| self.ensure_mods_detail(&snapshot.mods[index]));
+            .and_then(|id| snapshot.rows.iter().position(|row| &row.id == id));
+        let selected_detail = selected_index
+            .and_then(|index| snapshot.rows.get(index).map(|row| row.id.clone()))
+            .and_then(|id| self.ensure_selected_mod_detail(&id));
         let compact = ui.available_width() < 1000.0;
         ui.container(pane_frame_style(&t)).children(|ui| {
-            if compact && let Some(rmod) = selected {
+            if compact && let Some((rmod, prepared)) = &selected_detail {
                 ui.container(pane_style(&t).w_fill().min_w(0))
                     .children(|ui| {
-                        self.render_mod_detail(
-                            ui,
-                            rmod,
-                            selected_prepared.as_deref().expect("selected prepared"),
-                        );
+                        self.render_mod_detail(ui, rmod, prepared);
                     });
                 return;
             }
@@ -978,10 +1092,10 @@ impl Root {
                                                 .fill()
                                                 .show(|ui, index| {
                                                     let mod_index = filtered[index];
-                                                    let rmod = &snapshot.mods[mod_index];
+                                                    let row = &snapshot.rows[mod_index];
                                                     self.render_mod_row(
                                                         ui,
-                                                        rmod,
+                                                        row,
                                                         selected_index == Some(mod_index),
                                                     );
                                                 });
@@ -990,15 +1104,11 @@ impl Root {
                                 });
                         });
                 });
-            if let Some(rmod) = selected
+            if let Some((rmod, prepared)) = &selected_detail
                 && !compact
             {
                 ui.container(pane_style(&t).w(390)).children(|ui| {
-                    self.render_mod_detail(
-                        ui,
-                        rmod,
-                        selected_prepared.as_deref().expect("selected prepared"),
-                    );
+                    self.render_mod_detail(ui, rmod, prepared);
                 });
             }
         });
@@ -1275,28 +1385,21 @@ impl Root {
             });
     }
 
-    fn render_mod_row(&mut self, ui: &mut Ui<'_>, rmod: &Mod, is_selected: bool) {
-        let id = rmod.id.clone();
+    fn render_mod_row(&mut self, ui: &mut Ui<'_>, row: &crate::state::ModsRow, is_selected: bool) {
+        let id = row.id.clone();
         let busy = self.mods_operations.get(&id).copied();
         let demo = self.demo;
-        let installed = rmod.is_installed();
-        let has_update = rmod.has_update();
-        let status = mod_status_label(rmod, &self.l10n);
-        let status_color = mod_status_color(rmod);
-        let tags = rmod
-            .tags
-            .clone()
-            .unwrap_or_default()
-            .into_iter()
-            .take(2)
-            .collect::<Vec<_>>();
+        let installed = row.is_installed();
+        let has_update = row.has_update;
+        let status = mod_status_label_row(row, &self.l10n);
+        let tags = row.tags_preview.clone();
         let t = ui.theme();
         let selected_bg = t.accent.alpha(0.10);
         let hover_bg = t.muted;
-        let row = ui
+        let response = ui
             .container(Style::default().w_fill().pb(6))
             .children(|ui| {
-                let (_, row) = ui
+                let (_, row_response) = ui
                     .row()
                     .w_fill()
                     .min_h(68)
@@ -1309,37 +1412,33 @@ impl Root {
                     .children_with_response(|ui| {
                         ui.column().w_fill().gap(2).children(|ui| {
                             ui.row().gap(6).items_center().children(|ui| {
-                                ui.text(rmod.name.clone())
+                                ui.text(row.name.as_str())
                                     .font_medium()
                                     .text_size(13.0)
                                     .truncate();
-                                if rmod.is_unrecognized() {
+                                if row.unrecognized {
                                     ui.badge(status.clone()).danger();
-                                } else if rmod.has_update() {
+                                } else if row.has_update {
                                     ui.badge(status.clone()).warning();
-                                } else if rmod.is_installed() {
+                                } else if row.is_installed() {
                                     ui.badge(status.clone()).success();
                                 } else {
                                     ui.badge(status.clone());
                                 }
                             });
-                            ui.text(rmod.description.lines().next().unwrap_or("").to_string())
+                            ui.text(row.description_first_line.as_str())
                                 .text_size(12.0)
                                 .muted()
                                 .truncate();
                             ui.row().gap(4).items_center().children(|ui| {
-                                ui.text(format!(
-                                    "@{}",
-                                    rmod.authors.first().map(|a| a.name.as_str()).unwrap_or("?")
-                                ))
-                                .text_size(11.5)
-                                .muted();
-                                for tag in tags {
-                                    ui.badge(tag);
+                                ui.text(format!("@{}", row.first_author))
+                                    .text_size(11.5)
+                                    .muted();
+                                for tag in &tags {
+                                    ui.badge(tag.as_str());
                                 }
                             });
                         });
-                        let _ = status_color;
                         if let Some(action) = busy {
                             let label_key = match action {
                                 ModAction::Install => "mods-action-install",
@@ -1352,24 +1451,22 @@ impl Root {
                                 .loading(true);
                         } else if !demo {
                             if !installed {
-                                let latest = rmod.latest_semver().cloned();
                                 if ui
                                     .button(self.l10n.text("mods-install"))
                                     .small()
                                     .primary()
                                     .clicked()
                                 {
-                                    self.mods_request_install(id.clone(), latest);
+                                    self.mods_request_install(id.clone(), row.latest.clone());
                                 }
                             } else if has_update {
-                                let latest = rmod.latest_semver().cloned();
                                 if ui
                                     .button(self.l10n.text("mods-update"))
                                     .small()
                                     .primary()
                                     .clicked()
                                 {
-                                    self.mods_request_install(id.clone(), latest);
+                                    self.mods_request_install(id.clone(), row.latest.clone());
                                 }
                             }
                             if installed {
@@ -1379,19 +1476,24 @@ impl Root {
                                     .ghost()
                                     .clicked()
                                 {
-                                    self.dialog = Dialog::UninstallMod { mod_id: id.clone() };
+                                    self.begin_uninstall_mod_dialog(id.clone(), None);
                                 }
                             }
                         }
                     });
-                row
+                row_response
             });
-        if row.clicked() {
+        if response.clicked() {
             self.select_mod(id);
         }
     }
 
-    fn render_mod_detail(&mut self, ui: &mut Ui<'_>, rmod: &Mod, prepared: &ModsDetailPrepared) {
+    fn render_mod_detail(
+        &mut self,
+        ui: &mut Ui<'_>,
+        rmod: &Arc<Mod>,
+        prepared: &ModsDetailPrepared,
+    ) {
         let installed = rmod.installed_version.as_ref();
         let selected_version = rmod.selected_version(self.mods_selected_version.as_ref());
         let version_data: Option<&ModVersion> =
@@ -1486,9 +1588,10 @@ impl Root {
                                     .disabled(busy.is_some())
                                     .clicked()
                             {
-                                self.dialog = Dialog::UninstallMod {
-                                    mod_id: rmod.id.clone(),
-                                };
+                                self.begin_uninstall_mod_dialog(
+                                    rmod.id.clone(),
+                                    Some(rmod.clone()),
+                                );
                             }
                         });
                     }
@@ -1607,27 +1710,15 @@ impl Root {
     }
 }
 
-fn mod_status_label(rmod: &Mod, l10n: &crate::i18n::Localizer) -> String {
-    if rmod.is_unrecognized() {
+fn mod_status_label_row(row: &crate::state::ModsRow, l10n: &crate::i18n::Localizer) -> String {
+    if row.unrecognized {
         l10n.text("mods-unrecognized-status")
-    } else if rmod.has_update() {
+    } else if row.has_update {
         l10n.text("mods-update-available")
-    } else if rmod.is_installed() {
+    } else if row.is_installed() {
         l10n.text("mods-installed")
     } else {
         l10n.text("mods-not-installed")
-    }
-}
-
-fn mod_status_color(rmod: &Mod) -> u32 {
-    if rmod.is_unrecognized() {
-        theme::YELLOW
-    } else if rmod.has_update() {
-        theme::accent()
-    } else if rmod.is_installed() {
-        theme::GREEN
-    } else {
-        theme::TEXT_MUTED
     }
 }
 
@@ -1861,7 +1952,7 @@ mod tests {
         cache
             .filtered
             .iter()
-            .map(|&index| cache.snapshot.mods[index].id.clone())
+            .map(|&index| cache.snapshot.rows[index].id.clone())
             .collect()
     }
 
@@ -1967,13 +2058,9 @@ mod tests {
         root.l10n = Localizer::new(Language::En);
         root.mods_map = search_fixture();
         root.mods_revision = 1;
-        let (snapshot, _) = root.mods_view();
-        let alpha = snapshot
-            .mods
-            .iter()
-            .find(|rmod| rmod.id == "alpha")
-            .unwrap();
-        let prepared = root.ensure_mods_detail(alpha);
+        root.mods_view();
+        let alpha = Arc::new(root.mods_map.get("alpha").unwrap().clone());
+        let prepared = root.ensure_mods_detail(&alpha);
         assert_eq!(
             prepared
                 .version_choices
@@ -1992,44 +2079,50 @@ mod tests {
         );
 
         root.mods_selected_version = Some(v("1.0.0"));
-        let again = root.ensure_mods_detail(alpha);
+        let again = root.ensure_mods_detail(&alpha);
         assert!(Arc::ptr_eq(&prepared, &again));
         let cache = root.mods_detail_cache.as_ref().unwrap();
         assert_eq!(cache.revision, 1);
         assert_eq!(cache.selected_id, "alpha");
         assert_eq!(cache.language, Language::En);
+        assert!(Arc::ptr_eq(&cache.rmod, &alpha));
 
-        let beta = snapshot.mods.iter().find(|rmod| rmod.id == "beta").unwrap();
-        let beta_prepared = root.ensure_mods_detail(beta);
+        let beta = Arc::new(root.mods_map.get("beta").unwrap().clone());
+        let beta_prepared = root.ensure_mods_detail(&beta);
         assert!(!Arc::ptr_eq(&prepared, &beta_prepared));
         assert_eq!(root.mods_detail_cache.as_ref().unwrap().selected_id, "beta");
 
         root.mods_revision += 1;
-        let alpha_again = root.ensure_mods_detail(alpha);
+        let alpha_again = root.ensure_mods_detail(&alpha);
         assert!(!Arc::ptr_eq(&prepared, &alpha_again));
         assert_eq!(root.mods_detail_cache.as_ref().unwrap().revision, 2);
 
-        let omega = snapshot
-            .mods
-            .iter()
+        let omega_id = root
+            .mods_map
+            .values()
             .find(|rmod| rmod.is_unrecognized())
-            .unwrap();
-        let english = root.ensure_mods_detail(omega);
+            .unwrap()
+            .id
+            .clone();
+        let omega = Arc::new(root.mods_map.get(&omega_id).unwrap().clone());
+        let english = root.ensure_mods_detail(&omega);
         assert_eq!(
             english.version_choices[0].1,
             root.l10n.text("mods-unknown-version")
         );
         root.l10n = Localizer::new(Language::Ja);
-        let japanese = root.ensure_mods_detail(omega);
+        let japanese = root.ensure_mods_detail(&omega);
         assert!(!Arc::ptr_eq(&english, &japanese));
         assert_eq!(
             japanese.version_choices[0].1,
             root.l10n.text("mods-unknown-version")
         );
         assert_ne!(english.version_choices[0].1, japanese.version_choices[0].1);
-        assert_eq!(
-            root.mods_detail_cache.as_ref().unwrap().language,
-            Language::Ja
+        let cache = root.mods_detail_cache.as_ref().unwrap();
+        assert_eq!(cache.language, Language::Ja);
+        assert!(
+            Arc::ptr_eq(&cache.rmod, &omega),
+            "language rebuild reuses the cached Mod Arc"
         );
     }
 
@@ -2231,5 +2324,199 @@ mod tests {
         root.mods_path_cache = None;
         root.ensure_mods_path_cache();
         assert!(!root.mods_path_cache.as_ref().unwrap().valid);
+    }
+    #[test]
+    fn mods_lazy_search_cache_builds_only_for_non_empty_query() {
+        let (mut root, _runtime) = demo_root();
+        root.mods_map = search_fixture();
+        root.mods_revision = 4;
+        root.mods_query.clear();
+        root.ensure_mods_view();
+        let cache = root.mods_view_cache.as_ref().unwrap();
+        assert!(
+            cache.search.is_none(),
+            "empty query must not keep search entries"
+        );
+        root.mods_query = "  Light ".into();
+        root.ensure_mods_view();
+        let cache = root.mods_view_cache.as_ref().unwrap();
+        let search = cache.search.as_ref().expect("search built for query");
+        assert_eq!(search.len(), root.mods_map.len());
+        let first_search = search.clone();
+        root.mods_query = "beam".into();
+        root.ensure_mods_view();
+        let cache = root.mods_view_cache.as_ref().unwrap();
+        assert!(
+            Arc::ptr_eq(&first_search, cache.search.as_ref().unwrap()),
+            "a different query reuses the per-revision search entries"
+        );
+        root.mods_query = "   ".into();
+        root.ensure_mods_view();
+        assert!(
+            root.mods_view_cache.as_ref().unwrap().search.is_none(),
+            "clearing the query drops the search cache"
+        );
+    }
+
+    #[test]
+    fn mods_snapshot_rows_are_lean_and_match_the_oracle() {
+        let (mut root, _runtime) = demo_root();
+        let mut map = search_fixture();
+        map.insert(
+            "multiline".into(),
+            Mod {
+                id: "multiline".into(),
+                name: "Multiline".into(),
+                description: "First line\nSecond line".into(),
+                category: "Tools".into(),
+                authors: vec![author("Zed", None), author("Second", None)],
+                tags: Some(vec!["one".into(), "two".into(), "three".into()]),
+                versions: versions(&["1.0.0", "2.0.0"]),
+                installed_version: Some(v("1.0.0")),
+                ..Default::default()
+            },
+        );
+        root.mods_map = map;
+        root.mods_revision = 9;
+        root.ensure_mods_view();
+        let cache = root.mods_view_cache.as_ref().unwrap();
+        assert_eq!(cache.snapshot.rows.len(), root.mods_map.len());
+        for row in &cache.snapshot.rows {
+            let oracle = root.mods_map.get(&row.id).expect("oracle mod");
+            assert_eq!(row.name, oracle.name);
+            assert_eq!(
+                row.description_first_line,
+                oracle.description.lines().next().unwrap_or("")
+            );
+            assert_eq!(
+                row.first_author,
+                oracle
+                    .authors
+                    .first()
+                    .map(|a| a.name.as_str())
+                    .unwrap_or("?")
+            );
+            assert_eq!(row.category, oracle.category);
+            let tags: Vec<String> = oracle
+                .tags
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .take(2)
+                .collect();
+            assert_eq!(row.tags_preview, tags);
+            assert_eq!(row.latest, oracle.latest_semver().cloned());
+            assert_eq!(row.installed, oracle.installed_version.clone());
+            assert_eq!(row.has_update, oracle.has_update());
+            assert_eq!(row.unrecognized, oracle.is_unrecognized());
+            assert_eq!(row.deprecated, oracle.is_deprecated());
+        }
+        let multiline = cache
+            .snapshot
+            .rows
+            .iter()
+            .find(|row| row.id == "multiline")
+            .unwrap();
+        assert_eq!(multiline.description_first_line, "First line");
+        assert_eq!(multiline.first_author, "Zed");
+        assert_eq!(multiline.tags_preview, ["one", "two"]);
+    }
+
+    #[test]
+    fn leaving_mods_clears_map_but_keeps_prereq_badge_and_rml_state() {
+        let (mut root, _runtime) = demo_root();
+        root.page = Page::Mods;
+        root.load_demo_mods();
+        assert!(root.mods_map.len() > 1);
+        let alerts = root.mods_prereq_alert_count();
+        assert_eq!(alerts, 1, "demo Harmony has an update available");
+        root.rml_installed_cache = None;
+        root.prefs.mods_path = None;
+        root.game.game_dir = None;
+        assert!(root.rml_installed());
+
+        root.set_page(Page::Settings);
+        assert!(root.mods_map.is_empty());
+        assert!(root.mods_view_cache.is_none());
+        assert!(root.mods_detail_cache.is_none());
+        assert!(root.mods_path_cache.is_none());
+        assert!(!root.mods_loaded);
+        assert!(!root.mods_loading);
+        assert_eq!(root.mods_prereq_alert_count(), alerts);
+        assert_eq!(
+            root.mods_prereq.harmony.state,
+            Some(PrereqState::Outdated {
+                installed: v("2.4.3"),
+                latest: v("3.0.0-rc.9"),
+            })
+        );
+        assert!(root.mods_prereq.rml.installed.is_some());
+        root.rml_installed_cache = None;
+        assert!(
+            root.rml_installed(),
+            "RML installed state must survive dropping the mod map"
+        );
+
+        root.set_page(Page::Mods);
+        assert!(!root.mods_map.is_empty());
+        assert!(root.mods_loaded);
+        assert_eq!(root.mods_prereq_alert_count(), alerts);
+    }
+
+    #[test]
+    fn off_page_loaded_event_updates_summary_and_drops_map() {
+        let (mut root, _runtime) = demo_root();
+        root.page = Page::Chats;
+        let mut map = ModIndex::new();
+        map.insert(
+            RML_MOD_ID.into(),
+            Mod {
+                id: RML_MOD_ID.into(),
+                name: "RML".into(),
+                versions: versions(&["1.0.0", "2.0.0"]),
+                installed_version: Some(v("1.0.0")),
+                ..Default::default()
+            },
+        );
+        root.mods_loading = true;
+        root.mods_seq = 12;
+        root.on_mods_event(ModsEvent::Loaded {
+            seq: 12,
+            result: Ok(resonite_mod::LoadedMods { mods: map }),
+        });
+        assert!(!root.mods_loading);
+        assert!(root.mods_map.is_empty());
+        assert!(!root.mods_loaded);
+        assert!(root.mods_view_cache.is_none());
+        assert_eq!(root.mods_prereq_alert_count(), 1);
+        assert_eq!(root.mods_prereq.rml.latest, Some(v("2.0.0")));
+        assert_eq!(root.mods_prereq.rml.installed, Some(v("1.0.0")));
+    }
+
+    #[test]
+    fn uninstall_dialog_survives_clearing_the_mod_map() {
+        let (mut root, _runtime) = demo_root();
+        root.demo = false;
+        let dir = temp_mods_dir("uninstall-dialog");
+        root.prefs.mods_path = Some(dir.display().to_string());
+        let rmod = batch_mod("dialog-mod");
+        let id = rmod.id.clone();
+        let mut map = ModIndex::new();
+        map.insert(id.clone(), rmod.clone());
+        root.mods_map = map;
+        root.mods_revision = root.mods_revision.wrapping_add(1);
+        root.begin_uninstall_mod_dialog(id.clone(), Some(Arc::new(rmod)));
+        assert!(matches!(root.dialog, Dialog::UninstallMod { .. }));
+        root.clear_mods_caches();
+        assert!(root.mods_map.is_empty());
+        assert!(root.mods_uninstall_target.is_some());
+        root.uninstall_mod(&id);
+        assert!(matches!(root.dialog, Dialog::None));
+        assert!(root.mods_uninstall_target.is_none());
+        assert_eq!(
+            root.mods_operations.get(&id).copied(),
+            Some(ModAction::Uninstall)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

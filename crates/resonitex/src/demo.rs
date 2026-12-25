@@ -539,7 +539,7 @@ pub fn seed(root: &mut Root) {
     );
 
     root.inventory_path = "Inventory".into();
-    root.inventory_records = inventory;
+    root.inventory_records = std::sync::Arc::new(inventory);
     root.inventory_revision = root.inventory_revision.wrapping_add(1);
     root.inventory_selected = Some("R-demo-nox".into());
     root.inventory_storage = Some(resonite_api::models::StorageQuota {

@@ -1,14 +1,16 @@
-use std::cell::RefCell;
 use std::sync::Arc;
 
 use cpui::{Style, Ui};
 use resonite_api::http::OnlineStats;
-use resonite_api::status::{StatusFeed, StatusIncident, SteamNewsItem};
+use resonite_api::status::StatusIncident;
 
 use crate::format;
-use crate::i18n::{Language, Localizer};
+use crate::i18n::Localizer;
 use crate::net::ServerStatusData;
-use crate::state::Root;
+use crate::state::{
+    Root, STATUS_INCIDENT_LIMIT, STATUS_NEWS_LIMIT, StatusViewHandle, status_view_cache_lookup,
+    status_view_cache_store,
+};
 use crate::theme;
 use crate::ui::rtf::plain_text;
 use crate::ui::widgets::{icon_button, pane_style, section_label};
@@ -123,7 +125,7 @@ impl StatusView {
             } else {
                 feed.incident_history.iter().collect()
             };
-            selected.truncate(12);
+            selected.truncate(STATUS_INCIDENT_LIMIT);
             incidents = selected
                 .into_iter()
                 .map(|incident| {
@@ -163,7 +165,7 @@ impl StatusView {
         let news = data
             .news
             .iter()
-            .take(8)
+            .take(STATUS_NEWS_LIMIT)
             .map(|item| {
                 let title = plain_text(&item.title);
                 let date = item
@@ -221,29 +223,15 @@ impl StatusView {
     }
 }
 
-thread_local! {
-    static STATUS_VIEW_CACHE: RefCell<Option<(Arc<ServerStatusData>, Language, Arc<StatusView>)>> =
-        RefCell::new(None);
-}
-
 fn status_view_for(data: &Arc<ServerStatusData>, l10n: &Localizer) -> Arc<StatusView> {
     let language = l10n.language();
-    let cached = STATUS_VIEW_CACHE.with(|cache| {
-        let guard = cache.borrow();
-        guard
-            .as_ref()
-            .and_then(|(cached_data, cached_language, view)| {
-                (Arc::ptr_eq(cached_data, data) && *cached_language == language)
-                    .then(|| view.clone())
-            })
-    });
-    if let Some(view) = cached {
+    if let Some(view) = status_view_cache_lookup(data, language)
+        && let Some(view) = view.downcast::<StatusView>()
+    {
         return view;
     }
     let view = Arc::new(StatusView::build(data, l10n));
-    STATUS_VIEW_CACHE.with(|cache| {
-        *cache.borrow_mut() = Some((data.clone(), language, view.clone()));
-    });
+    status_view_cache_store(data, language, StatusViewHandle::new(view.clone()));
     view
 }
 
@@ -780,8 +768,12 @@ fn clean_external(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::Language;
+    use crate::state::clear_status_view_cache;
     use chrono::Utc;
-    use resonite_api::status::{Heartbeat, StatusGroup, StatusMonitor, StatusPage, SteamNewsItem};
+    use resonite_api::status::{
+        Heartbeat, StatusFeed, StatusGroup, StatusMonitor, StatusPage, SteamNewsItem,
+    };
 
     fn incident(id: u64, title: &str, content: &str) -> StatusIncident {
         StatusIncident {
@@ -1002,6 +994,33 @@ mod tests {
             let view = status_view_for(&Arc::new(data), &l10n);
             assert_eq!(view.overall, *expected);
         }
+    }
+
+    #[test]
+    fn view_cache_holds_only_a_weak_reference_and_clears_on_demand() {
+        let payload = Arc::new(data(None, vec![news("Title", "Body")]));
+        let en = localized(Language::En);
+        let first = status_view_for(&payload, &en);
+        assert_eq!(
+            Arc::strong_count(&payload),
+            1,
+            "view cache must not retain the status payload"
+        );
+        let second = status_view_for(&payload, &en);
+        assert!(Arc::ptr_eq(&first, &second));
+        clear_status_view_cache();
+        let rebuilt = status_view_for(&payload, &en);
+        assert!(!Arc::ptr_eq(&first, &rebuilt));
+        let dropped = Arc::new(data(None, Vec::new()));
+        let dropped_view = status_view_for(&dropped, &en);
+        let weak = Arc::downgrade(&dropped);
+        drop(dropped);
+        assert!(weak.upgrade().is_none());
+        clear_status_view_cache();
+        assert_eq!(Arc::strong_count(&dropped_view), 1);
+        let replacement = Arc::new(data(None, Vec::new()));
+        let replacement_view = status_view_for(&replacement, &en);
+        assert!(!Arc::ptr_eq(&dropped_view, &replacement_view));
     }
 
     #[test]
