@@ -318,10 +318,11 @@ impl Net {
         runtime: &tokio::runtime::Handle,
         uid: String,
         events: UnboundedSender<Event>,
-    ) -> Self {
+    ) -> Result<Self, ApiError> {
+        let actor = Actor::new(uid, events)?;
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         runtime.spawn(async move {
-            Actor::new(uid, events).run(rx).await;
+            actor.run(rx).await;
         });
         let heartbeat_tx = tx.clone();
         runtime.spawn(async move {
@@ -345,7 +346,7 @@ impl Net {
                 }
             }
         });
-        Self { tx }
+        Ok(Self { tx })
     }
 
     pub fn send(&self, command: Command) {
@@ -372,9 +373,9 @@ struct Actor {
 }
 
 impl Actor {
-    fn new(uid: String, events: UnboundedSender<Event>) -> Self {
-        Self {
-            client: Client::new(uid.clone()),
+    fn new(uid: String, events: UnboundedSender<Event>) -> Result<Self, ApiError> {
+        Ok(Self {
+            client: Client::new(uid.clone())?,
             uid,
             events,
             auth: None,
@@ -389,7 +390,7 @@ impl Actor {
             online_status: OnlineStatus::Online,
             status_session_id: uuid::Uuid::new_v4().to_string(),
             status_hash_salt: uuid::Uuid::new_v4().to_string(),
-        }
+        })
     }
 
     fn online_is_invisible(&self) -> bool {

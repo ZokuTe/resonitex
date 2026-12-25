@@ -6390,7 +6390,7 @@ mod panorama_state_tests {
         let handle = runtime.handle().clone();
         let (raw_tx, raw_rx) = async_channel::unbounded::<UiEvent>();
         let (net_tx, _net_rx) = tokio::sync::mpsc::unbounded_channel();
-        let net = Net::spawn(&handle, "U-test".into(), net_tx);
+        let net = Net::spawn(&handle, "U-test".into(), net_tx).expect("net");
         let mods = ModsHandle::new(handle.clone(), raw_tx.clone(), true);
         let backend = Backend {
             runtime: handle,
@@ -6493,7 +6493,7 @@ mod inventory_navigation_tests {
         let handle = runtime.handle().clone();
         let (raw_tx, raw_rx) = async_channel::unbounded::<UiEvent>();
         let (net_tx, _net_rx) = tokio::sync::mpsc::unbounded_channel();
-        let net = Net::spawn(&handle, "U-test".into(), net_tx);
+        let net = Net::spawn(&handle, "U-test".into(), net_tx).expect("net");
         let mods = ModsHandle::new(handle.clone(), raw_tx.clone(), true);
         let backend = Backend {
             runtime: handle,
@@ -6665,7 +6665,7 @@ mod cpui_harness_tests {
         let handle = runtime.handle().clone();
         let (raw_tx, raw_rx) = async_channel::unbounded::<UiEvent>();
         let (net_tx, _net_rx) = tokio::sync::mpsc::unbounded_channel();
-        let net = Net::spawn(&handle, "U-test".into(), net_tx);
+        let net = Net::spawn(&handle, "U-test".into(), net_tx).expect("net");
         let mods = ModsHandle::new(handle.clone(), raw_tx.clone(), true);
         let backend = Backend {
             runtime: handle,
