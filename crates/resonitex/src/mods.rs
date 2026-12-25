@@ -145,8 +145,11 @@ impl ModsHandle {
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let result = async {
-                let mut manager = manager.lock().await;
-                configure(&mut manager, base_dest, manifest_url)?;
+                let manager = {
+                    let mut guard = manager.lock().await;
+                    configure(&mut guard, base_dest, manifest_url)?;
+                    guard.clone()
+                };
                 manager
                     .load_all(bypass_cache)
                     .await
@@ -164,8 +167,11 @@ impl ModsHandle {
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let result = async {
-                let mut manager = manager.lock().await;
-                configure(&mut manager, base_dest, manifest_url)?;
+                let manager = {
+                    let mut guard = manager.lock().await;
+                    configure(&mut guard, base_dest, manifest_url)?;
+                    guard.clone()
+                };
                 manager.discover().await.map_err(|error| error.to_string())
             }
             .await;
@@ -180,8 +186,11 @@ impl ModsHandle {
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let result = async {
-                let mut manager = manager.lock().await;
-                configure(&mut manager, base_dest, manifest_url)?;
+                let manager = {
+                    let mut guard = manager.lock().await;
+                    configure(&mut guard, base_dest, manifest_url)?;
+                    guard.clone()
+                };
                 manager.sync().await.map_err(|error| error.to_string())
             }
             .await;
@@ -225,31 +234,30 @@ impl ModsHandle {
         let pending = Arc::new(AtomicBool::new(false));
         let pending_cb = pending.clone();
         let base_cb = base.clone();
-        let handler = move |result: notify::Result<notify::Event>| {
-            let Ok(event) = result else {
-                return;
+        let handler =
+            move |result: notify::Result<notify::Event>| {
+                let Ok(event) = result else {
+                    return;
+                };
+                if matches!(event.kind, EventKind::Access(_)) {
+                    return;
+                }
+                if !event.paths.iter().any(|path| {
+                    !is_ignored_mod_watch_path(path) && is_mod_watch_path(path, &base_cb)
+                }) {
+                    return;
+                }
+                if pending_cb.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let tx = tx.clone();
+                let pending = pending_cb.clone();
+                runtime.spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    pending.store(false, Ordering::SeqCst);
+                    let _ = tx.send(UiEvent::Mods(ModsEvent::FolderChanged)).await;
+                });
             };
-            if matches!(event.kind, EventKind::Access(_)) {
-                return;
-            }
-            if !event
-                .paths
-                .iter()
-                .any(|path| is_mod_watch_path(path, &base_cb))
-            {
-                return;
-            }
-            if pending_cb.swap(true, Ordering::SeqCst) {
-                return;
-            }
-            let tx = tx.clone();
-            let pending = pending_cb.clone();
-            runtime.spawn(async move {
-                tokio::time::sleep(Duration::from_millis(450)).await;
-                pending.store(false, Ordering::SeqCst);
-                let _ = tx.send(UiEvent::Mods(ModsEvent::FolderChanged)).await;
-            });
-        };
         let mut watcher = match notify::recommended_watcher(handler) {
             Ok(watcher) => watcher,
             Err(error) => {
@@ -331,8 +339,11 @@ impl ModsHandle {
                 }));
             };
             let result = async {
-                let mut manager = manager.lock().await;
-                configure(&mut manager, base_dest, manifest_url)?;
+                let manager = {
+                    let mut guard = manager.lock().await;
+                    configure(&mut guard, base_dest, manifest_url)?;
+                    guard.clone()
+                };
                 match action {
                     ModAction::Install => {
                         manager
@@ -368,8 +379,11 @@ impl ModsHandle {
         let name = rmod.name.clone();
         self.runtime.spawn(async move {
             let result = async {
-                let mut manager = manager.lock().await;
-                configure(&mut manager, base_dest, manifest_url)?;
+                let manager = {
+                    let mut guard = manager.lock().await;
+                    configure(&mut guard, base_dest, manifest_url)?;
+                    guard.clone()
+                };
                 manager
                     .uninstall(&rmod)
                     .await
@@ -387,6 +401,13 @@ impl ModsHandle {
                 .await;
         });
     }
+}
+
+fn is_ignored_mod_watch_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    name.starts_with(".resonitex-tmp-") || name.ends_with(".new") || name.ends_with(".old")
 }
 
 fn is_mod_watch_path(path: &Path, base: &Path) -> bool {
@@ -670,6 +691,20 @@ mod tests {
         assert!(mods.values().any(|rmod| rmod.has_update()));
         assert!(mods.values().any(|rmod| rmod.is_unrecognized()));
         assert!(mods.contains_key(RML_MOD_ID));
+    }
+
+    #[test]
+    fn temporary_staging_and_backup_paths_are_ignored_by_watcher() {
+        let base = Path::new("/tmp/resonite");
+        let staging = base.join("rml_mods/.resonitex-tmp-123-0");
+        let new = base.join("rml_mods/Foo.dll.new");
+        let old = base.join("rml_mods/Foo.dll.old");
+        let real = base.join("rml_mods/Foo.dll");
+        assert!(is_ignored_mod_watch_path(&staging));
+        assert!(is_ignored_mod_watch_path(&new));
+        assert!(is_ignored_mod_watch_path(&old));
+        assert!(!is_ignored_mod_watch_path(&real));
+        assert!(is_mod_watch_path(&real, base));
     }
 
     fn prereq_mod(installed: Option<&str>, latest: &str) -> Mod {

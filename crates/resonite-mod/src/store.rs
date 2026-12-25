@@ -93,20 +93,21 @@ impl ModStore {
 
     /// Store an installed mod. Callers must set `installed_version`.
     pub fn save(&self, rmod: &Mod) -> Result<()> {
-        let Some(installed_version) = rmod.installed_version.as_ref() else {
-            return Err(Error::NotInstalled(rmod.id.clone()));
-        };
-        let data = serde_json::to_string(rmod)?;
         let conn = self.lock();
-        conn.execute(
-            "INSERT INTO installed_mods (id, name, installed_version, data)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(id) DO UPDATE SET
-               name = excluded.name,
-               installed_version = excluded.installed_version,
-               data = excluded.data",
-            params![rmod.id, rmod.name, installed_version.to_string(), data],
-        )?;
+        upsert_mod(&conn, rmod)
+    }
+
+    /// Apply a batch of upserts and deletes in one transaction.
+    pub fn apply_changes(&self, upserts: &[Mod], deletes: &[String]) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        for rmod in upserts {
+            upsert_mod(&tx, rmod)?;
+        }
+        for id in deletes {
+            tx.execute("DELETE FROM installed_mods WHERE id = ?1", params![id])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -115,6 +116,28 @@ impl ModStore {
             .execute("DELETE FROM installed_mods WHERE id = ?1", params![id])?;
         Ok(())
     }
+
+    #[cfg(test)]
+    pub(crate) fn total_changes(&self) -> u64 {
+        self.lock().total_changes()
+    }
+}
+
+fn upsert_mod(conn: &Connection, rmod: &Mod) -> Result<()> {
+    let Some(installed_version) = rmod.installed_version.as_ref() else {
+        return Err(Error::NotInstalled(rmod.id.clone()));
+    };
+    let data = serde_json::to_string(rmod)?;
+    conn.execute(
+        "INSERT INTO installed_mods (id, name, installed_version, data)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           installed_version = excluded.installed_version,
+           data = excluded.data",
+        params![rmod.id, rmod.name, installed_version.to_string(), data],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -160,5 +183,39 @@ mod tests {
             ..Default::default()
         };
         assert!(store.save(&rmod).is_err());
+    }
+
+    #[test]
+    fn apply_changes_commits_upserts_and_deletes_together() {
+        let store = ModStore::open_in_memory().unwrap();
+        let removed = installed_mod();
+        store.save(&removed).unwrap();
+        let mut upserted = installed_mod();
+        upserted.id = "com.example.second".into();
+        upserted.name = "Second".into();
+        store
+            .apply_changes(&[upserted.clone()], &[removed.id.clone()])
+            .unwrap();
+        assert!(store.get(&removed.id).unwrap().is_none());
+        let loaded = store.get(&upserted.id).unwrap().unwrap();
+        assert_eq!(loaded.name, "Second");
+    }
+
+    #[test]
+    fn apply_changes_rolls_back_when_an_item_is_invalid() {
+        let store = ModStore::open_in_memory().unwrap();
+        let existing = installed_mod();
+        store.save(&existing).unwrap();
+        let mut valid = installed_mod();
+        valid.name = "Changed".into();
+        let invalid = Mod {
+            id: "com.example.invalid".into(),
+            name: "Invalid".into(),
+            ..Default::default()
+        };
+        let error = store.apply_changes(&[valid, invalid], &[existing.id.clone()]);
+        assert!(error.is_err());
+        let loaded = store.get(&existing.id).unwrap().unwrap();
+        assert_eq!(loaded.name, "Example");
     }
 }

@@ -35,7 +35,7 @@ pub fn unrecognized_id(install_location: &str, filename: &str) -> String {
     format!("{UNRECOGNIZED_GROUP}.{slug}.{}", &hash[..8])
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Mod {
     pub id: String,
@@ -134,7 +134,7 @@ impl fmt::Display for Mod {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ModAuthor {
     pub name: String,
@@ -152,7 +152,7 @@ impl ModAuthor {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ModVersion {
     pub semver: Version,
@@ -204,7 +204,7 @@ impl ModVersion {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ModArtifact {
     pub url: String,
@@ -255,10 +255,14 @@ impl ModArtifact {
 
     pub fn usable_filename(&self) -> Result<String> {
         if let Some(filename) = self.filename.as_ref().filter(|name| !name.is_empty()) {
+            crate::paths::validate_filename(filename)?;
             return Ok(filename.clone());
         }
-        self.inferred_filename()
-            .ok_or_else(|| Error::Path(format!("unable to infer filename from url: {}", self.url)))
+        let inferred = self.inferred_filename().ok_or_else(|| {
+            Error::Path(format!("unable to infer filename from url: {}", self.url))
+        })?;
+        crate::paths::validate_filename(&inferred)?;
+        Ok(inferred)
     }
 
     pub fn dest_within(&self, base_path: impl AsRef<Path>) -> Result<PathBuf> {
@@ -359,5 +363,38 @@ mod tests {
                 .unwrap()
                 .ends_with("Foo.dll.disabled")
         );
+    }
+
+    #[test]
+    fn usable_filename_rejects_traversal_while_display_name_never_fails() {
+        for filename in ["../Mod.dll", "sub/Mod.dll", "sub\\Mod.dll", ".", ".."] {
+            let artifact = ModArtifact {
+                filename: Some(filename.to_owned()),
+                ..artifact()
+            };
+            assert!(artifact.usable_filename().is_err(), "{filename:?}");
+            assert!(artifact.dest_within("/tmp/resonite").is_err());
+            assert_eq!(artifact.display_name(), filename);
+        }
+        let inferred = ModArtifact {
+            url: "https://example.com/".into(),
+            filename: None,
+            ..artifact()
+        };
+        assert!(inferred.usable_filename().is_err());
+        assert_eq!(inferred.display_name(), "https://example.com/");
+    }
+
+    #[test]
+    fn models_compare_by_value() {
+        let a = ModArtifact {
+            filename: Some("Mod.dll".into()),
+            ..artifact()
+        };
+        let b = a.clone();
+        assert_eq!(a, b);
+        let mut c = a.clone();
+        c.sha256 = "different".into();
+        assert_ne!(a, c);
     }
 }

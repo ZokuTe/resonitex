@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use semver::Version;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::error::{Error, Result};
@@ -11,6 +12,17 @@ use crate::models::{Mod, ModArtifact, ModAuthor, ModIndex, ModVersion};
 
 pub const MANIFEST_URL: &str = "https://raw.githubusercontent.com/resonite-modding-group/resonite-mod-manifest/main/manifest.json";
 pub const DEFAULT_STALE_AFTER: Duration = Duration::from_secs(60 * 60 * 6);
+pub const MANIFEST_TIMEOUT: Duration = Duration::from_secs(60);
+const CACHE_SCHEMA_VERSION: u32 = 1;
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CacheEnvelope {
+    schema_version: u32,
+    url: String,
+    manifest: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct ManifestConfig {
@@ -78,14 +90,24 @@ impl ManifestClient {
     /// failure is logged but does not discard a valid response.
     pub async fn download(&self) -> Result<String> {
         info!(url = %self.config.url, "downloading mod manifest");
-        let response = self.http.get(&self.config.url).send().await?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(Error::Http(status));
-        }
-        let json = response.text().await?;
+        let json = tokio::time::timeout(MANIFEST_TIMEOUT, async {
+            let response = self.http.get(&self.config.url).send().await?;
+            let status = response.status();
+            if !status.is_success() {
+                return Err(Error::Http(status));
+            }
+            Ok::<String, Error>(response.text().await?)
+        })
+        .await
+        .map_err(|_| {
+            Error::Timeout(format!(
+                "manifest download from {} timed out after {}s",
+                self.config.url,
+                MANIFEST_TIMEOUT.as_secs()
+            ))
+        })??;
         if let Some(cache) = self.config.cache_path.as_ref()
-            && let Err(error) = write_cache(cache, &json).await
+            && let Err(error) = write_cache(cache, &self.config.url, &json).await
         {
             warn!(path = %cache.display(), %error, "unable to write manifest cache");
         }
@@ -93,18 +115,59 @@ impl ManifestClient {
     }
 
     /// Read a fresh cache, otherwise download. On a stale cache, a failed
-    /// download falls back to the cached copy.
+    /// download falls back to the cached copy only when its URL matches.
     pub async fn retrieve(&self) -> Result<String> {
         let Some(cache) = self.config.cache_path.as_ref() else {
             return self.download().await;
         };
         let meta = match tokio::fs::metadata(cache).await {
             Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return self.download().await;
+            }
             Err(error) => {
                 warn!(path = %cache.display(), %error, "manifest cache unavailable; downloading");
                 return self.download().await;
             }
         };
+        let raw = match tokio::fs::read_to_string(cache).await {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return self.download().await;
+            }
+            Err(error) => {
+                warn!(path = %cache.display(), %error, "unable to read manifest cache; downloading");
+                return self.download().await;
+            }
+        };
+        let envelope: CacheEnvelope = match serde_json::from_str(&raw) {
+            Ok(envelope) => envelope,
+            Err(error) => {
+                warn!(
+                    path = %cache.display(),
+                    %error,
+                    "manifest cache format unrecognized; downloading"
+                );
+                return self.download().await;
+            }
+        };
+        if envelope.schema_version != CACHE_SCHEMA_VERSION {
+            warn!(
+                path = %cache.display(),
+                schema = envelope.schema_version,
+                "manifest cache schema unsupported; downloading"
+            );
+            return self.download().await;
+        }
+        if envelope.url != self.config.url {
+            warn!(
+                path = %cache.display(),
+                cached_url = %envelope.url,
+                requested_url = %self.config.url,
+                "manifest cache URL mismatch; downloading"
+            );
+            return self.download().await;
+        }
         if let Some(stale_after) = self.config.cache_stale_after {
             let stale = meta
                 .modified()
@@ -115,17 +178,14 @@ impl ManifestClient {
                 info!("manifest cache is stale; refreshing");
                 match self.download().await {
                     Ok(json) => return Ok(json),
-                    Err(error) => warn!(%error, "manifest refresh failed; using stale cache"),
+                    Err(error) => {
+                        warn!(%error, "manifest refresh failed; using matching stale cache");
+                        return Ok(envelope.manifest);
+                    }
                 }
             }
         }
-        match tokio::fs::read_to_string(cache).await {
-            Ok(json) => Ok(json),
-            Err(error) => {
-                warn!(path = %cache.display(), %error, "unable to read manifest cache; downloading");
-                self.download().await
-            }
-        }
+        Ok(envelope.manifest)
     }
 
     pub fn parse(&self, json: &str) -> Result<ManifestData> {
@@ -133,14 +193,30 @@ impl ManifestClient {
     }
 }
 
-async fn write_cache(path: &std::path::Path, json: &str) -> std::io::Result<()> {
+async fn write_cache(path: &Path, url: &str, json: &str) -> std::io::Result<()> {
+    let envelope = serde_json::to_vec(&CacheEnvelope {
+        schema_version: CACHE_SCHEMA_VERSION,
+        url: url.to_owned(),
+        manifest: json.to_owned(),
+    })
+    .map_err(std::io::Error::other)?;
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "manifest cache path has no filename",
+        )
+    })?;
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    tokio::fs::write(&tmp, json.as_bytes()).await?;
+    let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = file_name.to_os_string();
+    tmp_name.push(format!(".tmp.{}.{}", std::process::id(), seq));
+    let tmp = path.with_file_name(tmp_name);
+    if let Err(error) = tokio::fs::write(&tmp, &envelope).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(error);
+    }
     if let Err(error) = tokio::fs::rename(&tmp, path).await {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(error);
@@ -327,23 +403,159 @@ mod tests {
       }
     }"#;
 
-    #[test]
-    fn fresh_cache_is_used_without_network() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    static NEXT_CACHE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn temp_cache(name: &str) -> PathBuf {
+        let id = NEXT_CACHE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "resonite-mod-manifest-cache-{}.json",
+            "resonite-mod-manifest-cache-{}-{name}-{id}.json",
             std::process::id()
         ));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    fn write_envelope(path: &Path, url: &str, manifest: &str) {
+        let envelope = CacheEnvelope {
+            schema_version: CACHE_SCHEMA_VERSION,
+            url: url.to_owned(),
+            manifest: manifest.to_owned(),
+        };
+        std::fs::write(path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+    }
+
+    fn serve_manifest_once(body: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = body.as_bytes().to_vec();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&body);
+        });
+        format!("http://{addr}/manifest.json")
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn fresh_cache_is_used_without_network() {
+        let path = temp_cache("fresh");
+        let url = "http://127.0.0.1:1/manifest.json";
+        write_envelope(&path, url, SAMPLE);
+        let config = ManifestConfig::default().with_url(url).with_cache(&path);
+        let client = ManifestClient::new(config, reqwest::Client::new());
+        let json = runtime().block_on(client.retrieve()).unwrap();
+        assert_eq!(json, SAMPLE);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn fresh_cache_with_mismatched_url_downloads_and_errors_when_unreachable() {
+        let path = temp_cache("mismatch");
+        write_envelope(&path, "https://example.com/other.json", SAMPLE);
+        let config = ManifestConfig::default()
+            .with_url("http://127.0.0.1:1/manifest.json")
+            .with_cache(&path)
+            .with_stale_after(Duration::from_secs(3600));
+        let client = ManifestClient::new(config, reqwest::Client::new());
+        assert!(runtime().block_on(client.retrieve()).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn stale_cache_with_matching_url_falls_back_when_refresh_fails() {
+        let path = temp_cache("stale");
+        let url = "http://127.0.0.1:1/manifest.json";
+        write_envelope(&path, url, SAMPLE);
+        std::thread::sleep(Duration::from_millis(10));
+        let config = ManifestConfig::default()
+            .with_url(url)
+            .with_cache(&path)
+            .with_stale_after(Duration::ZERO);
+        let client = ManifestClient::new(config, reqwest::Client::new());
+        let json = runtime().block_on(client.retrieve()).unwrap();
+        assert_eq!(json, SAMPLE);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn stale_cache_with_mismatched_url_does_not_fall_back() {
+        let path = temp_cache("stale-mismatch");
+        write_envelope(&path, "https://example.com/other.json", SAMPLE);
+        std::thread::sleep(Duration::from_millis(10));
+        let config = ManifestConfig::default()
+            .with_url("http://127.0.0.1:1/manifest.json")
+            .with_cache(&path)
+            .with_stale_after(Duration::ZERO);
+        let client = ManifestClient::new(config, reqwest::Client::new());
+        assert!(runtime().block_on(client.retrieve()).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn legacy_raw_cache_is_ignored() {
+        let path = temp_cache("legacy");
         std::fs::write(&path, SAMPLE).unwrap();
         let config = ManifestConfig::default()
             .with_url("http://127.0.0.1:1/manifest.json")
+            .with_cache(&path)
+            .with_stale_after(Duration::from_secs(3600));
+        let client = ManifestClient::new(config, reqwest::Client::new());
+        assert!(runtime().block_on(client.retrieve()).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn successful_download_writes_url_tagged_envelope() {
+        let path = temp_cache("download");
+        let url = serve_manifest_once(SAMPLE);
+        let config = ManifestConfig::default()
+            .with_url(url.clone())
             .with_cache(&path);
         let client = ManifestClient::new(config, reqwest::Client::new());
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let json = runtime.block_on(client.retrieve()).unwrap();
+        let json = runtime().block_on(client.download()).unwrap();
         assert_eq!(json, SAMPLE);
+        let envelope: CacheEnvelope =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(envelope.schema_version, 1);
+        assert_eq!(envelope.url, url);
+        assert_eq!(envelope.manifest, SAMPLE);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn stale_matching_cache_refresh_updates_cache_on_success() {
+        let path = temp_cache("refresh");
+        let url = serve_manifest_once(SAMPLE);
+        write_envelope(&path, &url, r#"{"objects":{}}"#);
+        std::thread::sleep(Duration::from_millis(10));
+        let config = ManifestConfig::default()
+            .with_url(url.clone())
+            .with_cache(&path)
+            .with_stale_after(Duration::ZERO);
+        let client = ManifestClient::new(config, reqwest::Client::new());
+        let json = runtime().block_on(client.retrieve()).unwrap();
+        assert_eq!(json, SAMPLE);
+        let envelope: CacheEnvelope =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(envelope.url, url);
+        assert_eq!(envelope.manifest, SAMPLE);
         let _ = std::fs::remove_file(path);
     }
 

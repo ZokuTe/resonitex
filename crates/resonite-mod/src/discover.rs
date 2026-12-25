@@ -19,15 +19,24 @@ pub fn discover_mods(base_path: &Path, index: &ModIndex) -> Result<ModIndex> {
     if !base_path.is_dir() {
         return Err(Error::MissingBase(base_path.to_path_buf()));
     }
-    let mut discovered = mods_by_checksum(base_path, index)?;
-    let by_name = mods_by_filename(base_path, index, Some(&discovered))?;
+    let mut checksums = HashMap::new();
+    let mut discovered = mods_by_checksum_with_cache(base_path, index, &mut checksums)?;
+    let by_name = mods_by_filename_with_cache(base_path, index, Some(&discovered), &mut checksums)?;
     discovered.extend(by_name);
     Ok(discovered)
 }
 
 pub fn mods_by_checksum(base_path: &Path, index: &ModIndex) -> Result<ModIndex> {
+    let mut checksums = HashMap::new();
+    mods_by_checksum_with_cache(base_path, index, &mut checksums)
+}
+
+fn mods_by_checksum_with_cache(
+    base_path: &Path,
+    index: &ModIndex,
+    checksums: &mut HashMap<PathBuf, String>,
+) -> Result<ModIndex> {
     let mut discovered = ModIndex::new();
-    let mut checksums: HashMap<PathBuf, Option<String>> = HashMap::new();
 
     'mods: for (id, rmod) in index {
         for (semver, version) in rmod.versions.iter().rev() {
@@ -46,11 +55,15 @@ pub fn mods_by_checksum(base_path: &Path, index: &ModIndex) -> Result<ModIndex> 
                     }
                 };
                 let actual = if let Some(cached) = checksums.get(&path) {
-                    cached.clone()
+                    Some(cached.clone())
                 } else {
-                    let computed = hash_file_sync(&path).ok();
-                    checksums.insert(path.clone(), computed.clone());
-                    computed
+                    match hash_file_sync(&path) {
+                        Ok(hash) => {
+                            checksums.insert(path.clone(), hash.clone());
+                            Some(hash)
+                        }
+                        Err(_) => None,
+                    }
                 };
                 let Some(actual) = actual else {
                     trace!(%id, %semver, path = %path.display(), "artifact file missing");
@@ -79,6 +92,16 @@ pub fn mods_by_filename(
     base_path: &Path,
     index: &ModIndex,
     already_discovered: Option<&ModIndex>,
+) -> Result<ModIndex> {
+    let mut checksums = HashMap::new();
+    mods_by_filename_with_cache(base_path, index, already_discovered, &mut checksums)
+}
+
+fn mods_by_filename_with_cache(
+    base_path: &Path,
+    index: &ModIndex,
+    already_discovered: Option<&ModIndex>,
+    checksums: &mut HashMap<PathBuf, String>,
 ) -> Result<ModIndex> {
     let mut discovered = ModIndex::new();
     let mut matched_names: HashSet<OsString> = HashSet::new();
@@ -111,6 +134,7 @@ pub fn mods_by_filename(
         files.sort();
 
         for artifact_path in files {
+            let artifact_path = crate::paths::clean_path(&artifact_path);
             let Some(filename_os) = artifact_path.file_name().map(ToOwned::to_owned) else {
                 continue;
             };
@@ -121,11 +145,18 @@ pub fn mods_by_filename(
                 error!(path = %artifact_path.display(), "mod filename is not valid UTF-8");
                 continue;
             };
-            let sha256 = match hash_file_sync(&artifact_path) {
-                Ok(hash) => hash,
-                Err(error) => {
-                    error!(path = %artifact_path.display(), %error, "unable to hash discovered mod file");
-                    continue;
+            let sha256 = if let Some(cached) = checksums.get(&artifact_path) {
+                cached.clone()
+            } else {
+                match hash_file_sync(&artifact_path) {
+                    Ok(hash) => {
+                        checksums.insert(artifact_path.clone(), hash.clone());
+                        hash
+                    }
+                    Err(error) => {
+                        error!(path = %artifact_path.display(), %error, "unable to hash discovered mod file");
+                        continue;
+                    }
                 }
             };
             let artifact = ModArtifact::new_unrecognized(filename, dirname, &sha256);
