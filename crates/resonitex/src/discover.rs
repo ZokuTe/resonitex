@@ -151,6 +151,21 @@ impl DiscoverItem {
         format!("{}:{}", self.owner_id, self.title)
     }
 
+    /// Allocation-free equivalent of comparing [`Self::key`] to `key`.
+    pub fn matches_key(&self, key: &str) -> bool {
+        if let Some(record_id) = &self.record_id {
+            key.strip_prefix(self.owner_id.as_str())
+                .and_then(|rest| rest.strip_prefix('/'))
+                == Some(record_id.as_str())
+        } else if let Some(item_id) = &self.item_id {
+            key.strip_prefix("up:") == Some(item_id.as_str())
+        } else {
+            key.strip_prefix(self.owner_id.as_str())
+                .and_then(|rest| rest.strip_prefix(':'))
+                == Some(self.title.as_str())
+        }
+    }
+
     pub fn record_uri(&self) -> Option<String> {
         let record_id = self.record_id.as_ref()?;
         if self.owner_id.is_empty() {
@@ -973,6 +988,48 @@ mod tests {
             owner_id: owner_id.into(),
             record_id: Some(record_id.into()),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn matches_key_agrees_with_key_for_every_identifier_kind() {
+        let record = DiscoverItem {
+            item_id: Some("up-id".into()),
+            title: "Title".into(),
+            owner_id: "U-1".into(),
+            record_id: Some("R-1".into()),
+            ..Default::default()
+        };
+        assert_eq!(record.key(), "U-1/R-1");
+        assert!(record.matches_key("U-1/R-1"));
+        for other in ["U-1/R-2", "U-2/R-1", "U-1:Title", "up:up-id", "U-1/R-1/x"] {
+            assert!(!record.matches_key(other), "{other:?}");
+        }
+
+        let item = DiscoverItem {
+            item_id: Some("item-1".into()),
+            title: "Title".into(),
+            owner_id: "U-1".into(),
+            record_id: None,
+            ..Default::default()
+        };
+        assert_eq!(item.key(), "up:item-1");
+        assert!(item.matches_key("up:item-1"));
+        for other in ["up:item-2", "item-1", "U-1:Title"] {
+            assert!(!item.matches_key(other), "{other:?}");
+        }
+
+        let title_only = DiscoverItem {
+            item_id: None,
+            title: "Shared Title".into(),
+            owner_id: "U-1".into(),
+            record_id: None,
+            ..Default::default()
+        };
+        assert_eq!(title_only.key(), "U-1:Shared Title");
+        assert!(title_only.matches_key("U-1:Shared Title"));
+        for other in ["U-2:Shared Title", "U-1:Other", "up:item-1"] {
+            assert!(!title_only.matches_key(other), "{other:?}");
         }
     }
 

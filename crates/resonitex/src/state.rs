@@ -912,17 +912,49 @@ pub struct AudioState {
     worker: Option<std::sync::mpsc::Sender<AudioCommand>>,
 }
 
+pub(crate) struct ModSearchEntry {
+    pub(crate) fields: Vec<String>,
+    pub(crate) sort_name: String,
+    pub(crate) rank: u8,
+}
+
+pub(crate) struct ModsSnapshot {
+    pub(crate) mods: Vec<resonite_mod::Mod>,
+    pub(crate) by_id: HashMap<String, usize>,
+    pub(crate) search: Vec<ModSearchEntry>,
+    pub(crate) categories: Arc<Vec<String>>,
+}
+
 pub(crate) struct ModsViewCache {
-    pub query: String,
-    pub filter: ModsFilter,
-    pub category: Option<String>,
-    pub show_deprecated: bool,
-    pub revision: u64,
-    pub mods: Arc<Vec<resonite_mod::Mod>>,
-    pub categories: Arc<Vec<String>>,
-    pub visible_count: usize,
-    pub installed_count: usize,
-    pub updates_count: usize,
+    pub(crate) raw_query: String,
+    pub(crate) query: String,
+    pub(crate) filter: ModsFilter,
+    pub(crate) category: Option<String>,
+    pub(crate) show_deprecated: bool,
+    pub(crate) revision: u64,
+    pub(crate) snapshot: Arc<ModsSnapshot>,
+    pub(crate) filtered: Arc<Vec<usize>>,
+    pub(crate) visible_count: usize,
+    pub(crate) installed_count: usize,
+    pub(crate) updates_count: usize,
+}
+
+pub(crate) struct ModsDetailPrepared {
+    pub(crate) version_choices: Vec<(semver::Version, String)>,
+    pub(crate) authors: String,
+    pub(crate) tags_platforms: Vec<String>,
+}
+
+pub(crate) struct ModsDetailCache {
+    pub(crate) revision: u64,
+    pub(crate) selected_id: String,
+    pub(crate) language: Language,
+    pub(crate) prepared: Arc<ModsDetailPrepared>,
+}
+
+pub(crate) struct ModsPathCache {
+    pub(crate) effective: Option<PathBuf>,
+    pub(crate) valid: bool,
 }
 
 pub(crate) struct ActivityViewCache {
@@ -1054,6 +1086,7 @@ pub struct Root {
     pub(crate) contact_view_unread: Arc<HashMap<String, u32>>,
     pub(crate) mods_revision: u64,
     pub(crate) mods_view_cache: Option<ModsViewCache>,
+    pub(crate) mods_detail_cache: Option<ModsDetailCache>,
     pub(crate) activity_revision: u64,
     pub(crate) activity_view_cache: Option<ActivityViewCache>,
     pub(crate) community_events_cache: Option<crate::views::activity::CommunityEventsCache>,
@@ -1099,8 +1132,8 @@ pub struct Root {
     pub(crate) mods_folder_dirty: bool,
     pub(crate) mods_sync_seq: u64,
     pub(crate) mods_batch_updating: bool,
-    pub(crate) mods_batch_total: usize,
-    pub(crate) mods_batch_done: usize,
+    pub(crate) mods_batch_ids: HashSet<String>,
+    pub(crate) mods_path_cache: Option<ModsPathCache>,
     pub(crate) mods_cancelling: bool,
     pub(crate) mods_manifest_input: String,
 
@@ -1432,6 +1465,7 @@ impl Root {
             contact_view_unread: Arc::new(HashMap::new()),
             mods_revision: 0,
             mods_view_cache: None,
+            mods_detail_cache: None,
             activity_revision: 0,
             activity_view_cache: None,
             community_events_cache: None,
@@ -1530,8 +1564,8 @@ impl Root {
             mods_folder_dirty: false,
             mods_sync_seq: 0,
             mods_batch_updating: false,
-            mods_batch_total: 0,
-            mods_batch_done: 0,
+            mods_batch_ids: HashSet::new(),
+            mods_path_cache: None,
             mods_cancelling: false,
             mods_manifest_input: manifest_value,
             profile_worlds: Vec::new(),
@@ -1788,25 +1822,26 @@ impl Root {
                         self.discover_error = Some(error);
                     }
                 }
-                if let Some(selected) = self.discover_selected.clone()
-                    && !self
+                if self.discover_selected.as_ref().is_some_and(|selected| {
+                    !self
                         .discover_items
                         .iter()
-                        .any(|item| item.key() == selected)
-                {
+                        .any(|item| item.matches_key(selected))
+                }) {
                     self.discover_selected = None;
                 }
-                let thumbnails: Vec<String> = self
-                    .discover_items
-                    .iter()
-                    .filter_map(|item| item.thumbnail.clone())
-                    .collect();
-                for url in thumbnails {
-                    self.ensure_asset_image(&url);
+                if self.page == Page::Discover {
+                    let items = self.discover_items.clone();
+                    for item in items.iter() {
+                        if let Some(url) = item.thumbnail.as_deref() {
+                            self.ensure_asset_image(url);
+                        }
+                    }
                 }
             }
             UiEvent::Mods(event) => self.on_mods_event(event),
             UiEvent::ModsPathPicked(path) => {
+                self.mods_path_cache = None;
                 if let Some(path) = path {
                     self.prefs.mods_path = Some(path.display().to_string());
                     self.prefs.mods_auto_discovered = false;
@@ -1917,7 +1952,7 @@ impl Root {
             }
             UiEvent::AssetImageFailed { url } => {
                 self.asset_image_pending.remove(&url);
-                if !self.window_hidden {
+                if !self.window_hidden && self.asset_image_is_relevant(&url) {
                     self.retry_asset_image(url);
                 }
             }
@@ -1926,7 +1961,7 @@ impl Root {
                 self.asset_image_retries.remove(&url);
                 self.asset_image_retry_at.remove(&url);
                 self.asset_image_failed.remove(&url);
-                if !self.window_hidden {
+                if !self.window_hidden && self.asset_image_is_relevant(&url) {
                     let dims = entry.dims;
                     if let Some(dims) = dims {
                         self.asset_image_dims.insert(url.clone(), dims);
@@ -5019,6 +5054,23 @@ impl Root {
         self.file_dialog_request = Some(FileDialogRequest::Download { url, name });
     }
 
+    fn asset_image_is_relevant(&self, url: &str) -> bool {
+        self.page != Page::Discover
+            || self
+                .discover_items
+                .iter()
+                .any(|item| item.thumbnail.as_deref() == Some(url))
+    }
+
+    fn prune_asset_urls(&mut self, urls: &HashSet<String>) {
+        for url in urls {
+            self.asset_images.remove(url);
+            self.asset_covers.remove(url);
+            self.asset_contains.remove(url);
+            self.asset_image_dims.remove(url);
+        }
+    }
+
     fn retry_asset_image(&mut self, url: String) {
         let attempts = self.asset_image_retries.entry(url.clone()).or_default();
         *attempts = attempts.saturating_add(1);
@@ -5857,11 +5909,14 @@ impl Root {
         if page == Page::Status && self.status_data.is_none() && !self.status_loading {
             self.load_server_status();
         }
-        if page == Page::Mods && !self.mods_loaded && !self.mods_loading && !self.mods_discovering {
-            if self.demo {
-                self.load_demo_mods();
-            } else {
-                self.reload_mods(false);
+        if page == Page::Mods {
+            self.mods_path_cache = None;
+            if !self.mods_loaded && !self.mods_loading && !self.mods_discovering {
+                if self.demo {
+                    self.load_demo_mods();
+                } else {
+                    self.reload_mods(false);
+                }
             }
         }
     }
@@ -5972,6 +6027,14 @@ impl Root {
     }
 
     pub(crate) fn reload_discover(&mut self) {
+        if self.page == Page::Discover {
+            let previous: HashSet<String> = self
+                .discover_items
+                .iter()
+                .filter_map(|item| item.thumbnail.clone())
+                .collect();
+            self.prune_asset_urls(&previous);
+        }
         self.asset_image_failed.clear();
         self.asset_image_retries.clear();
         self.asset_image_retry_at.clear();
@@ -5993,13 +6056,13 @@ impl Root {
             }
             self.discover_items = Arc::new(items);
             self.discover_loading = false;
-            let thumbnails: Vec<String> = self
-                .discover_items
-                .iter()
-                .filter_map(|item| item.thumbnail.clone())
-                .collect();
-            for url in thumbnails {
-                self.ensure_asset_image(&url);
+            if self.page == Page::Discover {
+                let items = self.discover_items.clone();
+                for item in items.iter() {
+                    if let Some(url) = item.thumbnail.as_deref() {
+                        self.ensure_asset_image(url);
+                    }
+                }
             }
             return;
         }
@@ -6018,12 +6081,8 @@ impl Root {
     }
 
     pub(crate) fn select_discover(&mut self, key: String) {
-        let Some(item) = self
-            .discover_items
-            .iter()
-            .find(|item| item.key() == key)
-            .cloned()
-        else {
+        let items = self.discover_items.clone();
+        let Some(item) = items.iter().find(|item| item.matches_key(&key)) else {
             return;
         };
         if let Some(url) = item.thumbnail.as_deref() {
@@ -6039,8 +6098,12 @@ impl Root {
     pub(crate) fn copy_discover_record(&mut self) {
         let Some(uri) = self
             .discover_selected
-            .as_ref()
-            .and_then(|key| self.discover_items.iter().find(|item| &item.key() == key))
+            .as_deref()
+            .and_then(|key| {
+                self.discover_items
+                    .iter()
+                    .find(|item| item.matches_key(key))
+            })
             .and_then(DiscoverItem::record_uri)
         else {
             return;
@@ -6050,11 +6113,11 @@ impl Root {
     }
 
     pub(crate) fn open_discover_page(&mut self) {
-        let Some(item) = self
-            .discover_selected
-            .as_ref()
-            .and_then(|key| self.discover_items.iter().find(|item| &item.key() == key))
-        else {
+        let Some(item) = self.discover_selected.as_deref().and_then(|key| {
+            self.discover_items
+                .iter()
+                .find(|item| item.matches_key(key))
+        }) else {
             return;
         };
         let Some(item_id) = item.item_id.as_deref() else {
@@ -6147,6 +6210,7 @@ impl Root {
             self.flush_game_options();
         }
         self.game.refresh();
+        self.mods_path_cache = None;
         let fallback = self.l10n.text("game-path-placeholder");
         let data = self
             .game
@@ -7435,6 +7499,122 @@ mod cpui_harness_tests {
         let search = harness.app.l10n.text("placeholder-inventory-search");
         harness.get(Role::TextInput, &search);
     }
+
+    #[test]
+    fn compact_discover_detail_requests_thumbnail() {
+        let (mut harness, _runtime) =
+            demo_harness(Setup::new().size(900.0, 700.0), Page::Discover, None);
+        let url = "https://example.invalid/compact-detail.png".to_string();
+        let item = DiscoverItem {
+            owner_id: "U-1".into(),
+            record_id: Some("R-1".into()),
+            title: "Compact Detail".into(),
+            thumbnail: Some(url.clone()),
+            ..Default::default()
+        };
+        harness.app.discover_items = Arc::new(vec![item]);
+        harness.app.discover_selected = Some("U-1/R-1".into());
+        harness.app.asset_images.clear();
+        harness.app.asset_covers.clear();
+        harness.app.asset_contains.clear();
+        harness.app.asset_image_dims.clear();
+        harness.app.asset_image_pending.clear();
+        harness.app.asset_image_failed.clear();
+        harness.app.asset_image_retries.clear();
+        harness.app.asset_image_retry_at.clear();
+        harness.frame();
+        assert!(
+            harness.app.asset_image_pending.contains(&url)
+                || harness.app.asset_images.contains_key(&url)
+                || harness.app.asset_image_retries.contains_key(&url)
+                || harness.app.asset_image_failed.contains(&url),
+            "compact detail must request its thumbnail"
+        );
+    }
+
+    #[test]
+    fn unrecognized_mod_detail_has_no_primary_reinstall_action() {
+        let (mut harness, _runtime) =
+            demo_harness(Setup::new().size(1280.0, 800.0), Page::Mods, None);
+        harness.app.demo = false;
+        harness.app.mods_loaded = true;
+        harness.app.mods_loading = false;
+        harness.app.mods_error = None;
+        let rmod =
+            resonite_mod::Mod::new_unrecognized("LegacyShader.dll", "rml_mods", &"b".repeat(64));
+        let id = rmod.id.clone();
+        let mut map = resonite_mod::ModIndex::new();
+        map.insert(id.clone(), rmod);
+        harness.app.mods_map = map;
+        harness.app.mods_revision = harness.app.mods_revision.wrapping_add(1);
+        harness.app.mods_selected = Some(id);
+        harness.app.mods_selected_version = None;
+        harness.app.mods_operations.clear();
+        harness.app.mods_view_cache = None;
+        harness.app.mods_detail_cache = None;
+        harness.app.mods_path_cache = None;
+        let install = harness.app.l10n.text("mods-install");
+        let reinstall = harness.app.l10n.text("mods-reinstall");
+        let update = harness.app.l10n.text("mods-update");
+        let uninstall = harness.app.l10n.text("mods-uninstall");
+        harness.frame();
+        assert!(
+            harness.find(Role::Button, &install).is_none(),
+            "unrecognized detail must not offer install"
+        );
+        assert!(
+            harness.find(Role::Button, &reinstall).is_none(),
+            "unrecognized detail must not offer reinstall"
+        );
+        assert!(
+            harness.find(Role::Button, &update).is_none(),
+            "unrecognized detail must not offer update"
+        );
+        assert!(
+            harness
+                .all(Role::Button)
+                .iter()
+                .any(|button| button.name() == Some(uninstall.as_str())),
+            "unrecognized detail keeps uninstall"
+        );
+    }
+
+    #[test]
+    fn mods_path_warning_uses_cached_validity() {
+        let (mut harness, _runtime) =
+            demo_harness(Setup::new().size(1280.0, 800.0), Page::Mods, None);
+        harness.app.demo = false;
+        harness.app.mods_loaded = true;
+        harness.app.mods_map = resonite_mod::ModIndex::new();
+        harness.app.mods_view_cache = None;
+        harness.app.mods_detail_cache = None;
+        let missing = std::env::temp_dir().join("resonitex-missing-mods-path-test");
+        let missing_text = missing.display().to_string();
+        harness.app.prefs.mods_path = Some(missing_text.clone());
+        harness.app.mods_path_cache = Some(ModsPathCache {
+            effective: Some(missing.clone()),
+            valid: true,
+        });
+        harness.frame();
+        assert!(
+            harness.all(Role::Alert).is_empty(),
+            "a cached valid path must not be re-statted per frame"
+        );
+        harness.app.mods_path_cache = None;
+        harness.frame();
+        assert!(
+            !harness.all(Role::Alert).is_empty(),
+            "an invalid path must show the warning"
+        );
+        let title = harness.app.l10n.text("mods-path-invalid");
+        assert!(
+            harness
+                .all(Role::Alert)
+                .iter()
+                .any(|alert| alert.name() == Some(title.as_str())),
+            "warning should name the invalid path"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -7986,5 +8166,181 @@ mod game_save_tests {
         assert!(root.rml_installed());
         assert_eq!(root.rml_installed_cache, Some(true));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod discover_asset_tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn demo_root() -> (Root, tokio::runtime::Runtime) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let (raw_tx, raw_rx) = async_channel::unbounded::<UiEvent>();
+        let (net_tx, _net_rx) = tokio::sync::mpsc::unbounded_channel();
+        let net = Net::spawn(&handle, "U-test".into(), net_tx).expect("net");
+        let mods = ModsHandle::new(handle.clone(), raw_tx.clone(), true);
+        let backend = Backend {
+            runtime: handle,
+            net,
+            mods,
+            tx: raw_tx,
+            rx: Some(raw_rx),
+            prefs: Prefs::default(),
+            demo: true,
+            wake: Arc::new(Mutex::new(None)),
+            session_cache: Arc::new(SessionCache::new()),
+        };
+        (Root::demo(backend), runtime)
+    }
+
+    fn thumbnail_item(owner_id: &str, record_id: &str, thumbnail: &str) -> DiscoverItem {
+        DiscoverItem {
+            owner_id: owner_id.into(),
+            record_id: Some(record_id.into()),
+            title: "Item".into(),
+            thumbnail: Some(thumbnail.into()),
+            ..Default::default()
+        }
+    }
+
+    fn bitmap() -> Bitmap {
+        Bitmap::from_rgba(2, 2, vec![128; 16]).unwrap()
+    }
+
+    fn asset_entry() -> AssetEntry {
+        let bitmap = bitmap();
+        AssetEntry {
+            original: bitmap.clone(),
+            cover: bitmap.clone(),
+            contain: bitmap,
+            dims: Some((2, 2)),
+        }
+    }
+
+    #[test]
+    fn reload_discover_prunes_previous_thumbnails_on_discover_page() {
+        let (mut root, _runtime) = demo_root();
+        root.window_hidden = true;
+        root.page = Page::Discover;
+        let previous_url = "https://example.invalid/previous.png".to_string();
+        let other_url = "https://example.invalid/other.png".to_string();
+        root.discover_items = Arc::new(vec![thumbnail_item("U-1", "R-1", &previous_url)]);
+        for url in [&previous_url, &other_url] {
+            root.asset_images.insert(url.clone(), bitmap());
+            root.asset_covers.insert(url.clone(), bitmap());
+            root.asset_contains.insert(url.clone(), bitmap());
+            root.asset_image_dims.insert(url.clone(), (2, 2));
+        }
+        root.reload_discover();
+        assert!(!root.asset_images.contains_key(&previous_url));
+        assert!(!root.asset_covers.contains_key(&previous_url));
+        assert!(!root.asset_contains.contains_key(&previous_url));
+        assert!(!root.asset_image_dims.contains_key(&previous_url));
+        assert!(root.asset_images.contains_key(&other_url));
+        assert!(root.asset_covers.contains_key(&other_url));
+        assert!(root.asset_contains.contains_key(&other_url));
+        assert!(root.asset_image_dims.contains_key(&other_url));
+        assert!(!root.discover_items.is_empty());
+    }
+
+    #[test]
+    fn stale_discover_asset_completions_are_dropped_and_cleared() {
+        let (mut root, _runtime) = demo_root();
+        root.page = Page::Discover;
+        let current_url = "https://example.invalid/current.png".to_string();
+        let stale_url = "https://example.invalid/stale.png".to_string();
+        root.discover_items = Arc::new(vec![thumbnail_item("U-1", "R-1", &current_url)]);
+        root.asset_image_pending.insert(stale_url.clone());
+        root.asset_image_retries.insert(stale_url.clone(), 2);
+        root.asset_image_retry_at
+            .insert(stale_url.clone(), Instant::now());
+        root.asset_image_failed.insert(stale_url.clone());
+        root.on_ui_event(UiEvent::AssetImage {
+            url: stale_url.clone(),
+            entry: asset_entry(),
+        });
+        assert!(!root.asset_image_pending.contains(&stale_url));
+        assert!(!root.asset_image_retries.contains_key(&stale_url));
+        assert!(!root.asset_image_retry_at.contains_key(&stale_url));
+        assert!(!root.asset_image_failed.contains(&stale_url));
+        assert!(!root.asset_images.contains_key(&stale_url));
+        assert!(!root.asset_covers.contains_key(&stale_url));
+        assert!(!root.asset_contains.contains_key(&stale_url));
+        assert!(!root.asset_image_dims.contains_key(&stale_url));
+
+        root.asset_image_pending.insert(current_url.clone());
+        root.asset_image_retries.insert(current_url.clone(), 1);
+        root.asset_image_retry_at
+            .insert(current_url.clone(), Instant::now());
+        root.asset_image_failed.insert(current_url.clone());
+        root.on_ui_event(UiEvent::AssetImage {
+            url: current_url.clone(),
+            entry: asset_entry(),
+        });
+        assert!(!root.asset_image_pending.contains(&current_url));
+        assert!(!root.asset_image_retries.contains_key(&current_url));
+        assert!(!root.asset_image_retry_at.contains_key(&current_url));
+        assert!(!root.asset_image_failed.contains(&current_url));
+        assert!(root.asset_images.contains_key(&current_url));
+        assert!(root.asset_covers.contains_key(&current_url));
+        assert!(root.asset_contains.contains_key(&current_url));
+        assert_eq!(root.asset_image_dims.get(&current_url), Some(&(2, 2)));
+
+        root.asset_image_pending.insert(stale_url.clone());
+        root.on_ui_event(UiEvent::AssetImageFailed {
+            url: stale_url.clone(),
+        });
+        assert!(!root.asset_image_pending.contains(&stale_url));
+        assert!(!root.asset_image_retries.contains_key(&stale_url));
+        assert!(!root.asset_image_retry_at.contains_key(&stale_url));
+        assert!(!root.asset_image_failed.contains(&stale_url));
+
+        root.window_hidden = true;
+        root.asset_images.remove(&current_url);
+        root.asset_covers.remove(&current_url);
+        root.asset_contains.remove(&current_url);
+        root.asset_image_dims.remove(&current_url);
+        root.asset_image_pending.insert(current_url.clone());
+        root.asset_image_failed.insert(current_url.clone());
+        root.asset_image_retries.insert(current_url.clone(), 1);
+        root.asset_image_retry_at
+            .insert(current_url.clone(), Instant::now());
+        root.on_ui_event(UiEvent::AssetImage {
+            url: current_url.clone(),
+            entry: asset_entry(),
+        });
+        assert!(!root.asset_image_pending.contains(&current_url));
+        assert!(!root.asset_image_failed.contains(&current_url));
+        assert!(!root.asset_image_retries.contains_key(&current_url));
+        assert!(!root.asset_image_retry_at.contains_key(&current_url));
+        assert!(!root.asset_images.contains_key(&current_url));
+        assert!(!root.asset_contains.contains_key(&current_url));
+    }
+
+    #[test]
+    fn discover_results_prefetch_only_while_on_discover_page() {
+        let (mut root, _runtime) = demo_root();
+        let url = "https://example.invalid/prefetch.png".to_string();
+        let items = vec![thumbnail_item("U-1", "R-1", &url)];
+        root.discover_seq = 7;
+        root.page = Page::Chats;
+        root.on_ui_event(UiEvent::Discover {
+            seq: 7,
+            result: Ok(items.clone()),
+        });
+        assert_eq!(root.discover_items.len(), 1);
+        assert!(!root.asset_image_pending.contains(&url));
+        root.page = Page::Discover;
+        root.on_ui_event(UiEvent::Discover {
+            seq: 7,
+            result: Ok(items),
+        });
+        assert!(root.asset_image_pending.contains(&url));
     }
 }
