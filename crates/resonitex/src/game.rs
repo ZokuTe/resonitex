@@ -376,10 +376,23 @@ fn xdg_dir(variable: &str, fallback: PathBuf) -> PathBuf {
         .unwrap_or(fallback)
 }
 
+fn select_home(home: Option<PathBuf>, profile: Option<PathBuf>) -> PathBuf {
+    if let Some(home) = home.filter(|path| path.is_absolute()) {
+        return home;
+    }
+    if let Some(profile) = profile.filter(|path| path.is_absolute()) {
+        return profile;
+    }
+    PathBuf::from(".")
+}
+
 fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    #[cfg(windows)]
+    let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let profile = None;
+    select_home(home, profile)
 }
 
 fn quote_arg(value: &str) -> String {
@@ -1267,5 +1280,24 @@ mod tests {
         assert!(error.contains("not empty"));
         assert!(data_to.join("keep.txt").is_file());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn home_selection_prefers_absolute_home_then_profile_then_dot() {
+        let root = std::env::temp_dir().join("resonitex-game-home");
+        let home = root.join("home");
+        let profile = root.join("profile");
+
+        assert_eq!(select_home(Some(home.clone()), Some(profile.clone())), home);
+        assert_eq!(select_home(None, Some(profile.clone())), profile);
+        assert_eq!(select_home(None, None), PathBuf::from("."));
+        assert_eq!(
+            select_home(Some(PathBuf::from("")), Some(PathBuf::from("profile"))),
+            PathBuf::from(".")
+        );
+        assert_eq!(
+            select_home(Some(PathBuf::from("home")), Some(profile.clone())),
+            profile
+        );
     }
 }
