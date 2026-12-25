@@ -3058,8 +3058,22 @@ impl Root {
                 self.apply_status(status, self.window_active);
             }
             net::Event::Session(session) => {
-                let session = Arc::new(session);
                 if let Some(id) = session.session_id.clone() {
+                    // Hub `ReceiveSessionUpdate` payloads can be partial (they
+                    // often omit `isValid`/`headlessHost`, whose defaults are
+                    // false). Merge them into the known session instead of
+                    // replacing it, otherwise a live headless session would be
+                    // treated as invalid and vanish from the list.
+                    let existing = self.sessions.get(&id).cloned().or_else(|| {
+                        self.sessions_list.iter().find_map(|known| {
+                            (known.session_id.as_deref() == Some(id.as_str()))
+                                .then(|| Arc::clone(known))
+                        })
+                    });
+                    let session = Arc::new(match existing.as_deref() {
+                        Some(existing) => merge_session_update(existing, session),
+                        None => session,
+                    });
                     let position = self
                         .sessions_list
                         .iter()
@@ -3080,6 +3094,19 @@ impl Root {
                 }
             }
             net::Event::SessionRemoved(id) => {
+                // On a session list page, verify removals against the
+                // authoritative `/sessions` snapshot instead of dropping the
+                // row immediately. The hub can emit transient/duplicate
+                // `RemoveSession` events for a still-live session (observed
+                // with multi-region headless hosts sharing one session id),
+                // which otherwise makes the list flicker.
+                if self.page == Page::Worlds
+                    && self.world_category.is_sessions()
+                    && !self.window_hidden
+                {
+                    self.load_sessions(false);
+                    return;
+                }
                 let mut sessions_changed = false;
                 if let Some(index) = self
                     .sessions_list
@@ -3594,6 +3621,14 @@ impl Root {
                     .filter_map(|session| Some((session.session_id.clone()?, Arc::clone(session))))
                     .collect();
                 self.sessions_list = sessions;
+                if self.selected_session.as_ref().is_some_and(|selected| {
+                    !self
+                        .sessions_list
+                        .iter()
+                        .any(|session| session.session_id == selected.session_id)
+                }) {
+                    self.selected_session = None;
+                }
                 self.bump_sessions_revision();
                 if self.world_category.is_sessions()
                     && self.selected_world.is_none()
@@ -8953,6 +8988,105 @@ impl Root {
     }
 }
 
+/// Merges a partial hub `ReceiveSessionUpdate` payload into an existing
+/// session. Missing bool/count fields deserialize as defaults (`false`/`0`),
+/// so validity, headless status and non-zero counters are preserved while any
+/// metadata the update did carry still refreshes.
+fn merge_session_update(existing: &Session, incoming: Session) -> Session {
+    let mut merged = existing.clone();
+    let non_empty = |value: &Option<String>| value.as_deref().is_some_and(|s| !s.is_empty());
+    if non_empty(&incoming.name) {
+        merged.name = incoming.name;
+    }
+    if non_empty(&incoming.normalized_session_name) {
+        merged.normalized_session_name = incoming.normalized_session_name;
+    }
+    if non_empty(&incoming.description) {
+        merged.description = incoming.description;
+    }
+    if non_empty(&incoming.host_username) {
+        merged.host_username = incoming.host_username;
+    }
+    if non_empty(&incoming.host_user_id) {
+        merged.host_user_id = incoming.host_user_id;
+    }
+    if non_empty(&incoming.host_machine_id) {
+        merged.host_machine_id = incoming.host_machine_id;
+    }
+    if non_empty(&incoming.universe_id) {
+        merged.universe_id = incoming.universe_id;
+    }
+    if non_empty(&incoming.app_version) {
+        merged.app_version = incoming.app_version;
+    }
+    if non_empty(&incoming.thumbnail_url) {
+        merged.thumbnail_url = incoming.thumbnail_url;
+    }
+    if incoming.access_level.is_some() {
+        merged.access_level = incoming.access_level;
+    }
+    if incoming.is_valid || incoming.active_users > 0 {
+        merged.active_users = incoming.active_users;
+    }
+    if incoming.is_valid || incoming.joined_users > 0 {
+        merged.joined_users = incoming.joined_users;
+    }
+    if incoming.is_valid || incoming.total_joined_users > 0 {
+        merged.total_joined_users = incoming.total_joined_users;
+    }
+    if incoming.is_valid || incoming.total_active_users > 0 {
+        merged.total_active_users = incoming.total_active_users;
+    }
+    if incoming.is_valid || incoming.min_active_users > 0 {
+        merged.min_active_users = incoming.min_active_users;
+    }
+    if incoming.is_valid || incoming.max_users > 0 {
+        merged.max_users = incoming.max_users;
+    }
+    if incoming.headless_host {
+        merged.headless_host = true;
+    }
+    if incoming.mobile_friendly {
+        merged.mobile_friendly = true;
+    }
+    if incoming.has_ended {
+        merged.has_ended = true;
+    } else if incoming.is_valid {
+        merged.has_ended = false;
+    }
+    if incoming.hide_from_listing {
+        merged.hide_from_listing = true;
+    }
+    if incoming.away_kick_enabled {
+        merged.away_kick_enabled = true;
+    }
+    if incoming.is_valid || !incoming.tags.is_empty() {
+        merged.tags = incoming.tags;
+    }
+    if incoming.is_valid || !incoming.session_users.is_empty() {
+        merged.session_users = incoming.session_users;
+    }
+    if incoming.is_valid || !incoming.session_urls.is_empty() {
+        merged.session_urls = incoming.session_urls;
+    }
+    if incoming.corresponding_world_id.is_some() {
+        merged.corresponding_world_id = incoming.corresponding_world_id;
+    }
+    if incoming.last_update.is_some() {
+        merged.last_update = incoming.last_update;
+    }
+    if incoming.session_begin_time.is_some() {
+        merged.session_begin_time = incoming.session_begin_time;
+    }
+    if incoming.broadcast_key.is_some() {
+        merged.broadcast_key = incoming.broadcast_key;
+    }
+    if incoming.is_valid {
+        merged.is_valid = true;
+    }
+    merged
+}
+
 fn build_world_search(category: WorldCategory, query: &str, offset: u32) -> WorldSearch {
     let query = query.trim();
     let mut required_tags = Vec::new();
@@ -10449,6 +10583,77 @@ mod view_scope_tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].name(), "S-2");
         assert_eq!(root.session_count_for_world(&world("R-other", "U-o")), 1);
+    }
+
+    #[test]
+    fn partial_hub_session_update_preserves_live_headless_metadata() {
+        let (mut root, _runtime) = demo_root();
+        let mut live = session("S-1", "U-o", "R-w");
+        live.headless_host = true;
+        live.active_users = 3;
+        live.total_active_users = 3;
+        live.max_users = 10;
+        live.tags = vec!["amaster".into()];
+        root.on_net(net::Event::Session(live));
+        let partial: Session = serde_json::from_value(serde_json::json!({
+            "sessionId": "S-1",
+            "name": "Renamed",
+            "hostUsername": "Host",
+            "accessLevel": "Anyone"
+        }))
+        .expect("partial session");
+        root.on_net(net::Event::Session(partial));
+        assert_eq!(root.sessions_list.len(), 1);
+        let merged = &root.sessions_list[0];
+        assert!(
+            merged.is_live(),
+            "partial update must not invalidate live session"
+        );
+        assert!(
+            merged.headless_host,
+            "partial update must preserve headless flag"
+        );
+        assert_eq!(merged.name(), "Renamed");
+        assert_eq!(merged.active_users, 3);
+        assert_eq!(merged.max_users, 10);
+        assert_eq!(merged.tags, vec!["amaster".to_string()]);
+
+        // A full live update still refreshes counts to zero and metadata.
+        let mut full = session("S-1", "U-o", "R-w");
+        full.headless_host = true;
+        full.name = Some("Full refresh".into());
+        root.on_net(net::Event::Session(full));
+        let refreshed = &root.sessions_list[0];
+        assert!(refreshed.is_live());
+        assert!(refreshed.headless_host);
+        assert_eq!(refreshed.active_users, 0);
+        assert_eq!(refreshed.name(), "Full refresh");
+
+        // An explicit ended update is authoritative.
+        let mut ended = session("S-1", "U-o", "R-w");
+        ended.has_ended = true;
+        root.on_net(net::Event::Session(ended));
+        assert!(!root.sessions_list[0].is_live());
+    }
+
+    #[test]
+    fn session_removed_on_session_list_reloads_instead_of_flickering() {
+        let (mut root, _runtime) = demo_root();
+        let mut live = session("S-1", "U-o", "R-w");
+        live.headless_host = true;
+        root.on_net(net::Event::Session(live));
+        root.page = Page::Worlds;
+        root.world_category = WorldCategory::HeadlessSessions;
+        root.window_hidden = false;
+        let seq_before = root.sessions_seq;
+        root.on_net(net::Event::SessionRemoved("S-1".into()));
+        assert_eq!(
+            root.sessions_list.len(),
+            1,
+            "row stays visible until the authoritative session list arrives"
+        );
+        assert!(root.sessions_loading);
+        assert_eq!(root.sessions_seq, seq_before + 1);
     }
 
     #[test]
