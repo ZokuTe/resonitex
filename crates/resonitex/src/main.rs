@@ -21,6 +21,7 @@ mod views;
 mod voice;
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 cpui::actions! {
     pub(crate) enum AppCommand {
@@ -159,6 +160,7 @@ fn main() -> anyhow::Result<()> {
 
     let result = cpui::run(main_window_options(&root.prefs), root);
     session_cache.clear();
+    let _ = session_cache::wait_for_pending_cleanup(Duration::from_secs(2));
     result?;
     Ok(())
 }

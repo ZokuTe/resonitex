@@ -171,12 +171,14 @@ pub fn seed(root: &mut Root) {
         store.upsert_contacts(std::slice::from_ref(&contact));
         if !spec.note.is_empty() || !spec.tags.is_empty() || spec.pinned {
             let tags: Vec<String> = spec.tags.iter().map(|s| s.to_string()).collect();
-            store.set_meta_fields(
-                spec.id,
-                (!spec.note.is_empty()).then_some(spec.note),
-                Some(&tags),
-                Some(spec.pinned),
-            );
+            store
+                .set_meta_fields(
+                    spec.id,
+                    (!spec.note.is_empty()).then_some(spec.note),
+                    Some(&tags),
+                    Some(spec.pinned),
+                )
+                .expect("demo metadata");
         }
         if let Some(seconds) = spec.seen_ago {
             store.touch_seen_online(spec.id, now - Duration::seconds(seconds));

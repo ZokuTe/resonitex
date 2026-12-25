@@ -5,11 +5,26 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use chrono::{DateTime, TimeZone, Utc};
 use resonite_api::models::{Contact, Message, MessageType};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+
+const SCHEMA_VERSION: i64 = 1;
+const EVENTS_RETENTION: i64 = 1000;
+const EVENTS_PRUNE_INTERVAL: u64 = 64;
+
+fn warn_store(operation: &str, error: &rusqlite::Error) {
+    tracing::warn!(%error, operation, "store operation failed");
+}
+
+pub struct OpenReport {
+    pub store: Option<Store>,
+    pub quarantined: bool,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct ContactMeta {
@@ -119,20 +134,23 @@ pub struct EventRow {
 pub struct Store {
     conn: Connection,
     path: Option<PathBuf>,
+    events_written: AtomicU64,
 }
 
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                tracing::warn!(%error, path = %parent.display(), "could not create store directory");
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
             }
         }
-        let conn = Connection::open(&path)?;
+        let conn = Connection::open(&path).inspect_err(|error| warn_store("open", error))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -142,8 +160,78 @@ impl Store {
     }
 
     pub fn in_memory() -> rusqlite::Result<Self> {
-        let conn = Connection::open_in_memory()?;
+        let conn =
+            Connection::open_in_memory().inspect_err(|error| warn_store("open memory", error))?;
         Self::init(conn, None)
+    }
+
+    /// Opens the account database, quarantining a damaged file and retrying
+    /// with a fresh database so the app stays usable.
+    pub fn open_recovering(path: &Path) -> OpenReport {
+        match Self::open(path) {
+            Ok(store) => OpenReport {
+                store: Some(store),
+                quarantined: false,
+            },
+            Err(error) if is_corrupt_error(&error) => {
+                warn_store("open_recovering corrupt", &error);
+                let stamp = Utc::now().timestamp_millis();
+                let backup = with_suffix(path, &format!(".corrupt-{stamp}"));
+                for suffix in ["", "-wal", "-shm", "-journal"] {
+                    let source = with_suffix(path, suffix);
+                    if source.exists() {
+                        let target = with_suffix(&backup, suffix);
+                        if let Err(rename_error) = std::fs::rename(&source, &target) {
+                            tracing::warn!(
+                                %rename_error,
+                                source = %source.display(),
+                                target = %target.display(),
+                                "could not quarantine store file"
+                            );
+                        }
+                    }
+                }
+                tracing::warn!(
+                    path = %path.display(),
+                    backup = %backup.display(),
+                    "quarantined corrupt store database"
+                );
+                match Self::open(path) {
+                    Ok(store) => OpenReport {
+                        store: Some(store),
+                        quarantined: true,
+                    },
+                    Err(error) => {
+                        warn_store("open_recovering reopen", &error);
+                        OpenReport {
+                            store: None,
+                            quarantined: true,
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                warn_store("open_recovering open", &error);
+                OpenReport {
+                    store: None,
+                    quarantined: false,
+                }
+            }
+        }
+    }
+
+    /// Rebuilds the file compactly and truncates the write-ahead log.
+    pub fn compact_database(path: &Path) -> rusqlite::Result<()> {
+        let conn = Connection::open(path).inspect_err(|error| warn_store("compact open", error))?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .inspect_err(|error| warn_store("compact busy_timeout", error))?;
+        conn.execute_batch(
+            "PRAGMA secure_delete = ON;
+             VACUUM;
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .inspect_err(|error| warn_store("compact", error))?;
+        Ok(())
     }
 
     /// Path of the on-disk database, or `None` for the in-memory demo store.
@@ -154,19 +242,39 @@ impl Store {
     /// Opens a second connection to the same database for a background worker.
     /// Worker threads must not share the UI thread's `Connection`.
     pub fn open_background(path: &Path) -> Option<Self> {
-        let conn = Connection::open(path).ok()?;
-        conn.busy_timeout(std::time::Duration::from_secs(5)).ok();
-        conn.pragma_update(None, "synchronous", "NORMAL").ok();
+        let conn = match Connection::open(path) {
+            Ok(conn) => conn,
+            Err(error) => {
+                warn_store("open_background open", &error);
+                return None;
+            }
+        };
+        if let Err(error) = conn.busy_timeout(Duration::from_secs(5)) {
+            warn_store("open_background busy_timeout", &error);
+        }
+        if let Err(error) = conn.pragma_update(None, "synchronous", "NORMAL") {
+            warn_store("open_background synchronous", &error);
+        }
         Some(Self {
             conn,
             path: Some(path.to_path_buf()),
+            events_written: AtomicU64::new(0),
         })
     }
 
     fn init(conn: Connection, path: Option<PathBuf>) -> rusqlite::Result<Self> {
-        conn.busy_timeout(std::time::Duration::from_secs(5)).ok();
-        conn.pragma_update(None, "journal_mode", "WAL").ok();
-        conn.pragma_update(None, "synchronous", "NORMAL").ok();
+        if let Err(error) = conn.busy_timeout(Duration::from_secs(5)) {
+            warn_store("init busy_timeout", &error);
+        }
+        for (pragma, value) in [
+            ("journal_mode", "WAL"),
+            ("synchronous", "NORMAL"),
+            ("secure_delete", "ON"),
+        ] {
+            if let Err(error) = conn.pragma_update(None, pragma, value) {
+                warn_store(pragma, &error);
+            }
+        }
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS contacts (
@@ -216,65 +324,184 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS events_at ON events(at DESC);
             "#,
-        )?;
-        let has_delivery = conn
-            .prepare("PRAGMA table_info(messages)")?
-            .query_map([], |row| row.get::<_, String>(1))?
-            .filter_map(Result::ok)
-            .any(|name| name == "delivery");
+        )
+        .inspect_err(|error| warn_store("init schema", error))?;
+
+        let has_delivery = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(messages)")
+                .inspect_err(|error| warn_store("init delivery check", error))?;
+            let mut rows = stmt
+                .query([])
+                .inspect_err(|error| warn_store("init delivery check", error))?;
+            let mut found = false;
+            while let Some(row) = rows
+                .next()
+                .inspect_err(|error| warn_store("init delivery rows", error))?
+            {
+                match row.get::<_, String>(1) {
+                    Ok(name) if name == "delivery" => {
+                        found = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(error) => warn_store("init delivery column", &error),
+                }
+            }
+            found
+        };
         if !has_delivery {
             conn.execute(
                 "ALTER TABLE messages ADD COLUMN delivery TEXT NOT NULL DEFAULT 'sent'",
                 [],
-            )?;
+            )
+            .inspect_err(|error| warn_store("init delivery migration", error))?;
         }
-        let event_columns: Vec<String> = conn
-            .prepare("PRAGMA table_info(events)")?
-            .query_map([], |row| row.get::<_, String>(1))?
-            .filter_map(Result::ok)
-            .collect();
+
+        let event_columns: Vec<String> = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(events)")
+                .inspect_err(|error| warn_store("init events check", error))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .inspect_err(|error| warn_store("init events check", error))?;
+            let mut columns = Vec::new();
+            for row in rows {
+                match row {
+                    Ok(name) => columns.push(name),
+                    Err(error) => warn_store("init events column", &error),
+                }
+            }
+            columns
+        };
         for column in ["i18n_key", "i18n_args"] {
             if !event_columns.iter().any(|name| name == column) {
-                conn.execute(&format!("ALTER TABLE events ADD COLUMN {column} TEXT"), [])?;
+                conn.execute(&format!("ALTER TABLE events ADD COLUMN {column} TEXT"), [])
+                    .inspect_err(|error| warn_store("init events migration", error))?;
             }
         }
-        Ok(Self { conn, path })
+
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS messages_unread
+                ON messages(peer_id, sender_id) WHERE read_at IS NULL;
+             CREATE INDEX IF NOT EXISTS messages_outgoing_sent
+                ON messages(sender_id, sent_at) WHERE delivery = 'sent';
+             CREATE INDEX IF NOT EXISTS messages_pending
+                ON messages(sent_at) WHERE delivery = 'pending';",
+        )
+        .inspect_err(|error| warn_store("init indexes", error))?;
+
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .inspect_err(|error| warn_store("init schema version", error))?;
+        if version < SCHEMA_VERSION {
+            let migration = (|| -> rusqlite::Result<()> {
+                let tx = conn.unchecked_transaction()?;
+                tx.execute_batch(
+                    r#"
+                    CREATE TABLE IF NOT EXISTS thread_summary (
+                        peer_id TEXT PRIMARY KEY,
+                        last_body TEXT NOT NULL,
+                        last_kind TEXT NOT NULL,
+                        last_sender TEXT NOT NULL,
+                        last_at INTEGER NOT NULL
+                    );
+                    DELETE FROM thread_summary;
+                    INSERT INTO thread_summary(peer_id, last_body, last_kind, last_sender, last_at)
+                    SELECT peer_id, body, kind, sender_id, sent_at FROM (
+                        SELECT peer_id, body, kind, sender_id, sent_at,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY peer_id ORDER BY sent_at DESC, rowid DESC
+                            ) AS rn
+                        FROM messages
+                    ) WHERE rn = 1;
+                    "#,
+                )?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                tx.commit()?;
+                Ok(())
+            })();
+            if let Err(error) = migration {
+                warn_store("init thread summary migration", &error);
+                return Err(error);
+            }
+        }
+
+        prune_events(&conn, EVENTS_RETENTION);
+        Ok(Self {
+            conn,
+            path,
+            events_written: AtomicU64::new(0),
+        })
     }
 
     pub fn cached_contacts(&self) -> Vec<Contact> {
-        let Ok(mut stmt) = self.conn.prepare("SELECT json FROM contacts ORDER BY id") else {
-            return Vec::new();
+        let mut stmt = match self.conn.prepare("SELECT json FROM contacts ORDER BY id") {
+            Ok(stmt) => stmt,
+            Err(error) => {
+                warn_store("cached_contacts prepare", &error);
+                return Vec::new();
+            }
         };
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0));
-        let Ok(rows) = rows else { return Vec::new() };
-        rows.filter_map(Result::ok)
-            .filter_map(|json| serde_json::from_str(&json).ok())
-            .collect()
+        let rows = match stmt.query_map([], |row| row.get::<_, String>(0)) {
+            Ok(rows) => rows,
+            Err(error) => {
+                warn_store("cached_contacts query", &error);
+                return Vec::new();
+            }
+        };
+        let mut contacts = Vec::new();
+        for row in rows {
+            match row {
+                Ok(json) => match serde_json::from_str(&json) {
+                    Ok(contact) => contacts.push(contact),
+                    Err(error) => tracing::warn!(%error, "could not parse cached contact"),
+                },
+                Err(error) => warn_store("cached_contacts row", &error),
+            }
+        }
+        contacts
     }
 
     pub fn upsert_contacts(&self, contacts: &[Contact]) {
         let now = Utc::now().timestamp_millis();
-        let Ok(tx) = self.conn.unchecked_transaction() else {
-            return;
+        let tx = match self.conn.unchecked_transaction() {
+            Ok(tx) => tx,
+            Err(error) => {
+                warn_store("upsert_contacts begin", &error);
+                return;
+            }
         };
-        let Ok(mut stmt) = tx.prepare(
+        let mut stmt = match tx.prepare(
             "INSERT INTO contacts(id, json, updated_at) VALUES(?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at",
-        ) else {
-            return;
+        ) {
+            Ok(stmt) => stmt,
+            Err(error) => {
+                warn_store("upsert_contacts prepare", &error);
+                return;
+            }
         };
         for contact in contacts {
-            let Ok(json) = serde_json::to_string(contact) else {
-                continue;
+            let json = match serde_json::to_string(contact) {
+                Ok(json) => json,
+                Err(error) => {
+                    tracing::warn!(%error, "could not serialize contact");
+                    continue;
+                }
             };
-            let _ = stmt.execute(params![contact.id, json, now]);
+            if let Err(error) = stmt.execute(params![contact.id, json, now]) {
+                warn_store("upsert_contacts execute", &error);
+            }
         }
         drop(stmt);
-        let _ = tx.commit();
+        if let Err(error) = tx.commit() {
+            warn_store("upsert_contacts commit", &error);
+        }
     }
 
     pub fn contact_meta(&self, user_id: &str) -> ContactMeta {
-        let row = self
+        let row = match self
             .conn
             .query_row(
                 "SELECT note, tags, pinned, last_seen_online
@@ -290,14 +517,26 @@ impl Store {
                 },
             )
             .optional()
-            .ok()
-            .flatten();
+        {
+            Ok(row) => row,
+            Err(error) => {
+                warn_store("contact_meta query", &error);
+                None
+            }
+        };
         let Some((note, tags, pinned, seen)) = row else {
             return ContactMeta::default();
         };
+        let tags = match serde_json::from_str(&tags) {
+            Ok(tags) => tags,
+            Err(error) => {
+                tracing::warn!(%error, "could not parse contact tags");
+                Vec::new()
+            }
+        };
         ContactMeta {
             note,
-            tags: serde_json::from_str(&tags).unwrap_or_default(),
+            tags,
             pinned: pinned != 0,
             last_seen_online: seen.and_then(from_millis),
         }
@@ -307,13 +546,17 @@ impl Store {
     /// SQLite round-trip per contact while rebuilding the people index.
     pub fn contact_meta_all(&self) -> std::collections::HashMap<String, ContactMeta> {
         let mut output = std::collections::HashMap::new();
-        let Ok(mut stmt) = self
+        let mut stmt = match self
             .conn
             .prepare("SELECT user_id, note, tags, pinned, last_seen_online FROM contact_meta")
-        else {
-            return output;
+        {
+            Ok(stmt) => stmt,
+            Err(error) => {
+                warn_store("contact_meta_all prepare", &error);
+                return output;
+            }
         };
-        let Ok(rows) = stmt.query_map([], |row| {
+        let rows = match stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -321,16 +564,33 @@ impl Store {
                 row.get::<_, i64>(3)?,
                 row.get::<_, Option<i64>>(4)?,
             ))
-        }) else {
-            return output;
+        }) {
+            Ok(rows) => rows,
+            Err(error) => {
+                warn_store("contact_meta_all query", &error);
+                return output;
+            }
         };
-        for row in rows.filter_map(Result::ok) {
-            let (user_id, note, tags, pinned, seen) = row;
+        for row in rows {
+            let (user_id, note, tags, pinned, seen) = match row {
+                Ok(row) => row,
+                Err(error) => {
+                    warn_store("contact_meta_all row", &error);
+                    continue;
+                }
+            };
+            let tags = match serde_json::from_str(&tags) {
+                Ok(tags) => tags,
+                Err(error) => {
+                    tracing::warn!(%error, "could not parse contact tags");
+                    Vec::new()
+                }
+            };
             output.insert(
                 user_id,
                 ContactMeta {
                     note,
-                    tags: serde_json::from_str(&tags).unwrap_or_default(),
+                    tags,
                     pinned: pinned != 0,
                     last_seen_online: seen.and_then(from_millis),
                 },
@@ -345,35 +605,70 @@ impl Store {
         note: Option<&str>,
         tags: Option<&[String]>,
         pinned: Option<bool>,
-    ) {
-        let current = self.contact_meta(user_id);
-        let note = note.unwrap_or(&current.note);
-        let tags = tags.map(|t| t.to_vec()).unwrap_or(current.tags);
-        let pinned = pinned.unwrap_or(current.pinned);
-        let tags_json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into());
-        let _ = self.conn.execute(
+    ) -> rusqlite::Result<()> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .inspect_err(|error| warn_store("set_meta_fields begin", error))?;
+        let current: Option<(String, String, i64)> = tx
+            .query_row(
+                "SELECT note, tags, pinned FROM contact_meta WHERE user_id = ?",
+                [user_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .inspect_err(|error| warn_store("set_meta_fields read", error))?;
+        let (current_note, current_tags, current_pinned) = match current {
+            Some((note, tags, pinned)) => (
+                note,
+                serde_json::from_str::<Vec<String>>(&tags).unwrap_or_default(),
+                pinned != 0,
+            ),
+            None => (String::new(), Vec::new(), false),
+        };
+        let note = note.map(str::to_string).unwrap_or(current_note);
+        let tags = tags.map(|tags| tags.to_vec()).unwrap_or(current_tags);
+        let pinned = pinned.unwrap_or(current_pinned);
+        let tags_json = match serde_json::to_string(&tags) {
+            Ok(json) => json,
+            Err(error) => {
+                tracing::warn!(%error, "could not serialize tags");
+                "[]".to_string()
+            }
+        };
+        tx.execute(
             "INSERT INTO contact_meta(user_id, note, tags, pinned)
              VALUES(?, ?, ?, ?)
              ON CONFLICT(user_id) DO UPDATE SET
                 note = excluded.note, tags = excluded.tags, pinned = excluded.pinned",
             params![user_id, note, tags_json, pinned as i64],
-        );
+        )
+        .inspect_err(|error| warn_store("set_meta_fields execute", error))?;
+        tx.commit()
+            .inspect_err(|error| warn_store("set_meta_fields commit", error))?;
+        Ok(())
     }
 
     pub fn touch_seen_online(&self, user_id: &str, at: DateTime<Utc>) {
-        let _ = self.conn.execute(
+        if let Err(error) = self.conn.execute(
             "INSERT INTO contact_meta(user_id, last_seen_online) VALUES(?, ?)
              ON CONFLICT(user_id) DO UPDATE SET last_seen_online = excluded.last_seen_online",
             params![user_id, at.timestamp_millis()],
-        );
+        ) {
+            warn_store("touch_seen_online", &error);
+        }
     }
 
     pub fn upsert_messages(&self, me: &str, messages: &[Message]) {
         let now = Utc::now().timestamp_millis();
-        let Ok(tx) = self.conn.unchecked_transaction() else {
-            return;
+        let tx = match self.conn.unchecked_transaction() {
+            Ok(tx) => tx,
+            Err(error) => {
+                warn_store("upsert_messages begin", &error);
+                return;
+            }
         };
-        let Ok(mut stmt) = tx.prepare(
+        let mut stmt = match tx.prepare(
             "INSERT INTO messages(id, peer_id, sender_id, recipient_id, kind, body, sent_at, read_at, delivery, inserted_at)
              VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'sent', ?)
              ON CONFLICT(id) DO UPDATE SET
@@ -382,9 +677,14 @@ impl Store {
                 sent_at = excluded.sent_at,
                 read_at = COALESCE(excluded.read_at, messages.read_at),
                 delivery = 'sent'",
-        ) else {
-            return;
+        ) {
+            Ok(stmt) => stmt,
+            Err(error) => {
+                warn_store("upsert_messages prepare", &error);
+                return;
+            }
         };
+        let mut affected = HashSet::new();
         for message in messages {
             let peer = message.counter_party(me).to_string();
             let sent_at = message
@@ -396,7 +696,7 @@ impl Store {
                 other => other.to_string(),
             };
             let kind = wire_kind(&message.message_type);
-            let _ = stmt.execute(params![
+            match stmt.execute(params![
                 message.id,
                 peer,
                 message.sender_id,
@@ -406,10 +706,23 @@ impl Store {
                 sent_at,
                 message.read_time.map(|t| t.timestamp_millis()),
                 now
-            ]);
+            ]) {
+                Ok(_) => {
+                    affected.insert(peer);
+                }
+                Err(error) => warn_store("upsert_messages execute", &error),
+            }
         }
         drop(stmt);
-        let _ = tx.commit();
+        for peer in affected {
+            if let Err(error) = recompute_thread_summary(&tx, &peer) {
+                warn_store("upsert_messages thread summary", &error);
+                return;
+            }
+        }
+        if let Err(error) = tx.commit() {
+            warn_store("upsert_messages commit", &error);
+        }
     }
 
     pub fn insert_outgoing(
@@ -434,7 +747,14 @@ impl Store {
         delivery: Delivery,
         kind: &str,
     ) {
-        let _ = self.conn.execute(
+        let tx = match self.conn.unchecked_transaction() {
+            Ok(tx) => tx,
+            Err(error) => {
+                warn_store("insert_outgoing_kind begin", &error);
+                return;
+            }
+        };
+        if let Err(error) = tx.execute(
             "INSERT INTO messages(id, peer_id, sender_id, recipient_id, kind, body, sent_at, read_at, delivery, inserted_at)
              VALUES(?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
              ON CONFLICT(id) DO UPDATE SET delivery = excluded.delivery",
@@ -449,39 +769,58 @@ impl Store {
                 delivery.wire(),
                 at.timestamp_millis()
             ],
-        );
+        ) {
+            warn_store("insert_outgoing_kind execute", &error);
+            return;
+        }
+        if let Err(error) = recompute_thread_summary(&tx, peer) {
+            warn_store("insert_outgoing_kind thread summary", &error);
+            return;
+        }
+        if let Err(error) = tx.commit() {
+            warn_store("insert_outgoing_kind commit", &error);
+        }
     }
 
     pub fn mark_delivery(&self, id: &str, delivery: Delivery) {
-        let _ = self.conn.execute(
+        if let Err(error) = self.conn.execute(
             "UPDATE messages SET delivery = ? WHERE id = ?",
             params![delivery.wire(), id],
-        );
+        ) {
+            warn_store("mark_delivery", &error);
+        }
     }
 
     pub fn mark_failed_if_pending(&self, id: &str) -> bool {
-        self.conn
-            .execute(
-                "UPDATE messages SET delivery = 'failed' WHERE id = ? AND delivery = 'pending'",
-                [id],
-            )
-            .unwrap_or(0)
-            > 0
+        match self.conn.execute(
+            "UPDATE messages SET delivery = 'failed' WHERE id = ? AND delivery = 'pending'",
+            [id],
+        ) {
+            Ok(changed) => changed > 0,
+            Err(error) => {
+                warn_store("mark_failed_if_pending", &error);
+                false
+            }
+        }
     }
 
     pub fn fail_stale_pending(&self, older_than_ms: i64) -> usize {
-        self.conn
-            .execute(
-                "UPDATE messages SET delivery = 'failed' WHERE delivery = 'pending' AND sent_at < ?",
-                [older_than_ms],
-            )
-            .unwrap_or(0)
+        match self.conn.execute(
+            "UPDATE messages SET delivery = 'failed' WHERE delivery = 'pending' AND sent_at < ?",
+            [older_than_ms],
+        ) {
+            Ok(changed) => changed,
+            Err(error) => {
+                warn_store("fail_stale_pending", &error);
+                0
+            }
+        }
     }
 
     /// Reuse the original id so a retry cannot duplicate a message the server
     /// did receive but whose echo was lost.
     pub fn retry_message(&self, id: &str) -> Option<(String, String, DateTime<Utc>)> {
-        let row = self
+        let row = match self
             .conn
             .query_row(
                 "SELECT peer_id, body, sent_at FROM messages WHERE id = ? AND delivery = 'failed'",
@@ -495,8 +834,13 @@ impl Store {
                 },
             )
             .optional()
-            .ok()
-            .flatten()?;
+        {
+            Ok(row) => row?,
+            Err(error) => {
+                warn_store("retry_message query", &error);
+                return None;
+            }
+        };
         self.mark_delivery(id, Delivery::Pending);
         Some((row.0, row.1, from_millis(row.2).unwrap_or_else(Utc::now)))
     }
@@ -510,46 +854,83 @@ impl Store {
         since_ms: i64,
         confirmed: &HashSet<String>,
     ) -> usize {
-        let Ok(mut stmt) = self.conn.prepare(
-            "SELECT id, delivery FROM messages
+        let mut stmt = match self.conn.prepare(
+            "SELECT id FROM messages
              WHERE sender_id = ? AND sent_at >= ? AND delivery = 'sent'",
-        ) else {
-            return 0;
+        ) {
+            Ok(stmt) => stmt,
+            Err(error) => {
+                warn_store("fail_unconfirmed_outgoing prepare", &error);
+                return 0;
+            }
         };
-        let rows = stmt.query_map(params![me, since_ms], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        });
-        let Ok(rows) = rows else { return 0 };
+        let rows = match stmt.query_map(params![me, since_ms], |row| row.get::<_, String>(0)) {
+            Ok(rows) => rows,
+            Err(error) => {
+                warn_store("fail_unconfirmed_outgoing query", &error);
+                return 0;
+            }
+        };
+        let mut unconfirmed = Vec::new();
+        for row in rows {
+            match row {
+                Ok(id) if !confirmed.contains(&id) => unconfirmed.push(id),
+                Ok(_) => {}
+                Err(error) => warn_store("fail_unconfirmed_outgoing row", &error),
+            }
+        }
+        drop(stmt);
+        if unconfirmed.is_empty() {
+            return 0;
+        }
+        let tx = match self.conn.unchecked_transaction() {
+            Ok(tx) => tx,
+            Err(error) => {
+                warn_store("fail_unconfirmed_outgoing begin", &error);
+                return 0;
+            }
+        };
+        let mut update = match tx
+            .prepare("UPDATE messages SET delivery = 'failed' WHERE id = ? AND delivery = 'sent'")
+        {
+            Ok(update) => update,
+            Err(error) => {
+                warn_store("fail_unconfirmed_outgoing prepare update", &error);
+                return 0;
+            }
+        };
         let mut changed = 0;
-        for row in rows.filter_map(Result::ok) {
-            let (id, delivery) = row;
-            if delivery == "sent" && !confirmed.contains(&id) {
-                if self
-                    .conn
-                    .execute(
-                        "UPDATE messages SET delivery = 'failed' WHERE id = ?",
-                        [&id],
-                    )
-                    .unwrap_or(0)
-                    > 0
-                {
-                    changed += 1;
+        for id in &unconfirmed {
+            match update.execute([id]) {
+                Ok(count) => changed += count,
+                Err(error) => {
+                    warn_store("fail_unconfirmed_outgoing execute", &error);
+                    return 0;
                 }
             }
+        }
+        drop(update);
+        if let Err(error) = tx.commit() {
+            warn_store("fail_unconfirmed_outgoing commit", &error);
+            return 0;
         }
         changed
     }
 
     pub fn messages_between(&self, peer: &str, limit: u32) -> Vec<StoredMessage> {
-        let Ok(mut stmt) = self.conn.prepare(
+        let mut stmt = match self.conn.prepare(
             "SELECT id, sender_id, kind, body, sent_at, read_at, delivery FROM (
                 SELECT id, sender_id, kind, body, sent_at, read_at, delivery
                 FROM messages WHERE peer_id = ? ORDER BY sent_at DESC LIMIT ?
              ) ORDER BY sent_at ASC",
-        ) else {
-            return Vec::new();
+        ) {
+            Ok(stmt) => stmt,
+            Err(error) => {
+                warn_store("messages_between prepare", &error);
+                return Vec::new();
+            }
         };
-        let rows = stmt.query_map(params![peer, limit], |row| {
+        let rows = match stmt.query_map(params![peer, limit], |row| {
             Ok(StoredMessage {
                 id: row.get(0)?,
                 sender_id: row.get(1)?,
@@ -559,52 +940,93 @@ impl Store {
                 read_at: row.get::<_, Option<i64>>(5)?.and_then(from_millis),
                 delivery: Delivery::from_wire(&row.get::<_, String>(6)?),
             })
-        });
-        rows.map(|r| r.filter_map(Result::ok).collect())
-            .unwrap_or_default()
+        }) {
+            Ok(rows) => rows,
+            Err(error) => {
+                warn_store("messages_between query", &error);
+                return Vec::new();
+            }
+        };
+        let mut messages = Vec::new();
+        for row in rows {
+            match row {
+                Ok(message) => messages.push(message),
+                Err(error) => warn_store("messages_between row", &error),
+            }
+        }
+        messages
     }
 
     pub fn mark_read(&self, ids: &[String]) {
-        let Ok(tx) = self.conn.unchecked_transaction() else {
-            return;
+        let tx = match self.conn.unchecked_transaction() {
+            Ok(tx) => tx,
+            Err(error) => {
+                warn_store("mark_read begin", &error);
+                return;
+            }
         };
-        let Ok(mut stmt) =
-            tx.prepare("UPDATE messages SET read_at = ? WHERE id = ? AND read_at IS NULL")
-        else {
-            return;
-        };
+        let mut stmt =
+            match tx.prepare("UPDATE messages SET read_at = ? WHERE id = ? AND read_at IS NULL") {
+                Ok(stmt) => stmt,
+                Err(error) => {
+                    warn_store("mark_read prepare", &error);
+                    return;
+                }
+            };
         let now = Utc::now().timestamp_millis();
         for id in ids {
-            let _ = stmt.execute(params![now, id]);
+            if let Err(error) = stmt.execute(params![now, id]) {
+                warn_store("mark_read execute", &error);
+            }
         }
         drop(stmt);
-        let _ = tx.commit();
+        if let Err(error) = tx.commit() {
+            warn_store("mark_read commit", &error);
+        }
     }
 
     pub fn unread_ids_from(&self, peer: &str, me: &str) -> Vec<String> {
-        let Ok(mut stmt) = self.conn.prepare(
+        let mut stmt = match self.conn.prepare(
             "SELECT id FROM messages WHERE peer_id = ? AND sender_id <> ? AND read_at IS NULL",
-        ) else {
-            return Vec::new();
+        ) {
+            Ok(stmt) => stmt,
+            Err(error) => {
+                warn_store("unread_ids_from prepare", &error);
+                return Vec::new();
+            }
         };
-        let rows = stmt.query_map(params![peer, me], |row| row.get::<_, String>(0));
-        rows.map(|r| r.filter_map(Result::ok).collect())
-            .unwrap_or_default()
+        let rows = match stmt.query_map(params![peer, me], |row| row.get::<_, String>(0)) {
+            Ok(rows) => rows,
+            Err(error) => {
+                warn_store("unread_ids_from query", &error);
+                return Vec::new();
+            }
+        };
+        let mut ids = Vec::new();
+        for row in rows {
+            match row {
+                Ok(id) => ids.push(id),
+                Err(error) => warn_store("unread_ids_from row", &error),
+            }
+        }
+        ids
     }
 
     pub fn threads(&self, me: &str) -> Vec<ThreadRow> {
-        let Ok(mut stmt) = self.conn.prepare(
-            "SELECT peer_id, body, kind, sender_id, sent_at, unread FROM (
-                SELECT peer_id, body, kind, sender_id, sent_at,
-                    ROW_NUMBER() OVER (PARTITION BY peer_id ORDER BY sent_at DESC, rowid DESC) AS rn,
-                    SUM(CASE WHEN read_at IS NULL AND sender_id <> ?1 THEN 1 ELSE 0 END)
-                        OVER (PARTITION BY peer_id) AS unread
-                FROM messages
-             ) WHERE rn = 1 ORDER BY sent_at DESC",
-        ) else {
-            return Vec::new();
+        let mut stmt = match self.conn.prepare(
+            "SELECT s.peer_id, s.last_body, s.last_kind, s.last_sender, s.last_at,
+                (SELECT COUNT(*) FROM messages u
+                 WHERE u.peer_id = s.peer_id AND u.read_at IS NULL AND u.sender_id <> ?1) AS unread
+             FROM thread_summary s
+             ORDER BY s.last_at DESC, s.peer_id",
+        ) {
+            Ok(stmt) => stmt,
+            Err(error) => {
+                warn_store("threads prepare", &error);
+                return Vec::new();
+            }
         };
-        let rows = stmt.query_map([me], |row| {
+        let rows = match stmt.query_map([me], |row| {
             Ok(ThreadRow {
                 peer_id: row.get(0)?,
                 last_body: row.get(1)?,
@@ -613,17 +1035,35 @@ impl Store {
                 last_at: from_millis(row.get(4)?).unwrap_or_else(Utc::now),
                 unread: row.get::<_, i64>(5).unwrap_or(0) as u32,
             })
-        });
-        rows.map(|r| r.filter_map(Result::ok).collect())
-            .unwrap_or_default()
+        }) {
+            Ok(rows) => rows,
+            Err(error) => {
+                warn_store("threads query", &error);
+                return Vec::new();
+            }
+        };
+        let mut threads = Vec::new();
+        for row in rows {
+            match row {
+                Ok(thread) => threads.push(thread),
+                Err(error) => warn_store("threads row", &error),
+            }
+        }
+        threads
     }
 
     pub fn message_count(&self) -> u64 {
-        self.conn
+        match self
+            .conn
             .query_row("SELECT COUNT(*) FROM messages", [], |row| {
                 row.get::<_, i64>(0)
-            })
-            .unwrap_or(0) as u64
+            }) {
+            Ok(count) => count as u64,
+            Err(error) => {
+                warn_store("message_count", &error);
+                0
+            }
+        }
     }
 
     pub fn log_event(
@@ -634,7 +1074,7 @@ impl Store {
         i18n_key: Option<&str>,
         i18n_args: Option<&str>,
     ) {
-        let _ = self.conn.execute(
+        if let Err(error) = self.conn.execute(
             "INSERT INTO events(at, kind, user_id, detail, i18n_key, i18n_args)
              VALUES(?, ?, ?, ?, ?, ?)",
             params![
@@ -645,7 +1085,11 @@ impl Store {
                 i18n_key,
                 i18n_args
             ],
-        );
+        ) {
+            warn_store("log_event", &error);
+            return;
+        }
+        self.after_event_write();
     }
 
     pub fn log_event_at_localized(
@@ -657,7 +1101,7 @@ impl Store {
         i18n_args: &str,
         at: DateTime<Utc>,
     ) {
-        let _ = self.conn.execute(
+        if let Err(error) = self.conn.execute(
             "INSERT INTO events(at, kind, user_id, detail, i18n_key, i18n_args)
              VALUES(?, ?, ?, ?, ?, ?)",
             params![
@@ -668,17 +1112,32 @@ impl Store {
                 i18n_key,
                 i18n_args
             ],
-        );
+        ) {
+            warn_store("log_event_at_localized", &error);
+            return;
+        }
+        self.after_event_write();
+    }
+
+    fn after_event_write(&self) {
+        let count = self.events_written.fetch_add(1, Ordering::Relaxed) + 1;
+        if count % EVENTS_PRUNE_INTERVAL == 0 {
+            prune_events(&self.conn, EVENTS_RETENTION);
+        }
     }
 
     pub fn events(&self, limit: u32) -> Vec<EventRow> {
-        let Ok(mut stmt) = self.conn.prepare(
+        let mut stmt = match self.conn.prepare(
             "SELECT id, at, kind, user_id, detail, i18n_key, i18n_args
              FROM events ORDER BY at DESC, id DESC LIMIT ?",
-        ) else {
-            return Vec::new();
+        ) {
+            Ok(stmt) => stmt,
+            Err(error) => {
+                warn_store("events prepare", &error);
+                return Vec::new();
+            }
         };
-        let rows = stmt.query_map([limit], |row| {
+        let rows = match stmt.query_map([limit], |row| {
             Ok(EventRow {
                 id: row.get(0)?,
                 at: from_millis(row.get(1)?).unwrap_or_else(Utc::now),
@@ -688,54 +1147,145 @@ impl Store {
                 i18n_key: row.get(5)?,
                 i18n_args: row.get(6)?,
             })
-        });
-        rows.map(|r| r.filter_map(Result::ok).collect())
-            .unwrap_or_default()
+        }) {
+            Ok(rows) => rows,
+            Err(error) => {
+                warn_store("events query", &error);
+                return Vec::new();
+            }
+        };
+        let mut events = Vec::new();
+        for row in rows {
+            match row {
+                Ok(event) => events.push(event),
+                Err(error) => warn_store("events row", &error),
+            }
+        }
+        events
     }
 
     pub fn cached_avatar(&self, user_id: &str, url: &str) -> Option<(String, Vec<u8>)> {
-        self.conn
+        match self
+            .conn
             .query_row(
                 "SELECT format, bytes FROM avatars WHERE user_id = ? AND url = ?",
                 params![user_id, url],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
             )
             .optional()
-            .ok()
-            .flatten()
+        {
+            Ok(row) => row,
+            Err(error) => {
+                warn_store("cached_avatar query", &error);
+                None
+            }
+        }
     }
 
     pub fn cached_image(&self, url: &str) -> Option<(String, Vec<u8>)> {
-        self.conn
+        match self
+            .conn
             .query_row(
                 "SELECT format, bytes FROM images WHERE url = ?",
                 [url],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
             )
             .optional()
-            .ok()
-            .flatten()
+        {
+            Ok(row) => row,
+            Err(error) => {
+                warn_store("cached_image query", &error);
+                None
+            }
+        }
     }
 
     pub fn save_image(&self, url: &str, format: &str, bytes: &[u8]) {
-        let _ = self.conn.execute(
+        if let Err(error) = self.conn.execute(
             "INSERT INTO images(url, format, bytes) VALUES(?, ?, ?)
              ON CONFLICT(url) DO UPDATE SET format = excluded.format, bytes = excluded.bytes",
             params![url, format, bytes],
-        );
+        ) {
+            warn_store("save_image", &error);
+        }
     }
 
     pub fn save_avatar(&self, user_id: &str, url: &str, format: &str, bytes: &[u8]) {
-        let _ = self.conn.execute(
+        if let Err(error) = self.conn.execute(
             "INSERT INTO avatars(user_id, url, format, bytes) VALUES(?, ?, ?, ?)
              ON CONFLICT(user_id) DO UPDATE SET url = excluded.url, format = excluded.format, bytes = excluded.bytes",
             params![user_id, url, format, bytes],
-        );
+        ) {
+            warn_store("save_avatar", &error);
+        }
     }
 
-    pub fn clear_history(&self) {
-        let _ = self.conn.execute("DELETE FROM messages", []);
-        let _ = self.conn.execute("DELETE FROM events", []);
+    pub fn clear_history(&self) -> rusqlite::Result<()> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .inspect_err(|error| warn_store("clear_history begin", error))?;
+        for table in ["messages", "thread_summary", "events"] {
+            tx.execute(&format!("DELETE FROM {table}"), [])
+                .inspect_err(|error| warn_store("clear_history delete", error))?;
+        }
+        tx.commit()
+            .inspect_err(|error| warn_store("clear_history commit", error))?;
+        Ok(())
+    }
+}
+
+fn is_corrupt_error(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(code, _)
+            if matches!(code.code, ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+    )
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn recompute_thread_summary(conn: &Connection, peer_id: &str) -> rusqlite::Result<()> {
+    let latest: Option<(String, String, String, i64)> = conn
+        .query_row(
+            "SELECT body, kind, sender_id, sent_at FROM messages
+             WHERE peer_id = ? ORDER BY sent_at DESC, rowid DESC LIMIT 1",
+            [peer_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    match latest {
+        Some((body, kind, sender_id, sent_at)) => {
+            conn.execute(
+                "INSERT INTO thread_summary(peer_id, last_body, last_kind, last_sender, last_at)
+                 VALUES(?, ?, ?, ?, ?)
+                 ON CONFLICT(peer_id) DO UPDATE SET
+                    last_body = excluded.last_body,
+                    last_kind = excluded.last_kind,
+                    last_sender = excluded.last_sender,
+                    last_at = excluded.last_at",
+                params![peer_id, body, kind, sender_id, sent_at],
+            )?;
+        }
+        None => {
+            conn.execute("DELETE FROM thread_summary WHERE peer_id = ?", [peer_id])?;
+        }
+    }
+    Ok(())
+}
+
+fn prune_events(conn: &Connection, retention: i64) {
+    if let Err(error) = conn.execute(
+        "DELETE FROM events WHERE id NOT IN (
+            SELECT id FROM events ORDER BY at DESC, id DESC LIMIT ?
+         )",
+        [retention],
+    ) {
+        warn_store("prune_events", &error);
     }
 }
 
@@ -948,7 +1498,9 @@ mod tests {
     fn tags_and_notes_survive_a_reload() {
         let store = Store::in_memory().expect("in-memory store");
         let tags = vec!["builder".to_string(), "night owl".to_string()];
-        store.set_meta_fields("U-peer", Some("met in a world"), Some(&tags), Some(true));
+        store
+            .set_meta_fields("U-peer", Some("met in a world"), Some(&tags), Some(true))
+            .unwrap();
         let meta = store.contact_meta("U-peer");
         assert_eq!(meta.note, "met in a world");
         assert_eq!(meta.tags, tags);
@@ -1001,5 +1553,438 @@ mod delivery_tests {
             store.messages_between("U-peer", 10)[0].delivery,
             Delivery::Failed
         );
+    }
+}
+
+#[cfg(test)]
+mod store_robustness_tests {
+    use super::*;
+
+    fn temp_db(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "resonitex-store-test-{}-{name}-{}.db",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(with_suffix(&path, suffix));
+        }
+        path
+    }
+
+    fn backup_files(path: &Path) -> Vec<PathBuf> {
+        let Some(parent) = path.parent() else {
+            return Vec::new();
+        };
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return Vec::new();
+        };
+        let prefix = format!("{name}.corrupt-");
+        let Ok(entries) = std::fs::read_dir(parent) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|file| file.starts_with(&prefix))
+            })
+            .map(|entry| entry.path())
+            .collect()
+    }
+
+    fn cleanup_db(path: &Path) {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(with_suffix(path, suffix));
+        }
+        for backup in backup_files(path) {
+            let _ = std::fs::remove_file(backup);
+        }
+    }
+
+    #[test]
+    fn corrupt_database_is_quarantined_and_recreated() {
+        let path = temp_db("corrupt");
+        let original = b"this file is definitely not a sqlite database".to_vec();
+        std::fs::write(&path, &original).unwrap();
+
+        let mut report = Store::open_recovering(&path);
+        assert!(report.quarantined);
+        let store = report.store.take().expect("fresh store");
+        store.log_event("presence", None, "fresh", None, None);
+        assert_eq!(store.events(10).len(), 1);
+        assert!(path.exists());
+
+        let backups = backup_files(&path);
+        assert_eq!(backups.len(), 1, "expected one quarantined database file");
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), original);
+        drop(store);
+        assert!(Store::open(&path).is_ok());
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn non_corrupt_open_failure_is_not_quarantined() {
+        let path = temp_db("directory");
+        std::fs::create_dir_all(&path).unwrap();
+        let report = Store::open_recovering(&path);
+        assert!(!report.quarantined);
+        assert!(report.store.is_none());
+        assert!(path.is_dir());
+        assert!(backup_files(&path).is_empty());
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn clear_history_removes_messages_events_and_threads() {
+        let store = Store::in_memory().expect("in-memory store");
+        store.insert_outgoing(
+            "U-me",
+            "U-peer",
+            "hello",
+            "MSG-1",
+            Utc::now(),
+            Delivery::Sent,
+        );
+        store.log_event("presence", None, "event", None, None);
+        assert_eq!(store.message_count(), 1);
+        assert_eq!(store.threads("U-me").len(), 1);
+
+        store.clear_history().unwrap();
+        assert_eq!(store.message_count(), 0);
+        assert!(store.threads("U-me").is_empty());
+        assert!(store.events(10).is_empty());
+    }
+
+    #[test]
+    fn unconfirmed_outgoing_only_fails_unconfirmed_recent_sent_rows() {
+        let store = Store::in_memory().expect("in-memory store");
+        let now = Utc::now();
+        let since = (now - chrono::Duration::hours(1)).timestamp_millis();
+        store.insert_outgoing("U-me", "U-peer", "confirmed", "MSG-c", now, Delivery::Sent);
+        store.insert_outgoing(
+            "U-me",
+            "U-peer",
+            "unconfirmed",
+            "MSG-u",
+            now,
+            Delivery::Sent,
+        );
+        store.insert_outgoing(
+            "U-me",
+            "U-peer",
+            "old",
+            "MSG-old",
+            now - chrono::Duration::hours(2),
+            Delivery::Sent,
+        );
+        store.insert_outgoing("U-me", "U-peer", "failed", "MSG-f", now, Delivery::Failed);
+
+        let confirmed: HashSet<String> = ["MSG-c".to_string()].into_iter().collect();
+        let changed = store.fail_unconfirmed_outgoing("U-me", since, &confirmed);
+        assert_eq!(changed, 1);
+
+        let messages = store.messages_between("U-peer", 10);
+        let delivery = |id: &str| {
+            messages
+                .iter()
+                .find(|message| message.id == id)
+                .expect("message")
+                .delivery
+        };
+        assert_eq!(delivery("MSG-c"), Delivery::Sent);
+        assert_eq!(delivery("MSG-u"), Delivery::Failed);
+        assert_eq!(delivery("MSG-old"), Delivery::Sent);
+        assert_eq!(delivery("MSG-f"), Delivery::Failed);
+        assert_eq!(
+            store.fail_unconfirmed_outgoing("U-me", since, &confirmed),
+            0
+        );
+    }
+
+    #[test]
+    fn file_database_compaction_succeeds_after_clear() {
+        let path = temp_db("compact");
+        let mut report = Store::open_recovering(&path);
+        let store = report.store.take().expect("file store");
+        store.insert_outgoing(
+            "U-me",
+            "U-peer",
+            "hello",
+            "MSG-1",
+            Utc::now(),
+            Delivery::Sent,
+        );
+        store.log_event("presence", None, "event", None, None);
+        store.clear_history().unwrap();
+        assert_eq!(store.message_count(), 0);
+
+        Store::compact_database(&path).unwrap();
+        assert!(store.events(10).is_empty());
+        drop(store);
+
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.message_count(), 0);
+        assert!(reopened.events(10).is_empty());
+        drop(reopened);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn events_are_pruned_to_a_bounded_newest_window() {
+        let store = Store::in_memory().expect("in-memory store");
+        let start = Utc::now() - chrono::Duration::hours(2);
+        for index in 0..1200 {
+            store.log_event_at_localized(
+                "presence",
+                None,
+                &format!("event-{index}"),
+                "event-online",
+                "{}",
+                start + chrono::Duration::seconds(index),
+            );
+        }
+        let events = store.events(2000);
+        assert!(events.len() <= 1064, "retention bounded: {}", events.len());
+        assert!(events.len() >= 1000);
+        assert_eq!(events.first().unwrap().detail, "event-1199");
+        assert!(events.iter().all(|event| event.detail != "event-0"));
+    }
+}
+
+#[cfg(test)]
+mod thread_summary_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn temp_db(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "resonitex-thread-test-{}-{name}-{}.db",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(with_suffix(&path, suffix));
+        }
+        path
+    }
+
+    fn cleanup_db(path: &Path) {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(with_suffix(path, suffix));
+        }
+    }
+
+    fn message(
+        id: &str,
+        sender: &str,
+        recipient: &str,
+        body: &str,
+        at: DateTime<Utc>,
+        read: bool,
+    ) -> Message {
+        serde_json::from_value(json!({
+            "id": id,
+            "senderId": sender,
+            "recipientId": recipient,
+            "messageType": "Text",
+            "content": body,
+            "sendTime": at.to_rfc3339(),
+            "lastUpdateTime": at.to_rfc3339(),
+            "readTime": read.then(|| at.to_rfc3339()),
+        }))
+        .expect("test message")
+    }
+
+    #[test]
+    fn thread_summary_tracks_newer_older_and_updated_messages() {
+        let store = Store::in_memory().expect("in-memory store");
+        let base = Utc::now() - chrono::Duration::minutes(10);
+        let minute = chrono::Duration::minutes(1);
+
+        store.upsert_messages(
+            "U-me",
+            &[
+                message("M1", "U-peer", "U-me", "first", base, true),
+                message("M2", "U-me", "U-peer", "second", base + minute, true),
+            ],
+        );
+        let threads = store.threads("U-me");
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].last_body, "second");
+        assert_eq!(threads[0].last_sender, "U-me");
+        assert_eq!(threads[0].unread, 0);
+
+        // An older message arriving later updates unread but not the preview.
+        store.upsert_messages(
+            "U-me",
+            &[message(
+                "M0",
+                "U-peer",
+                "U-me",
+                "older",
+                base - minute,
+                false,
+            )],
+        );
+        let threads = store.threads("U-me");
+        assert_eq!(threads[0].last_body, "second");
+        assert_eq!(threads[0].unread, 1);
+
+        // Updating an existing message to a newer timestamp moves the preview.
+        store.upsert_messages(
+            "U-me",
+            &[message(
+                "M0",
+                "U-peer",
+                "U-me",
+                "resurfaced",
+                base + minute + minute,
+                true,
+            )],
+        );
+        let threads = store.threads("U-me");
+        assert_eq!(threads[0].last_body, "resurfaced");
+        assert_eq!(threads[0].last_sender, "U-peer");
+        assert_eq!(
+            threads[0].last_at.timestamp_millis(),
+            (base + minute + minute).timestamp_millis()
+        );
+        assert_eq!(threads[0].unread, 0);
+    }
+
+    #[test]
+    fn insert_outgoing_kind_updates_thread_summary() {
+        let store = Store::in_memory().expect("in-memory store");
+        let now = Utc::now();
+        store.insert_outgoing_kind(
+            "U-me",
+            "U-peer",
+            "hello",
+            "MSG-1",
+            now,
+            Delivery::Pending,
+            "Sound",
+        );
+        let threads = store.threads("U-me");
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].last_body, "hello");
+        assert_eq!(threads[0].last_kind, "Sound");
+        assert_eq!(threads[0].last_sender, "U-me");
+        assert_eq!(threads[0].unread, 0);
+
+        store.insert_outgoing_kind(
+            "U-me",
+            "U-peer",
+            "later",
+            "MSG-2",
+            now + chrono::Duration::seconds(5),
+            Delivery::Sent,
+            "Text",
+        );
+        assert_eq!(store.threads("U-me")[0].last_body, "later");
+    }
+
+    #[test]
+    fn marking_read_updates_thread_unread_live() {
+        let store = Store::in_memory().expect("in-memory store");
+        let now = Utc::now();
+        store.upsert_messages(
+            "U-me",
+            &[
+                message("M1", "U-peer", "U-me", "hey", now, false),
+                message(
+                    "M2",
+                    "U-peer",
+                    "U-me",
+                    "again",
+                    now + chrono::Duration::seconds(1),
+                    false,
+                ),
+            ],
+        );
+        assert_eq!(store.threads("U-me")[0].unread, 2);
+        let ids = store.unread_ids_from("U-peer", "U-me");
+        assert_eq!(ids, vec!["M1".to_string(), "M2".to_string()]);
+        store.mark_read(&ids);
+        assert_eq!(store.threads("U-me")[0].unread, 0);
+    }
+
+    #[test]
+    fn legacy_schema_migrates_delivery_and_thread_summary() {
+        let path = temp_db("legacy");
+        {
+            let conn = Connection::open(&path).expect("old database");
+            conn.execute_batch(
+                "CREATE TABLE messages (
+                    id TEXT PRIMARY KEY,
+                    peer_id TEXT NOT NULL,
+                    sender_id TEXT NOT NULL,
+                    recipient_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    sent_at INTEGER NOT NULL,
+                    read_at INTEGER,
+                    inserted_at INTEGER NOT NULL
+                );
+                INSERT INTO messages(id, peer_id, sender_id, recipient_id, kind, body, sent_at, read_at, inserted_at)
+                VALUES('M-old', 'U-peer', 'U-peer', 'U-me', 'Text', 'legacy message',
+                       1700000000000, NULL, 1700000000000);",
+            )
+            .expect("old schema");
+        }
+
+        let store = Store::open(&path).expect("migrated store");
+        let page = store.messages_between("U-peer", 10);
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].delivery, Delivery::Sent);
+        let threads = store.threads("U-me");
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].last_body, "legacy message");
+        assert_eq!(threads[0].last_kind, "Text");
+        assert_eq!(threads[0].last_sender, "U-peer");
+        assert_eq!(threads[0].unread, 1);
+        {
+            let conn = Connection::open(&path).expect("version check");
+            let version: i64 = conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, SCHEMA_VERSION);
+        }
+        drop(store);
+
+        let reopened = Store::open(&path).expect("reopened store");
+        assert_eq!(reopened.threads("U-me")[0].last_body, "legacy message");
+        drop(reopened);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn thread_summary_persists_across_reopen() {
+        let path = temp_db("persist");
+        {
+            let store = Store::open(&path).expect("file store");
+            store.insert_outgoing_kind(
+                "U-me",
+                "U-peer",
+                "saved",
+                "M1",
+                Utc::now(),
+                Delivery::Pending,
+                "Text",
+            );
+        }
+        let store = Store::open(&path).expect("reopened store");
+        let threads = store.threads("U-me");
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].last_body, "saved");
+        assert_eq!(
+            store.messages_between("U-peer", 10)[0].delivery,
+            Delivery::Pending
+        );
+        drop(store);
+        cleanup_db(&path);
     }
 }
