@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -22,6 +24,14 @@ struct CacheEnvelope {
     schema_version: u32,
     url: String,
     manifest: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CacheEnvelopeRef<'a> {
+    schema_version: u32,
+    url: &'a str,
+    manifest: &'a str,
 }
 
 #[derive(Debug, Clone)]
@@ -107,7 +117,7 @@ impl ManifestClient {
             ))
         })??;
         if let Some(cache) = self.config.cache_path.as_ref()
-            && let Err(error) = write_cache(cache, &self.config.url, &json).await
+            && let Err(error) = write_cache(cache, &self.config.url, &json)
         {
             warn!(path = %cache.display(), %error, "unable to write manifest cache");
         }
@@ -120,33 +130,34 @@ impl ManifestClient {
         let Some(cache) = self.config.cache_path.as_ref() else {
             return self.download().await;
         };
-        let meta = match tokio::fs::metadata(cache).await {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return self.download().await;
-            }
-            Err(error) => {
-                warn!(path = %cache.display(), %error, "manifest cache unavailable; downloading");
-                return self.download().await;
-            }
+        let loaded = {
+            let path = cache.clone();
+            tokio::task::spawn_blocking(move || read_cache(&path)).await
         };
-        let raw = match tokio::fs::read_to_string(cache).await {
-            Ok(raw) => raw,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        let (envelope, meta) = match loaded {
+            Ok(CacheLookup::Loaded { envelope, meta }) => (envelope, meta),
+            Ok(CacheLookup::NotFound) => return self.download().await,
+            Ok(CacheLookup::Io(error)) => {
+                warn!(
+                    path = %cache.display(),
+                    %error,
+                    "unable to read manifest cache; downloading"
+                );
                 return self.download().await;
             }
-            Err(error) => {
-                warn!(path = %cache.display(), %error, "unable to read manifest cache; downloading");
-                return self.download().await;
-            }
-        };
-        let envelope: CacheEnvelope = match serde_json::from_str(&raw) {
-            Ok(envelope) => envelope,
-            Err(error) => {
+            Ok(CacheLookup::Invalid(error)) => {
                 warn!(
                     path = %cache.display(),
                     %error,
                     "manifest cache format unrecognized; downloading"
+                );
+                return self.download().await;
+            }
+            Err(error) => {
+                warn!(
+                    path = %cache.display(),
+                    %error,
+                    "manifest cache read task failed; downloading"
                 );
                 return self.download().await;
             }
@@ -193,13 +204,42 @@ impl ManifestClient {
     }
 }
 
-async fn write_cache(path: &Path, url: &str, json: &str) -> std::io::Result<()> {
-    let envelope = serde_json::to_vec(&CacheEnvelope {
-        schema_version: CACHE_SCHEMA_VERSION,
-        url: url.to_owned(),
-        manifest: json.to_owned(),
-    })
-    .map_err(std::io::Error::other)?;
+enum CacheLookup {
+    Loaded {
+        envelope: CacheEnvelope,
+        meta: std::fs::Metadata,
+    },
+    NotFound,
+    Io(std::io::Error),
+    Invalid(serde_json::Error),
+}
+
+fn read_cache(path: &Path) -> CacheLookup {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return CacheLookup::NotFound;
+        }
+        Err(error) => return CacheLookup::Io(error),
+    };
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return CacheLookup::NotFound;
+        }
+        Err(error) => return CacheLookup::Io(error),
+    };
+    let reader = BufReader::new(file);
+    match serde_json::from_reader::<_, CacheEnvelope>(reader) {
+        Ok(envelope) => CacheLookup::Loaded { envelope, meta },
+        Err(error) if error.is_io() => {
+            CacheLookup::Io(std::io::Error::new(std::io::ErrorKind::Other, error))
+        }
+        Err(error) => CacheLookup::Invalid(error),
+    }
+}
+
+fn write_cache(path: &Path, url: &str, json: &str) -> std::io::Result<()> {
     let file_name = path.file_name().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -207,21 +247,32 @@ async fn write_cache(path: &Path, url: &str, json: &str) -> std::io::Result<()> 
         )
     })?;
     if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+        std::fs::create_dir_all(parent)?;
     }
     let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp_name = file_name.to_os_string();
     tmp_name.push(format!(".tmp.{}.{}", std::process::id(), seq));
     let tmp = path.with_file_name(tmp_name);
-    if let Err(error) = tokio::fs::write(&tmp, &envelope).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(error);
+    let result = (|| -> std::io::Result<()> {
+        let file = File::create(&tmp)?;
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer(
+            &mut writer,
+            &CacheEnvelopeRef {
+                schema_version: CACHE_SCHEMA_VERSION,
+                url,
+                manifest: json,
+            },
+        )
+        .map_err(std::io::Error::other)?;
+        writer.flush()?;
+        drop(writer);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    if let Err(error) = tokio::fs::rename(&tmp, path).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(error);
-    }
-    Ok(())
+    result
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -518,6 +569,34 @@ mod tests {
             .with_stale_after(Duration::from_secs(3600));
         let client = ManifestClient::new(config, reqwest::Client::new());
         assert!(runtime().block_on(client.retrieve()).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn cache_round_trip_reads_written_envelope() {
+        let path = temp_cache("roundtrip");
+        let url = "http://127.0.0.1:1/manifest.json";
+        write_cache(&path, url, SAMPLE).unwrap();
+        let config = ManifestConfig::default().with_url(url).with_cache(&path);
+        let client = ManifestClient::new(config, reqwest::Client::new());
+        let json = runtime().block_on(client.retrieve()).unwrap();
+        assert_eq!(json, SAMPLE);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn stale_cache_round_trip_falls_back_to_cached_manifest() {
+        let path = temp_cache("stale-roundtrip");
+        let url = "http://127.0.0.1:1/manifest.json";
+        write_cache(&path, url, SAMPLE).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        let config = ManifestConfig::default()
+            .with_url(url)
+            .with_cache(&path)
+            .with_stale_after(Duration::ZERO);
+        let client = ManifestClient::new(config, reqwest::Client::new());
+        let json = runtime().block_on(client.retrieve()).unwrap();
+        assert_eq!(json, SAMPLE);
         let _ = std::fs::remove_file(path);
     }
 

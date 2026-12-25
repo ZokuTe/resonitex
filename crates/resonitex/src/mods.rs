@@ -5,15 +5,15 @@
 //! UI event channel so the render thread never performs mod I/O.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_channel::Sender;
 use notify::{EventKind, RecursiveMode, Watcher};
 use resonite_mod::{
-    InstallProgress, LoadedMods, ManifestConfig, Mod, ModArtifact, ModAuthor, ModIndex, ModManager,
-    ModStore, ModVersion,
+    DiscoveryOutcome, InstallProgress, LoadedMods, ManifestConfig, Mod, ModArtifact, ModAuthor,
+    ModIndex, ModManager, ModStore, ModVersion,
 };
 use semver::Version;
 use tokio::runtime::Handle;
@@ -69,7 +69,7 @@ pub enum ModsEvent {
     },
     Discovered {
         seq: u64,
-        result: Result<ModIndex, String>,
+        result: Result<DiscoveryOutcome, String>,
     },
     FolderChanged,
     Synced {
@@ -99,39 +99,80 @@ struct FolderWatch {
 
 #[derive(Clone)]
 pub struct ModsHandle {
-    manager: Arc<Mutex<ModManager>>,
+    manager: Arc<Mutex<Option<ModManager>>>,
+    demo: bool,
     cancel: Arc<AtomicBool>,
     runtime: Handle,
     ui_tx: Sender<UiEvent>,
     watch: Arc<StdMutex<Option<FolderWatch>>>,
+    watch_generation: Arc<AtomicU64>,
+    latest_load: Arc<AtomicU64>,
+    latest_discover: Arc<AtomicU64>,
 }
 
 impl ModsHandle {
     pub fn new(runtime: Handle, ui_tx: Sender<UiEvent>, demo: bool) -> Self {
-        let store = if demo {
-            ModStore::open_in_memory()
-        } else {
-            ModStore::open(store_path()).or_else(|error| {
-                tracing::error!(%error, "unable to open mods.db; using an in-memory store");
-                ModStore::open_in_memory()
-            })
-        }
-        .unwrap_or_else(|error| {
-            panic!("unable to create in-memory mod store: {error}");
-        });
-        let manifest = ManifestConfig::default().with_cache(cache_dir().join("mod-manifest.json"));
-        let manager = ModManager::new(PathBuf::new(), store, http_client(), manifest);
         Self {
-            manager: Arc::new(Mutex::new(manager)),
+            manager: Arc::new(Mutex::new(None)),
+            demo,
             cancel: Arc::new(AtomicBool::new(false)),
             runtime,
             ui_tx,
             watch: Arc::new(StdMutex::new(None)),
+            watch_generation: Arc::new(AtomicU64::new(0)),
+            latest_load: Arc::new(AtomicU64::new(0)),
+            latest_discover: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    async fn configured_manager(
+        slot: &Arc<Mutex<Option<ModManager>>>,
+        demo: bool,
+        base_dest: Option<PathBuf>,
+        manifest_url: Option<String>,
+    ) -> Result<ModManager, String> {
+        let mut guard = slot.lock().await;
+        if guard.is_none() {
+            let store = if demo {
+                ModStore::open_in_memory()
+            } else {
+                ModStore::open(store_path()).or_else(|error| {
+                    tracing::error!(%error, "unable to open mods.db; using an in-memory store");
+                    ModStore::open_in_memory()
+                })
+            }
+            .unwrap_or_else(|error| {
+                panic!("unable to create in-memory mod store: {error}");
+            });
+            let manifest =
+                ManifestConfig::default().with_cache(cache_dir().join("mod-manifest.json"));
+            *guard = Some(ModManager::new(
+                PathBuf::new(),
+                store,
+                http_client(),
+                manifest,
+            ));
+        }
+        let manager = guard.as_mut().expect("mod manager initialized");
+        configure(manager, base_dest, manifest_url)?;
+        Ok(manager.clone())
     }
 
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub fn invalidate_pending(&self) {
+        self.latest_load.store(0, Ordering::SeqCst);
+        self.latest_discover.store(0, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn manager_initialized(&self) -> bool {
+        self.manager
+            .try_lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false)
     }
 
     pub fn load_all(
@@ -141,21 +182,27 @@ impl ModsHandle {
         bypass_cache: bool,
         seq: u64,
     ) {
+        self.latest_load.store(seq, Ordering::SeqCst);
         let manager = self.manager.clone();
+        let demo = self.demo;
+        let latest = self.latest_load.clone();
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
+            if !is_current(&latest, seq) {
+                return;
+            }
             let result = async {
-                let manager = {
-                    let mut guard = manager.lock().await;
-                    configure(&mut guard, base_dest, manifest_url)?;
-                    guard.clone()
-                };
+                let manager =
+                    Self::configured_manager(&manager, demo, base_dest, manifest_url).await?;
                 manager
                     .load_all(bypass_cache)
                     .await
                     .map_err(|error| error.to_string())
             }
             .await;
+            if !is_current(&latest, seq) {
+                return;
+            }
             let _ = tx
                 .send(UiEvent::Mods(ModsEvent::Loaded { seq, result }))
                 .await;
@@ -163,18 +210,24 @@ impl ModsHandle {
     }
 
     pub fn discover(&self, base_dest: Option<PathBuf>, manifest_url: Option<String>, seq: u64) {
+        self.latest_discover.store(seq, Ordering::SeqCst);
         let manager = self.manager.clone();
+        let demo = self.demo;
+        let latest = self.latest_discover.clone();
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
+            if !is_current(&latest, seq) {
+                return;
+            }
             let result = async {
-                let manager = {
-                    let mut guard = manager.lock().await;
-                    configure(&mut guard, base_dest, manifest_url)?;
-                    guard.clone()
-                };
+                let manager =
+                    Self::configured_manager(&manager, demo, base_dest, manifest_url).await?;
                 manager.discover().await.map_err(|error| error.to_string())
             }
             .await;
+            if !is_current(&latest, seq) {
+                return;
+            }
             let _ = tx
                 .send(UiEvent::Mods(ModsEvent::Discovered { seq, result }))
                 .await;
@@ -182,18 +235,24 @@ impl ModsHandle {
     }
 
     pub fn sync(&self, base_dest: Option<PathBuf>, manifest_url: Option<String>, seq: u64) {
+        self.latest_load.store(seq, Ordering::SeqCst);
         let manager = self.manager.clone();
+        let demo = self.demo;
+        let latest = self.latest_load.clone();
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
+            if !is_current(&latest, seq) {
+                return;
+            }
             let result = async {
-                let manager = {
-                    let mut guard = manager.lock().await;
-                    configure(&mut guard, base_dest, manifest_url)?;
-                    guard.clone()
-                };
+                let manager =
+                    Self::configured_manager(&manager, demo, base_dest, manifest_url).await?;
                 manager.sync().await.map_err(|error| error.to_string())
             }
             .await;
+            if !is_current(&latest, seq) {
+                return;
+            }
             let _ = tx
                 .send(UiEvent::Mods(ModsEvent::Synced { seq, result }))
                 .await;
@@ -229,6 +288,8 @@ impl ModsHandle {
             }
         }
 
+        let generation = self.watch_generation.load(Ordering::SeqCst).wrapping_add(1);
+        let watch_generation = self.watch_generation.clone();
         let tx = self.ui_tx.clone();
         let runtime = self.runtime.clone();
         let pending = Arc::new(AtomicBool::new(false));
@@ -239,6 +300,9 @@ impl ModsHandle {
                 let Ok(event) = result else {
                     return;
                 };
+                if watch_generation.load(Ordering::SeqCst) != generation {
+                    return;
+                }
                 if matches!(event.kind, EventKind::Access(_)) {
                     return;
                 }
@@ -252,9 +316,16 @@ impl ModsHandle {
                 }
                 let tx = tx.clone();
                 let pending = pending_cb.clone();
+                let watch_generation = watch_generation.clone();
                 runtime.spawn(async move {
+                    if watch_generation.load(Ordering::SeqCst) != generation {
+                        return;
+                    }
                     tokio::time::sleep(Duration::from_millis(450)).await;
                     pending.store(false, Ordering::SeqCst);
+                    if watch_generation.load(Ordering::SeqCst) != generation {
+                        return;
+                    }
                     let _ = tx.send(UiEvent::Mods(ModsEvent::FolderChanged)).await;
                 });
             };
@@ -270,6 +341,7 @@ impl ModsHandle {
                 tracing::warn!(path = %path.display(), %error, "unable to watch mod folder");
             }
         }
+        self.watch_generation.store(generation, Ordering::SeqCst);
         let mut guard = self
             .watch
             .lock()
@@ -281,7 +353,12 @@ impl ModsHandle {
         });
     }
 
+    pub fn stop_watching(&self) {
+        self.clear_watcher();
+    }
+
     fn clear_watcher(&self) {
+        self.watch_generation.fetch_add(1, Ordering::SeqCst);
         let mut guard = self
             .watch
             .lock()
@@ -318,6 +395,7 @@ impl ModsHandle {
         action: ModAction,
     ) {
         let manager = self.manager.clone();
+        let demo = self.demo;
         let tx = self.ui_tx.clone();
         let cancel = self.cancel.clone();
         self.cancel.store(false, Ordering::Relaxed);
@@ -339,11 +417,8 @@ impl ModsHandle {
                 }));
             };
             let result = async {
-                let manager = {
-                    let mut guard = manager.lock().await;
-                    configure(&mut guard, base_dest, manifest_url)?;
-                    guard.clone()
-                };
+                let manager =
+                    Self::configured_manager(&manager, demo, base_dest, manifest_url).await?;
                 match action {
                     ModAction::Install => {
                         manager
@@ -374,16 +449,14 @@ impl ModsHandle {
 
     pub fn uninstall(&self, base_dest: Option<PathBuf>, manifest_url: Option<String>, rmod: Mod) {
         let manager = self.manager.clone();
+        let demo = self.demo;
         let tx = self.ui_tx.clone();
         let mod_id = rmod.id.clone();
         let name = rmod.name.clone();
         self.runtime.spawn(async move {
             let result = async {
-                let manager = {
-                    let mut guard = manager.lock().await;
-                    configure(&mut guard, base_dest, manifest_url)?;
-                    guard.clone()
-                };
+                let manager =
+                    Self::configured_manager(&manager, demo, base_dest, manifest_url).await?;
                 manager
                     .uninstall(&rmod)
                     .await
@@ -401,6 +474,10 @@ impl ModsHandle {
                 .await;
         });
     }
+}
+
+fn is_current(counter: &AtomicU64, seq: u64) -> bool {
+    seq != 0 && counter.load(Ordering::SeqCst) == seq
 }
 
 fn is_ignored_mod_watch_path(path: &Path) -> bool {
@@ -818,5 +895,106 @@ mod tests {
             select_cache_base(None, Some(PathBuf::from("home")), Some(fallback.clone())),
             fallback
         );
+    }
+
+    fn test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "resonitex-mods-handle-test-{}-{name}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn demo_handle_initializes_manager_lazily() {
+        let runtime = test_runtime();
+        let (tx, rx) = async_channel::unbounded();
+        let handle = ModsHandle::new(runtime.handle().clone(), tx, true);
+        assert!(!handle.manager_initialized());
+
+        handle.load_all(None, Some("file:///invalid".into()), false, 1);
+        runtime.block_on(async {
+            let event = rx.recv().await.expect("load event");
+            match event {
+                UiEvent::Mods(ModsEvent::Loaded {
+                    seq: 1,
+                    result: Err(_),
+                }) => {}
+                _ => panic!("unexpected event"),
+            }
+        });
+        assert!(handle.manager_initialized());
+    }
+
+    #[test]
+    fn invalidate_pending_drops_stale_worker_events() {
+        let runtime = test_runtime();
+        let (tx, rx) = async_channel::unbounded();
+        let handle = ModsHandle::new(runtime.handle().clone(), tx, true);
+        handle.load_all(None, Some("file:///invalid".into()), false, 1);
+        handle.discover(None, Some("file:///invalid".into()), 2);
+        assert_eq!(handle.latest_load.load(Ordering::SeqCst), 1);
+        assert_eq!(handle.latest_discover.load(Ordering::SeqCst), 2);
+
+        handle.invalidate_pending();
+        assert_eq!(handle.latest_load.load(Ordering::SeqCst), 0);
+        assert_eq!(handle.latest_discover.load(Ordering::SeqCst), 0);
+        runtime.block_on(async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(rx.try_recv().is_err(), "stale workers must not emit events");
+        });
+        assert!(!handle.manager_initialized());
+    }
+
+    #[test]
+    fn stop_watching_suppresses_pending_folder_changed_event() {
+        let runtime = test_runtime();
+        let (tx, rx) = async_channel::unbounded();
+        let handle = ModsHandle::new(runtime.handle().clone(), tx, true);
+        let base = test_dir("watch");
+        let mods_dir = base.join("rml_mods");
+        std::fs::create_dir_all(&mods_dir).unwrap();
+
+        handle.watch_folder(Some(base.clone()), false);
+        std::fs::write(mods_dir.join("First.dll"), b"first").unwrap();
+        runtime.block_on(async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+        handle.stop_watching();
+        assert!(
+            handle
+                .watch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_none()
+        );
+        runtime.block_on(async {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            assert!(
+                rx.try_recv().is_err(),
+                "stopped watcher must not emit FolderChanged"
+            );
+        });
+
+        std::fs::write(mods_dir.join("Second.dll"), b"second").unwrap();
+        runtime.block_on(async {
+            tokio::time::sleep(Duration::from_millis(550)).await;
+            assert!(
+                rx.try_recv().is_err(),
+                "cleared watcher must ignore later folder changes"
+            );
+        });
+        let _ = std::fs::remove_dir_all(base);
     }
 }
