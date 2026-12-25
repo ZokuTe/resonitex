@@ -3,12 +3,59 @@
 //! The app is distributed through GitHub releases, so the only update source
 //! is the public release feed. No token is sent and drafts are ignored.
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use semver::Version;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 const RELEASES_URL: &str = "https://api.github.com/repos/ZokuTe/resonitex/releases?per_page=30";
+const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
+
+fn http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(concat!("Resonitex/", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(12))
+            .build()
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "failed to build update HTTP client");
+                reqwest::Client::new()
+            })
+    })
+}
+
+fn push_capped(body: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<(), String> {
+    if chunk.len() > limit.saturating_sub(body.len()) {
+        return Err(format!("response exceeds {limit} bytes"));
+    }
+    body.extend_from_slice(chunk);
+    Ok(())
+}
+
+async fn read_json<T: DeserializeOwned>(
+    mut response: reqwest::Response,
+    source: &str,
+) -> Result<T, String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > RESPONSE_LIMIT as u64)
+    {
+        return Err(format!("{source} response exceeds {RESPONSE_LIMIT} bytes"));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("{source}: {error}"))?
+    {
+        push_capped(&mut body, &chunk, RESPONSE_LIMIT)
+            .map_err(|error| format!("{source}: {error}"))?;
+    }
+    serde_json::from_slice(&body).map_err(|error| format!("{source}: {error}"))
+}
 
 #[derive(Clone, Debug)]
 pub struct UpdateInfo {
@@ -34,11 +81,7 @@ struct ReleasePayload {
 
 /// Return the newest published release newer than `env!("CARGO_PKG_VERSION")`.
 pub async fn check() -> Result<Option<UpdateInfo>, String> {
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("Resonitex/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|error| error.to_string())?;
+    let client = http_client();
 
     let response = client
         .get(RELEASES_URL)
@@ -55,7 +98,7 @@ pub async fn check() -> Result<Option<UpdateInfo>, String> {
         ));
     }
 
-    let releases: Vec<ReleasePayload> = response.json().await.map_err(|error| error.to_string())?;
+    let releases: Vec<ReleasePayload> = read_json(response, "GitHub releases").await?;
     let current = Version::parse(env!("CARGO_PKG_VERSION"))
         .map_err(|error| format!("invalid current version: {error}"))?;
 

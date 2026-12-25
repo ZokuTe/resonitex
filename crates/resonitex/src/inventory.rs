@@ -21,7 +21,7 @@ pub const DELETE_CONFIRMATION: &str = "DELETE";
 const FILE_THUMBNAIL_URI: &str =
     "resdb:///8ed80703e48c3d1556093927b67298f3d5e10315e9f782ec56fc49d6366f09b7.webp";
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct PreparedAsset {
     pub data: Vec<u8>,
     pub hash: String,
@@ -46,7 +46,7 @@ impl PreparedAsset {
 }
 
 /// Record plus the assets that must exist before the record can be saved.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct InventoryUpload {
     pub record: Record,
     pub assets: Vec<PreparedAsset>,
@@ -68,26 +68,32 @@ pub fn prepare_upload(
     let (assets, asset_uri, thumbnail_uri, display_name, extra_tags) =
         if mime_type.starts_with("image/") {
             let wrapper = build_image_object_asset(&source, &filename)?;
+            let asset_uri = wrapper.uri.clone();
+            let thumbnail_uri = Some(source.uri.clone());
+            let extra_tags = vec!["image".to_string(), format!("texture_asset:{}", source.uri)];
             (
-                vec![source.clone(), wrapper.clone()],
-                wrapper.uri,
-                Some(source.uri.clone()),
+                vec![source, wrapper],
+                asset_uri,
+                thumbnail_uri,
                 file_stem(&filename),
-                vec!["image".to_string(), format!("texture_asset:{}", source.uri)],
+                extra_tags,
             )
         } else {
             let wrapper = build_file_object_asset(&source, &filename)?;
+            let asset_uri = wrapper.uri.clone();
+            let thumbnail_uri = Some(FILE_THUMBNAIL_URI.to_string());
+            let extra_tags = vec![
+                "raw_file".to_string(),
+                format!("raw_file_asset:{}", source.uri),
+                format!("resonitex_file_size:{}", source.bytes),
+                format!("resonitex_file_mime:{}", encode_tag(mime_type)),
+            ];
             (
-                vec![source.clone(), wrapper.clone()],
-                wrapper.uri,
-                Some(FILE_THUMBNAIL_URI.to_string()),
+                vec![source, wrapper],
+                asset_uri,
+                thumbnail_uri,
                 filename.clone(),
-                vec![
-                    "raw_file".to_string(),
-                    format!("raw_file_asset:{}", source.uri),
-                    format!("resonitex_file_size:{}", source.bytes),
-                    format!("resonitex_file_mime:{}", encode_tag(mime_type)),
-                ],
+                extra_tags,
             )
         };
 
@@ -168,46 +174,53 @@ pub fn prepare_message_media(
     let (assets, asset_uri, thumbnail_uri, display_name, mut tags, record_type) = match kind {
         MessageMediaKind::Image => {
             let wrapper = build_image_object_asset(&source, &filename)?;
+            let asset_uri = wrapper.uri.clone();
+            let thumbnail_uri = Some(source.uri.clone());
+            let extra_tags = vec!["image".to_string(), format!("texture_asset:{}", source.uri)];
             (
-                vec![source.clone(), wrapper.clone()],
-                wrapper.uri,
-                Some(source.uri.clone()),
+                vec![source, wrapper],
+                asset_uri,
+                thumbnail_uri,
                 file_stem(&filename),
-                vec!["image".to_string(), format!("texture_asset:{}", source.uri)],
+                extra_tags,
                 "object",
             )
         }
         MessageMediaKind::File => {
             let wrapper = build_file_object_asset(&source, &filename)?;
+            let asset_uri = wrapper.uri.clone();
+            let thumbnail_uri = Some(FILE_THUMBNAIL_URI.to_string());
+            let extra_tags = vec![
+                "document".to_string(),
+                "raw_file".to_string(),
+                format!("raw_file_asset:{}", source.uri),
+                format!("resonitex_file_size:{}", source.bytes),
+                format!("resonitex_file_mime:{}", encode_tag(mime_type)),
+            ];
             (
-                vec![source.clone(), wrapper.clone()],
-                wrapper.uri,
-                Some(FILE_THUMBNAIL_URI.to_string()),
+                vec![source, wrapper],
+                asset_uri,
+                thumbnail_uri,
                 filename.clone(),
-                vec![
-                    "document".to_string(),
-                    "raw_file".to_string(),
-                    format!("raw_file_asset:{}", source.uri),
-                    format!("resonitex_file_size:{}", source.bytes),
-                    format!("resonitex_file_mime:{}", encode_tag(mime_type)),
-                ],
+                extra_tags,
                 "object",
             )
         }
-        MessageMediaKind::Voice => (
-            vec![source.clone()],
-            source.uri.clone(),
-            None,
-            "Voice Message".to_string(),
-            {
-                let mut tags = vec!["voice".to_string(), "message".to_string()];
-                if let Some(duration) = duration_ms {
-                    tags.push(format!("resonitex_voice_duration_ms:{duration}"));
-                }
-                tags
-            },
-            "audio",
-        ),
+        MessageMediaKind::Voice => {
+            let asset_uri = source.uri.clone();
+            let mut tags = vec!["voice".to_string(), "message".to_string()];
+            if let Some(duration) = duration_ms {
+                tags.push(format!("resonitex_voice_duration_ms:{duration}"));
+            }
+            (
+                vec![source],
+                asset_uri,
+                None,
+                "Voice Message".to_string(),
+                tags,
+                "audio",
+            )
+        }
     };
     tags.splice(
         0..0,
@@ -741,7 +754,13 @@ mod tests {
         )
         .expect("upload");
         assert_eq!(upload.assets.len(), 2);
+        assert_eq!(upload.assets[0].data, png.to_vec());
         assert!(upload.assets[1].data.starts_with(b"FrDT"));
+        assert_eq!(
+            upload.record.thumbnail_uri,
+            Some(upload.assets[0].uri.clone())
+        );
+        assert_eq!(upload.record.asset_uri, Some(upload.assets[1].uri.clone()));
         assert!(upload.record.thumbnail_uri.is_some());
         assert!(
             upload
@@ -770,7 +789,13 @@ mod tests {
         .expect("upload");
         assert_eq!(upload.record.name, "notes.txt");
         assert_eq!(upload.assets.len(), 2);
+        assert_eq!(upload.assets[0].data, b"hello".to_vec());
         assert!(upload.assets[1].data.starts_with(b"FrDT"));
+        assert_eq!(upload.record.asset_uri, Some(upload.assets[1].uri.clone()));
+        assert_eq!(
+            upload.record.thumbnail_uri.as_deref(),
+            Some(FILE_THUMBNAIL_URI)
+        );
         assert!(
             upload
                 .record
@@ -794,6 +819,10 @@ mod tests {
         )
         .expect("image media");
         assert_eq!(kind, MessageMediaKind::Image);
+        assert_eq!(upload.assets.len(), 2);
+        assert_eq!(upload.assets[0].data, png.to_vec());
+        assert!(upload.assets[1].data.starts_with(b"FrDT"));
+        assert_eq!(upload.record.asset_uri, Some(upload.assets[1].uri.clone()));
         assert_eq!(upload.record.path, None);
         assert!(upload.record.tags.iter().any(|tag| tag == "message_item"));
         assert!(
@@ -815,6 +844,9 @@ mod tests {
         )
         .expect("voice media");
         assert_eq!(kind, MessageMediaKind::Voice);
+        assert_eq!(upload.assets.len(), 1);
+        assert_eq!(upload.assets[0].data, vec![0; 16]);
+        assert_eq!(upload.record.asset_uri, Some(upload.assets[0].uri.clone()));
         assert_eq!(upload.record.record_type.as_deref(), Some("audio"));
         assert_eq!(upload.record.name, "Voice Message");
         assert!(upload.record.thumbnail_uri.is_none());
