@@ -34,6 +34,50 @@ use cpui::{FontSpec, Keymap, Options, Waker};
 use prefs::Prefs;
 use state::{Backend, Root, UiEvent};
 
+/// Maximum number of immediately available background events drained and
+/// forwarded per wakeup. Matches the UI's 128-event frame drain order of
+/// magnitude: large enough to coalesce bursts, small enough that queued events
+/// are not held back waiting for a full batch.
+const FORWARD_BATCH: usize = 32;
+
+/// Forward `first` plus up to `limit - 1` events already queued in `rx` to `tx`
+/// in FIFO order, then invoke `wake` once for the whole batch. Returns `false`
+/// when forwarding should stop (source closed or destination gone).
+async fn forward_batch<F>(
+    rx: &async_channel::Receiver<UiEvent>,
+    tx: &async_channel::Sender<UiEvent>,
+    first: UiEvent,
+    limit: usize,
+    mut wake: F,
+) -> bool
+where
+    F: FnMut(),
+{
+    let limit = limit.max(1);
+    if tx.send(first).await.is_err() {
+        return false;
+    }
+    let mut sent = 1usize;
+    let mut continue_forwarding = true;
+    while sent < limit {
+        match rx.try_recv() {
+            Ok(event) => {
+                if tx.send(event).await.is_err() {
+                    return false;
+                }
+                sent += 1;
+            }
+            Err(async_channel::TryRecvError::Empty) => break,
+            Err(async_channel::TryRecvError::Closed) => {
+                continue_forwarding = false;
+                break;
+            }
+        }
+    }
+    wake();
+    continue_forwarding
+}
+
 pub(crate) fn main_window_options(prefs: &Prefs) -> Options {
     theme::set_theme(prefs.theme_id());
     let (light, dark) = theme::cpui_themes();
@@ -135,17 +179,22 @@ fn main() -> anyhow::Result<()> {
     }
 
     // Every background event goes through a single forwarding task so the
-    // CPUI app is woken exactly once per delivered event.
+    // CPUI app is woken once per batch of queued events instead of once per
+    // event, coalescing burst wakeups without bounding the channels.
     let forward_ui = ui_tx.clone();
     let forward_wake = wake.clone();
     runtime_handle.spawn(async move {
         while let Ok(event) = raw_rx.recv().await {
-            if forward_ui.send(event).await.is_err() {
+            let continue_forwarding =
+                forward_batch(&raw_rx, &forward_ui, event, FORWARD_BATCH, || {
+                    let waker = forward_wake.lock().unwrap().clone();
+                    if let Some(waker) = waker {
+                        waker.wake();
+                    }
+                })
+                .await;
+            if !continue_forwarding {
                 break;
-            }
-            let waker = forward_wake.lock().unwrap().clone();
-            if let Some(waker) = waker {
-                waker.wake();
             }
         }
     });
@@ -179,4 +228,139 @@ fn main() -> anyhow::Result<()> {
     let _ = session_cache::wait_for_pending_cleanup(Duration::from_secs(2));
     result?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tick(n: u64) -> UiEvent {
+        UiEvent::MediaTimeout(format!("t{n}"))
+    }
+
+    fn tick_of(event: UiEvent) -> Option<u64> {
+        match event {
+            UiEvent::MediaTimeout(label) => label.strip_prefix('t')?.parse().ok(),
+            _ => None,
+        }
+    }
+
+    fn drain(rx: &async_channel::Receiver<UiEvent>) -> Vec<u64> {
+        let mut out = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            out.push(tick_of(event).expect("test event"));
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn forward_batch_preserves_order_and_wakes_once() {
+        let (raw_tx, raw_rx) = async_channel::unbounded::<UiEvent>();
+        let (ui_tx, ui_rx) = async_channel::unbounded::<UiEvent>();
+        for i in 0..10 {
+            raw_tx.send(tick(i)).await.unwrap();
+        }
+        let first = raw_rx.recv().await.unwrap();
+        let wakes = std::cell::Cell::new(0);
+        let keep_going = forward_batch(&raw_rx, &ui_tx, first, FORWARD_BATCH, || {
+            wakes.set(wakes.get() + 1);
+        })
+        .await;
+        assert!(keep_going);
+        assert_eq!(wakes.get(), 1);
+        assert_eq!(drain(&ui_rx), (0..10).collect::<Vec<_>>());
+        // No event is left behind or delayed in the source channel.
+        assert!(raw_rx.try_recv().is_err());
+        drop(raw_tx);
+        drop(ui_rx);
+    }
+
+    #[tokio::test]
+    async fn forward_batch_respects_limit_and_wakes_each_batch() {
+        let (raw_tx, raw_rx) = async_channel::unbounded::<UiEvent>();
+        let (ui_tx, ui_rx) = async_channel::unbounded::<UiEvent>();
+        for i in 0..10 {
+            raw_tx.send(tick(i)).await.unwrap();
+        }
+        drop(raw_tx);
+        let wakes = std::cell::Cell::new(0);
+        let mut expected = 0u64;
+        loop {
+            let Ok(first) = raw_rx.recv().await else {
+                break;
+            };
+            let keep_going = forward_batch(&raw_rx, &ui_tx, first, 4, || {
+                wakes.set(wakes.get() + 1);
+            })
+            .await;
+            let batch = drain(&ui_rx);
+            assert!(batch.len() <= 4);
+            let want: Vec<u64> = (expected..expected + batch.len() as u64).collect();
+            assert_eq!(batch, want);
+            expected += batch.len() as u64;
+            if !keep_going {
+                break;
+            }
+        }
+        assert_eq!(expected, 10);
+        assert_eq!(wakes.get(), 3); // 4 + 4 + 2
+        drop(ui_rx);
+    }
+
+    #[tokio::test]
+    async fn forward_batch_single_event_wakes_immediately() {
+        let (raw_tx, raw_rx) = async_channel::unbounded::<UiEvent>();
+        let (ui_tx, ui_rx) = async_channel::unbounded::<UiEvent>();
+        raw_tx.send(tick(7)).await.unwrap();
+        let first = raw_rx.recv().await.unwrap();
+        let wakes = std::cell::Cell::new(0);
+        let keep_going = forward_batch(&raw_rx, &ui_tx, first, FORWARD_BATCH, || {
+            wakes.set(wakes.get() + 1);
+        })
+        .await;
+        assert!(keep_going);
+        assert_eq!(wakes.get(), 1);
+        assert_eq!(drain(&ui_rx), vec![7]);
+        drop(raw_tx);
+        drop(ui_rx);
+    }
+
+    #[tokio::test]
+    async fn forward_batch_flushes_then_stops_on_closed() {
+        let (raw_tx, raw_rx) = async_channel::unbounded::<UiEvent>();
+        let (ui_tx, ui_rx) = async_channel::unbounded::<UiEvent>();
+        for i in 0..3 {
+            raw_tx.send(tick(i)).await.unwrap();
+        }
+        drop(raw_tx);
+        let first = raw_rx.recv().await.unwrap();
+        let wakes = std::cell::Cell::new(0);
+        let keep_going = forward_batch(&raw_rx, &ui_tx, first, FORWARD_BATCH, || {
+            wakes.set(wakes.get() + 1);
+        })
+        .await;
+        assert!(!keep_going);
+        assert_eq!(wakes.get(), 1);
+        assert_eq!(drain(&ui_rx), vec![0, 1, 2]);
+        drop(ui_rx);
+    }
+
+    #[tokio::test]
+    async fn forward_batch_stops_on_send_error() {
+        let (raw_tx, raw_rx) = async_channel::unbounded::<UiEvent>();
+        let (ui_tx, ui_rx) = async_channel::unbounded::<UiEvent>();
+        for i in 0..4 {
+            raw_tx.send(tick(i)).await.unwrap();
+        }
+        drop(ui_rx);
+        let first = raw_rx.recv().await.unwrap();
+        let wakes = std::cell::Cell::new(0);
+        let keep_going = forward_batch(&raw_rx, &ui_tx, first, FORWARD_BATCH, || {
+            wakes.set(wakes.get() + 1);
+        })
+        .await;
+        assert!(!keep_going);
+        assert_eq!(wakes.get(), 0);
+        drop(raw_tx);
+    }
 }

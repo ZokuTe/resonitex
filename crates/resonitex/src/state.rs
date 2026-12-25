@@ -3852,10 +3852,6 @@ impl Root {
         }
     }
 
-    fn recompute_presence(&mut self) {
-        self.recompute_presence_inner();
-    }
-
     fn recompute_presence_inner(&mut self) {
         let ids: Vec<String> = self.people.keys().cloned().collect();
         self.recompute_presence_ids(&ids);
