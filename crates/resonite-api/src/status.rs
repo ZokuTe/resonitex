@@ -4,11 +4,146 @@
 //! two anonymous JSON endpoints: the page definition and the heartbeat/uptime
 //! feed. Steam's news endpoint is likewise public and needs no API key.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
 
 use chrono::{DateTime, Utc};
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+pub const MAX_HEARTBEATS_PER_MONITOR: usize = 24;
+pub const MAX_STATUS_INCIDENTS: usize = 24;
+pub const MAX_STATUS_INCIDENT_PAGES: usize = 2;
+pub const MAX_STATUS_TITLE_CHARS: usize = 512;
+pub const MAX_INCIDENT_BODY_CHARS: usize = 4096;
+
+struct HeartbeatSeqVisitor;
+
+impl<'de> Visitor<'de> for HeartbeatSeqVisitor {
+    type Value = Vec<Heartbeat>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a list of monitor heartbeats")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        // Keep only the newest entries as a ring buffer so a huge history
+        // cannot grow memory without bound.
+        let mut beats = VecDeque::with_capacity(MAX_HEARTBEATS_PER_MONITOR);
+        while let Some(beat) = seq.next_element::<Heartbeat>()? {
+            if beats.len() == MAX_HEARTBEATS_PER_MONITOR {
+                beats.pop_front();
+            }
+            beats.push_back(beat);
+        }
+        Ok(beats.into_iter().collect())
+    }
+}
+
+struct TolerantHeartbeats(Option<Vec<Heartbeat>>);
+
+impl<'de> Deserialize<'de> for TolerantHeartbeats {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct TolerantHeartbeatsVisitor;
+
+        impl<'de> Visitor<'de> for TolerantHeartbeatsVisitor {
+            type Value = TolerantHeartbeats;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a list of monitor heartbeats or another value")
+            }
+
+            fn visit_seq<A>(self, seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                HeartbeatSeqVisitor
+                    .visit_seq(seq)
+                    .map(|beats| TolerantHeartbeats(Some(beats)))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(TolerantHeartbeats(None))
+            }
+
+            fn visit_bool<E>(self, _value: bool) -> std::result::Result<Self::Value, E> {
+                Ok(TolerantHeartbeats(None))
+            }
+
+            fn visit_i64<E>(self, _value: i64) -> std::result::Result<Self::Value, E> {
+                Ok(TolerantHeartbeats(None))
+            }
+
+            fn visit_u64<E>(self, _value: u64) -> std::result::Result<Self::Value, E> {
+                Ok(TolerantHeartbeats(None))
+            }
+
+            fn visit_f64<E>(self, _value: f64) -> std::result::Result<Self::Value, E> {
+                Ok(TolerantHeartbeats(None))
+            }
+
+            fn visit_str<E>(self, _value: &str) -> std::result::Result<Self::Value, E> {
+                Ok(TolerantHeartbeats(None))
+            }
+
+            fn visit_bytes<E>(self, _value: &[u8]) -> std::result::Result<Self::Value, E> {
+                Ok(TolerantHeartbeats(None))
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(TolerantHeartbeats(None))
+            }
+
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(TolerantHeartbeats(None))
+            }
+        }
+
+        deserializer.deserialize_any(TolerantHeartbeatsVisitor)
+    }
+}
+
+struct HeartbeatMapVisitor;
+
+impl<'de> Visitor<'de> for HeartbeatMapVisitor {
+    type Value = HashMap<u64, Vec<Heartbeat>>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a map of monitor ids to heartbeat lists")
+    }
+
+    fn visit_map<A>(self, mut access: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut out = HashMap::new();
+        while let Some(key) = access.next_key::<String>()? {
+            match key.parse::<u64>() {
+                Ok(monitor_id) => {
+                    let beats = access.next_value::<TolerantHeartbeats>()?;
+                    if let Some(beats) = beats.0 {
+                        out.insert(monitor_id, beats);
+                    }
+                }
+                Err(_) => {
+                    access.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(out)
+    }
+}
 
 fn deserialize_heartbeat_map<'de, D>(
     deserializer: D,
@@ -16,15 +151,110 @@ fn deserialize_heartbeat_map<'de, D>(
 where
     D: Deserializer<'de>,
 {
-    let raw: HashMap<String, serde_json::Value> = Deserialize::deserialize(deserializer)?;
-    Ok(raw
-        .into_iter()
-        .filter_map(|(key, value)| {
-            let monitor_id = key.parse::<u64>().ok()?;
-            let beats = serde_json::from_value(value).ok()?;
-            Some((monitor_id, beats))
-        })
-        .collect())
+    deserializer.deserialize_map(HeartbeatMapVisitor)
+}
+
+struct TolerantF64(Option<f64>);
+
+impl<'de> Deserialize<'de> for TolerantF64 {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct TolerantF64Visitor;
+
+        impl<'de> Visitor<'de> for TolerantF64Visitor {
+            type Value = TolerantF64;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a number or another value")
+            }
+
+            fn visit_f64<E>(self, value: f64) -> std::result::Result<Self::Value, E> {
+                Ok(TolerantF64(Some(value)))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> std::result::Result<Self::Value, E> {
+                Ok(TolerantF64(Some(value as f64)))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> std::result::Result<Self::Value, E> {
+                Ok(TolerantF64(Some(value as f64)))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(TolerantF64(None))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(TolerantF64(None))
+            }
+
+            fn visit_bool<E>(self, _value: bool) -> std::result::Result<Self::Value, E> {
+                Ok(TolerantF64(None))
+            }
+
+            fn visit_str<E>(self, _value: &str) -> std::result::Result<Self::Value, E> {
+                Ok(TolerantF64(None))
+            }
+
+            fn visit_bytes<E>(self, _value: &[u8]) -> std::result::Result<Self::Value, E> {
+                Ok(TolerantF64(None))
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(TolerantF64(None))
+            }
+
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(TolerantF64(None))
+            }
+        }
+
+        deserializer.deserialize_any(TolerantF64Visitor)
+    }
+}
+
+struct UptimeMapVisitor;
+
+impl<'de> Visitor<'de> for UptimeMapVisitor {
+    type Value = HashMap<u64, f64>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a map of monitor ids to uptime values")
+    }
+
+    fn visit_map<A>(self, mut access: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut out = HashMap::new();
+        while let Some(key) = access.next_key::<String>()? {
+            let monitor_id = key
+                .strip_suffix("_24")
+                .and_then(|id| id.parse::<u64>().ok());
+            match monitor_id {
+                Some(monitor_id) => {
+                    let uptime = access.next_value::<TolerantF64>()?;
+                    if let Some(uptime) = uptime.0 {
+                        out.insert(monitor_id, uptime);
+                    }
+                }
+                None => {
+                    access.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 fn deserialize_uptime_map<'de, D>(
@@ -33,15 +263,69 @@ fn deserialize_uptime_map<'de, D>(
 where
     D: Deserializer<'de>,
 {
-    let raw: HashMap<String, serde_json::Value> = Deserialize::deserialize(deserializer)?;
-    Ok(raw
-        .into_iter()
-        .filter_map(|(key, value)| {
-            let monitor_id = key.strip_suffix("_24")?.parse::<u64>().ok()?;
-            let uptime = value.as_f64()?;
-            Some((monitor_id, uptime))
-        })
-        .collect())
+    deserializer.deserialize_map(UptimeMapVisitor)
+}
+
+struct CappedIncidentListVisitor;
+
+impl<'de> Visitor<'de> for CappedIncidentListVisitor {
+    type Value = Vec<StatusIncident>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a list of status incidents")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut incidents = Vec::new();
+        while incidents.len() < MAX_STATUS_INCIDENTS {
+            match seq.next_element::<StatusIncident>()? {
+                Some(incident) => incidents.push(incident),
+                None => return Ok(incidents),
+            }
+        }
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(incidents)
+    }
+}
+
+fn deserialize_incident_list<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<StatusIncident>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserializer.deserialize_seq(CappedIncidentListVisitor)
+}
+
+fn truncate_chars(text: &mut String, max_chars: usize) {
+    if let Some((index, _)) = text.char_indices().nth(max_chars) {
+        text.truncate(index);
+    }
+}
+
+fn deserialize_truncated_title<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let mut title = String::deserialize(deserializer)?;
+    truncate_chars(&mut title, MAX_STATUS_TITLE_CHARS);
+    Ok(title)
+}
+
+fn deserialize_truncated_content<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let mut content = Option::<String>::deserialize(deserializer)?;
+    if let Some(content) = &mut content {
+        truncate_chars(content, MAX_INCIDENT_BODY_CHARS);
+    }
+    Ok(content)
 }
 
 fn serialize_uptime_map<S>(
@@ -71,11 +355,11 @@ pub const RESONITE_STEAM_APP_ID: &str = "2519830";
 pub struct StatusPage {
     #[serde(default)]
     pub config: StatusConfig,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_incident_list")]
     pub incidents: Vec<StatusIncident>,
     #[serde(default)]
     pub public_group_list: Vec<StatusGroup>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_incident_list")]
     pub maintenance_list: Vec<StatusIncident>,
 }
 
@@ -144,7 +428,7 @@ pub struct StatusFeed {
         serialize_with = "serialize_uptime_map"
     )]
     pub uptime_list: HashMap<u64, f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_incident_list")]
     pub incident_history: Vec<StatusIncident>,
 }
 
@@ -159,7 +443,7 @@ pub struct StatusHeartbeatResponse {
         serialize_with = "serialize_uptime_map"
     )]
     pub uptime_list: HashMap<u64, f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_incident_list")]
     pub incident_history: Vec<StatusIncident>,
 }
 
@@ -168,7 +452,7 @@ pub struct StatusHeartbeatResponse {
 pub struct StatusIncidentHistory {
     #[serde(default)]
     pub ok: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_incident_list")]
     pub incidents: Vec<StatusIncident>,
     #[serde(default)]
     pub total: Option<u64>,
@@ -183,9 +467,9 @@ pub struct StatusIncidentHistory {
 pub struct StatusIncident {
     #[serde(default)]
     pub id: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_truncated_title")]
     pub title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_truncated_content")]
     pub content: Option<String>,
     #[serde(default)]
     pub style: Option<String>,
@@ -395,6 +679,49 @@ mod tests {
         assert_eq!(history.incidents[0].title, "Wiki Emergency Shut Off");
         assert!(!history.incidents[0].active);
         assert_eq!(history.incidents[0].style.as_deref(), Some("danger"));
+    }
+
+    #[test]
+    fn caps_heartbeats_to_ring_buffer_of_newest_entries() {
+        let beats: Vec<_> = (0..30).map(|status| json!({ "status": status })).collect();
+        let feed: StatusFeed = serde_json::from_value(json!({
+            "heartbeatList": { "7": beats }
+        }))
+        .unwrap();
+        let beats = feed.heartbeat_list.get(&7).unwrap();
+        assert_eq!(beats.len(), MAX_HEARTBEATS_PER_MONITOR);
+        assert_eq!(beats.first().unwrap().status, 6);
+        assert_eq!(beats.last().unwrap().status, 29);
+    }
+
+    #[test]
+    fn caps_incident_lists_and_truncates_long_text_safely() {
+        let long_title = "é".repeat(MAX_STATUS_TITLE_CHARS + 100);
+        let long_content = "🛰".repeat(MAX_INCIDENT_BODY_CHARS + 100);
+        let incidents: Vec<_> = (0..(MAX_STATUS_INCIDENTS + 6))
+            .map(|id| {
+                json!({
+                    "id": id,
+                    "title": long_title,
+                    "content": long_content,
+                })
+            })
+            .collect();
+        let history: StatusIncidentHistory = serde_json::from_value(json!({
+            "ok": true,
+            "incidents": incidents,
+        }))
+        .unwrap();
+        assert_eq!(history.incidents.len(), MAX_STATUS_INCIDENTS);
+        assert_eq!(history.incidents[0].id, Some(0));
+        assert_eq!(history.incidents.last().unwrap().id, Some(23));
+        for incident in &history.incidents {
+            assert_eq!(incident.title.chars().count(), MAX_STATUS_TITLE_CHARS);
+            assert_eq!(
+                incident.content.as_deref().unwrap().chars().count(),
+                MAX_INCIDENT_BODY_CHARS
+            );
+        }
     }
 
     #[test]

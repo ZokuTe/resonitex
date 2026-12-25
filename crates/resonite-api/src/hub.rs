@@ -10,8 +10,8 @@ use crate::http::Auth;
 use crate::models::{Contact, Message, Session, Status};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::header::{AUTHORIZATION, HeaderName, HeaderValue};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 const HUB_URL: &str = "wss://api.resonite.com/hub";
 const RECORD_SEPARATOR: char = '\u{1e}';
@@ -28,6 +29,15 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const STABLE_CONNECTION: Duration = Duration::from_secs(30);
 const MAX_BACKOFF_SECS: u64 = 20;
+const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+
+pub const HUB_COMMAND_CAPACITY: usize = 256;
+pub const HUB_EVENT_CAPACITY: usize = 256;
+pub const HUB_SEND_TIMEOUT: Duration = Duration::from_secs(2);
+pub const MAX_PENDING_INVOKES: usize = 128;
+pub const MAX_OUTGOING_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const EVENTS_CLOSED_REASON: &str = "hub event receiver closed";
 
 #[derive(Debug, Clone)]
 pub enum HubEvent {
@@ -126,7 +136,7 @@ enum Command {
 
 #[derive(Clone)]
 pub struct Hub {
-    tx: mpsc::UnboundedSender<Command>,
+    tx: mpsc::Sender<Command>,
     connected: Arc<AtomicBool>,
 }
 
@@ -134,20 +144,24 @@ impl Hub {
     /// Connect in the background. The returned receiver yields every hub event;
     /// the connection reconnects on its own until dropped or refused.
     pub fn connect(auth: Auth, uid: String) -> (Self, mpsc::UnboundedReceiver<HubEvent>) {
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let connected = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&connected);
+        let (event_tx, mut bounded_rx) = mpsc::channel(HUB_EVENT_CAPACITY);
+        let (compat_tx, compat_rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
-            run(auth, uid, cmd_rx, event_tx, flag).await;
+            while let Some(event) = bounded_rx.recv().await {
+                if compat_tx.send(event).is_err() {
+                    break;
+                }
+            }
         });
-        (
-            Self {
-                tx: cmd_tx,
-                connected,
-            },
-            event_rx,
-        )
+        (spawn_hub(auth, uid, event_tx), compat_rx)
+    }
+
+    /// Bounded-event variant of [`Self::connect`]. A slow consumer fills the
+    /// event channel and backpressures the connection loop; dropping the
+    /// receiver closes the connection.
+    pub fn connect_bounded(auth: Auth, uid: String) -> (Self, mpsc::Receiver<HubEvent>) {
+        let (event_tx, event_rx) = mpsc::channel(HUB_EVENT_CAPACITY);
+        (spawn_hub(auth, uid, event_tx), event_rx)
     }
 
     pub fn is_connected(&self) -> bool {
@@ -155,13 +169,13 @@ impl Hub {
     }
 
     /// Queue a fire-and-forget invocation. Returns false when the hub task is
-    /// gone or the connection is down, which lets callers surface a delivery
-    /// failure instead of losing it.
+    /// gone, the connection is down, or the command queue is full, which lets
+    /// callers surface a delivery failure instead of losing it.
     pub fn send(&self, target: &str, arguments: Vec<Value>) -> bool {
         self.is_connected()
             && self
                 .tx
-                .send(Command::Invoke {
+                .try_send(Command::Invoke {
                     target: target.to_string(),
                     arguments,
                     reply: None,
@@ -178,15 +192,17 @@ impl Hub {
             return false;
         }
         let (tx, rx) = oneshot::channel();
-        if self
-            .tx
-            .send(Command::Invoke {
-                target: target.to_string(),
-                arguments,
-                reply: None,
-                receipt: Some(tx),
-            })
-            .is_err()
+        let command = Command::Invoke {
+            target: target.to_string(),
+            arguments,
+            reply: None,
+            receipt: Some(tx),
+        };
+        if tokio::time::timeout(HUB_SEND_TIMEOUT, self.tx.send(command))
+            .await
+            .ok()
+            .and_then(std::result::Result::ok)
+            .is_none()
         {
             return false;
         }
@@ -201,14 +217,17 @@ impl Hub {
             return Err(Error::Hub("hub is not connected".into()));
         }
         let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(Command::Invoke {
-                target: target.to_string(),
-                arguments,
-                reply: Some(tx),
-                receipt: None,
-            })
-            .map_err(|_| Error::Hub("hub is closed".into()))?;
+        let command = Command::Invoke {
+            target: target.to_string(),
+            arguments,
+            reply: Some(tx),
+            receipt: None,
+        };
+        match tokio::time::timeout(HUB_SEND_TIMEOUT, self.tx.send(command)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Err(Error::Hub("hub is closed".into())),
+            Err(_) => return Err(Error::Hub("hub command queue is full".into())),
+        }
         match tokio::time::timeout(Duration::from_secs(10), rx).await {
             Ok(Ok(Ok(value))) => Ok(value),
             Ok(Ok(Err(error))) => Err(Error::Hub(error)),
@@ -221,12 +240,25 @@ impl Hub {
         self.is_connected()
             && self
                 .tx
-                .send(Command::Stream {
+                .try_send(Command::Stream {
                     label: label.to_string(),
                     target: target.to_string(),
                     arguments,
                 })
                 .is_ok()
+    }
+}
+
+fn spawn_hub(auth: Auth, uid: String, event_tx: mpsc::Sender<HubEvent>) -> Hub {
+    let (cmd_tx, cmd_rx) = mpsc::channel(HUB_COMMAND_CAPACITY);
+    let connected = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&connected);
+    tokio::spawn(async move {
+        run(auth, uid, cmd_rx, event_tx, flag).await;
+    });
+    Hub {
+        tx: cmd_tx,
+        connected,
     }
 }
 
@@ -267,8 +299,8 @@ fn backoff_secs(attempt: u32) -> u64 {
 async fn run(
     auth: Auth,
     uid: String,
-    mut cmd_rx: mpsc::UnboundedReceiver<Command>,
-    events: mpsc::UnboundedSender<HubEvent>,
+    mut cmd_rx: mpsc::Receiver<Command>,
+    events: mpsc::Sender<HubEvent>,
     connected: Arc<AtomicBool>,
 ) {
     let mut attempt: u32 = 0;
@@ -277,7 +309,7 @@ async fn run(
         match connect_once(&auth, &uid, &mut cmd_rx, &events, &connected).await {
             ConnectOutcome::Fatal(reason) => {
                 connected.store(false, Ordering::Release);
-                let _ = events.send(HubEvent::Disconnected(reason));
+                let _ = events.send(HubEvent::Disconnected(reason)).await;
                 return;
             }
             ConnectOutcome::Shutdown => {
@@ -291,7 +323,7 @@ async fn run(
                 connected.store(false, Ordering::Release);
                 let message = error.to_string();
                 if is_auth_refusal(&message) {
-                    let _ = events.send(HubEvent::Disconnected(message));
+                    let _ = events.send(HubEvent::Disconnected(message)).await;
                     return;
                 }
                 if let Some(duration) = connected_for {
@@ -301,7 +333,9 @@ async fn run(
                     }
                 }
                 if !disconnected_announced {
-                    let _ = events.send(HubEvent::Disconnected(message));
+                    if events.send(HubEvent::Disconnected(message)).await.is_err() {
+                        return;
+                    }
                     disconnected_announced = true;
                 }
             }
@@ -310,15 +344,22 @@ async fn run(
         fail_pending(&mut cmd_rx);
         attempt = attempt.saturating_add(1);
         let secs = backoff_secs(attempt);
-        let _ = events.send(HubEvent::Reconnecting {
-            attempt,
-            in_secs: secs,
-        });
+        if events
+            .send(HubEvent::Reconnecting {
+                attempt,
+                in_secs: secs,
+            })
+            .await
+            .is_err()
+        {
+            return;
+        }
         let sleep = tokio::time::sleep(Duration::from_secs(secs));
         tokio::pin!(sleep);
         loop {
             tokio::select! {
                 _ = &mut sleep => break,
+                _ = events.closed() => return,
                 cmd = cmd_rx.recv() => match cmd {
                     Some(Command::Invoke { reply, receipt, .. }) => {
                         if let Some(reply) = reply {
@@ -330,7 +371,6 @@ async fn run(
                     }
                     Some(_) => {}
                     None => {
-                        connected.store(false, Ordering::Release);
                         return;
                     }
                 }
@@ -339,7 +379,7 @@ async fn run(
     }
 }
 
-fn fail_pending(cmd_rx: &mut mpsc::UnboundedReceiver<Command>) {
+fn fail_pending(cmd_rx: &mut mpsc::Receiver<Command>) {
     while let Ok(cmd) = cmd_rx.try_recv() {
         if let Command::Invoke { reply, receipt, .. } = cmd {
             if let Some(reply) = reply {
@@ -357,8 +397,8 @@ fn fail_pending(cmd_rx: &mut mpsc::UnboundedReceiver<Command>) {
 async fn connect_once(
     auth: &Auth,
     uid: &str,
-    cmd_rx: &mut mpsc::UnboundedReceiver<Command>,
-    events: &mpsc::UnboundedSender<HubEvent>,
+    cmd_rx: &mut mpsc::Receiver<Command>,
+    events: &mpsc::Sender<HubEvent>,
     connected: &AtomicBool,
 ) -> ConnectOutcome {
     let mut request = match HUB_URL.into_client_request() {
@@ -392,9 +432,12 @@ async fn connect_once(
         %uid,
         "hub connecting"
     );
+    let config = WebSocketConfig::default()
+        .max_frame_size(Some(MAX_FRAME_BYTES))
+        .max_message_size(Some(MAX_MESSAGE_BYTES));
     let (socket, _) = match tokio::time::timeout(
         CONNECT_TIMEOUT,
-        tokio_tungstenite::connect_async(request),
+        tokio_tungstenite::connect_async_with_config(request, Some(config), false),
     )
     .await
     {
@@ -427,21 +470,37 @@ async fn connect_once(
             Ok(None) => return retryable(Error::Hub("connection closed during handshake".into())),
             Err(_) => return retryable(Error::Hub("hub handshake timed out".into())),
         };
-        for body in split_frame(&frame) {
-            if let Some(error) = body.get("error").and_then(Value::as_str) {
-                return ConnectOutcome::Fatal(format!("hub refused the connection: {error}"));
-            }
-            if body.get("type").is_none() {
-                handshaken = true;
-            } else {
-                trailing.push(body);
-            }
+        let mut handshake_fatal = None;
+        if let Some(text) = frame_text(&frame) {
+            let _ = for_each_record(text, events, |part| {
+                let Ok(body) = serde_json::from_str::<Value>(part) else {
+                    return RecordAction::Continue;
+                };
+                if let Some(error) = body.get("error").and_then(Value::as_str) {
+                    handshake_fatal = Some(format!("hub refused the connection: {error}"));
+                    return RecordAction::Break;
+                }
+                if body.get("type").is_none() {
+                    handshaken = true;
+                } else {
+                    trailing.push(body);
+                }
+                RecordAction::Continue
+            })
+            .await;
+        }
+        if let Some(error) = handshake_fatal {
+            return ConnectOutcome::Fatal(error);
         }
     }
 
     connected.store(true, Ordering::Release);
     let connected_at = Instant::now();
-    let _ = events.send(HubEvent::Connected);
+    if events.send(HubEvent::Connected).await.is_err() {
+        connected.store(false, Ordering::Release);
+        close_sink(&mut sink).await;
+        return ConnectOutcome::Shutdown;
+    }
 
     let mut streams: HashMap<String, String> = HashMap::new();
     let mut pending: HashMap<String, Reply> = HashMap::new();
@@ -449,19 +508,32 @@ async fn connect_once(
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     for body in trailing {
-        if let Some(reason) = route(body, &mut streams, &mut pending, events) {
-            connected.store(false, Ordering::Release);
-            let elapsed = connected_at.elapsed();
-            close_sink(&mut sink).await;
-            return ConnectOutcome::Retryable {
-                error: Error::Hub(reason),
-                connected_for: Some(elapsed),
-            };
+        match route(body, &mut streams, &mut pending) {
+            RecordAction::Continue | RecordAction::Break => {}
+            RecordAction::Event(event) => {
+                if events.send(event).await.is_err() {
+                    connected.store(false, Ordering::Release);
+                    close_sink(&mut sink).await;
+                    return ConnectOutcome::Shutdown;
+                }
+            }
+            RecordAction::Close(reason) => {
+                connected.store(false, Ordering::Release);
+                let elapsed = connected_at.elapsed();
+                close_sink(&mut sink).await;
+                return ConnectOutcome::Retryable {
+                    error: Error::Hub(reason),
+                    connected_for: Some(elapsed),
+                };
+            }
         }
     }
 
     let end: std::result::Result<ConnectedEnd, Error> = loop {
         tokio::select! {
+            _ = events.closed() => {
+                break Ok(ConnectedEnd::Shutdown);
+            }
             frame = source.next() => {
                 let Some(frame) = frame else {
                     break Err(Error::Hub("connection closed".into()));
@@ -474,11 +546,14 @@ async fn connect_once(
                     break Ok(ConnectedEnd::Closed("server closed the connection".into()));
                 }
                 let mut closed = None;
-                for body in split_frame(&frame) {
-                    if let Some(reason) = route(body, &mut streams, &mut pending, events) {
-                        closed = Some(reason);
-                        break;
-                    }
+                if let Some(text) = frame_text(&frame) {
+                    closed = for_each_record(text, events, |part| {
+                        let Ok(body) = serde_json::from_str::<Value>(part) else {
+                            return RecordAction::Continue;
+                        };
+                        route(body, &mut streams, &mut pending)
+                    })
+                    .await;
                 }
                 if let Some(reason) = closed {
                     break Ok(ConnectedEnd::Closed(reason));
@@ -488,6 +563,7 @@ async fn connect_once(
                 let Some(command) = command else {
                     break Ok(ConnectedEnd::Shutdown);
                 };
+                purge_closed_pending(&mut pending);
                 match command {
                     Command::Invoke {
                         target,
@@ -495,18 +571,35 @@ async fn connect_once(
                         reply,
                         receipt,
                     } => {
+                        if reply.is_some() && pending.len() >= MAX_PENDING_INVOKES {
+                            if let Some(reply) = reply {
+                                let _ = reply.send(Err("hub has too many pending invocations".into()));
+                            }
+                            if let Some(receipt) = receipt {
+                                let _ = receipt.send(false);
+                            }
+                            tracing::warn!(%target, "hub invoke rejected: pending limit");
+                            continue;
+                        }
                         let id = uuid::Uuid::new_v4().to_string();
+                        let text = match encode_frame(&InvokeFrame::new(&id, &target, &arguments)) {
+                            Ok(text) => text,
+                            Err(error) => {
+                                tracing::warn!(%target, error = %error, "hub invoke frame rejected");
+                                if let Some(reply) = reply {
+                                    let _ = reply.send(Err(error.to_string()));
+                                }
+                                if let Some(receipt) = receipt {
+                                    let _ = receipt.send(false);
+                                }
+                                continue;
+                            }
+                        };
                         if let Some(reply) = reply {
                             pending.insert(id.clone(), reply);
                         }
-                        let payload = json!({
-                            "type": 1,
-                            "invocationId": id,
-                            "target": target,
-                            "arguments": arguments,
-                        });
                         tracing::debug!(%target, "hub invoke queued");
-                        if let Err(error) = send_json(&mut sink, &payload).await {
+                        if let Err(error) = send_text(&mut sink, text).await {
                             if let Some(reply) = pending.remove(&id) {
                                 let _ = reply.send(Err(error.to_string()));
                             }
@@ -521,22 +614,32 @@ async fn connect_once(
                     }
                     Command::Stream { label, target, arguments } => {
                         let id = uuid::Uuid::new_v4().to_string();
-                        streams.insert(id.clone(), label);
-                        let payload = json!({
-                            "type": 4,
-                            "invocationId": id,
-                            "target": target,
-                            "arguments": arguments,
-                        });
-                        if let Err(error) = send_json(&mut sink, &payload).await {
+                        let text = match encode_frame(&StreamFrame::new(&id, &target, &arguments)) {
+                            Ok(text) => text,
+                            Err(error) => {
+                                tracing::warn!(%target, error = %error, "hub stream frame rejected");
+                                continue;
+                            }
+                        };
+                        streams.insert(id, label);
+                        if let Err(error) = send_text(&mut sink, text).await {
                             break Err(error);
                         }
                     }
                 }
             }
             _ = heartbeat.tick() => {
-                if let Err(error) = send_json(&mut sink, &json!({"type": 6})).await {
-                    break Err(error);
+                purge_closed_pending(&mut pending);
+                let frame = HeartbeatFrame { kind: 6 };
+                match encode_frame(&frame) {
+                    Ok(text) => {
+                        if let Err(error) = send_text(&mut sink, text).await {
+                            break Err(error);
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "hub heartbeat frame rejected");
+                    }
                 }
             }
         }
@@ -547,6 +650,9 @@ async fn connect_once(
     connected.store(false, Ordering::Release);
     let elapsed = connected_at.elapsed();
     close_sink(&mut sink).await;
+    if events.is_closed() {
+        return ConnectOutcome::Shutdown;
+    }
     match end {
         Ok(ConnectedEnd::Shutdown) => ConnectOutcome::Shutdown,
         Ok(ConnectedEnd::Closed(reason)) => ConnectOutcome::Retryable {
@@ -574,14 +680,24 @@ fn take_string(map: &mut serde_json::Map<String, Value>, key: &str) -> Option<St
     }
 }
 
+fn purge_closed_pending(pending: &mut HashMap<String, Reply>) {
+    pending.retain(|_, reply| !reply.is_closed());
+}
+
+enum RecordAction {
+    Continue,
+    Break,
+    Event(HubEvent),
+    Close(String),
+}
+
 fn route(
     body: Value,
     streams: &mut HashMap<String, String>,
     pending: &mut HashMap<String, Reply>,
-    events: &mpsc::UnboundedSender<HubEvent>,
-) -> Option<String> {
+) -> RecordAction {
     let Value::Object(mut map) = body else {
-        return None;
+        return RecordAction::Continue;
     };
     match map.remove("type").and_then(|value| value.as_u64()) {
         Some(1) => {
@@ -590,16 +706,16 @@ fn route(
                 Some(Value::Array(values)) => values,
                 _ => Vec::new(),
             };
-            let _ = events.send(HubEvent::Invocation { target, arguments });
-            None
+            RecordAction::Event(HubEvent::Invocation { target, arguments })
         }
         Some(2) => {
             let id = take_string(&mut map, "invocationId").unwrap_or_default();
             if let Some(label) = streams.get(&id).cloned() {
                 let item = map.remove("item").unwrap_or(Value::Null);
-                let _ = events.send(HubEvent::StreamItem { label, item });
+                RecordAction::Event(HubEvent::StreamItem { label, item })
+            } else {
+                RecordAction::Continue
             }
-            None
         }
         Some(3) => {
             let id = take_string(&mut map, "invocationId").unwrap_or_default();
@@ -610,28 +726,99 @@ fn route(
                     None => Ok(map.remove("result").unwrap_or(Value::Null)),
                 };
                 let _ = reply.send(result);
+                RecordAction::Continue
             } else if let Some(label) = streams.remove(&id) {
-                let _ = events.send(HubEvent::StreamDone { label, error });
-            } else if let Some(error) = error {
-                tracing::warn!(%error, "hub completion error");
+                RecordAction::Event(HubEvent::StreamDone { label, error })
             } else {
-                tracing::debug!(completion = ?map, "unmatched hub completion");
+                if let Some(error) = error {
+                    tracing::warn!(%error, "hub completion error");
+                } else {
+                    tracing::debug!(completion = ?map, "unmatched hub completion");
+                }
+                RecordAction::Continue
             }
-            None
         }
-        Some(6) => None,
-        Some(7) => Some(take_string(&mut map, "error").unwrap_or_else(|| "hub closed".into())),
-        _ => None,
+        Some(6) => RecordAction::Continue,
+        Some(7) => RecordAction::Close(
+            take_string(&mut map, "error").unwrap_or_else(|| "hub closed".into()),
+        ),
+        _ => RecordAction::Continue,
     }
 }
 
-async fn send_json<S>(sink: &mut S, value: &Value) -> Result<()>
+#[derive(Serialize)]
+struct InvokeFrame<'a> {
+    #[serde(rename = "type")]
+    kind: u8,
+    #[serde(rename = "invocationId")]
+    invocation_id: &'a str,
+    target: &'a str,
+    arguments: &'a [Value],
+}
+
+impl<'a> InvokeFrame<'a> {
+    fn new(invocation_id: &'a str, target: &'a str, arguments: &'a [Value]) -> Self {
+        Self {
+            kind: 1,
+            invocation_id,
+            target,
+            arguments,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct StreamFrame<'a> {
+    #[serde(rename = "type")]
+    kind: u8,
+    #[serde(rename = "invocationId")]
+    invocation_id: &'a str,
+    target: &'a str,
+    arguments: &'a [Value],
+}
+
+impl<'a> StreamFrame<'a> {
+    fn new(invocation_id: &'a str, target: &'a str, arguments: &'a [Value]) -> Self {
+        Self {
+            kind: 4,
+            invocation_id,
+            target,
+            arguments,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct HeartbeatFrame {
+    #[serde(rename = "type")]
+    kind: u8,
+}
+
+#[derive(Serialize)]
+struct HandshakeFrame {
+    protocol: &'static str,
+    version: u8,
+}
+
+fn encode_frame_with_limit<T: Serialize>(frame: &T, limit: usize) -> Result<String> {
+    let mut bytes = Vec::new();
+    serde_json::to_writer(&mut bytes, frame).map_err(|error| Error::Hub(error.to_string()))?;
+    if bytes.len().saturating_add(RECORD_SEPARATOR.len_utf8()) > limit {
+        return Err(Error::Hub(format!("hub frame exceeds {limit} byte limit")));
+    }
+    bytes.push(RECORD_SEPARATOR as u8);
+    String::from_utf8(bytes).map_err(|error| Error::Hub(error.to_string()))
+}
+
+fn encode_frame<T: Serialize>(frame: &T) -> Result<String> {
+    encode_frame_with_limit(frame, MAX_OUTGOING_FRAME_BYTES)
+}
+
+async fn send_text<S>(sink: &mut S, text: String) -> Result<()>
 where
     S: futures_util::Sink<WsMessage> + Unpin,
     <S as futures_util::Sink<WsMessage>>::Error: std::fmt::Display,
 {
-    let mut text = value.to_string();
-    text.push(RECORD_SEPARATOR);
     match tokio::time::timeout(WRITE_TIMEOUT, sink.send(WsMessage::text(text))).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(Error::Hub(error.to_string())),
@@ -640,52 +827,79 @@ where
 }
 
 fn handshake_message() -> String {
-    let mut text = json!({"protocol": "json", "version": 1}).to_string();
-    text.push(RECORD_SEPARATOR);
-    text
+    encode_frame(&HandshakeFrame {
+        protocol: "json",
+        version: 1,
+    })
+    .expect("handshake frame is small and valid")
 }
 
-fn split_frame(frame: &WsMessage) -> Vec<Value> {
-    let text = match frame {
-        WsMessage::Text(text) => text.as_str(),
-        WsMessage::Binary(bytes) => match std::str::from_utf8(bytes.as_ref()) {
-            Ok(text) => text,
-            Err(_) => return Vec::new(),
-        },
-        _ => return Vec::new(),
-    };
-    text.split(RECORD_SEPARATOR)
-        .filter(|part| !part.trim().is_empty())
-        .filter_map(|part| serde_json::from_str(part).ok())
-        .collect()
+fn frame_text(frame: &WsMessage) -> Option<&str> {
+    match frame {
+        WsMessage::Text(text) => Some(text.as_str()),
+        WsMessage::Binary(bytes) => std::str::from_utf8(bytes.as_ref()).ok(),
+        _ => None,
+    }
+}
+
+/// Splits a SignalR frame into its record-separated JSON objects without
+/// allocating a list of parsed [`Value`]s. The callback is invoked for one
+/// record at a time, and any emitted event is sent before the next record is
+/// parsed, so only one record is ever live at once.
+async fn for_each_record<F>(
+    text: &str,
+    events: &mpsc::Sender<HubEvent>,
+    mut visit: F,
+) -> Option<String>
+where
+    F: FnMut(&str) -> RecordAction,
+{
+    for part in text.split(RECORD_SEPARATOR) {
+        if part.trim().is_empty() {
+            continue;
+        }
+        match visit(part) {
+            RecordAction::Continue => {}
+            RecordAction::Break => return None,
+            RecordAction::Close(reason) => return Some(reason),
+            RecordAction::Event(event) => {
+                if events.send(event).await.is_err() {
+                    return Some(EVENTS_CLOSED_REASON.into());
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
-    #[test]
-    fn splits_multiple_messages() {
-        let frame = WsMessage::text(
-            "{\"type\":6}\u{1e}{\"type\":1,\"target\":\"ReceiveMessage\",\"arguments\":[{}]}\u{1e}",
-        );
-        let bodies = split_frame(&frame);
-        assert_eq!(bodies.len(), 2);
-    }
-
-    #[test]
-    fn routes_stream_items() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+    #[tokio::test]
+    async fn streams_multiple_records_in_one_frame_one_at_a_time() {
+        let (tx, mut rx) = mpsc::channel(8);
         let mut streams = HashMap::new();
         streams.insert("abc".to_string(), "contacts".to_string());
         let mut pending = HashMap::new();
-        let close = route(
-            json!({"type": 2, "invocationId": "abc", "item": {"id": "U-1"}}),
-            &mut streams,
-            &mut pending,
-            &tx,
-        );
+        let mut seen = 0;
+        let frame = "{\"type\":6}\u{1e}{\"type\":1,\"target\":\"ReceiveMessage\",\"arguments\":[{}]}\u{1e}{\"type\":2,\"invocationId\":\"abc\",\"item\":{\"id\":\"U-1\"}}\u{1e}";
+        let close = for_each_record(frame, &tx, |part| {
+            let body: Value = serde_json::from_str(part).unwrap();
+            seen += 1;
+            route(body, &mut streams, &mut pending)
+        })
+        .await;
         assert_eq!(close, None);
+        assert_eq!(seen, 3);
+        match rx.try_recv().unwrap() {
+            HubEvent::Invocation { target, arguments } => {
+                assert_eq!(target, "ReceiveMessage");
+                assert_eq!(arguments, vec![json!({})]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
         match rx.try_recv().unwrap() {
             HubEvent::StreamItem { label, item } => {
                 assert_eq!(label, "contacts");
@@ -693,45 +907,152 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn routes_stream_items() {
+        let mut streams = HashMap::new();
+        streams.insert("abc".to_string(), "contacts".to_string());
+        let mut pending = HashMap::new();
+        match route(
+            json!({"type": 2, "invocationId": "abc", "item": {"id": "U-1"}}),
+            &mut streams,
+            &mut pending,
+        ) {
+            RecordAction::Event(HubEvent::StreamItem { label, item }) => {
+                assert_eq!(label, "contacts");
+                assert_eq!(item["id"], "U-1");
+            }
+            _ => panic!("expected stream item event"),
+        }
     }
 
     #[test]
     fn completes_invocations() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
         let mut streams = HashMap::new();
         let mut pending = HashMap::new();
         let (reply_tx, mut reply_rx) = oneshot::channel();
         pending.insert("1".to_string(), reply_tx);
-        let close = route(
+        let action = route(
             json!({"type": 3, "invocationId": "1", "result": true}),
             &mut streams,
             &mut pending,
-            &tx,
         );
-        assert_eq!(close, None);
+        assert!(matches!(action, RecordAction::Continue));
         assert_eq!(reply_rx.try_recv().unwrap(), Ok(Value::Bool(true)));
-        assert!(rx.try_recv().is_err());
     }
 
     #[test]
     fn close_record_returns_reason_without_event() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
         let mut streams = HashMap::new();
         let mut pending = HashMap::new();
-        assert_eq!(
+        assert!(matches!(
             route(
                 json!({"type": 7, "error": "server shutting down"}),
                 &mut streams,
                 &mut pending,
-                &tx,
             ),
-            Some("server shutting down".to_string())
+            RecordAction::Close(reason) if reason == "server shutting down"
+        ));
+        assert!(matches!(
+            route(json!({"type": 7}), &mut streams, &mut pending),
+            RecordAction::Close(reason) if reason == "hub closed"
+        ));
+    }
+
+    #[test]
+    fn serializes_typed_frames_exactly_and_enforces_size_cap() {
+        let args = [json!("hello")];
+        let invoke = encode_frame(&InvokeFrame::new("abc", "SendMessage", &args)).unwrap();
+        assert_eq!(
+            invoke,
+            "{\"type\":1,\"invocationId\":\"abc\",\"target\":\"SendMessage\",\"arguments\":[\"hello\"]}\u{1e}"
+        );
+        let stream = encode_frame(&StreamFrame::new("def", "InitializeContacts", &[])).unwrap();
+        assert_eq!(
+            stream,
+            "{\"type\":4,\"invocationId\":\"def\",\"target\":\"InitializeContacts\",\"arguments\":[]}\u{1e}"
         );
         assert_eq!(
-            route(json!({"type": 7}), &mut streams, &mut pending, &tx),
-            Some("hub closed".to_string())
+            handshake_message(),
+            "{\"protocol\":\"json\",\"version\":1}\u{1e}"
         );
-        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            encode_frame(&HeartbeatFrame { kind: 6 }).unwrap(),
+            "{\"type\":6}\u{1e}"
+        );
+
+        let exact_limit = invoke.len();
+        assert!(
+            encode_frame_with_limit(&InvokeFrame::new("abc", "SendMessage", &args), exact_limit)
+                .is_ok()
+        );
+        let error = encode_frame_with_limit(
+            &InvokeFrame::new("abc", "SendMessage", &args),
+            exact_limit - 1,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("limit"), "{error}");
+
+        let huge = [Value::String("x".repeat(MAX_OUTGOING_FRAME_BYTES))];
+        assert!(encode_frame(&InvokeFrame::new("big", "SendMessage", &huge)).is_err());
+    }
+
+    #[tokio::test]
+    async fn send_and_stream_return_false_when_command_queue_is_full() {
+        assert_eq!(HUB_COMMAND_CAPACITY, 256);
+        assert_eq!(HUB_EVENT_CAPACITY, 256);
+        let (tx, _rx) = mpsc::channel(1);
+        let hub = Hub {
+            tx,
+            connected: Arc::new(AtomicBool::new(true)),
+        };
+        assert!(hub.send("First", vec![]));
+        assert!(!hub.send("Second", vec![]));
+        assert!(!hub.stream("contacts", "InitializeContacts", vec![]));
+    }
+
+    #[test]
+    fn purge_closed_pending_keeps_active_replies() {
+        let mut pending = HashMap::new();
+        let (closed_tx, closed_rx) = oneshot::channel();
+        drop(closed_rx);
+        let (active_tx, _active_rx) = oneshot::channel();
+        pending.insert("closed".to_string(), closed_tx);
+        pending.insert("active".to_string(), active_tx);
+        purge_closed_pending(&mut pending);
+        assert!(!pending.contains_key("closed"));
+        assert!(pending.contains_key("active"));
+    }
+
+    #[tokio::test]
+    async fn route_backpressures_full_event_channel_and_closes_when_dropped() {
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(HubEvent::Connected).await.unwrap();
+        let handle = tokio::spawn(async move {
+            let mut streams = HashMap::new();
+            streams.insert("abc".to_string(), "contacts".to_string());
+            let mut pending = HashMap::new();
+            for_each_record(
+                "{\"type\":2,\"invocationId\":\"abc\",\"item\":{\"id\":\"U-1\"}}",
+                &tx,
+                |part| {
+                    let body = serde_json::from_str(part).unwrap();
+                    route(body, &mut streams, &mut pending)
+                },
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!handle.is_finished());
+        drop(rx);
+        let close = tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(close.as_deref(), Some(EVENTS_CLOSED_REASON));
     }
 
     #[test]
@@ -751,10 +1072,10 @@ mod tests {
 
     #[test]
     fn fail_pending_fails_replies_and_receipts() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(4);
         let (reply_tx, mut reply_rx) = oneshot::channel();
         let (receipt_tx, mut receipt_rx) = oneshot::channel();
-        tx.send(Command::Invoke {
+        tx.try_send(Command::Invoke {
             target: "SendMessage".into(),
             arguments: vec![],
             reply: Some(reply_tx),
@@ -772,7 +1093,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_confirmed_is_false_when_disconnected() {
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = mpsc::channel(4);
         let hub = Hub {
             tx,
             connected: Arc::new(AtomicBool::new(false)),

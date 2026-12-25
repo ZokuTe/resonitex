@@ -7,9 +7,10 @@ use crate::models::{
     WorldSearchResponse,
 };
 use crate::status::{
-    RESONITE_STATUS_HEARTBEAT, RESONITE_STATUS_INCIDENTS, RESONITE_STATUS_PAGE,
-    RESONITE_STEAM_APP_ID, STEAM_NEWS_URL, StatusFeed, StatusHeartbeatResponse,
-    StatusIncidentHistory, StatusPage, SteamNewsItem, SteamNewsResponse,
+    MAX_STATUS_INCIDENT_PAGES, MAX_STATUS_INCIDENTS, RESONITE_STATUS_HEARTBEAT,
+    RESONITE_STATUS_INCIDENTS, RESONITE_STATUS_PAGE, RESONITE_STEAM_APP_ID, STEAM_NEWS_URL,
+    StatusFeed, StatusHeartbeatResponse, StatusIncidentHistory, StatusPage, SteamNewsItem,
+    SteamNewsResponse,
 };
 use std::collections::HashMap;
 use std::time::Duration;
@@ -20,13 +21,36 @@ use reqwest::header::{
     AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderMap, HeaderName, HeaderValue,
     RETRY_AFTER,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::Bytes;
 
 pub const API_BASE: &str = "https://api.resonite.com";
+pub const MAX_JSON_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 const ERROR_BODY_LIMIT: usize = 2048;
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(10);
 const BASE_RETRY_DELAY_MS: u64 = 400;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PreprocessPoll {
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default, alias = "preprocessId")]
+    id: Option<String>,
+    #[serde(default)]
+    fail_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PreprocessDone {
+    #[serde(default)]
+    fail_reason: Option<String>,
+    #[serde(default)]
+    result_diffs: Vec<PreprocessDiff>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Auth {
@@ -149,7 +173,7 @@ impl Client {
         request: reqwest::RequestBuilder,
         policy: RetryPolicy,
         context: &'static str,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Bytes> {
         let mut attempt = 0u32;
         let mut next = Some(request);
         loop {
@@ -189,7 +213,7 @@ impl Client {
         &self,
         req: reqwest::RequestBuilder,
         context: &'static str,
-    ) -> std::result::Result<Vec<u8>, SendFailure> {
+    ) -> std::result::Result<Bytes, SendFailure> {
         let headers = self.headers().map_err(SendFailure::deterministic)?;
         let response = req
             .headers(headers)
@@ -208,15 +232,13 @@ impl Client {
             tracing::debug!(%status, ?encoding, ?declared, context, "api error response");
             return Err(failure);
         }
-        let bytes = response
-            .bytes()
+        let bytes = read_limited_body(response, MAX_JSON_RESPONSE_BYTES)
             .await
-            .map_err(|error| {
-                let mut failure = reqwest_failure(error, context);
-                failure.retryable = true;
-                failure
-            })?
-            .to_vec();
+            .map_err(|error| SendFailure {
+                retryable: matches!(error, Error::Network(_)),
+                error,
+                retry_after: None,
+            })?;
         tracing::debug!(
             %status,
             ?encoding,
@@ -624,60 +646,74 @@ impl Client {
             "{}/users/{}/records/{}/preprocess",
             self.base, auth.user_id, record.id
         );
-        let mut value = self
-            .send_value(
+        let mut bytes = self
+            .send_bytes(
                 self.http.post(&path).json(record),
                 RetryPolicy::Never,
                 "preprocess",
             )
             .await?;
+        let mut poll: PreprocessPoll = decode_json(&bytes)?;
         let mut polls = 0;
-        while value
-            .get("state")
-            .and_then(Value::as_str)
+        while poll
+            .state
+            .as_deref()
             .is_some_and(|state| state.eq_ignore_ascii_case("preprocessing"))
         {
             if polls >= 30 {
                 return Err(Error::Local("record preprocessing timed out".into()));
             }
-            let id = value
-                .get("id")
-                .or_else(|| value.get("preprocessId"))
-                .and_then(Value::as_str)
+            let id = poll
+                .id
+                .clone()
                 .ok_or_else(|| Error::Decode("preprocess response has no id".into()))?;
             tokio::time::sleep(Duration::from_millis(700)).await;
-            value = self
-                .send_value(
+            bytes = self
+                .send_bytes(
                     self.http.get(format!("{path}/{id}")),
                     RetryPolicy::Idempotent,
                     "preprocess poll",
                 )
                 .await?;
+            poll = decode_json(&bytes)?;
             polls += 1;
         }
-        let state = value
-            .get("state")
-            .and_then(Value::as_str)
+        let state = poll
+            .state
+            .as_deref()
             .ok_or_else(|| Error::Decode("preprocess response has no state".into()))?;
         if !state.eq_ignore_ascii_case("success") {
-            let reason = value
-                .get("failReason")
-                .and_then(Value::as_str)
-                .unwrap_or("record preprocessing failed");
-            return Err(Error::Local(reason.to_string()));
+            let reason = poll.fail_reason.or_else(|| {
+                decode_json::<PreprocessDone>(&bytes)
+                    .ok()
+                    .and_then(|done| done.fail_reason)
+            });
+            return Err(Error::Local(
+                reason.unwrap_or_else(|| "record preprocessing failed".into()),
+            ));
         }
-        let diffs = value
-            .get_mut("resultDiffs")
-            .map(Value::take)
-            .unwrap_or_else(|| Value::Array(Vec::new()));
-        serde_json::from_value(diffs).map_err(Error::from)
+        let done: PreprocessDone = decode_json(&bytes)?;
+        Ok(done.result_diffs)
     }
 
-    async fn upload_chunk(
+    /// Upload one chunk from a borrowed slice. Prefer [`Self::upload_chunk_bytes`]
+    /// when the caller already owns the bytes to avoid copying the chunk.
+    pub async fn upload_chunk(
         &self,
         plan: &UploadPlan,
         index: usize,
         chunk: &[u8],
+    ) -> Result<Option<UploadedChunk>> {
+        self.upload_chunk_bytes(plan, index, Bytes::copy_from_slice(chunk))
+            .await
+    }
+
+    /// Zero-copy upload of one owned chunk.
+    pub async fn upload_chunk_bytes(
+        &self,
+        plan: &UploadPlan,
+        index: usize,
+        chunk: Bytes,
     ) -> Result<Option<UploadedChunk>> {
         let mut request = self
             .archive
@@ -689,7 +725,7 @@ impl Client {
         } else {
             request = request.header("Part-Number", (index + 1).to_string());
         }
-        let response = request.body(chunk.to_vec()).send().await?;
+        let response = request.body(chunk).send().await?;
         let status = response.status();
         if !status.is_success() {
             return Err(failure_from_response(response, "archive upload")
@@ -707,7 +743,7 @@ impl Client {
         let key = match header_etag {
             Some(key) => key,
             None => {
-                let bytes = response.bytes().await?.to_vec();
+                let bytes = read_limited_body(response, MAX_JSON_RESPONSE_BYTES).await?;
                 serde_json::from_slice::<Value>(&bytes)
                     .ok()
                     .and_then(|value| value.get("ETag")?.as_str().map(str::to_string))
@@ -724,19 +760,23 @@ impl Client {
     /// archive host must be `skyfrost-archive.resonite.com`; its signed URL is
     /// never followed through a redirect, and the API token is never sent to it.
     pub async fn upload_asset(&self, hash: &str, bytes: &[u8]) -> Result<()> {
+        self.upload_asset_bytes(hash, Bytes::copy_from_slice(bytes))
+            .await
+    }
+
+    /// Zero-copy variant of [`Self::upload_asset`] for already-owned bytes.
+    pub async fn upload_asset_bytes(&self, hash: &str, bytes: Bytes) -> Result<()> {
         let auth = self.auth.as_ref().ok_or(Error::NotSignedIn)?;
         if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(Error::Local("invalid asset hash".into()));
         }
-        if bytes.is_empty() {
+        let len = bytes.len();
+        if len == 0 {
             return Err(Error::Local("asset is empty".into()));
         }
         let upload_path = format!(
             "{}/users/{}/assets/{}/upload?size={}",
-            self.base,
-            auth.user_id,
-            hash,
-            bytes.len()
+            self.base, auth.user_id, hash, len
         );
         let mut plan: UploadPlan = self
             .send_as(
@@ -745,22 +785,27 @@ impl Client {
                 "upload plan",
             )
             .await?;
-        if plan.hash != hash || plan.total_bytes != bytes.len() as u64 {
+        if plan.hash != hash || plan.total_bytes != len as u64 {
             return Err(Error::Decode("upload plan does not match the asset".into()));
         }
         validate_upload_endpoint(&plan.upload_endpoint)?;
 
         let chunk_size = if plan.chunk_size == 0 {
-            bytes.len()
+            len
         } else {
             usize::try_from(plan.chunk_size).unwrap_or(usize::MAX)
         }
         .max(1);
-        let chunk_count = bytes.len().div_ceil(chunk_size);
+        let chunk_count = len.div_ceil(chunk_size);
         let uploaded = if plan.is_direct_upload || chunk_count <= 1 {
             let mut uploaded = Vec::new();
-            for (index, chunk) in bytes.chunks(chunk_size).enumerate() {
-                if let Some(done) = self.upload_chunk(&plan, index, chunk).await? {
+            for index in 0..chunk_count {
+                let start = index.saturating_mul(chunk_size);
+                let end = start.saturating_add(chunk_size).min(len);
+                if let Some(done) = self
+                    .upload_chunk_bytes(&plan, index, bytes.slice(start..end))
+                    .await?
+                {
                     uploaded.push(done);
                 }
             }
@@ -769,11 +814,13 @@ impl Client {
             let limit = upload_concurrency(plan.max_upload_concurrency, chunk_count);
             let mut uploaded = Vec::with_capacity(chunk_count);
             let plan_ref = &plan;
+            let bytes_ref = &bytes;
             let stream = futures_util::stream::iter(0..chunk_count)
-                .map(|index| async move {
+                .map(move |index| {
                     let start = index.saturating_mul(chunk_size);
-                    let end = start.saturating_add(chunk_size).min(bytes.len());
-                    self.upload_chunk(plan_ref, index, &bytes[start..end]).await
+                    let end = start.saturating_add(chunk_size).min(len);
+                    let chunk = bytes_ref.slice(start..end);
+                    async move { self.upload_chunk_bytes(plan_ref, index, chunk).await }
                 })
                 .buffer_unordered(limit);
             let mut stream = std::pin::pin!(stream);
@@ -821,7 +868,7 @@ impl Client {
 
     /// Fetch raw asset bytes from the public CDN. Callers must pass a validated
     /// 64-character hash, not an arbitrary URL.
-    pub async fn asset_bytes(&self, hash: &str) -> Result<Vec<u8>> {
+    pub async fn asset_bytes(&self, hash: &str) -> Result<Bytes> {
         if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(Error::Local("invalid asset hash".into()));
         }
@@ -835,7 +882,7 @@ impl Client {
                 .await
                 .error);
         }
-        Ok(response.bytes().await?.to_vec())
+        Ok(response.bytes().await?)
     }
 
     pub async fn online_stats(&self) -> Result<OnlineStats> {
@@ -866,9 +913,14 @@ impl Client {
         if let Ok(history) = first_incidents {
             let mut has_more = history.has_more;
             incident_history.extend(history.incidents);
+            incident_history.truncate(MAX_STATUS_INCIDENTS);
             let mut cursor = history.next_cursor;
             let mut pages = 1;
-            while pages < 4 && has_more && cursor.is_some() {
+            while pages < MAX_STATUS_INCIDENT_PAGES
+                && incident_history.len() < MAX_STATUS_INCIDENTS
+                && has_more
+                && cursor.is_some()
+            {
                 let mut request = self.http.get(RESONITE_STATUS_INCIDENTS);
                 if let Some(cursor) = cursor.as_deref() {
                     request = request.query(&[("cursor", cursor)]);
@@ -877,6 +929,7 @@ impl Client {
                     break;
                 };
                 incident_history.extend(history.incidents);
+                incident_history.truncate(MAX_STATUS_INCIDENTS);
                 cursor = history.next_cursor;
                 has_more = history.has_more;
                 pages += 1;
@@ -885,6 +938,7 @@ impl Client {
                 }
             }
         }
+        incident_history.truncate(MAX_STATUS_INCIDENTS);
         Ok(StatusFeed {
             page,
             heartbeat_list: heartbeats.heartbeat_list,
@@ -918,7 +972,7 @@ impl Client {
                 .await
                 .error);
         }
-        let bytes = response.bytes().await?.to_vec();
+        let bytes = read_limited_body(response, MAX_JSON_RESPONSE_BYTES).await?;
         let decoded = decode_json::<T>(&bytes);
         if let Err(error) = &decoded {
             tracing::warn!(
@@ -981,16 +1035,52 @@ fn upload_concurrency(configured: u64, chunk_count: usize) -> usize {
     usize::try_from(limit).unwrap_or(1).min(chunk_count)
 }
 
-fn decode_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+fn decode_json<T: serde::de::DeserializeOwned>(bytes: &Bytes) -> Result<T> {
     serde_json::from_slice(bytes)
         .map_err(|error| Error::Decode(format!("{error}: {}", body_snippet(bytes))))
 }
 
-fn decode_value(bytes: &[u8]) -> Result<Value> {
+fn decode_value(bytes: &Bytes) -> Result<Value> {
     if bytes.iter().all(|byte| byte.is_ascii_whitespace()) {
         return Ok(Value::Null);
     }
     decode_json(bytes)
+}
+
+async fn read_limited_body(mut response: reqwest::Response, limit: usize) -> Result<Bytes> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(Error::Local(format!("response body exceeds {limit} bytes")));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        let Some(new_len) = body.len().checked_add(chunk.len()) else {
+            return Err(Error::Local(format!("response body exceeds {limit} bytes")));
+        };
+        if new_len > limit {
+            return Err(Error::Local(format!("response body exceeds {limit} bytes")));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(body))
+}
+
+async fn read_error_body(mut response: reqwest::Response, limit: usize) -> Result<Bytes> {
+    let mut body = Vec::with_capacity(limit.min(256));
+    while body.len() < limit {
+        let Some(chunk) = response.chunk().await? else {
+            break;
+        };
+        let remaining = limit - body.len();
+        if chunk.len() > remaining {
+            body.extend_from_slice(&chunk[..remaining]);
+            break;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(body))
 }
 
 fn reqwest_failure(error: reqwest::Error, context: &'static str) -> SendFailure {
@@ -1012,11 +1102,11 @@ async fn failure_from_response(response: reqwest::Response, context: &'static st
         .get(RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| parse_retry_after(value, Utc::now()));
-    let bytes = match response.bytes().await {
-        Ok(bytes) => bytes.to_vec(),
+    let bytes = match read_error_body(response, ERROR_BODY_LIMIT).await {
+        Ok(bytes) => bytes,
         Err(_) => {
             tracing::warn!(%status, context, "could not read API error response body");
-            Vec::new()
+            Bytes::new()
         }
     };
     tracing::debug!(%status, context, bytes = bytes.len(), "API error response");
@@ -1046,7 +1136,7 @@ fn validate_upload_endpoint(url: &str) -> Result<()> {
 
 /// The API wraps session data in `{"entity": {...}}`; older deployments return
 /// it flat. Accept both.
-fn parse_login(bytes: &[u8]) -> Result<LoginResponse> {
+fn parse_login(bytes: &Bytes) -> Result<LoginResponse> {
     let mut value = decode_value(bytes)?;
     let entity = value.get_mut("entity").map(Value::take).unwrap_or(value);
     serde_json::from_value(entity)
@@ -1119,12 +1209,13 @@ mod tests {
 
     #[test]
     fn login_accepts_wrapped_and_flat_responses() {
-        let wrapped = br#"{"entity":{"userId":"U-1","token":"abc="},"success":true}"#;
-        assert_eq!(parse_login(wrapped).unwrap().user_id, "U-1");
-        assert_eq!(parse_login(wrapped).unwrap().token, "abc=");
+        let wrapped =
+            Bytes::from_static(br#"{"entity":{"userId":"U-1","token":"abc="},"success":true}"#);
+        assert_eq!(parse_login(&wrapped).unwrap().user_id, "U-1");
+        assert_eq!(parse_login(&wrapped).unwrap().token, "abc=");
 
-        let flat = br#"{"userId":"U-2","token":"def="}"#;
-        assert_eq!(parse_login(flat).unwrap().user_id, "U-2");
+        let flat = Bytes::from_static(br#"{"userId":"U-2","token":"def="}"#);
+        assert_eq!(parse_login(&flat).unwrap().user_id, "U-2");
     }
 
     #[test]
@@ -1148,12 +1239,15 @@ mod tests {
 
     #[test]
     fn decode_helpers_validate_json_and_cap_errors() {
-        let value: Value = decode_json(br#"{"ok":true}"#).unwrap();
+        let value: Value = decode_json(&Bytes::from_static(br#"{"ok":true}"#)).unwrap();
         assert_eq!(value["ok"], Value::Bool(true));
-        assert_eq!(decode_value(b" \n\t").unwrap(), Value::Null);
+        assert_eq!(
+            decode_value(&Bytes::from_static(b" \n\t")).unwrap(),
+            Value::Null
+        );
 
         let broken = format!("{{\"x\": {}", "y".repeat(ERROR_BODY_LIMIT + 100));
-        let error = decode_json::<Value>(broken.as_bytes())
+        let error = decode_json::<Value>(&Bytes::from(broken))
             .unwrap_err()
             .to_string();
         assert!(error.contains("line 1 column"), "{error}");
@@ -1207,6 +1301,26 @@ mod tests {
         assert_eq!(upload_concurrency(10, 10), 4);
         assert_eq!(upload_concurrency(4, 2), 2);
         assert_eq!(upload_concurrency(4, 0), 0);
+    }
+
+    #[test]
+    fn preprocess_poll_and_done_decode_typed_fields() {
+        let poll: PreprocessPoll = serde_json::from_str(
+            r#"{"state":"preprocessing","preprocessId":"p-1","failReason":"later","unused":true}"#,
+        )
+        .unwrap();
+        assert_eq!(poll.state.as_deref(), Some("preprocessing"));
+        assert_eq!(poll.id.as_deref(), Some("p-1"));
+        assert_eq!(poll.fail_reason.as_deref(), Some("later"));
+
+        let done: PreprocessDone = serde_json::from_str(
+            r#"{"state":"success","failReason":null,"resultDiffs":[{"hash":"abc","bytes":3,"isUploaded":false,"extra":1}]}"#,
+        )
+        .unwrap();
+        assert_eq!(done.result_diffs.len(), 1);
+        assert_eq!(done.result_diffs[0].hash, "abc");
+        assert_eq!(done.result_diffs[0].bytes, 3);
+        assert!(!done.result_diffs[0].is_uploaded);
     }
 
     #[tokio::test]
