@@ -7,32 +7,98 @@
 //! lives for one process session only: stale directories from crashed runs are
 //! removed on startup and the active directory is removed when the process
 //! exits.
+//!
+//! The default location is `std::env::temp_dir().join("resonitex-session")`
+//! (honoring `TMPDIR`/`TEMP`, or overridden with `RESONITEX_SESSION_DIR`).
+//! Note that the system temp directory is frequently backed by tmpfs, so in
+//! that case these "disk" spill files still occupy RAM/tmpfs quota; the
+//! per-kind byte budgets below bound that usage, and the directory and files
+//! are created with private `0700`/`0600` permissions.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use cpui::Bitmap;
 use sha2::{Digest, Sha256};
 
+use crate::media::AssetVariant;
+
 const ASSET_MAGIC: &[u8; 4] = b"RAS1";
 const AVATAR_MAGIC: &[u8; 4] = b"RAV1";
 const STALE_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-const DEFAULT_MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
-const DEFAULT_MAX_CACHE_ENTRIES: usize = 4096;
+const MAX_SESSION_RGBA_BYTES: usize = 4 * 1024 * 1024;
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static PENDING_CLEANUP: Mutex<usize> = Mutex::new(0);
 static CLEANUP_DONE: Condvar = Condvar::new();
 
-#[derive(Default)]
+/// Per-kind spill budget and entry cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KindLimit {
+    pub max_bytes: u64,
+    pub max_entries: usize,
+}
+
+impl KindLimit {
+    pub const fn new(max_bytes: u64, max_entries: usize) -> Self {
+        Self {
+            max_bytes,
+            max_entries,
+        }
+    }
+}
+
+/// Spill kind used for per-kind budgets and eviction isolation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheKind {
+    Asset,
+    Avatar,
+    Audio,
+}
+
+impl CacheKind {
+    fn index(self) -> usize {
+        match self {
+            Self::Asset => 0,
+            Self::Avatar => 1,
+            Self::Audio => 2,
+        }
+    }
+}
+
+const PRODUCTION_LIMITS: [KindLimit; 3] = [
+    KindLimit::new(160 * 1024 * 1024, 4096), // assets
+    KindLimit::new(16 * 1024 * 1024, 1024),  // avatars
+    KindLimit::new(64 * 1024 * 1024, 128),   // audio
+];
+
+struct CacheEntry {
+    kind: CacheKind,
+    len: u64,
+    seq: u64,
+}
+
 struct CacheIndex {
     seq: u64,
-    total_bytes: u64,
-    entries: HashMap<PathBuf, (u64, u64)>,
+    totals: [u64; 3],
+    counts: [usize; 3],
+    entries: HashMap<PathBuf, CacheEntry>,
+}
+
+impl Default for CacheIndex {
+    fn default() -> Self {
+        Self {
+            seq: 0,
+            totals: [0; 3],
+            counts: [0; 3],
+            entries: HashMap::new(),
+        }
+    }
 }
 
 pub struct SessionCache {
@@ -41,22 +107,26 @@ pub struct SessionCache {
     lock: Mutex<Option<File>>,
     closed: RwLock<bool>,
     index: Mutex<CacheIndex>,
-    max_bytes: u64,
-    max_entries: usize,
+    limits: [KindLimit; 3],
 }
 
 impl SessionCache {
-    /// Creates a fresh directory under the app cache directory and removes
+    /// Creates a fresh directory under the session temp base and removes
     /// leftovers from earlier sessions.
     pub fn new() -> Self {
-        Self::new_at(&crate::mods::cache_dir().join("session"))
+        Self::new_at(&session_base())
     }
 
     pub fn new_at(base: &Path) -> Self {
-        Self::new_at_with_limits(base, DEFAULT_MAX_CACHE_BYTES, DEFAULT_MAX_CACHE_ENTRIES)
+        Self::new_at_with_kind_limits(base, PRODUCTION_LIMITS)
     }
 
-    pub(crate) fn new_at_with_limits(base: &Path, max_bytes: u64, max_entries: usize) -> Self {
+    #[allow(dead_code)]
+    pub fn new_at_with_limits(base: &Path, max_bytes: u64, max_entries: usize) -> Self {
+        Self::new_at_with_kind_limits(base, [KindLimit::new(max_bytes, max_entries); 3])
+    }
+
+    pub fn new_at_with_kind_limits(base: &Path, limits: [KindLimit; 3]) -> Self {
         let _ = ensure_private_dir(base);
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         let root = base.join(format!("s-{}-{}", std::process::id(), &nonce[..12]));
@@ -75,8 +145,7 @@ impl SessionCache {
             lock: Mutex::new(lock),
             closed: RwLock::new(false),
             index: Mutex::new(CacheIndex::default()),
-            max_bytes,
-            max_entries,
+            limits,
         };
         spawn_cleanup_stale(base.to_path_buf());
         cache
@@ -104,7 +173,8 @@ impl SessionCache {
         *closed = true;
         if let Ok(mut index) = self.index.lock() {
             index.entries.clear();
-            index.total_bytes = 0;
+            index.totals = [0; 3];
+            index.counts = [0; 3];
         }
         if let Ok(mut lock) = self.lock.lock() {
             lock.take();
@@ -136,53 +206,96 @@ impl SessionCache {
         }
     }
 
-    pub fn write_asset(&self, url: &str, bitmap: &Bitmap, dims: Option<(u32, u32)>) -> Option<()> {
+    pub fn write_asset(
+        &self,
+        url: &str,
+        variant: AssetVariant,
+        bitmap: &Bitmap,
+        dims: Option<(u32, u32)>,
+    ) -> Option<()> {
         let (width, height) = bitmap.size();
         let rgba = bitmap.rgba();
-        let mut bytes = Vec::with_capacity(25 + rgba.len());
-        bytes.extend_from_slice(ASSET_MAGIC);
+        if rgba.len() > MAX_SESSION_RGBA_BYTES {
+            return None;
+        }
+        let mut header = [0u8; 21];
+        header[0..4].copy_from_slice(ASSET_MAGIC);
+        let mut cursor = 4;
         match dims {
             Some((w, h)) => {
-                bytes.push(1);
-                bytes.extend_from_slice(&w.to_le_bytes());
-                bytes.extend_from_slice(&h.to_le_bytes());
+                header[cursor] = 1;
+                cursor += 1;
+                header[cursor..cursor + 4].copy_from_slice(&w.to_le_bytes());
+                cursor += 4;
+                header[cursor..cursor + 4].copy_from_slice(&h.to_le_bytes());
+                cursor += 4;
             }
-            None => bytes.push(0),
+            None => {
+                header[cursor] = 0;
+                cursor += 1;
+            }
         }
-        bytes.extend_from_slice(&width.to_le_bytes());
-        bytes.extend_from_slice(&height.to_le_bytes());
-        bytes.extend_from_slice(rgba);
-        let path = self.asset_path(url);
-        self.write_tracked(&path, &bytes)
+        header[cursor..cursor + 4].copy_from_slice(&width.to_le_bytes());
+        cursor += 4;
+        header[cursor..cursor + 4].copy_from_slice(&height.to_le_bytes());
+        cursor += 4;
+        let path = self.asset_path(url, variant);
+        let parts: [&[u8]; 2] = [&header[..cursor], rgba];
+        self.write_tracked(&path, CacheKind::Asset, &parts)
     }
 
-    pub fn read_asset(&self, url: &str) -> Option<(Bitmap, Option<(u32, u32)>)> {
+    pub fn read_asset(
+        &self,
+        url: &str,
+        variant: AssetVariant,
+    ) -> Option<(Bitmap, Option<(u32, u32)>)> {
         let closed = self.closed.read().ok()?;
         if *closed {
             return None;
         }
-        let path = self.asset_path(url);
-        let bytes = fs::read(&path).ok()?;
-        if bytes.len() < 13 || &bytes[..4] != ASSET_MAGIC {
+        let path = self.asset_path(url, variant);
+        let mut file = File::open(&path).ok()?;
+        let file_len = file.metadata().ok()?.len();
+        let mut magic = [0u8; 4];
+        file.read_exact(&mut magic).ok()?;
+        if &magic != ASSET_MAGIC {
             return None;
         }
-        let has_dims = bytes[4] != 0;
-        let mut cursor = 5;
+        let mut flag = [0u8; 1];
+        file.read_exact(&mut flag).ok()?;
+        let has_dims = match flag[0] {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
         let dims = if has_dims {
-            let w = read_u32(&bytes, &mut cursor)?;
-            let h = read_u32(&bytes, &mut cursor)?;
+            let mut bytes = [0u8; 8];
+            file.read_exact(&mut bytes).ok()?;
+            let w = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let h = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
             Some((w, h))
         } else {
             None
         };
-        let width = read_u32(&bytes, &mut cursor)?;
-        let height = read_u32(&bytes, &mut cursor)?;
-        let expected = expected_rgba_len(width, height)?;
-        let end = cursor.checked_add(expected)?;
-        if bytes.len() != end {
+        let mut size = [0u8; 8];
+        file.read_exact(&mut size).ok()?;
+        let width = u32::from_le_bytes([size[0], size[1], size[2], size[3]]);
+        let height = u32::from_le_bytes([size[4], size[5], size[6], size[7]]);
+        if width == 0 || height == 0 {
             return None;
         }
-        let bitmap = Bitmap::from_rgba(width, height, bytes[cursor..].to_vec())?;
+        let expected = expected_rgba_len(width, height)?;
+        if expected > MAX_SESSION_RGBA_BYTES {
+            return None;
+        }
+        let header_len = 4 + 1 + if has_dims { 8 } else { 0 } + 8;
+        if file_len != header_len as u64 + expected as u64 {
+            return None;
+        }
+        let mut pixels = vec![0u8; expected];
+        file.read_exact(&mut pixels).ok()?;
+        drop(file);
+        let bitmap = Bitmap::from_rgba(width, height, pixels)?;
         self.touch(&path);
         drop(closed);
         Some((bitmap, dims))
@@ -191,13 +304,16 @@ impl SessionCache {
     pub fn write_avatar(&self, user_id: &str, url: &str, bitmap: &Bitmap) -> Option<()> {
         let (width, height) = bitmap.size();
         let rgba = bitmap.rgba();
-        let mut bytes = Vec::with_capacity(12 + rgba.len());
-        bytes.extend_from_slice(AVATAR_MAGIC);
-        bytes.extend_from_slice(&width.to_le_bytes());
-        bytes.extend_from_slice(&height.to_le_bytes());
-        bytes.extend_from_slice(rgba);
+        if rgba.len() > MAX_SESSION_RGBA_BYTES {
+            return None;
+        }
+        let mut header = [0u8; 12];
+        header[0..4].copy_from_slice(AVATAR_MAGIC);
+        header[4..8].copy_from_slice(&width.to_le_bytes());
+        header[8..12].copy_from_slice(&height.to_le_bytes());
         let path = self.avatar_path(user_id, url);
-        self.write_tracked(&path, &bytes)
+        let parts: [&[u8]; 2] = [&header, rgba];
+        self.write_tracked(&path, CacheKind::Avatar, &parts)
     }
 
     pub fn read_avatar(&self, user_id: &str, url: &str) -> Option<Bitmap> {
@@ -206,19 +322,29 @@ impl SessionCache {
             return None;
         }
         let path = self.avatar_path(user_id, url);
-        let bytes = fs::read(&path).ok()?;
-        if bytes.len() < 12 || &bytes[..4] != AVATAR_MAGIC {
+        let mut file = File::open(&path).ok()?;
+        let file_len = file.metadata().ok()?.len();
+        let mut header = [0u8; 12];
+        file.read_exact(&mut header).ok()?;
+        if &header[0..4] != AVATAR_MAGIC {
             return None;
         }
-        let mut cursor = 4;
-        let width = read_u32(&bytes, &mut cursor)?;
-        let height = read_u32(&bytes, &mut cursor)?;
+        let width = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+        let height = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+        if width == 0 || height == 0 {
+            return None;
+        }
         let expected = expected_rgba_len(width, height)?;
-        let end = cursor.checked_add(expected)?;
-        if bytes.len() != end {
+        if expected > MAX_SESSION_RGBA_BYTES {
             return None;
         }
-        let bitmap = Bitmap::from_rgba(width, height, bytes[cursor..].to_vec())?;
+        if file_len != 12 + expected as u64 {
+            return None;
+        }
+        let mut pixels = vec![0u8; expected];
+        file.read_exact(&mut pixels).ok()?;
+        drop(file);
+        let bitmap = Bitmap::from_rgba(width, height, pixels)?;
         self.touch(&path);
         drop(closed);
         Some(bitmap)
@@ -226,7 +352,7 @@ impl SessionCache {
 
     pub fn write_audio(&self, url: &str, bytes: &[u8]) -> Option<()> {
         let path = self.audio_path(url);
-        self.write_tracked(&path, bytes)
+        self.write_tracked(&path, CacheKind::Audio, &[bytes])
     }
 
     pub fn read_audio(&self, url: &str) -> Option<Vec<u8>> {
@@ -241,28 +367,40 @@ impl SessionCache {
         Some(bytes)
     }
 
-    fn write_tracked(&self, path: &Path, bytes: &[u8]) -> Option<()> {
+    fn write_tracked(&self, path: &Path, kind: CacheKind, parts: &[&[u8]]) -> Option<()> {
+        let len: u64 = parts
+            .iter()
+            .map(|part| part.len() as u64)
+            .try_fold(0u64, |total, len| total.checked_add(len))?;
         let closed = self.closed.read().ok()?;
         if *closed {
             return None;
         }
-        write_atomic(path, bytes)?;
-        self.record_write(path, bytes.len() as u64);
+        write_atomic_parts(path, parts)?;
+        self.record_write(path, kind, len);
         drop(closed);
         Some(())
     }
 
-    fn record_write(&self, path: &Path, len: u64) {
+    fn record_write(&self, path: &Path, kind: CacheKind, len: u64) {
         let Ok(mut index) = self.index.lock() else {
             return;
         };
         index.seq = index.seq.wrapping_add(1);
         let seq = index.seq;
-        if let Some((old_len, _)) = index.entries.insert(path.to_path_buf(), (len, seq)) {
-            index.total_bytes = index.total_bytes.saturating_sub(old_len);
+        if let Some(old) = index
+            .entries
+            .insert(path.to_path_buf(), CacheEntry { kind, len, seq })
+        {
+            let old_kind = old.kind.index();
+            index.totals[old_kind] = index.totals[old_kind].saturating_sub(old.len);
+            index.counts[old_kind] = index.counts[old_kind].saturating_sub(1);
         }
-        index.total_bytes = index.total_bytes.saturating_add(len);
-        self.evict_locked(&mut index);
+        let kind_index = kind.index();
+        index.totals[kind_index] = index.totals[kind_index].saturating_add(len);
+        index.counts[kind_index] = index.counts[kind_index].saturating_add(1);
+        let limit = self.limits[kind_index];
+        self.evict_locked(&mut index, kind, limit);
     }
 
     fn touch(&self, path: &Path) {
@@ -272,7 +410,7 @@ impl SessionCache {
         let next = index.seq.wrapping_add(1);
         let tracked = match index.entries.get_mut(path) {
             Some(entry) => {
-                entry.1 = next;
+                entry.seq = next;
                 true
             }
             None => false,
@@ -282,22 +420,28 @@ impl SessionCache {
         }
     }
 
-    fn evict_locked(&self, index: &mut CacheIndex) {
-        while (index.total_bytes > self.max_bytes || index.entries.len() > self.max_entries)
-            && index.entries.len() > 1
+    fn evict_locked(&self, index: &mut CacheIndex, kind: CacheKind, limit: KindLimit) {
+        let kind_index = kind.index();
+        while (index.totals[kind_index] > limit.max_bytes
+            || index.counts[kind_index] > limit.max_entries)
+            && index.counts[kind_index] > 1
         {
             let Some(oldest) = index
                 .entries
                 .iter()
-                .min_by_key(|(_, (_, seq))| *seq)
+                .filter(|(_, entry)| entry.kind == kind)
+                .min_by_key(|(_, entry)| entry.seq)
                 .map(|(path, _)| path.clone())
             else {
                 break;
             };
             match fs::remove_file(&oldest) {
                 Ok(()) => {
-                    if let Some((len, _)) = index.entries.remove(&oldest) {
-                        index.total_bytes = index.total_bytes.saturating_sub(len);
+                    if let Some(entry) = index.entries.remove(&oldest) {
+                        let entry_kind = entry.kind.index();
+                        index.totals[entry_kind] =
+                            index.totals[entry_kind].saturating_sub(entry.len);
+                        index.counts[entry_kind] = index.counts[entry_kind].saturating_sub(1);
                     }
                 }
                 Err(error) => {
@@ -312,8 +456,10 @@ impl SessionCache {
         }
     }
 
-    fn asset_path(&self, url: &str) -> PathBuf {
-        self.root.join("assets").join(key(url))
+    fn asset_path(&self, url: &str, variant: AssetVariant) -> PathBuf {
+        self.root
+            .join("assets")
+            .join(key_tagged(variant.cache_tag(), url))
     }
 
     fn avatar_path(&self, user_id: &str, url: &str) -> PathBuf {
@@ -336,6 +482,17 @@ impl Default for SessionCache {
 impl Drop for SessionCache {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+fn session_base() -> PathBuf {
+    base_from_env(std::env::var_os("RESONITEX_SESSION_DIR"))
+}
+
+fn base_from_env(override_dir: Option<OsString>) -> PathBuf {
+    match override_dir {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => std::env::temp_dir().join("resonitex-session"),
     }
 }
 
@@ -540,17 +697,18 @@ fn key(input: &str) -> String {
     hex::encode(hasher.finalize())[..32].to_string()
 }
 
+fn key_tagged(tag: &str, input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(tag.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(input.as_bytes());
+    hex::encode(hasher.finalize())[..32].to_string()
+}
+
 fn expected_rgba_len(width: u32, height: u32) -> Option<usize> {
     (width as usize)
         .checked_mul(height as usize)?
         .checked_mul(4)
-}
-
-fn read_u32(bytes: &[u8], cursor: &mut usize) -> Option<u32> {
-    let end = cursor.checked_add(4)?;
-    let slice = bytes.get(*cursor..end)?;
-    *cursor = end;
-    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
 fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
@@ -581,7 +739,7 @@ fn tighten_private_file(path: &Path) {
     let _ = path;
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Option<()> {
+fn write_atomic_parts(path: &Path, parts: &[&[u8]]) -> Option<()> {
     let parent = path.parent()?;
     ensure_private_dir(parent).ok()?;
     let counter = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -597,7 +755,10 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Option<()> {
     }
     let write_result = (|| -> std::io::Result<()> {
         let mut file = options.open(&tmp)?;
-        file.write_all(bytes)?;
+        tighten_private_file(&tmp);
+        for part in parts {
+            file.write_all(part)?;
+        }
         file.flush()?;
         Ok(())
     })();
@@ -678,6 +839,10 @@ mod tests {
         Bitmap::from_rgba(1, 1, vec![255, 0, 0, 255]).unwrap()
     }
 
+    fn two_pixel() -> Bitmap {
+        Bitmap::from_rgba(2, 1, vec![0, 255, 0, 255, 0, 0, 255, 255]).unwrap()
+    }
+
     fn tombstone_count(base: &Path) -> usize {
         fs::read_dir(base)
             .map(|entries| {
@@ -700,11 +865,18 @@ mod tests {
         let cache = SessionCache::new_at(&base);
         let root = cache.root().to_path_buf();
         let bitmap = Bitmap::from_rgba(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255]).unwrap();
-        cache.write_asset("https://example.test/a", &bitmap, Some((1920, 1080)));
+        cache.write_asset(
+            "https://example.test/a",
+            AssetVariant::Original,
+            &bitmap,
+            Some((1920, 1080)),
+        );
         cache.write_avatar("U-1", "https://example.test/a.png", &bitmap);
         cache.write_audio("https://example.test/sound.ogg", b"audio-bytes");
 
-        let (loaded, dims) = cache.read_asset("https://example.test/a").unwrap();
+        let (loaded, dims) = cache
+            .read_asset("https://example.test/a", AssetVariant::Original)
+            .unwrap();
         assert_eq!(loaded.size(), (2, 1));
         assert_eq!(dims, Some((1920, 1080)));
         assert_eq!(
@@ -728,6 +900,38 @@ mod tests {
     }
 
     #[test]
+    fn asset_variants_round_trip_and_use_distinct_keys() {
+        let base = temp_base("variants");
+        let cache = SessionCache::new_at(&base);
+        let url = "https://example.test/a";
+        let original = one_pixel();
+        let cover = two_pixel();
+        let contain = Bitmap::from_rgba(3, 1, vec![7; 12]).unwrap();
+        cache.write_asset(url, AssetVariant::Original, &original, None);
+        cache.write_asset(url, AssetVariant::Cover, &cover, Some((3, 2)));
+        cache.write_asset(url, AssetVariant::Contain, &contain, Some((4, 2)));
+        assert_ne!(
+            cache.asset_path(url, AssetVariant::Original),
+            cache.asset_path(url, AssetVariant::Cover)
+        );
+        assert_ne!(
+            cache.asset_path(url, AssetVariant::Cover),
+            cache.asset_path(url, AssetVariant::Contain)
+        );
+        let (loaded, dims) = cache.read_asset(url, AssetVariant::Original).unwrap();
+        assert_eq!(loaded, original);
+        assert_eq!(dims, None);
+        let (loaded, dims) = cache.read_asset(url, AssetVariant::Cover).unwrap();
+        assert_eq!(loaded, cover);
+        assert_eq!(dims, Some((3, 2)));
+        let (loaded, dims) = cache.read_asset(url, AssetVariant::Contain).unwrap();
+        assert_eq!(loaded, contain);
+        assert_eq!(dims, Some((4, 2)));
+        drop(cache);
+        finish(&base);
+    }
+
+    #[test]
     fn stale_directories_are_cleaned_on_startup() {
         let base = temp_base("stale");
         let stale = base.join("s-4294967290-deadbeef");
@@ -746,18 +950,29 @@ mod tests {
         let base = temp_base("headers");
         let cache = SessionCache::new_at(&base);
         let bitmap = one_pixel();
-        assert_eq!(cache.write_asset("compact", &bitmap, None), Some(()));
-        let path = cache.asset_path("compact");
+        assert_eq!(
+            cache.write_asset("compact", AssetVariant::Original, &bitmap, None),
+            Some(())
+        );
+        let path = cache.asset_path("compact", AssetVariant::Original);
         assert_eq!(fs::metadata(&path).unwrap().len(), 17);
-        let (loaded, dims) = cache.read_asset("compact").unwrap();
+        let (loaded, dims) = cache.read_asset("compact", AssetVariant::Original).unwrap();
         assert_eq!(loaded.size(), (1, 1));
         assert_eq!(dims, None);
 
-        let corrupt_path = cache.asset_path("corrupt");
+        let corrupt_path = cache.asset_path("corrupt", AssetVariant::Original);
         fs::write(&corrupt_path, b"NOPE").unwrap();
-        assert!(cache.read_asset("corrupt").is_none());
+        assert!(
+            cache
+                .read_asset("corrupt", AssetVariant::Original)
+                .is_none()
+        );
         fs::write(&corrupt_path, b"RAS1\0").unwrap();
-        assert!(cache.read_asset("corrupt").is_none());
+        assert!(
+            cache
+                .read_asset("corrupt", AssetVariant::Original)
+                .is_none()
+        );
 
         let mut huge = Vec::new();
         huge.extend_from_slice(ASSET_MAGIC);
@@ -765,7 +980,11 @@ mod tests {
         huge.extend_from_slice(&u32::MAX.to_le_bytes());
         huge.extend_from_slice(&u32::MAX.to_le_bytes());
         fs::write(&corrupt_path, huge).unwrap();
-        assert!(cache.read_asset("corrupt").is_none());
+        assert!(
+            cache
+                .read_asset("corrupt", AssetVariant::Original)
+                .is_none()
+        );
 
         let mut huge_with_dims = Vec::new();
         huge_with_dims.extend_from_slice(ASSET_MAGIC);
@@ -775,7 +994,36 @@ mod tests {
         huge_with_dims.extend_from_slice(&u32::MAX.to_le_bytes());
         huge_with_dims.extend_from_slice(&u32::MAX.to_le_bytes());
         fs::write(&corrupt_path, huge_with_dims).unwrap();
-        assert!(cache.read_asset("corrupt").is_none());
+        assert!(
+            cache
+                .read_asset("corrupt", AssetVariant::Original)
+                .is_none()
+        );
+
+        // Expected pixel bytes exceed MAX_SESSION_RGBA_BYTES (16 MiB > 4 MiB).
+        let mut oversized = Vec::new();
+        oversized.extend_from_slice(ASSET_MAGIC);
+        oversized.push(0);
+        oversized.extend_from_slice(&2048u32.to_le_bytes());
+        oversized.extend_from_slice(&2048u32.to_le_bytes());
+        fs::write(&corrupt_path, oversized).unwrap();
+        assert!(
+            cache
+                .read_asset("corrupt", AssetVariant::Original)
+                .is_none()
+        );
+
+        let mut bad_flag = Vec::new();
+        bad_flag.extend_from_slice(ASSET_MAGIC);
+        bad_flag.push(2);
+        bad_flag.extend_from_slice(&1u32.to_le_bytes());
+        bad_flag.extend_from_slice(&1u32.to_le_bytes());
+        fs::write(&corrupt_path, bad_flag).unwrap();
+        assert!(
+            cache
+                .read_asset("corrupt", AssetVariant::Original)
+                .is_none()
+        );
 
         let mut mismatch = Vec::new();
         mismatch.extend_from_slice(ASSET_MAGIC);
@@ -784,7 +1032,36 @@ mod tests {
         mismatch.extend_from_slice(&1u32.to_le_bytes());
         mismatch.extend_from_slice(&[0, 0, 0]);
         fs::write(&corrupt_path, mismatch).unwrap();
-        assert!(cache.read_asset("corrupt").is_none());
+        assert!(
+            cache
+                .read_asset("corrupt", AssetVariant::Original)
+                .is_none()
+        );
+
+        let mut trailing = Vec::new();
+        trailing.extend_from_slice(ASSET_MAGIC);
+        trailing.push(0);
+        trailing.extend_from_slice(&1u32.to_le_bytes());
+        trailing.extend_from_slice(&1u32.to_le_bytes());
+        trailing.extend_from_slice(&[0; 8]);
+        fs::write(&corrupt_path, trailing).unwrap();
+        assert!(
+            cache
+                .read_asset("corrupt", AssetVariant::Original)
+                .is_none()
+        );
+
+        let mut truncated = Vec::new();
+        truncated.extend_from_slice(ASSET_MAGIC);
+        truncated.push(0);
+        truncated.extend_from_slice(&1u32.to_le_bytes());
+        truncated.extend_from_slice(&1u32.to_le_bytes());
+        fs::write(&corrupt_path, truncated).unwrap();
+        assert!(
+            cache
+                .read_asset("corrupt", AssetVariant::Original)
+                .is_none()
+        );
 
         let avatar_path = cache.avatar_path("U-1", "huge");
         let mut huge_avatar = Vec::new();
@@ -794,6 +1071,21 @@ mod tests {
         fs::write(&avatar_path, huge_avatar).unwrap();
         assert!(cache.read_avatar("U-1", "huge").is_none());
         fs::write(&avatar_path, [0u8; 11]).unwrap();
+        assert!(cache.read_avatar("U-1", "huge").is_none());
+
+        let mut oversized_avatar = Vec::new();
+        oversized_avatar.extend_from_slice(AVATAR_MAGIC);
+        oversized_avatar.extend_from_slice(&2048u32.to_le_bytes());
+        oversized_avatar.extend_from_slice(&2048u32.to_le_bytes());
+        fs::write(&avatar_path, oversized_avatar).unwrap();
+        assert!(cache.read_avatar("U-1", "huge").is_none());
+
+        let mut trailing_avatar = Vec::new();
+        trailing_avatar.extend_from_slice(AVATAR_MAGIC);
+        trailing_avatar.extend_from_slice(&1u32.to_le_bytes());
+        trailing_avatar.extend_from_slice(&1u32.to_le_bytes());
+        trailing_avatar.extend_from_slice(&[0; 9]);
+        fs::write(&avatar_path, trailing_avatar).unwrap();
         assert!(cache.read_avatar("U-1", "huge").is_none());
 
         drop(cache);
@@ -837,12 +1129,82 @@ mod tests {
     }
 
     #[test]
+    fn per_kind_limits_isolate_bytes_and_entry_eviction() {
+        let base = temp_base("kind-bytes");
+        let cache = SessionCache::new_at_with_kind_limits(
+            &base,
+            [
+                KindLimit::new(40, 10),   // assets: two ~17-byte 1x1 entries
+                KindLimit::new(1024, 10), // avatars
+                KindLimit::new(1024, 10), // audio
+            ],
+        );
+        let one = one_pixel(); // 4 bytes
+        assert_eq!(
+            cache.write_asset("a", AssetVariant::Original, &one, None),
+            Some(())
+        );
+        assert_eq!(
+            cache.write_asset("b", AssetVariant::Original, &one, None),
+            Some(())
+        );
+        cache.write_avatar("U-1", "avatar-1", &two_pixel());
+        cache.write_audio("s-1", b"audio-bytes");
+        assert_eq!(
+            cache.write_asset("c", AssetVariant::Original, &one, None),
+            Some(())
+        );
+        assert!(cache.read_asset("a", AssetVariant::Original).is_none());
+        assert!(cache.read_asset("b", AssetVariant::Original).is_some());
+        assert!(cache.read_asset("c", AssetVariant::Original).is_some());
+        assert!(cache.read_avatar("U-1", "avatar-1").is_some());
+        assert!(cache.read_audio("s-1").is_some());
+        drop(cache);
+        finish(&base);
+
+        let base = temp_base("kind-entries");
+        let cache = SessionCache::new_at_with_kind_limits(
+            &base,
+            [
+                KindLimit::new(1024 * 1024, 2),
+                KindLimit::new(1024 * 1024, 2),
+                KindLimit::new(1024 * 1024, 2),
+            ],
+        );
+        for url in ["a", "b", "c"] {
+            cache.write_asset(url, AssetVariant::Original, &one, None);
+        }
+        assert!(cache.read_asset("a", AssetVariant::Original).is_none());
+        assert!(cache.read_asset("b", AssetVariant::Original).is_some());
+        assert!(cache.read_asset("c", AssetVariant::Original).is_some());
+        for id in ["U-1", "U-2", "U-3"] {
+            cache.write_avatar(id, "avatar", &two_pixel());
+        }
+        assert!(cache.read_avatar("U-1", "avatar").is_none());
+        assert!(cache.read_avatar("U-2", "avatar").is_some());
+        assert!(cache.read_avatar("U-3", "avatar").is_some());
+        // Asset entries were not evicted by avatar churn.
+        assert!(cache.read_asset("b", AssetVariant::Original).is_some());
+        assert!(cache.read_asset("c", AssetVariant::Original).is_some());
+        for url in ["s-1", "s-2", "s-3"] {
+            cache.write_audio(url, b"audio");
+        }
+        assert!(cache.read_audio("s-1").is_none());
+        assert!(cache.read_audio("s-2").is_some());
+        assert!(cache.read_audio("s-3").is_some());
+        assert!(cache.read_avatar("U-2", "avatar").is_some());
+        assert!(cache.read_avatar("U-3", "avatar").is_some());
+        drop(cache);
+        finish(&base);
+    }
+
+    #[test]
     fn close_removes_root_and_tombstones() {
         let base = temp_base("close");
         let cache = SessionCache::new_at(&base);
         let root = cache.root().to_path_buf();
         assert_eq!(cache.write_audio("x", b"data"), Some(()));
-        cache.write_asset("page", &one_pixel(), None);
+        cache.write_asset("page", AssetVariant::Original, &one_pixel(), None);
         cache.clear();
         cache.clear();
         assert!(
@@ -851,7 +1213,7 @@ mod tests {
         );
         assert!(cache.read_audio("x").is_none());
         assert_eq!(cache.write_audio("x", b"data"), None);
-        assert!(cache.read_asset("page").is_none());
+        assert!(cache.read_asset("page", AssetVariant::Original).is_none());
         assert!(wait_for_pending_cleanup(Duration::from_secs(2)));
         assert_eq!(tombstone_count(&base), 0);
         assert!(base.exists());
@@ -908,6 +1270,62 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn environment_override_and_default_base_are_respected() {
+        assert_eq!(
+            base_from_env(None),
+            std::env::temp_dir().join("resonitex-session")
+        );
+        assert_eq!(
+            base_from_env(Some(OsString::new())),
+            std::env::temp_dir().join("resonitex-session")
+        );
+        let override_dir = PathBuf::from("/custom/session-dir");
+        assert_eq!(
+            base_from_env(Some(override_dir.clone().into_os_string())),
+            override_dir
+        );
+
+        let base = temp_base("override");
+        let previous = std::env::var_os("RESONITEX_SESSION_DIR");
+        // SAFETY: this unit test temporarily mutates a process environment
+        // variable and restores it before doing filesystem cleanup.
+        unsafe {
+            std::env::set_var("RESONITEX_SESSION_DIR", &base);
+        }
+        let cache = SessionCache::new();
+        // SAFETY: restores the previous environment value immediately.
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("RESONITEX_SESSION_DIR", value),
+                None => std::env::remove_var("RESONITEX_SESSION_DIR"),
+            }
+        }
+        assert!(cache.root().starts_with(&base));
+        assert_eq!(
+            cache
+                .root()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .split('-')
+                .next(),
+            Some("s")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&base), 0o700);
+            assert_eq!(mode(cache.root()), 0o700);
+            assert_eq!(mode(&cache.root().join("assets")), 0o700);
+            assert_eq!(mode(&cache.root().join("lock")), 0o600);
+        }
+        drop(cache);
+        finish(&base);
+    }
+
     #[cfg(unix)]
     #[test]
     fn unix_permissions_are_private() {
@@ -924,10 +1342,13 @@ mod tests {
         assert_eq!(mode(&cache.root().join("lock")), 0o600);
 
         cache.write_audio("audio", b"bytes");
-        cache.write_asset("asset", &one_pixel(), Some((1, 1)));
+        cache.write_asset("asset", AssetVariant::Original, &one_pixel(), Some((1, 1)));
         cache.write_avatar("U-1", "avatar", &one_pixel());
         assert_eq!(mode(&cache.audio_path("audio")), 0o600);
-        assert_eq!(mode(&cache.asset_path("asset")), 0o600);
+        assert_eq!(
+            mode(&cache.asset_path("asset", AssetVariant::Original)),
+            0o600
+        );
         assert_eq!(mode(&cache.avatar_path("U-1", "avatar")), 0o600);
 
         drop(cache);

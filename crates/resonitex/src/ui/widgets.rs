@@ -79,6 +79,28 @@ pub fn cover_bitmap(bitmap: &Bitmap, aspect: f32) -> Bitmap {
     Bitmap::from_rgba(crop_w, crop_h, out).unwrap_or_else(|| bitmap.clone())
 }
 
+/// Read-only borrowed RGBA view so `contain_bitmap` can resample directly
+/// from a `Bitmap` without copying its pixels first.
+struct BorrowedRgba<'a> {
+    width: u32,
+    height: u32,
+    pixels: &'a [u8],
+}
+
+impl image::GenericImageView for BorrowedRgba<'_> {
+    type Pixel = image::Rgba<u8>;
+
+    fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
+        let i = ((y * self.width + x) as usize) * 4;
+        let pixel = &self.pixels[i..i + 4];
+        image::Rgba([pixel[0], pixel[1], pixel[2], pixel[3]])
+    }
+}
+
 /// Scales `bitmap` to fit inside an `aspect` (width / height) canvas with
 /// transparent margins and centers it, for icons on transparent backgrounds.
 pub fn contain_bitmap(bitmap: &Bitmap, aspect: f32) -> Bitmap {
@@ -113,8 +135,10 @@ pub fn contain_bitmap(bitmap: &Bitmap, aspect: f32) -> Bitmap {
         }
         return Bitmap::from_rgba(canvas_w, canvas_h, canvas).unwrap_or_else(|| bitmap.clone());
     }
-    let Some(source) = image::RgbaImage::from_raw(width, height, bitmap.rgba().to_vec()) else {
-        return bitmap.clone();
+    let source = BorrowedRgba {
+        width,
+        height,
+        pixels: bitmap.rgba(),
     };
     let resized = image::imageops::resize(
         &source,
@@ -333,7 +357,28 @@ pub fn avatar(
     size: f32,
     show_dot: bool,
 ) -> Response {
-    let image = avatars.get(&person.id);
+    avatar_with_image(ui, avatars.get(&person.id), person, size, show_dot)
+}
+
+/// Avatar widget backed by the bounded [`crate::media::AvatarCache`].
+#[allow(dead_code)]
+pub fn avatar_cache(
+    ui: &mut Ui<'_>,
+    avatars: &crate::media::AvatarCache,
+    person: &Person,
+    size: f32,
+    show_dot: bool,
+) -> Response {
+    avatar_with_image(ui, avatars.get(&person.id), person, size, show_dot)
+}
+
+fn avatar_with_image(
+    ui: &mut Ui<'_>,
+    image: Option<&cpui::Bitmap>,
+    person: &Person,
+    size: f32,
+    show_dot: bool,
+) -> Response {
     let tint = theme::avatar_tint(&person.id);
     let build = |ui: &mut Ui<'_>| {
         crate::ui::rtf::with_plain_text(&person.display_name, |name| {
@@ -514,6 +559,80 @@ mod card_media_tests {
             assert_eq!(rgba[i], 0, "pixel byte {i} should be transparent");
         }
     }
+
+    #[test]
+    fn contain_bitmap_matches_owned_resize_reference() {
+        let (width, height) = (37u32, 23u32);
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                pixels.extend_from_slice(&[
+                    (x * 7 + y * 3) as u8,
+                    (x * 5 + y * 11) as u8,
+                    (x * 13 + y * 2) as u8,
+                    if (x + y) % 3 == 0 { 128 } else { 255 },
+                ]);
+            }
+        }
+        let source = Bitmap::from_rgba(width, height, pixels).unwrap();
+
+        // Reference implementation using the old owned RgbaImage path.
+        let aspect = CARD_MEDIA_ASPECT;
+        let padding = CARD_CONTAIN_PADDING;
+        let base_height = (height as f32 / padding).max(width as f32 / (padding * aspect));
+        let base_width = base_height * aspect;
+        let fit = (CARD_CONTAIN_MAX_SIDE / base_width.max(base_height)).min(1.0);
+        let canvas_w = ((base_width * fit).round() as u32).max(1);
+        let canvas_h = ((base_height * fit).round() as u32).max(1);
+        let inner_w = (canvas_w as f32 * padding).max(1.0);
+        let inner_h = (canvas_h as f32 * padding).max(1.0);
+        let scale = (inner_w / width as f32).min(inner_h / height as f32);
+        let draw_w = ((width as f32 * scale).round() as u32).clamp(1, canvas_w);
+        let draw_h = ((height as f32 * scale).round() as u32).clamp(1, canvas_h);
+        let x0 = (canvas_w - draw_w) / 2;
+        let y0 = (canvas_h - draw_h) / 2;
+        assert!(
+            draw_w != width || draw_h != height,
+            "test must exercise resize"
+        );
+        let owned = image::RgbaImage::from_raw(width, height, source.rgba().to_vec()).unwrap();
+        let resized = image::imageops::resize(
+            &owned,
+            draw_w,
+            draw_h,
+            image::imageops::FilterType::CatmullRom,
+        );
+        let mut reference = image::RgbaImage::new(canvas_w, canvas_h);
+        image::imageops::overlay(&mut reference, &resized, i64::from(x0), i64::from(y0));
+
+        let contained = contain_bitmap(&source, aspect);
+        assert_eq!(contained.size(), (canvas_w, canvas_h));
+        assert_eq!(contained.rgba(), reference.as_raw().as_slice());
+    }
+
+    #[test]
+    fn cover_bitmap_crops_centered_rows() {
+        let source = Bitmap::from_rgba(
+            4,
+            2,
+            vec![
+                1, 0, 0, 255, 2, 0, 0, 255, 3, 0, 0, 255, 4, 0, 0, 255, 5, 0, 0, 255, 6, 0, 0, 255,
+                7, 0, 0, 255, 8, 0, 0, 255,
+            ],
+        )
+        .unwrap();
+        // 2:1 source cropped to 16:9 keeps 2 rows and crops width to 4? source
+        // aspect 2 > 16/9, crop width = round(2 * 16/9) = 4 -> unchanged.
+        let same = cover_bitmap(&source, CARD_MEDIA_ASPECT);
+        assert_eq!(same.size(), (4, 2));
+        assert_eq!(same.rgba(), source.rgba());
+        // Square source cropped to 16:9 keeps width and trims rows.
+        let square =
+            Bitmap::from_rgba(4, 4, (0..64).map(|value| value as u8).collect::<Vec<_>>()).unwrap();
+        let cropped = cover_bitmap(&square, CARD_MEDIA_ASPECT);
+        assert_eq!(cropped.size(), (4, 2));
+        assert_eq!(cropped.rgba(), &square.rgba()[16..48]);
+    }
 }
 
 #[cfg(test)]
@@ -577,5 +696,39 @@ mod widget_tests {
             .filter_map(|element| element.name().map(str::to_owned))
             .collect::<Vec<_>>();
         assert_eq!(labels, vec!["ada", "?", "Ada Lovelace"]);
+    }
+
+    struct CachedAvatarApp {
+        cache: crate::media::AvatarCache,
+        people: Vec<Person>,
+    }
+
+    impl App for CachedAvatarApp {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            for person in &self.people {
+                avatar_cache(ui, &self.cache, person, 32.0, false);
+            }
+        }
+    }
+
+    #[test]
+    fn avatar_cache_widget_renders_cached_bitmap_and_labels() {
+        let mut cache = crate::media::AvatarCache::new(crate::media::AVATAR_CACHE_BUDGET_BYTES);
+        cache.insert(
+            "a",
+            "https://example.test/a.png",
+            Bitmap::from_rgba(1, 1, vec![255, 0, 0, 255]).unwrap(),
+        );
+        let app = CachedAvatarApp {
+            cache,
+            people: vec![person("a", "ada", "Ada"), person("b", "grace", "Grace")],
+        };
+        let harness = Harness::with(Setup::new(), app);
+        let labels = harness
+            .all(Role::Image)
+            .into_iter()
+            .filter_map(|element| element.name().map(str::to_owned))
+            .collect::<Vec<_>>();
+        assert_eq!(labels, vec!["Ada", "Grace"]);
     }
 }
