@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -10,6 +11,8 @@ use serde::Deserialize;
 /// Latin names and CJK display names on the same baseline.
 pub const FONT: &str = "Sarasa UI SC";
 pub const MONO: &str = "Sarasa Mono SC";
+/// Upper bound for a custom theme JSON file; theme files are tiny palettes.
+pub const MAX_THEME_FILE_BYTES: usize = 256 * 1024;
 
 // Flexoki palette by Steph Ango (MIT): https://github.com/kepano/flexoki
 // https://stephango.com/flexoki
@@ -1079,10 +1082,9 @@ fn custom_theme_path(stem: &str, themes_dir: &Path, config_dir: &Path) -> Option
     None
 }
 
-fn custom_theme_paths() -> BTreeMap<String, PathBuf> {
+fn custom_theme_paths(themes_dir: &Path, config_dir: &Path) -> BTreeMap<String, PathBuf> {
     let mut paths = BTreeMap::new();
-    let dir = themes_dir();
-    if let Ok(entries) = std::fs::read_dir(&dir) {
+    if let Ok(entries) = std::fs::read_dir(themes_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
@@ -1095,7 +1097,7 @@ fn custom_theme_paths() -> BTreeMap<String, PathBuf> {
         }
     }
     // Also accept `<name>.theme.json` directly in the config directory.
-    if let Ok(entries) = std::fs::read_dir(config_dir()) {
+    if let Ok(entries) = std::fs::read_dir(config_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -1205,14 +1207,52 @@ impl PaletteFile {
     }
 }
 
-fn load_custom_theme(stem: &str, path: &Path) -> Option<ThemeDef> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
+fn read_custom_theme_file(path: &Path) -> Option<String> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(error) => {
             tracing::warn!(%error, path = %path.display(), "could not read custom theme");
             return None;
         }
     };
+    if let Ok(metadata) = file.metadata() {
+        if metadata.len() > MAX_THEME_FILE_BYTES as u64 {
+            tracing::warn!(
+                path = %path.display(),
+                bytes = metadata.len(),
+                limit = MAX_THEME_FILE_BYTES,
+                "custom theme file is too large"
+            );
+            return None;
+        }
+    }
+    let mut bytes = Vec::new();
+    if let Err(error) = file
+        .take(MAX_THEME_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+    {
+        tracing::warn!(%error, path = %path.display(), "could not read custom theme");
+        return None;
+    }
+    if bytes.len() > MAX_THEME_FILE_BYTES {
+        tracing::warn!(
+            path = %path.display(),
+            limit = MAX_THEME_FILE_BYTES,
+            "custom theme file is too large"
+        );
+        return None;
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => Some(text),
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "could not read custom theme");
+            None
+        }
+    }
+}
+
+fn load_custom_theme(stem: &str, path: &Path) -> Option<ThemeDef> {
+    let text = read_custom_theme_file(path)?;
     let file: ThemeFile = match serde_json::from_str(&text) {
         Ok(file) => file,
         Err(error) => {
@@ -1247,16 +1287,8 @@ fn load_custom_theme(stem: &str, path: &Path) -> Option<ThemeDef> {
     })
 }
 
-/// All built-in and custom themes, in picker order.
-pub fn available_theme_choices() -> Vec<ThemeChoice> {
-    let mut choices: Vec<ThemeChoice> = BUILTINS
-        .iter()
-        .map(|theme| ThemeChoice {
-            id: theme.id.to_string(),
-            name: theme.name.to_string(),
-        })
-        .collect();
-    let mut custom: Vec<ThemeChoice> = custom_theme_paths()
+fn custom_theme_choices(themes_dir: &Path, config_dir: &Path) -> Vec<ThemeChoice> {
+    let mut custom: Vec<ThemeChoice> = custom_theme_paths(themes_dir, config_dir)
         .into_iter()
         .filter_map(|(stem, path)| {
             let def = load_custom_theme(&stem, &path)?;
@@ -1267,17 +1299,37 @@ pub fn available_theme_choices() -> Vec<ThemeChoice> {
         })
         .collect();
     custom.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    choices.extend(custom);
+    custom
+}
+
+fn available_theme_choices_in(themes_dir: &Path, config_dir: &Path) -> Vec<ThemeChoice> {
+    let mut choices: Vec<ThemeChoice> = BUILTINS
+        .iter()
+        .map(|theme| ThemeChoice {
+            id: theme.id.to_string(),
+            name: theme.name.to_string(),
+        })
+        .collect();
+    choices.extend(custom_theme_choices(themes_dir, config_dir));
     choices
 }
 
-pub fn find_theme(id: &str) -> Option<ThemeDef> {
+/// All built-in and custom themes, in picker order.
+pub fn available_theme_choices() -> Vec<ThemeChoice> {
+    available_theme_choices_in(&themes_dir(), &config_dir())
+}
+
+fn find_theme_in(id: &str, themes_dir: &Path, config_dir: &Path) -> Option<ThemeDef> {
     if let Some(theme) = BUILTINS.iter().find(|theme| theme.id == id) {
         return Some(builtin_def(theme));
     }
     let stem = id.strip_prefix("custom:")?;
-    let path = custom_theme_path(stem, &themes_dir(), &config_dir())?;
+    let path = custom_theme_path(stem, themes_dir, config_dir)?;
     load_custom_theme(stem, &path)
+}
+
+pub fn find_theme(id: &str) -> Option<ThemeDef> {
+    find_theme_in(id, &themes_dir(), &config_dir())
 }
 
 /// Switches the active palette. Returns false and falls back to Flexoki when
@@ -1645,7 +1697,8 @@ mod tests {
 
     #[test]
     fn builtin_choices_include_all_bundled_themes() {
-        let choices = available_theme_choices();
+        let dirs = TempThemeDirs::new("builtins");
+        let choices = available_theme_choices_in(&dirs.themes, &dirs.config);
         for id in [
             "flexoki",
             "rose-pine",
@@ -1713,6 +1766,110 @@ mod tests {
         let missing =
             load_custom_theme("missing", &std::env::temp_dir().join("no-such-theme.json"));
         assert!(missing.is_none());
+    }
+
+    #[test]
+    fn custom_theme_file_rejects_oversized_files() {
+        let dirs = TempThemeDirs::new("oversized");
+        let path = dirs.themes.join("big.json");
+        let json = r##"{"name":"Big","dark":{"background":"#101010","foreground":"#f0f0f0"}}"##;
+        let mut at_limit = String::with_capacity(MAX_THEME_FILE_BYTES);
+        at_limit.push_str(json);
+        at_limit.extend(std::iter::repeat_n(' ', MAX_THEME_FILE_BYTES - json.len()));
+        assert_eq!(at_limit.len(), MAX_THEME_FILE_BYTES);
+        std::fs::write(&path, &at_limit).unwrap();
+        assert!(load_custom_theme("big", &path).is_some());
+
+        at_limit.push(' ');
+        std::fs::write(&path, &at_limit).unwrap();
+        assert!(load_custom_theme("big", &path).is_none());
+        assert!(
+            custom_theme_choices(&dirs.themes, &dirs.config)
+                .iter()
+                .all(|choice| choice.id != "custom:big")
+        );
+    }
+
+    #[test]
+    fn custom_theme_file_rejects_invalid_and_truncated_json() {
+        let dirs = TempThemeDirs::new("invalid");
+        let path = dirs.themes.join("bad-colors.json");
+        std::fs::write(
+            &path,
+            r##"{"name":"Bad","dark":{"background":"#xyzxyz","foreground":"#ffffff"}}"##,
+        )
+        .unwrap();
+        assert!(load_custom_theme("bad-colors", &path).is_none());
+
+        let path = dirs.themes.join("no-palette.json");
+        std::fs::write(&path, r#"{"name":"Empty"}"#).unwrap();
+        assert!(load_custom_theme("no-palette", &path).is_none());
+
+        let path = dirs.themes.join("truncated.json");
+        std::fs::write(
+            &path,
+            r##"{"name":"Cut","dark":{"background":"#101010","foreground":"#ffffff""##,
+        )
+        .unwrap();
+        assert!(load_custom_theme("truncated", &path).is_none());
+        assert!(custom_theme_choices(&dirs.themes, &dirs.config).is_empty());
+    }
+
+    #[test]
+    fn custom_theme_listing_loads_valid_files_only() {
+        let dirs = TempThemeDirs::new("listing");
+        std::fs::write(
+            dirs.themes.join("alpha.json"),
+            r##"{"name":"Alpha","dark":{"background":"#101010","foreground":"#f0f0f0"}}"##,
+        )
+        .unwrap();
+        let config_theme = dirs.config.join("beta.theme.json");
+        std::fs::write(
+            &config_theme,
+            r##"{"name":"Beta","light":{"background":"#fafafa","foreground":"#202020"}}"##,
+        )
+        .unwrap();
+        std::fs::write(dirs.themes.join("broken.json"), "{not json").unwrap();
+
+        let choices = custom_theme_choices(&dirs.themes, &dirs.config);
+        let ids: Vec<&str> = choices.iter().map(|choice| choice.id.as_str()).collect();
+        assert_eq!(ids, ["custom:alpha", "custom:beta"]);
+        assert_eq!(choices[0].name, "Alpha");
+        assert_eq!(choices[1].name, "Beta");
+
+        let alpha = find_theme_in("custom:alpha", &dirs.themes, &dirs.config).unwrap();
+        assert_eq!(alpha.dark.background, 0x101010);
+        assert_eq!(alpha.light.background, 0x101010);
+        let beta = find_theme_in("custom:beta", &dirs.themes, &dirs.config).unwrap();
+        assert_eq!(beta.light.background, 0xfafafa);
+        assert_eq!(beta.dark.background, 0xfafafa);
+        assert!(find_theme_in("custom:broken", &dirs.themes, &dirs.config).is_none());
+    }
+
+    #[test]
+    fn custom_theme_is_reloaded_from_disk_without_cache() {
+        let dirs = TempThemeDirs::new("reload");
+        let path = dirs.themes.join("live.json");
+        std::fs::write(
+            &path,
+            r##"{"name":"First","dark":{"background":"#101010","foreground":"#f0f0f0"}}"##,
+        )
+        .unwrap();
+        let first = find_theme_in("custom:live", &dirs.themes, &dirs.config).unwrap();
+        assert_eq!(first.name, "First");
+        assert_eq!(first.dark.background, 0x101010);
+
+        std::fs::write(
+            &path,
+            r##"{"name":"Second","dark":{"background":"#202020","foreground":"#e0e0e0"}}"##,
+        )
+        .unwrap();
+        let second = find_theme_in("custom:live", &dirs.themes, &dirs.config).unwrap();
+        assert_eq!(second.name, "Second");
+        assert_eq!(second.dark.background, 0x202020);
+        let choices = custom_theme_choices(&dirs.themes, &dirs.config);
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].name, "Second");
     }
 
     #[test]

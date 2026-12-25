@@ -3,7 +3,7 @@
 //! Every visible string lives in `locales/<language>/main.ftl`. The bundle is
 //! rebuilt when the language changes, so rendering can stay a pure read.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 
 use fluent_bundle::{FluentArgs, FluentBundle, FluentResource};
@@ -125,7 +125,7 @@ fn detect_from(lookup: impl Fn(&str) -> Option<String>, system: Option<String>) 
 pub struct Localizer {
     language: Language,
     bundle: FluentBundle<FluentResource>,
-    fallback: FluentBundle<FluentResource>,
+    fallback: OnceCell<FluentBundle<FluentResource>>,
     text_cache: RefCell<HashMap<String, String>>,
 }
 
@@ -134,7 +134,7 @@ impl Localizer {
         Self {
             language,
             bundle: make_bundle(language),
-            fallback: make_bundle(Language::En),
+            fallback: OnceCell::new(),
             text_cache: RefCell::new(HashMap::new()),
         }
     }
@@ -181,7 +181,8 @@ impl Localizer {
             return value;
         }
         if self.language != Language::En {
-            if let Some(value) = format_in(&self.fallback, key, args) {
+            let fallback = self.fallback.get_or_init(|| make_bundle(Language::En));
+            if let Some(value) = format_in(fallback, key, args) {
                 return value;
             }
         }
@@ -249,6 +250,50 @@ mod tests {
                     == false
             );
         }
+    }
+
+    #[test]
+    fn fallback_stays_lazy_for_english_and_translated_hits() {
+        let en = Localizer::new(Language::En);
+        assert_eq!(en.text("app-name"), "Resonitex");
+        assert_eq!(en.text("definitely-missing"), "definitely-missing");
+        assert!(en.fallback.get().is_none());
+
+        for language in [Language::Zh, Language::Ja] {
+            let l10n = Localizer::new(language);
+            assert!(l10n.fallback.get().is_none());
+            assert!(l10n.bundle.get_message("app-name").is_some());
+            assert_ne!(l10n.text("app-name"), "app-name");
+            assert!(l10n.fallback.get().is_none(), "{}", language.code());
+        }
+    }
+
+    #[test]
+    fn missing_key_initializes_fallback_and_returns_key() {
+        for language in [Language::Zh, Language::Ja] {
+            let l10n = Localizer::new(language);
+            assert!(l10n.fallback.get().is_none());
+            assert_eq!(l10n.text("definitely-missing"), "definitely-missing");
+            assert!(l10n.fallback.get().is_some(), "{}", language.code());
+            assert_eq!(l10n.text("app-name"), "Resonitex");
+            assert_eq!(
+                l10n.text_with("definitely-missing", &[("name", "Mika")]),
+                "definitely-missing"
+            );
+        }
+
+        let l10n = Localizer {
+            language: Language::Zh,
+            bundle: FluentBundle::new(vec!["zh-CN".parse().unwrap()]),
+            fallback: OnceCell::new(),
+            text_cache: RefCell::new(HashMap::new()),
+        };
+        assert_eq!(l10n.text("app-name"), "Resonitex");
+        assert!(l10n.fallback.get().is_some());
+        assert_eq!(
+            l10n.text_with("contacts-request-banner", &[("name", "Mika")]),
+            "Mika sent you a contact request."
+        );
     }
 
     #[test]

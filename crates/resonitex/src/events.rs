@@ -3,29 +3,14 @@
 //! The events provider is independent of the Resonite API. The list is public
 //! and needs no account; the app only keeps the latest response in memory.
 
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 const EVENTS_URL: &str = "https://events.resonite.com/v2/events?format_type=JSON";
-const MAX_EVENTS_BODY: usize = 8 * 1024 * 1024;
-
-fn http_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .user_agent(concat!("Resonitex/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(20))
-            .build()
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, "failed to build events HTTP client");
-                reqwest::Client::new()
-            })
-    })
-}
+const MAX_EVENTS_BODY: usize = 2 * 1024 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn push_capped(body: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<(), String> {
     if chunk.len() > limit.saturating_sub(body.len()) {
@@ -111,8 +96,9 @@ impl Event {
 }
 
 pub async fn fetch() -> Result<Vec<Event>, String> {
-    let response = http_client()
+    let response = crate::http::client()
         .get(EVENTS_URL)
+        .timeout(REQUEST_TIMEOUT)
         .send()
         .await
         .map_err(|error| error.to_string())?;
@@ -184,6 +170,6 @@ mod tests {
         push_capped(&mut body, &[1, 2, 3], 3).unwrap();
         assert!(push_capped(&mut body, &[4], 3).is_err());
         assert_eq!(body, [1, 2, 3]);
-        assert_eq!(limit, 8 * 1024 * 1024);
+        assert_eq!(limit, 2 * 1024 * 1024);
     }
 }
