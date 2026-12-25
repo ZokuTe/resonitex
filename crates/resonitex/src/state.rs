@@ -9855,6 +9855,37 @@ mod cpui_harness_tests {
     }
 
     #[test]
+    fn worlds_loading_overlay_shows_on_list_without_hiding_content() {
+        let (mut harness, _runtime) =
+            demo_harness(Setup::new().size(1440.0, 800.0), Page::Worlds, None);
+        harness.app.reload_worlds();
+        harness.app.world_preview_open = false;
+        harness.frame();
+        assert!(!harness.app.worlds.is_empty());
+        assert!(harness.app.selected_world.is_some());
+        harness.app.worlds_loading = true;
+        harness.frame();
+        assert!(
+            harness.app.worlds_loading,
+            "loading flag must survive frame"
+        );
+        let loading = harness.app.l10n.text("worlds-loading");
+        let labels: Vec<String> = harness
+            .all(Role::Label)
+            .iter()
+            .filter_map(|label| label.name().map(str::to_string))
+            .collect();
+        assert!(
+            labels.iter().any(|label| label.contains(loading.as_str())),
+            "loading animation text should be visible over the list; labels: {labels:?}"
+        );
+        assert!(
+            !harness.app.worlds.is_empty() && harness.app.selected_world.is_some(),
+            "list and preview stay populated while the overlay is shown"
+        );
+    }
+
+    #[test]
     fn audio_error_is_shown_inline_and_not_reused_for_other_messages() {
         let (mut harness, _runtime) =
             demo_harness(Setup::new().size(1280.0, 1000.0), Page::Chats, None);

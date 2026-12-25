@@ -149,6 +149,39 @@ impl Root {
                                     ui.set_scroll_offset(&list, 0.0);
                                     self.worlds_scroll_to_top = false;
                                 }
+                                if loading {
+                                    // Overlay the loading animation on the
+                                    // list area without hiding the current
+                                    // page or its preview card.
+                                    let t = ui.theme();
+                                    ui.container(
+                                        Style::default()
+                                            .absolute()
+                                            .inset_x(0)
+                                            .top(8)
+                                            .h(36.0)
+                                            .justify_center()
+                                            .items_center(),
+                                    )
+                                    .children(|ui| {
+                                        ui.container(
+                                            Style::row()
+                                                .items_center()
+                                                .gap(8)
+                                                .px(12)
+                                                .py(6)
+                                                .rounded(999.0)
+                                                .bg(t.surface)
+                                                .border(1, t.border),
+                                        )
+                                        .children(|ui| {
+                                            crate::ui::loading::loading_logo(ui, 22.0);
+                                            ui.text(self.l10n.text("worlds-loading"))
+                                                .text_size(11.5)
+                                                .muted();
+                                        });
+                                    });
+                                }
                             });
                     }
                 });
