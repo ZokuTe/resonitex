@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use cpui::{FontWeight, Style, Ui};
 use resonite_api::models::{Record, RecordKind};
 
@@ -9,6 +11,58 @@ use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
 use crate::ui::widgets::{
     card_media_state, card_shell, icon_button, pane_frame_style, pane_style, section_label,
 };
+
+pub(crate) struct InventoryLayoutCache {
+    pub search: String,
+    pub revision: u64,
+    pub folders: Arc<Vec<usize>>,
+    pub files: Arc<Vec<usize>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GridRow {
+    FolderHeader,
+    Folder(usize),
+    ItemsHeader,
+    File(usize),
+    EmptyItems,
+}
+
+pub(crate) fn grid_row_count(folders: &[usize], files: &[usize], columns: usize) -> usize {
+    let columns = columns.max(1);
+    let folder_rows = folders.len().div_ceil(columns);
+    let file_rows = files.len().div_ceil(columns);
+    let folder_part = if folders.is_empty() {
+        0
+    } else {
+        1 + folder_rows
+    };
+    let file_part = if files.is_empty() { 1 } else { file_rows };
+    folder_part + 1 + file_part
+}
+
+pub(crate) fn grid_row(row: usize, folders: &[usize], files: &[usize], columns: usize) -> GridRow {
+    let columns = columns.max(1);
+    let mut index = 0;
+    if !folders.is_empty() {
+        if row == 0 {
+            return GridRow::FolderHeader;
+        }
+        let folder_rows = folders.len().div_ceil(columns);
+        if row <= folder_rows {
+            return GridRow::Folder(row - 1);
+        }
+        index = 1 + folder_rows;
+    }
+    if row == index {
+        return GridRow::ItemsHeader;
+    }
+    index += 1;
+    if files.is_empty() {
+        return GridRow::EmptyItems;
+    }
+    GridRow::File(row - index)
+}
 
 pub(crate) fn record_type_label(l10n: &Localizer, kind: RecordKind) -> String {
     let key = match kind {
@@ -37,27 +91,68 @@ pub(crate) fn record_size(record: &Record, l10n: &Localizer) -> String {
 }
 
 impl Root {
+    fn inventory_layout(&mut self, records: &[Record]) -> (Arc<Vec<usize>>, Arc<Vec<usize>>) {
+        let revision = self.inventory_revision;
+        if let Some(cache) = &self.inventory_layout_cache
+            && cache.revision == revision
+            && cache.search == self.inventory_search
+        {
+            return (cache.folders.clone(), cache.files.clone());
+        }
+        let folders: Vec<usize> = records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| record.is_directory() || record.is_link())
+            .map(|(index, _)| index)
+            .collect();
+        let files: Vec<usize> = records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| !record.is_directory() && !record.is_link())
+            .map(|(index, _)| index)
+            .collect();
+        let folders = Arc::new(folders);
+        let files = Arc::new(files);
+        self.inventory_layout_cache = Some(InventoryLayoutCache {
+            search: self.inventory_search.clone(),
+            revision,
+            folders: folders.clone(),
+            files: files.clone(),
+        });
+        (folders, files)
+    }
+
     pub(crate) fn render_inventory(&mut self, ui: &mut Ui<'_>) {
-        let records = self.inventory_view_records();
-        let selected = self
-            .inventory_selected
-            .as_ref()
-            .and_then(|id| self.inventory_records.iter().find(|r| &r.id == id))
-            .cloned();
         let compact = ui.available_width() < 1000.0;
         let detail_open = self.inventory_detail_open && !compact;
+        let need_selected =
+            self.inventory_selected.is_some() && (compact || self.inventory_detail_open);
+        let selected = if need_selected {
+            self.inventory_selected
+                .as_ref()
+                .and_then(|id| self.inventory_records.iter().find(|r| &r.id == id))
+                .cloned()
+        } else {
+            None
+        };
+        let compact_detail = compact && selected.is_some();
+        let records = if compact_detail {
+            Arc::new(Vec::new())
+        } else {
+            self.inventory_view_records()
+        };
         let view = self.inventory_view;
         let loading = self.inventory_loading;
         let error = self.inventory_error.clone();
         let t = ui.theme();
 
         ui.container(pane_frame_style(&t)).children(|ui| {
-            if compact && self.inventory_selected.is_some() {
+            if compact_detail {
                 ui.container(pane_style(&t).w_fill().min_w(0))
                     .children(|ui| {
                         ui.scroll().fill().children(|ui| {
-                            if let Some(record) = selected.clone() {
-                                self.render_record_panel(ui, &record);
+                            if let Some(record) = &selected {
+                                self.render_record_panel(ui, record);
                             }
                         });
                     });
@@ -98,9 +193,10 @@ impl Root {
                 });
             if detail_open {
                 ui.container(pane_style(&t).w(300)).children(|ui| {
-                    ui.scroll().fill().children(|ui| match selected.clone() {
-                        Some(record) => self.render_record_panel(ui, &record),
-                        None => {
+                    ui.scroll().fill().children(|ui| {
+                        if let Some(record) = &selected {
+                            self.render_record_panel(ui, record);
+                        } else {
                             ui.column().p(16).gap(6).children(|ui| {
                                 ui.text(self.l10n.text("inventory-select")).font_medium();
                                 ui.text(self.l10n.text("inventory-select-body"))
@@ -267,6 +363,9 @@ impl Root {
         let Some(upload) = &self.inventory_upload else {
             return;
         };
+        if upload.path != self.inventory_path {
+            return;
+        }
         let (stage, fraction) = match upload.stage {
             crate::net::UploadStage::Reading => (self.l10n.text("inventory-stage-reading"), 0.05),
             crate::net::UploadStage::Preprocessing => {
@@ -355,75 +454,46 @@ impl Root {
     fn render_icons(&mut self, ui: &mut Ui<'_>, records: &[Record]) {
         let selected = self.inventory_selected.clone();
         let me = self.me_id.clone();
-        let folder_indices: Vec<usize> = records
-            .iter()
-            .enumerate()
-            .filter(|(_, record)| record.is_directory() || record.is_link())
-            .map(|(index, _)| index)
-            .collect();
-        let file_indices: Vec<usize> = records
-            .iter()
-            .enumerate()
-            .filter(|(_, record)| !record.is_directory() && !record.is_link())
-            .map(|(index, _)| index)
-            .collect();
+        let (folder_indices, file_indices) = self.inventory_layout(records);
         let inner = (ui.available_width() - 28.0).max(180.0);
         let columns = (((inner + 12.0) / (180.0 + 12.0)).floor() as usize).max(1);
-        let folder_rows = folder_indices.len().div_ceil(columns);
-        let file_rows = file_indices.len().div_ceil(columns);
-
-        enum Row {
-            FolderHeader,
-            Folder(usize),
-            ItemsHeader,
-            File(usize),
-            EmptyItems,
-        }
-        let mut rows = Vec::new();
-        if !folder_indices.is_empty() {
-            rows.push(Row::FolderHeader);
-            rows.extend((0..folder_rows).map(Row::Folder));
-        }
-        rows.push(Row::ItemsHeader);
-        if file_indices.is_empty() {
-            rows.push(Row::EmptyItems);
-        } else {
-            rows.extend((0..file_rows).map(Row::File));
-        }
+        let folders = folder_indices.as_slice();
+        let files = file_indices.as_slice();
+        let rows = grid_row_count(folders, files, columns);
 
         let folders_label = self.l10n.text("inventory-folders");
         let items_label = self.l10n.text("inventory-items");
         let empty_items_label = self.l10n.text("inventory-empty-items");
         ui.container(Style::column().fill().p(14)).children(|ui| {
-            ui.list(rows.len())
+            ui.list(rows)
                 .estimated_row_height(132)
                 .fill()
-                .show(|ui, row| match rows[row] {
-                    Row::FolderHeader => {
+                .show(|ui, row| match grid_row(row, folders, files, columns) {
+                    GridRow::FolderHeader => {
                         ui.container(Style::default().w_fill().pt(2).pb(8))
                             .children(|ui| {
                                 section_label(ui, &folders_label);
                             });
                     }
-                    Row::ItemsHeader => {
+                    GridRow::ItemsHeader => {
                         ui.container(Style::default().w_fill().pt(8).pb(8))
                             .children(|ui| {
                                 section_label(ui, &items_label);
                             });
                     }
-                    Row::EmptyItems => {
+                    GridRow::EmptyItems => {
                         ui.text(empty_items_label.as_str()).text_sm().muted();
                     }
-                    Row::Folder(grid_row) => {
+                    GridRow::Folder(grid_row) => {
                         let start = grid_row * columns;
-                        let end = (start + columns).min(folder_indices.len());
+                        let end = (start + columns).min(folders.len());
                         ui.container(Style::default().w_fill().pb(12))
                             .children(|ui| {
                                 ui.grid_cols(columns as u32)
                                     .w_fill()
                                     .gap(12)
                                     .children(|ui| {
-                                        for index in &folder_indices[start..end] {
+                                        for index in &folders[start..end] {
                                             let record = &records[*index];
                                             let id = record.id.clone();
                                             let is_selected =
@@ -535,16 +605,16 @@ impl Root {
                                     });
                             });
                     }
-                    Row::File(grid_row) => {
+                    GridRow::File(grid_row) => {
                         let start = grid_row * columns;
-                        let end = (start + columns).min(file_indices.len());
+                        let end = (start + columns).min(files.len());
                         ui.container(Style::default().w_fill().pb(12))
                             .children(|ui| {
                                 ui.grid_cols(columns as u32)
                                     .w_fill()
                                     .gap(12)
                                     .children(|ui| {
-                                        for index in &file_indices[start..end] {
+                                        for index in &files[start..end] {
                                             let record = &records[*index];
                                             let id = record.id.clone();
                                             let is_selected =
@@ -870,4 +940,51 @@ fn short_crumb(label: &str) -> String {
     let mut text: String = label.chars().take(MAX.saturating_sub(1)).collect();
     text.push('…');
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expected_rows(folders: usize, files: usize, columns: usize) -> Vec<GridRow> {
+        let folder_rows = folders.div_ceil(columns);
+        let file_rows = files.div_ceil(columns);
+        let mut rows = Vec::new();
+        if folders > 0 {
+            rows.push(GridRow::FolderHeader);
+            rows.extend((0..folder_rows).map(GridRow::Folder));
+        }
+        rows.push(GridRow::ItemsHeader);
+        if files == 0 {
+            rows.push(GridRow::EmptyItems);
+        } else {
+            rows.extend((0..file_rows).map(GridRow::File));
+        }
+        rows
+    }
+
+    #[test]
+    fn grid_rows_match_icon_layout_for_all_combinations() {
+        for folders_len in 0..4 {
+            for files_len in 0..4 {
+                for columns in 1..5 {
+                    let folders: Vec<usize> = (10..10 + folders_len).collect();
+                    let files: Vec<usize> = (100..100 + files_len).collect();
+                    let expected = expected_rows(folders_len, files_len, columns);
+                    assert_eq!(
+                        grid_row_count(&folders, &files, columns),
+                        expected.len(),
+                        "count for {folders_len} folders, {files_len} files, {columns} columns"
+                    );
+                    let actual: Vec<GridRow> = (0..expected.len())
+                        .map(|row| grid_row(row, &folders, &files, columns))
+                        .collect();
+                    assert_eq!(
+                        actual, expected,
+                        "rows for {folders_len} folders, {files_len} files, {columns} columns"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -3,7 +3,7 @@ use resonite_api::models::{ContactStatus, SessionType};
 use std::sync::Arc;
 
 use crate::format;
-use crate::state::{Dialog, Page, Person, Root};
+use crate::state::{Dialog, Person, Root};
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
 use crate::ui::widgets::{avatar, divider_h, icon_button, pane_style, section_label};
@@ -216,9 +216,7 @@ impl Root {
                                                 });
                                             });
                                         if row.clicked() {
-                                            self.page_contact = Some(person.id.clone());
-                                            self.note_editing = false;
-                                            self.set_page(Page::Contacts);
+                                            self.open_contact(person.id.clone());
                                         }
                                     });
                             }
@@ -261,25 +259,26 @@ impl Root {
         person: &Person,
         show_message: bool,
     ) {
-        let peer = person.id.clone();
+        let peer = person.id.as_str();
         self.ensure_person_avatar(person);
-        self.ensure_profile_worlds(&peer);
-        let profile = person
+        self.ensure_profile_worlds(peer);
+        let description = person
             .contact
             .as_ref()
-            .and_then(|c| c.profile.clone())
-            .unwrap_or_default();
-        let description = profile.description.clone().filter(|d| !d.trim().is_empty());
-        let presence = person.presence.clone();
+            .and_then(|c| c.profile.as_ref())
+            .and_then(|p| p.description.as_deref())
+            .filter(|d| !d.trim().is_empty());
+        let presence = person.presence.as_ref();
         let is_incoming = person.is_incoming();
         let is_outgoing = person.is_outgoing();
         let is_friend = person.is_friend();
         let pinned = person.meta.pinned;
-        let note_editing = self.note_editing;
-        let note = person.meta.note.clone();
-        let tags = person.meta.tags.clone();
-        let username = person.username.clone();
-        let display = person.display_name.clone();
+        let note_editing = self.note_editing && self.note_edit_peer.as_deref() == Some(peer);
+        let note = person.meta.note.as_str();
+        let tags = &person.meta.tags;
+        let username = person.username.as_str();
+        let display = person.display_name.as_str();
+        let status_line = person.status_line(&self.l10n);
         let status_label = if is_friend {
             self.l10n.text("contact-status-friend")
         } else if is_incoming {
@@ -298,7 +297,7 @@ impl Root {
                 ui.column().w_fill().gap(3).children(|ui| {
                     rtf_label(
                         ui,
-                        &display,
+                        display,
                         RtfOptions::new(22.0, 28.0, theme::TEXT).weight(FontWeight::SEMIBOLD),
                     );
                     ui.row().gap(6).items_center().children(|ui| {
@@ -306,11 +305,11 @@ impl Root {
                         ui.text(status_label).text_sm().muted();
                     });
                     ui.row().gap(5).items_center().children(|ui| {
-                        let color = theme::presence_color(presence.as_ref());
+                        let color = theme::presence_color(presence);
                         ui.container(Style::default().w(6).h(6).rounded(999.0).bg(color));
                         rtf_label(
                             ui,
-                            &person.status_line(&self.l10n),
+                            &status_line,
                             RtfOptions::new(theme::FS_SMALL, 16.0, theme::TEXT_MUTED)
                                 .truncate(true),
                         );
@@ -332,10 +331,10 @@ impl Root {
                 .children(|ui| {
                     let text = self
                         .l10n
-                        .text_with("contacts-request-banner", &[("name", display.as_str())]);
+                        .text_with("contacts-request-banner", &[("name", display)]);
                     ui.text(text).text_sm().w_fill();
                     if ui.button(self.l10n.text("common-ignore")).small().clicked() {
-                        self.contact_action(&peer, crate::net::ContactAction::Ignore);
+                        self.contact_action(peer, crate::net::ContactAction::Ignore);
                     }
                     if ui
                         .button(self.l10n.text("common-accept"))
@@ -343,7 +342,7 @@ impl Root {
                         .primary()
                         .clicked()
                     {
-                        self.contact_action(&peer, crate::net::ContactAction::Accept);
+                        self.contact_action(peer, crate::net::ContactAction::Accept);
                     }
                 });
             }
@@ -361,7 +360,7 @@ impl Root {
                             .small()
                             .clicked()
                     {
-                        self.open_thread(peer.clone());
+                        self.open_thread(peer.to_string());
                     }
                     let pin_label = if pinned {
                         self.l10n.text("common-unpin")
@@ -369,14 +368,14 @@ impl Root {
                         self.l10n.text("common-pin")
                     };
                     if ui.button(pin_label).small().clicked() {
-                        self.toggle_pin(&peer);
+                        self.toggle_pin(peer);
                     }
                     if ui
                         .button(self.l10n.text("common-copy-id"))
                         .small()
                         .clicked()
                     {
-                        self.copy_to_clipboard(peer.clone());
+                        self.copy_to_clipboard(peer.to_string());
                     }
                     if person.is_blocked() {
                         if ui
@@ -385,7 +384,7 @@ impl Root {
                             .outline()
                             .clicked()
                         {
-                            self.contact_action(&peer, crate::net::ContactAction::Add);
+                            self.contact_action(peer, crate::net::ContactAction::Add);
                         }
                     } else if is_friend || is_outgoing {
                         if ui
@@ -394,7 +393,7 @@ impl Root {
                             .outline()
                             .clicked()
                         {
-                            self.contact_action(&peer, crate::net::ContactAction::Block);
+                            self.contact_action(peer, crate::net::ContactAction::Block);
                         }
                     }
                     if !is_friend && !is_incoming && !is_outgoing {
@@ -404,7 +403,7 @@ impl Root {
                             .outline()
                             .clicked()
                         {
-                            self.contact_action(&peer, crate::net::ContactAction::Add);
+                            self.contact_action(peer, crate::net::ContactAction::Add);
                         }
                     }
                     if is_outgoing {
@@ -414,7 +413,7 @@ impl Root {
                             .outline()
                             .clicked()
                         {
-                            self.contact_action(&peer, crate::net::ContactAction::Ignore);
+                            self.contact_action(peer, crate::net::ContactAction::Ignore);
                         }
                     }
                 });
@@ -427,7 +426,7 @@ impl Root {
                     Some(description) => {
                         rtf_label(
                             ui,
-                            &description,
+                            description,
                             RtfOptions::new(12.5, 19.0, theme::TEXT_DIM)
                                 .emphasis()
                                 .selectable(true),
@@ -441,7 +440,7 @@ impl Root {
                 }
             });
 
-            if self.profile_worlds_for.as_deref() == Some(peer.as_str()) {
+            if self.profile_worlds_for.as_deref() == Some(peer) {
                 ui.column().w_fill().gap(5).children(|ui| {
                     section_label(ui, &self.l10n.text("profile-worlds"));
                     if self.profile_worlds_loading {
@@ -461,20 +460,26 @@ impl Root {
                             .text_sm()
                             .muted();
                     } else {
-                        for world in self.profile_worlds.clone() {
-                            let owner = world.owner_id.clone().unwrap_or_default();
-                            let id = world.id.clone();
-                            let name = plain_text(&world.name);
-                            let url = format!("https://go.resonite.com/world/{owner}/{id}");
-                            if ui.button(name).small().ghost().w_fill().clicked() {
-                                crate::state::open_external(url);
+                        for world in &self.profile_worlds {
+                            if ui
+                                .button(plain_text(&world.name))
+                                .small()
+                                .ghost()
+                                .w_fill()
+                                .clicked()
+                            {
+                                let owner = world.owner_id.as_deref().unwrap_or("");
+                                crate::state::open_external(format!(
+                                    "https://go.resonite.com/world/{owner}/{}",
+                                    world.id
+                                ));
                             }
                         }
                     }
                 });
             }
 
-            if let Some(presence) = &presence {
+            if let Some(presence) = presence {
                 ui.column().w_fill().gap(6).children(|ui| {
                     section_label(ui, &self.l10n.text("contacts-presence"));
                     ui.description_list().children(|list| {
@@ -492,7 +497,7 @@ impl Root {
                         }
                         if let Some(app) = &presence.app_version {
                             list.item(self.l10n.text("contacts-client"))
-                                .text(app.clone());
+                                .text(app.as_str());
                         }
                         if presence.online && presence.session_type != SessionType::GraphicalClient
                         {
@@ -525,10 +530,10 @@ impl Root {
                     .gap(5)
                     .items_center()
                     .children(|ui| {
-                        for item in &tags {
-                            let tag = item.clone();
+                        for item in tags {
+                            let tag = item.as_str();
                             ui.row().gap(2).items_center().children(|ui| {
-                                ui.badge(tag.clone());
+                                ui.badge(tag);
                                 let remove_label = self.l10n.text("common-remove");
                                 if ui
                                     .button(remove_label.clone())
@@ -539,7 +544,7 @@ impl Root {
                                     .tooltip(remove_label)
                                     .clicked()
                                 {
-                                    self.remove_tag(&peer, &tag);
+                                    self.remove_tag(peer, tag);
                                 }
                             });
                         }
@@ -584,7 +589,7 @@ impl Root {
                         .aria_label(note_label);
                     ui.row().w_fill().justify_end().gap(8).children(|ui| {
                         if ui.button(self.l10n.text("common-cancel")).small().clicked() {
-                            self.note_editing = false;
+                            self.cancel_note_edit();
                         }
                         if ui
                             .button(self.l10n.text("contacts-save-note"))
@@ -610,14 +615,13 @@ impl Root {
                 section_label(ui, &self.l10n.text("contacts-details"));
                 ui.description_list().children(|list| {
                     list.item(self.l10n.text("contacts-username"))
-                        .text(username.clone());
-                    list.item(self.l10n.text("contacts-user-id"))
-                        .text(peer.clone());
+                        .text(username);
+                    list.item(self.l10n.text("contacts-user-id")).text(peer);
                     if let Some(registered) = person.registered_at {
                         list.item(self.l10n.text("contacts-registered"))
                             .text(format::full_date(registered, &self.l10n));
                     }
-                    if let Some(thread) = self.threads.iter().find(|t| t.peer_id == peer) {
+                    if let Some(thread) = self.threads.iter().find(|t| t.peer_id.as_str() == peer) {
                         list.item(self.l10n.text("contacts-last-message"))
                             .text(format::list_time(thread.at, &self.l10n));
                     }
@@ -633,7 +637,7 @@ impl Root {
                     .clicked()
                 {
                     self.dialog = Dialog::RemoveContact {
-                        peer_id: peer.clone(),
+                        peer_id: peer.to_string(),
                     };
                 }
             }

@@ -1,6 +1,10 @@
-use chrono::{DateTime, Datelike, Local, Timelike, Utc};
+use chrono::{DateTime, Datelike, Local, Offset, Timelike, Utc};
 
 use crate::i18n::{Language, Localizer};
+
+pub fn local_offset_seconds() -> i32 {
+    Local::now().offset().fix().local_minus_utc()
+}
 
 fn clock_local(local: DateTime<Local>) -> String {
     format!("{:02}:{:02}", local.hour(), local.minute())
