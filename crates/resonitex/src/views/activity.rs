@@ -315,8 +315,6 @@ impl Root {
     }
 
     fn render_activity_feed(&mut self, ui: &mut Ui<'_>) {
-        let filter = self.activity_filter;
-        let (indices, localized, feed) = self.activity_feed_rows();
         let l10n_title = self.l10n.text("activity-title");
         let l10n_sub = self.l10n.text("activity-subtitle");
         ui.column().fill().children(|ui| {
@@ -337,7 +335,7 @@ impl Root {
                             ui.spacer();
                             self.activity_tabs(ui);
                         });
-                        let mut selected_filter = filter;
+                        let mut selected_filter = self.activity_filter;
                         let all_label = self.l10n.text("activity-filter-all");
                         let presence_label = self.l10n.text("activity-filter-presence");
                         let contacts_label = self.l10n.text("activity-filter-contacts");
@@ -356,6 +354,11 @@ impl Root {
                         }
                     });
             });
+            // Recompute after the header controls: switching tabs clears
+            // `self.events` and switching filters changes the index list, so a
+            // snapshot taken before this point would be stale for the list
+            // rendered below.
+            let (indices, localized, feed) = self.activity_feed_rows();
             ui.separator();
             if indices.is_empty() {
                 ui.empty(self.l10n.text("activity-empty-title"))
@@ -380,16 +383,23 @@ impl Root {
                                                 });
                                         }
                                         ActivityFeedRow::Event(position) => {
-                                            let event_index = indices[*position];
-                                            let (event_at, is_contact, user_id) = {
-                                                let event = &self.events[event_index];
-                                                (
-                                                    event.at,
-                                                    event.kind == "contact",
-                                                    event.user_id.clone(),
-                                                )
+                                            let Some(&event_index) = indices.get(*position) else {
+                                                return;
                                             };
-                                            let detail = &localized[*position];
+                                            let Some(event) = self.events.get(event_index) else {
+                                                // A click earlier in this frame may
+                                                // have switched pages/tabs and
+                                                // cleared the events list.
+                                                return;
+                                            };
+                                            let (event_at, is_contact, user_id) = (
+                                                event.at,
+                                                event.kind == "contact",
+                                                event.user_id.clone(),
+                                            );
+                                            let Some(detail) = localized.get(*position) else {
+                                                return;
+                                            };
                                             let icon_name =
                                                 if is_contact { "users" } else { "world" };
                                             let theme = ui.theme();

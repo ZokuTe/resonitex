@@ -9598,6 +9598,30 @@ mod cpui_harness_tests {
     }
 
     #[test]
+    fn activity_feed_switching_to_events_tab_does_not_panic() {
+        let (mut harness, _runtime) =
+            demo_harness(Setup::new().size(1280.0, 800.0), Page::Activity, None);
+        harness.app.activity_tab = ActivityTab::Feed;
+        harness.app.refresh_events();
+        assert!(
+            !harness.app.events.is_empty(),
+            "demo activity feed has events"
+        );
+        harness.frame();
+        let events_label = harness.app.l10n.text("activity-tab-events");
+        let tab = harness
+            .all(Role::RadioButton)
+            .into_iter()
+            .find(|element| element.name() == Some(events_label.as_str()))
+            .expect("events tab control");
+        harness.click_at(tab.center());
+        assert_eq!(harness.app.activity_tab, ActivityTab::Events);
+        // The very frame that handled the click must not index stale events.
+        harness.frame();
+        assert!(harness.app.events.is_empty());
+    }
+
+    #[test]
     fn audio_error_is_shown_inline_and_not_reused_for_other_messages() {
         let (mut harness, _runtime) =
             demo_harness(Setup::new().size(1280.0, 1000.0), Page::Chats, None);
