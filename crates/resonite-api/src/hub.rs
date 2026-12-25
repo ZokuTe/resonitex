@@ -115,6 +115,7 @@ enum Command {
         target: String,
         arguments: Vec<Value>,
         reply: Option<oneshot::Sender<std::result::Result<Value, String>>>,
+        receipt: Option<oneshot::Sender<bool>>,
     },
     Stream {
         label: String,
@@ -164,8 +165,35 @@ impl Hub {
                     target: target.to_string(),
                     arguments,
                     reply: None,
+                    receipt: None,
                 })
                 .is_ok()
+    }
+
+    /// Queue an invocation and wait until it has been written to the socket.
+    /// Returns true only when the write completed before the connection was
+    /// lost or the deadline elapsed.
+    pub async fn send_confirmed(&self, target: &str, arguments: Vec<Value>) -> bool {
+        if !self.is_connected() {
+            return false;
+        }
+        let (tx, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(Command::Invoke {
+                target: target.to_string(),
+                arguments,
+                reply: None,
+                receipt: Some(tx),
+            })
+            .is_err()
+        {
+            return false;
+        }
+        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(Ok(true)) => true,
+            _ => false,
+        }
     }
 
     pub async fn invoke(&self, target: &str, arguments: Vec<Value>) -> Result<Value> {
@@ -178,6 +206,7 @@ impl Hub {
                 target: target.to_string(),
                 arguments,
                 reply: Some(tx),
+                receipt: None,
             })
             .map_err(|_| Error::Hub("hub is closed".into()))?;
         match tokio::time::timeout(Duration::from_secs(10), rx).await {
@@ -217,6 +246,13 @@ enum ConnectedEnd {
     Closed(String),
 }
 
+/// Whether a connection or hub failure message indicates the session's
+/// credentials were refused rather than a transient transport failure.
+pub fn is_auth_refusal(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("401") || lower.contains("403") || lower.contains("unauthorized")
+}
+
 fn retryable(error: impl Into<Error>) -> ConnectOutcome {
     ConnectOutcome::Retryable {
         error: error.into(),
@@ -254,10 +290,7 @@ async fn run(
             } => {
                 connected.store(false, Ordering::Release);
                 let message = error.to_string();
-                if message.contains("401")
-                    || message.contains("403")
-                    || message.contains("Unauthorized")
-                {
+                if is_auth_refusal(&message) {
                     let _ = events.send(HubEvent::Disconnected(message));
                     return;
                 }
@@ -287,8 +320,13 @@ async fn run(
             tokio::select! {
                 _ = &mut sleep => break,
                 cmd = cmd_rx.recv() => match cmd {
-                    Some(Command::Invoke { reply: Some(reply), .. }) => {
-                        let _ = reply.send(Err("hub is reconnecting".into()));
+                    Some(Command::Invoke { reply, receipt, .. }) => {
+                        if let Some(reply) = reply {
+                            let _ = reply.send(Err("hub is reconnecting".into()));
+                        }
+                        if let Some(receipt) = receipt {
+                            let _ = receipt.send(false);
+                        }
                     }
                     Some(_) => {}
                     None => {
@@ -303,11 +341,13 @@ async fn run(
 
 fn fail_pending(cmd_rx: &mut mpsc::UnboundedReceiver<Command>) {
     while let Ok(cmd) = cmd_rx.try_recv() {
-        if let Command::Invoke {
-            reply: Some(reply), ..
-        } = cmd
-        {
-            let _ = reply.send(Err("hub disconnected".into()));
+        if let Command::Invoke { reply, receipt, .. } = cmd {
+            if let Some(reply) = reply {
+                let _ = reply.send(Err("hub disconnected".into()));
+            }
+            if let Some(receipt) = receipt {
+                let _ = receipt.send(false);
+            }
         }
     }
 }
@@ -449,7 +489,12 @@ async fn connect_once(
                     break Ok(ConnectedEnd::Shutdown);
                 };
                 match command {
-                    Command::Invoke { target, arguments, reply } => {
+                    Command::Invoke {
+                        target,
+                        arguments,
+                        reply,
+                        receipt,
+                    } => {
                         let id = uuid::Uuid::new_v4().to_string();
                         if let Some(reply) = reply {
                             pending.insert(id.clone(), reply);
@@ -465,7 +510,13 @@ async fn connect_once(
                             if let Some(reply) = pending.remove(&id) {
                                 let _ = reply.send(Err(error.to_string()));
                             }
+                            if let Some(receipt) = receipt {
+                                let _ = receipt.send(false);
+                            }
                             break Err(error);
+                        }
+                        if let Some(receipt) = receipt {
+                            let _ = receipt.send(true);
                         }
                     }
                     Command::Stream { label, target, arguments } => {
@@ -687,6 +738,47 @@ mod tests {
     fn backoff_reaches_twenty_second_cap() {
         let secs: Vec<u64> = (1..=6).map(backoff_secs).collect();
         assert_eq!(secs, vec![2, 4, 8, 16, 20, 20]);
+    }
+
+    #[test]
+    fn recognizes_auth_refusals() {
+        assert!(is_auth_refusal("API returned 401: nope"));
+        assert!(is_auth_refusal("403 Forbidden"));
+        assert!(is_auth_refusal("connection refused: Unauthorized"));
+        assert!(!is_auth_refusal("connection timed out"));
+        assert!(!is_auth_refusal("gateway returned 502"));
+    }
+
+    #[test]
+    fn fail_pending_fails_replies_and_receipts() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        let (receipt_tx, mut receipt_rx) = oneshot::channel();
+        tx.send(Command::Invoke {
+            target: "SendMessage".into(),
+            arguments: vec![],
+            reply: Some(reply_tx),
+            receipt: Some(receipt_tx),
+        })
+        .unwrap();
+        drop(tx);
+        fail_pending(&mut rx);
+        assert_eq!(
+            reply_rx.try_recv().unwrap(),
+            Err("hub disconnected".to_string())
+        );
+        assert!(!receipt_rx.try_recv().unwrap());
+    }
+
+    #[tokio::test]
+    async fn send_confirmed_is_false_when_disconnected() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let hub = Hub {
+            tx,
+            connected: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(!hub.send_confirmed("SendMessage", vec![]).await);
+        assert!(!hub.send("SendMessage", vec![]));
     }
 
     #[test]
