@@ -424,7 +424,15 @@ impl Root {
                                     );
                                 });
                             } else {
-                                ui.container(Style::column().px(2).py(2)).children(|ui| {
+                                ui.container(
+                                    Style::column()
+                                        .p(9)
+                                        .px(12)
+                                        .rounded(14.0)
+                                        .bg(card_bg)
+                                        .border(1, card_border),
+                                )
+                                .children(|ui| {
                                     rtf_label(
                                         ui,
                                         &message.body,

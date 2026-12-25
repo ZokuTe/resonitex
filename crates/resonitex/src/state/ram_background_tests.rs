@@ -1,7 +1,7 @@
 //! Integration tests for the background/tray lifecycle RAM optimization.
 
 use super::*;
-use crate::lifecycle::{BackgroundReason, FOCUS_GRACE, Lifecycle, LifecycleInput};
+use crate::lifecycle::{BackgroundReason, Lifecycle, LifecycleInput};
 use cpui_test::{Harness, Role, Setup};
 use resonite_api::status::{StatusFeed, StatusIncident, StatusPage};
 
@@ -69,31 +69,11 @@ fn activate(root: &mut Root) {
     root.background.window_present = true;
     root.background.app_minimized = false;
     root.background.user_minimized = false;
-    root.background.pointer_down = false;
-    root.dialog = Dialog::None;
-    root.file_dialog_active = None;
-}
-
-fn lose_focus_to_grace(root: &mut Root) -> u64 {
-    root.background.window_present = true;
-    root.background.app_minimized = false;
-    root.background.user_minimized = false;
-    root.background.pointer_down = false;
-    root.dialog = Dialog::None;
-    root.file_dialog_active = None;
-    root.window_active = false;
-    let input = root.lifecycle_input(true, true, false, false);
-    let action = root.lifecycle.step(input, Instant::now());
-    root.apply_lifecycle_action(action);
-    match root.lifecycle.state() {
-        Lifecycle::Grace { seq } => seq,
-        other => panic!("expected grace, got {other:?}"),
-    }
 }
 
 fn show_from_tray(root: &mut Root) {
     root.begin_show_request();
-    let input = root.lifecycle_input(true, true, false, false);
+    let input = root.lifecycle_input(true, true, false);
     let action = root.lifecycle.step(input, Instant::now());
     root.apply_lifecycle_action(action);
 }
@@ -384,60 +364,59 @@ fn drafts_cleared_on_reset_logout_and_quit() {
 }
 
 #[test]
-fn grace_timer_stale_valid_and_dialog_retry() {
+fn unfocused_visible_window_stays_active_and_only_minimize_hidden_tray_suspend() {
     let (mut root, _runtime) = quiet_root();
     activate(&mut root);
     root.asset_cache.insert(
         "https://example.invalid/a.png",
         asset_entry(AssetVariant::Original),
     );
-    let seq = lose_focus_to_grace(&mut root);
-    assert!(!root.window_active);
-    let future = Instant::now() + FOCUS_GRACE + Duration::from_millis(20);
 
-    // Stale sequence is ignored.
-    root.handle_lifecycle_wake_at(seq.wrapping_add(1), future);
-    assert!(matches!(root.lifecycle.state(), Lifecycle::Grace { seq: s } if s == seq));
-    assert!(!root.window_hidden);
-
-    // A modal dialog at the deadline resets grace with a fresh sequence.
-    root.dialog = Dialog::NewFolder;
-    root.handle_lifecycle_wake_at(seq, future);
-    let new_seq = match root.lifecycle.state() {
-        Lifecycle::Grace { seq } => seq,
-        other => panic!("expected retried grace, got {other:?}"),
-    };
-    assert_ne!(new_seq, seq);
+    // A visible, unfocused window is still active: no suspend, no blanking.
+    let input = root.lifecycle_input(true, true, false);
+    let action = root.lifecycle.step(input, Instant::now());
+    assert_eq!(action, lifecycle_action_none());
+    root.apply_lifecycle_action(action);
+    assert!(root.lifecycle.is_active());
     assert!(!root.window_hidden);
     assert!(!root.asset_cache.is_empty());
 
-    // Once the dialog closes, the new deadline backgrounds and suspends.
-    root.dialog = Dialog::None;
-    root.handle_lifecycle_wake_at(new_seq, future + FOCUS_GRACE);
+    // Only minimizing backgrounds and suspends.
+    let input = root.lifecycle_input(true, true, true);
+    let action = root.lifecycle.step(input, Instant::now());
+    assert_eq!(action.enter, Some(BackgroundReason::Minimized));
+    root.apply_lifecycle_action(action);
     assert_eq!(
         root.lifecycle.state(),
-        Lifecycle::Background(BackgroundReason::FocusGrace)
+        Lifecycle::Background(BackgroundReason::Minimized)
     );
     assert!(root.window_hidden);
     assert!(root.asset_cache.is_empty());
 
-    // A stale wake after backgrounding does nothing.
-    root.handle_lifecycle_wake_at(new_seq, future + FOCUS_GRACE * 2);
-    assert_eq!(
-        root.lifecycle.state(),
-        Lifecycle::Background(BackgroundReason::FocusGrace)
-    );
-
-    // Cancelling grace (focus/show) makes the pending timer stale too.
-    let (mut root, _runtime) = quiet_root();
-    activate(&mut root);
-    let seq = lose_focus_to_grace(&mut root);
+    // Restoring the window leaves background and stays active.
     show_from_tray(&mut root);
     assert!(root.lifecycle.is_active());
     assert!(!root.window_hidden);
-    root.handle_lifecycle_wake_at(seq, Instant::now() + FOCUS_GRACE * 2);
-    assert!(root.lifecycle.is_active());
-    assert!(!root.window_hidden);
+    // A hidden window backgrounds; a tray close (no window) also backgrounds.
+    root.lifecycle.mark_presented();
+    let action = root
+        .lifecycle
+        .step(root.lifecycle_input(true, false, false), Instant::now());
+    assert_eq!(action.enter, Some(BackgroundReason::Hidden));
+    root.apply_lifecycle_action(action);
+    assert!(root.window_hidden);
+    let action = root
+        .lifecycle
+        .step(root.lifecycle_input(false, false, false), Instant::now());
+    assert_eq!(action.enter, None);
+    assert_eq!(
+        root.lifecycle.state(),
+        Lifecycle::Background(BackgroundReason::CloseToTray)
+    );
+}
+
+fn lifecycle_action_none() -> crate::lifecycle::LifecycleAction {
+    crate::lifecycle::LifecycleAction::default()
 }
 
 #[test]
@@ -449,7 +428,7 @@ fn alloc_trim_hook_coalesces_and_skips_after_resume_and_quit() {
     assert_eq!(root.background.alloc_trim_runs, 0);
 
     // Re-entering background with another reason does not schedule a second trim.
-    assert!(!root.enter_background_now(BackgroundReason::Occluded));
+    assert!(!root.enter_background_now(BackgroundReason::Hidden));
     assert_eq!(root.background.alloc_trim_pending, Some(seq));
     root.schedule_alloc_trim();
     assert_eq!(root.background.alloc_trim_pending, Some(seq));

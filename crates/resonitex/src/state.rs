@@ -1041,9 +1041,6 @@ pub enum UiEvent {
         scope_key: String,
         result: Result<RestoredPage, String>,
     },
-    LifecycleWake {
-        seq: u64,
-    },
     AllocTrim {
         seq: u64,
     },
@@ -2842,7 +2839,6 @@ impl Root {
                 }
                 _ => {}
             },
-            UiEvent::LifecycleWake { seq } => self.handle_lifecycle_wake(seq),
             UiEvent::AllocTrim { seq } => self.handle_alloc_trim(seq),
         }
     }

@@ -5,7 +5,7 @@
 //! child module keeps `state.rs` additions minimal for parallel work.
 
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -25,12 +25,6 @@ pub(crate) struct BackgroundState {
     pub(crate) user_minimized: bool,
     /// Last value sampled from `AppControl::is_window_minimized`.
     pub(crate) app_minimized: bool,
-    /// Last pointer-down state observed in `ui()`, used to defer focus grace.
-    pub(crate) pointer_down: bool,
-    /// Occlusion is part of the pure state machine; CPUI 0.4.3 does not expose
-    /// an occlusion query to `App::update`, so this stays false in production
-    /// and can be driven by tests.
-    pub(crate) occluded: bool,
     /// Whether the main window currently exists, sampled for timer wakes.
     pub(crate) window_present: bool,
     /// Allocator trim sequence and single pending timer.
@@ -38,10 +32,8 @@ pub(crate) struct BackgroundState {
     pub(crate) alloc_trim_pending: Option<u64>,
     /// Number of accepted trim requests (used by tests to check the hook).
     pub(crate) alloc_trim_runs: u64,
-    /// One-shot grace and trim timers. Old handles are aborted on re-arm,
-    /// focus return, resume and quit so rapid focus toggles cannot pile up
-    /// sleeping tasks.
-    grace_task: Option<tokio::task::JoinHandle<()>>,
+    /// One-shot delayed allocator trim timer; old handles are aborted on
+    /// resume and quit so repeated transitions cannot pile up sleeping tasks.
     trim_task: Option<tokio::task::JoinHandle<()>>,
     /// True once the draft blob is on disk and in-memory draft fields were
     /// cleared. A repeated empty save must not delete that spilled blob.
@@ -123,56 +115,25 @@ impl Root {
         self.lifecycle.is_background() || self.window_hidden
     }
 
-    /// Builds a lifecycle input from sampled visibility/focus/minimized state.
-    /// `dialog_open` includes modal app dialogs and the native file dialog;
-    /// secrets and other fields never influence lifecycle decisions.
+    /// Builds a lifecycle input from sampled window visibility and minimize
+    /// state. Only minimize, hiding, or closing to the tray backgrounds the
+    /// app; focus loss and occlusion leave a visible window active.
     pub(crate) fn lifecycle_input(
         &self,
         has_window: bool,
         showing: bool,
-        focused: bool,
-        app_minimized: bool,
+        minimized: bool,
     ) -> LifecycleInput {
         LifecycleInput {
             has_window,
             showing,
-            focused,
-            minimized: app_minimized || self.background.user_minimized,
-            occluded: self.background.occluded,
-            dialog_open: self.modal_dialog_open(),
-            pointer_down: self.background.pointer_down,
+            minimized,
         }
-    }
-
-    fn modal_dialog_open(&self) -> bool {
-        self.file_dialog_active.is_some() || !matches!(self.dialog, Dialog::None)
-    }
-
-    /// Rebuilds an input for timer wakes without an `AppControl`, from the
-    /// state most recently sampled by `update`/`ui`.
-    fn lifecycle_input_from_sampled(&self) -> LifecycleInput {
-        let has_window = self.background.window_present;
-        let minimized = self.background.app_minimized || self.background.user_minimized;
-        let showing = has_window && !minimized && !self.background.occluded;
-        let focused = self.window_active
-            && !minimized
-            && !self.background.occluded
-            && !self.lifecycle.is_background();
-        self.lifecycle_input(has_window, showing, focused, self.background.app_minimized)
     }
 
     /// Applies side effects of one lifecycle step. Entering background always
     /// flushes/saves/suspends and marks the window hidden before events drain.
     pub(crate) fn apply_lifecycle_action(&mut self, action: LifecycleAction) {
-        if let Some((seq, deadline)) = action.arm_grace {
-            self.flush_game_options();
-            self.window_active = false;
-            self.spawn_lifecycle_wake(seq, deadline);
-        } else if !self.lifecycle.is_grace() {
-            // Focus returned, background was entered, or shutdown cancelled
-            // the timer: abort the old sleep so it does not linger.
-            self.cancel_grace_timer();
-        }
         if action.leave {
             self.leave_background_effects();
         }
@@ -237,38 +198,6 @@ impl Root {
 
     // ---- timers -----------------------------------------------------------
 
-    fn spawn_lifecycle_wake(&mut self, seq: u64, deadline: Instant) {
-        self.cancel_grace_timer();
-        let delay = deadline.saturating_duration_since(Instant::now());
-        let tx = self.ui_tx.clone();
-        let runtime = self.runtime.clone();
-        let task = runtime.spawn(async move {
-            tokio::time::sleep(delay).await;
-            let _ = tx.send(UiEvent::LifecycleWake { seq }).await;
-        });
-        self.background.grace_task = Some(task);
-    }
-
-    fn cancel_grace_timer(&mut self) {
-        if let Some(task) = self.background.grace_task.take() {
-            task.abort();
-        }
-    }
-
-    /// Handles a grace timer event. Stale sequences are ignored inside the
-    /// state machine; a valid wake may background the app or re-arm grace when
-    /// a modal dialog/pointer is active.
-    pub(crate) fn handle_lifecycle_wake(&mut self, seq: u64) {
-        self.handle_lifecycle_wake_at(seq, Instant::now());
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn handle_lifecycle_wake_at(&mut self, seq: u64, now: Instant) {
-        let input = self.lifecycle_input_from_sampled();
-        let action = self.lifecycle.on_grace_timer(seq, input, now);
-        self.apply_lifecycle_action(action);
-    }
-
     /// Schedules the single delayed allocator trim for the current background
     /// session. Repeated background entries while one is pending coalesce.
     pub(crate) fn schedule_alloc_trim(&mut self) {
@@ -312,10 +241,10 @@ impl Root {
 
     // ---- notification click / tray show -----------------------------------
 
-    /// Called at the start of `UiEvent::NotificationClicked`. Leaves grace or
-    /// background immediately (the update afterwards asks CPUI to focus/open
-    /// the window), cancels pending timers and returns true when drafts may
-    /// have been spilled and need restoring.
+    /// Called at the start of `UiEvent::NotificationClicked`. Leaves background
+    /// immediately (the update afterwards asks CPUI to focus/open the window),
+    /// cancels pending timers and returns true when drafts may have been
+    /// spilled and need restoring.
     pub(crate) fn prepare_notification_click(&mut self) -> bool {
         let was_inactive = self.lifecycle.force_active();
         self.background.user_minimized = false;
@@ -517,7 +446,6 @@ impl Root {
     /// session temp cache and invalidate pending timers before quitting.
     pub(crate) fn cleanup_on_quit(&mut self) {
         self.lifecycle.shutdown();
-        self.cancel_grace_timer();
         self.cancel_alloc_trim();
         self.flush_game_options();
         self.clear_background_drafts_for_quit();
