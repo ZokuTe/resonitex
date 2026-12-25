@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
@@ -15,6 +15,7 @@ use resonite_api::models::{
 use resonite_api::session_hash;
 
 use crate::discover::{DiscoverCategory, DiscoverItem, DiscoverSource};
+#[cfg(test)]
 use crate::events::Event as CommunityEvent;
 use crate::format;
 use crate::i18n::{Language, Localizer};
@@ -35,6 +36,96 @@ const MESSAGE_LIMIT: u32 = 600;
 const WORLD_PAGE_SIZE: u32 = 60;
 const ASSET_IMAGE_CONCURRENCY: usize = 8;
 const AVATAR_CONCURRENCY: usize = 8;
+pub(crate) const STATUS_INCIDENT_LIMIT: usize = 12;
+pub(crate) const STATUS_NEWS_LIMIT: usize = 8;
+
+pub(crate) struct StatusViewHandle(Arc<dyn std::any::Any + Send + Sync>);
+
+impl StatusViewHandle {
+    pub(crate) fn new<T: std::any::Any + Send + Sync>(view: Arc<T>) -> Self {
+        Self(view)
+    }
+
+    pub(crate) fn downcast<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.0.clone().downcast::<T>().ok()
+    }
+}
+
+struct StatusViewCacheEntry {
+    data: Weak<net::ServerStatusData>,
+    language: Language,
+    view: StatusViewHandle,
+}
+
+thread_local! {
+    static STATUS_VIEW_CACHE: std::cell::RefCell<Option<StatusViewCacheEntry>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn status_view_cache_lookup(
+    data: &Arc<net::ServerStatusData>,
+    language: Language,
+) -> Option<StatusViewHandle> {
+    STATUS_VIEW_CACHE.with(|cache| {
+        let mut guard = cache.borrow_mut();
+        let hit = guard.as_ref().and_then(|entry| {
+            (entry.language == language
+                && entry
+                    .data
+                    .upgrade()
+                    .is_some_and(|cached| Arc::ptr_eq(&cached, data)))
+            .then(|| StatusViewHandle(entry.view.0.clone()))
+        });
+        if hit.is_none() {
+            *guard = None;
+        }
+        hit
+    })
+}
+
+pub(crate) fn status_view_cache_store(
+    data: &Arc<net::ServerStatusData>,
+    language: Language,
+    view: StatusViewHandle,
+) {
+    STATUS_VIEW_CACHE.with(|cache| {
+        *cache.borrow_mut() = Some(StatusViewCacheEntry {
+            data: Arc::downgrade(data),
+            language,
+            view,
+        });
+    });
+}
+
+pub(crate) fn clear_status_view_cache() {
+    STATUS_VIEW_CACHE.with(|cache| {
+        *cache.borrow_mut() = None;
+    });
+}
+
+fn trim_server_status_for_storage(status: &mut net::ServerStatusData) {
+    if let Some(feed) = status.feed.as_mut() {
+        let monitor_ids: HashSet<u64> = feed
+            .page
+            .public_group_list
+            .iter()
+            .flat_map(|group| group.monitor_list.iter().map(|monitor| monitor.id))
+            .collect();
+        feed.heartbeat_list.retain(|id, _| monitor_ids.contains(id));
+        for beats in feed.heartbeat_list.values_mut() {
+            let limit = resonite_api::status::MAX_HEARTBEATS_PER_MONITOR;
+            if beats.len() > limit {
+                let start = beats.len() - limit;
+                beats.drain(..start);
+            }
+        }
+        feed.uptime_list.retain(|id, _| monitor_ids.contains(id));
+        feed.incident_history.truncate(STATUS_INCIDENT_LIMIT);
+        feed.page.incidents.truncate(STATUS_INCIDENT_LIMIT);
+        feed.page.maintenance_list.truncate(STATUS_INCIDENT_LIMIT);
+    }
+    status.news.truncate(STATUS_NEWS_LIMIT);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -896,7 +987,9 @@ pub enum UiEvent {
     Events {
         seq: u64,
         generation: u64,
-        result: Result<Vec<CommunityEvent>, String>,
+        language: Language,
+        offset_seconds: i32,
+        result: Result<Vec<crate::views::activity::CommunityEventCard>, String>,
     },
     Discover {
         seq: u64,
@@ -911,6 +1004,13 @@ pub enum UiEvent {
     AddSearch {
         seq: u64,
         query: String,
+    },
+    PageRestored {
+        generation: u64,
+        seq: u64,
+        page: Page,
+        scope_key: String,
+        result: Result<RestoredPage, String>,
     },
 }
 
@@ -979,7 +1079,7 @@ pub struct Backend {
     pub session_cache: Arc<SessionCache>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InventoryLocation {
     pub label: String,
     pub owner: String,
@@ -988,6 +1088,56 @@ pub struct InventoryLocation {
     pub root_label: String,
     pub read_only: bool,
     pub path: String,
+}
+
+pub(crate) struct InventoryListView {
+    pub(crate) search: String,
+    pub(crate) revision: u64,
+    pub(crate) order: Arc<Vec<usize>>,
+    pub(crate) folders: Arc<Vec<usize>>,
+    pub(crate) files: Arc<Vec<usize>>,
+}
+
+const INVENTORY_SPILL_SCHEMA: u32 = 1;
+const INVENTORY_SPILL_MAX_BYTES: usize = 4 * 1024 * 1024;
+const DISCOVER_SPILL_SCHEMA: u32 = 1;
+const DISCOVER_SPILL_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(serde::Serialize)]
+struct InventorySpillRef<'a> {
+    schema: u32,
+    generation: u64,
+    owner: &'a str,
+    owner_name: &'a Option<String>,
+    root_path: &'a str,
+    root_label: &'a str,
+    read_only: bool,
+    path: &'a str,
+    trail: &'a [InventoryLocation],
+    view: InventoryView,
+    search: &'a str,
+    records: &'a [Record],
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct InventorySpill {
+    pub(crate) schema: u32,
+    pub(crate) generation: u64,
+    pub(crate) owner: String,
+    pub(crate) owner_name: Option<String>,
+    pub(crate) root_path: String,
+    pub(crate) root_label: String,
+    pub(crate) read_only: bool,
+    pub(crate) path: String,
+    pub(crate) trail: Vec<InventoryLocation>,
+    pub(crate) view: InventoryView,
+    pub(crate) search: String,
+    pub(crate) records: Vec<Record>,
+}
+
+pub(crate) enum RestoredPage {
+    Inventory(InventorySpill),
+    Discover(crate::discover::DiscoverSpill),
 }
 
 pub struct UploadView {
@@ -1038,14 +1188,30 @@ pub struct AudioState {
 
 pub(crate) struct ModSearchEntry {
     pub(crate) fields: Vec<String>,
-    pub(crate) sort_name: String,
-    pub(crate) rank: u8,
+}
+
+pub(crate) struct ModsRow {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) description_first_line: String,
+    pub(crate) first_author: String,
+    pub(crate) category: String,
+    pub(crate) tags_preview: Vec<String>,
+    pub(crate) latest: Option<semver::Version>,
+    pub(crate) installed: Option<semver::Version>,
+    pub(crate) has_update: bool,
+    pub(crate) unrecognized: bool,
+    pub(crate) deprecated: bool,
+}
+
+impl ModsRow {
+    pub(crate) fn is_installed(&self) -> bool {
+        self.installed.is_some()
+    }
 }
 
 pub(crate) struct ModsSnapshot {
-    pub(crate) mods: Vec<resonite_mod::Mod>,
-    pub(crate) by_id: HashMap<String, usize>,
-    pub(crate) search: Vec<ModSearchEntry>,
+    pub(crate) rows: Vec<ModsRow>,
     pub(crate) categories: Arc<Vec<String>>,
 }
 
@@ -1057,10 +1223,43 @@ pub(crate) struct ModsViewCache {
     pub(crate) show_deprecated: bool,
     pub(crate) revision: u64,
     pub(crate) snapshot: Arc<ModsSnapshot>,
+    pub(crate) search: Option<Arc<Vec<ModSearchEntry>>>,
     pub(crate) filtered: Arc<Vec<usize>>,
     pub(crate) visible_count: usize,
     pub(crate) installed_count: usize,
     pub(crate) updates_count: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PrereqInfo {
+    pub(crate) installed: Option<semver::Version>,
+    pub(crate) latest: Option<semver::Version>,
+    pub(crate) state: Option<crate::mods::PrereqState>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ModsPrereqSummary {
+    pub(crate) rml: PrereqInfo,
+    pub(crate) harmony: PrereqInfo,
+}
+
+impl ModsPrereqSummary {
+    pub(crate) fn from_map(map: &resonite_mod::ModIndex) -> Self {
+        let info = |id: &str| {
+            let Some(rmod) = map.get(id) else {
+                return PrereqInfo::default();
+            };
+            PrereqInfo {
+                installed: rmod.installed_version.clone(),
+                latest: rmod.latest_semver().cloned(),
+                state: crate::mods::prereq_state(rmod),
+            }
+        };
+        Self {
+            rml: info(crate::mods::RML_MOD_ID),
+            harmony: info(crate::mods::HARMONY_MOD_ID),
+        }
+    }
 }
 
 pub(crate) struct ModsDetailPrepared {
@@ -1073,6 +1272,7 @@ pub(crate) struct ModsDetailCache {
     pub(crate) revision: u64,
     pub(crate) selected_id: String,
     pub(crate) language: Language,
+    pub(crate) rmod: Arc<resonite_mod::Mod>,
     pub(crate) prepared: Arc<ModsDetailPrepared>,
 }
 
@@ -1086,7 +1286,8 @@ pub(crate) struct ActivityViewCache {
     pub language: Language,
     pub revision: u64,
     pub offset_seconds: i32,
-    pub rows: Arc<Vec<(crate::store::EventRow, String)>>,
+    pub indices: Arc<Vec<usize>>,
+    pub localized: Arc<Vec<String>>,
     pub feed: Arc<Vec<crate::views::activity::ActivityFeedRow>>,
 }
 
@@ -1189,7 +1390,7 @@ pub struct Root {
     pub(crate) inventory_read_only: bool,
     pub(crate) inventory_trail: Vec<InventoryLocation>,
     pub(crate) inventory_path: String,
-    pub(crate) inventory_records: Vec<Record>,
+    pub(crate) inventory_records: Arc<Vec<Record>>,
     pub(crate) inventory_loading: bool,
     pub(crate) inventory_error: Option<String>,
     pub(crate) inventory_selected: Option<String>,
@@ -1200,17 +1401,15 @@ pub struct Root {
     pub(crate) inventory_search: String,
     pub(crate) single_instance: Option<cpui_desktop::SingleInstance>,
     pub(crate) applied_theme_key: Option<(Option<String>, Option<String>, Option<String>)>,
-    pub(crate) theme_choices: Vec<theme::ThemeChoice>,
     pub(crate) theme_options: Vec<(String, String)>,
+    pub(crate) theme_choices_loaded: bool,
     pub(crate) window_opacity_dirty: bool,
     pub(crate) panel_opacity_dirty: bool,
     pub(crate) file_dialog_request: Option<FileDialogRequest>,
     pub(crate) file_dialog_active: Option<FileDialogRequest>,
     pub(crate) inventory_revision: u64,
     inventory_seq: u64,
-    pub(crate) inventory_view_key: Option<(String, u64)>,
-    pub(crate) inventory_view_records: Arc<Vec<Record>>,
-    pub(crate) inventory_layout_cache: Option<crate::views::inventory::InventoryLayoutCache>,
+    pub(crate) inventory_list_view: Option<InventoryListView>,
     pub(crate) threads_revision: u64,
     threads_dirty: bool,
     pub(crate) thread_view_key: Option<(String, u64)>,
@@ -1256,6 +1455,8 @@ pub struct Root {
 
     pub(crate) mods: ModsHandle,
     pub(crate) mods_map: resonite_mod::ModIndex,
+    pub(crate) mods_prereq: ModsPrereqSummary,
+    pub(crate) mods_uninstall_target: Option<Arc<resonite_mod::Mod>>,
     pub(crate) mods_loaded: bool,
     pub(crate) mods_loading: bool,
     pub(crate) mods_error: Option<String>,
@@ -1351,9 +1552,9 @@ pub struct Root {
 
     pub(crate) events: Vec<crate::store::EventRow>,
     pub(crate) activity_tab: ActivityTab,
-    pub(crate) community_events: Arc<Vec<CommunityEvent>>,
     pub(crate) community_events_loading: bool,
     pub(crate) community_events_error: Option<String>,
+    pub(crate) community_events_request: Option<(Language, i32)>,
     community_events_seq: u64,
     pub(crate) activity_filter: ActivityFilter,
     pub(crate) user_menu_open: bool,
@@ -1464,10 +1665,11 @@ impl Root {
         if let Some(accent) = prefs.accent.as_deref() {
             theme::set_accent(theme::Accent::from_code(accent));
         }
-        let theme_choices = theme::available_theme_choices();
-        let theme_options = theme_choices
-            .iter()
-            .map(|choice| (choice.id.clone(), choice.name.clone()))
+        // Only built-ins are listed at startup; custom theme files are scanned
+        // lazily when the Appearance settings tab is shown or reloaded.
+        let theme_options = theme::builtin_theme_choices()
+            .into_iter()
+            .map(|choice| (choice.id, choice.name))
             .collect();
         let language = prefs
             .language
@@ -1586,7 +1788,7 @@ impl Root {
                 path: "Inventory".into(),
             }],
             inventory_path: "Inventory".into(),
-            inventory_records: Vec::new(),
+            inventory_records: Arc::new(Vec::new()),
             inventory_loading: false,
             inventory_error: None,
             inventory_selected: None,
@@ -1601,17 +1803,15 @@ impl Root {
             inventory_search: String::new(),
             single_instance: None,
             applied_theme_key: None,
-            theme_choices,
             theme_options,
+            theme_choices_loaded: false,
             window_opacity_dirty: false,
             panel_opacity_dirty: false,
             file_dialog_request: None,
             file_dialog_active: None,
             inventory_revision: 0,
             inventory_seq: 0,
-            inventory_view_key: None,
-            inventory_view_records: Arc::new(Vec::new()),
-            inventory_layout_cache: None,
+            inventory_list_view: None,
             threads_revision: 0,
             threads_dirty: false,
             thread_view_key: None,
@@ -1714,6 +1914,8 @@ impl Root {
             discover_seq: 0,
             mods: backend.mods.clone(),
             mods_map: resonite_mod::ModIndex::new(),
+            mods_prereq: ModsPrereqSummary::default(),
+            mods_uninstall_target: None,
             mods_loaded: false,
             mods_loading: false,
             mods_error: None,
@@ -1746,9 +1948,9 @@ impl Root {
                 .as_deref()
                 .map(ActivityTab::from_code)
                 .unwrap_or(ActivityTab::Feed),
-            community_events: Arc::new(Vec::new()),
             community_events_loading: false,
             community_events_error: None,
+            community_events_request: None,
             community_events_seq: 0,
             activity_filter: ActivityFilter::All,
             user_menu_open: false,
@@ -1859,7 +2061,7 @@ impl Root {
         } else if self.screen == Screen::Main {
             self.load_cached();
             if self.page == Page::Inventory {
-                self.load_inventory();
+                self.ensure_inventory_loaded();
             } else {
                 self.net.send(Command::RefreshStorage);
             }
@@ -2011,6 +2213,8 @@ impl Root {
             UiEvent::Events {
                 seq,
                 generation,
+                language,
+                offset_seconds,
                 result,
             } => {
                 if generation != self.data_generation || seq != self.community_events_seq {
@@ -2023,9 +2227,19 @@ impl Root {
                 {
                     return;
                 }
+                if language != self.l10n.language()
+                    || offset_seconds != format::local_offset_seconds()
+                {
+                    return;
+                }
                 match result {
-                    Ok(events) => {
-                        self.community_events = Arc::new(events);
+                    Ok(cards) => {
+                        self.community_events_cache =
+                            Some(crate::views::activity::CommunityEventsCache {
+                                language,
+                                offset_seconds,
+                                cards: Arc::new(cards),
+                            });
                         self.community_events_error = None;
                     }
                     Err(error) => {
@@ -2566,6 +2780,21 @@ impl Root {
                     self.net.send(Command::SearchUsers { query });
                 }
             }
+            UiEvent::PageRestored {
+                generation,
+                seq,
+                page,
+                scope_key,
+                result,
+            } => match page {
+                Page::Inventory => {
+                    self.on_inventory_restored(generation, seq, scope_key, result);
+                }
+                Page::Discover => {
+                    self.on_discover_restored(generation, seq, scope_key, result);
+                }
+                _ => {}
+            },
         }
     }
 
@@ -3069,7 +3298,7 @@ impl Root {
                 self.inventory_loading = false;
                 if owner == self.inventory_owner && path == self.inventory_path {
                     self.inventory_error = None;
-                    self.inventory_records = records;
+                    self.inventory_records = Arc::new(records);
                     self.inventory_revision = self.inventory_revision.wrapping_add(1);
                     if self.inventory_owner_name.is_none() {
                         self.inventory_owner_name = self
@@ -3119,7 +3348,8 @@ impl Root {
                 if self.inventory_trail.last() != Some(&target) {
                     self.inventory_trail.push(target);
                 }
-                self.inventory_records.clear();
+                self.inventory_records = Arc::new(Vec::new());
+                self.inventory_list_view = None;
                 self.inventory_revision = self.inventory_revision.wrapping_add(1);
                 self.inventory_selected = None;
                 self.inventory_storage = None;
@@ -3411,6 +3641,8 @@ impl Root {
                 }
                 if self.page == Page::Status && !self.window_hidden {
                     self.status_error = None;
+                    let mut status = status;
+                    trim_server_status_for_storage(&mut status);
                     self.status_data = Some(Arc::new(status));
                 }
             }
@@ -3504,8 +3736,8 @@ impl Root {
         self.events = Vec::new();
         self.activity_revision = self.activity_revision.wrapping_add(1);
         self.activity_view_cache = None;
-        self.community_events = Arc::new(Vec::new());
         self.community_events_cache = None;
+        self.community_events_request = None;
         self.community_events_loading = false;
         self.community_events_error = None;
         self.community_events_seq = self.community_events_seq.wrapping_add(1);
@@ -3513,10 +3745,8 @@ impl Root {
         self.message_count = None;
         self.telemetry = None;
 
-        self.inventory_records = Vec::new();
-        self.inventory_view_records = Arc::new(Vec::new());
-        self.inventory_view_key = None;
-        self.inventory_layout_cache = None;
+        self.inventory_records = Arc::new(Vec::new());
+        self.inventory_list_view = None;
         self.inventory_revision = self.inventory_revision.wrapping_add(1);
         self.inventory_seq = self.inventory_seq.wrapping_add(1);
         self.inventory_owner = self.me_id.clone();
@@ -3547,6 +3777,7 @@ impl Root {
         self.media_pending_id = None;
         self.media_deadline = None;
 
+        clear_status_view_cache();
         self.status_data = None;
         self.status_loading = false;
         self.status_error = None;
@@ -3582,6 +3813,8 @@ impl Root {
         self.mods.stop_watching();
         self.mods.invalidate_pending();
         self.mods_map = resonite_mod::ModIndex::new();
+        self.mods_prereq = ModsPrereqSummary::default();
+        self.mods_uninstall_target = None;
         self.mods_view_cache = None;
         self.mods_detail_cache = None;
         self.mods_path_cache = None;
@@ -5493,35 +5726,218 @@ impl Root {
         }
     }
 
-    pub(crate) fn inventory_view_records(&mut self) -> Arc<Vec<Record>> {
+    pub(crate) fn inventory_list_view(
+        &mut self,
+    ) -> (Arc<Vec<usize>>, Arc<Vec<usize>>, Arc<Vec<usize>>) {
         let revision = self.inventory_revision;
-        if let Some((search, cached_revision)) = &self.inventory_view_key
-            && *cached_revision == revision
-            && search == self.inventory_search.as_str()
+        if let Some(view) = &self.inventory_list_view
+            && view.revision == revision
+            && view.search == self.inventory_search
         {
-            return self.inventory_view_records.clone();
+            return (view.order.clone(), view.folders.clone(), view.files.clone());
         }
+        let records = self.inventory_records.clone();
         let query = self.inventory_search.trim().to_lowercase();
-        {
-            let mut records: Vec<Record> = self
-                .inventory_records
-                .iter()
-                .filter(|record| {
-                    query.is_empty()
-                        || record.name.to_lowercase().contains(&query)
-                        || record
-                            .tags
-                            .iter()
-                            .any(|tag| tag.to_lowercase().contains(&query))
-                })
-                .cloned()
-                .collect();
-            records
-                .sort_by_cached_key(|record| (!record.is_directory(), record.name.to_lowercase()));
-            self.inventory_view_records = Arc::new(records);
-            self.inventory_view_key = Some((self.inventory_search.clone(), revision));
+        let mut order: Vec<usize> = records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| {
+                query.is_empty()
+                    || record.name.to_lowercase().contains(&query)
+                    || record
+                        .tags
+                        .iter()
+                        .any(|tag| tag.to_lowercase().contains(&query))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        order.sort_by_cached_key(|&index| {
+            let record = &records[index];
+            (!record.is_directory(), record.name.to_lowercase())
+        });
+        let folders: Vec<usize> = order
+            .iter()
+            .copied()
+            .filter(|&index| {
+                let record = &records[index];
+                record.is_directory() || record.is_link()
+            })
+            .collect();
+        let files: Vec<usize> = order
+            .iter()
+            .copied()
+            .filter(|&index| {
+                let record = &records[index];
+                !record.is_directory() && !record.is_link()
+            })
+            .collect();
+        let order = Arc::new(order);
+        let folders = Arc::new(folders);
+        let files = Arc::new(files);
+        self.inventory_list_view = Some(InventoryListView {
+            search: self.inventory_search.clone(),
+            revision,
+            order: order.clone(),
+            folders: folders.clone(),
+            files: files.clone(),
+        });
+        (order, folders, files)
+    }
+
+    fn inventory_spill_namespace(&self) -> String {
+        format!("account:{}", self.me_id)
+    }
+
+    fn inventory_scope_key(&self) -> String {
+        let scope = format!(
+            "{}\0{}\0{}\0{}\0{}\0{}",
+            self.inventory_owner,
+            self.inventory_root_path,
+            self.inventory_path,
+            self.inventory_search,
+            self.inventory_view.code(),
+            self.inventory_read_only
+        );
+        session_hash(&scope, "inventory-page")
+    }
+
+    fn spill_real_inventory(&self) {
+        if self.demo || self.inventory_records.is_empty() {
+            return;
         }
-        self.inventory_view_records.clone()
+        let snapshot = InventorySpillRef {
+            schema: INVENTORY_SPILL_SCHEMA,
+            generation: self.data_generation,
+            owner: &self.inventory_owner,
+            owner_name: &self.inventory_owner_name,
+            root_path: &self.inventory_root_path,
+            root_label: &self.inventory_root_label,
+            read_only: self.inventory_read_only,
+            path: &self.inventory_path,
+            trail: &self.inventory_trail,
+            view: self.inventory_view,
+            search: &self.inventory_search,
+            records: self.inventory_records.as_slice(),
+        };
+        let Ok(bytes) = serde_json::to_vec(&snapshot) else {
+            return;
+        };
+        if bytes.len() > INVENTORY_SPILL_MAX_BYTES {
+            return;
+        }
+        self.session_cache.write_temp(
+            &self.inventory_spill_namespace(),
+            &self.inventory_scope_key(),
+            &bytes,
+        );
+    }
+
+    fn start_inventory_restore(&mut self) -> bool {
+        if self.demo {
+            return false;
+        }
+        let namespace = self.inventory_spill_namespace();
+        let scope_key = self.inventory_scope_key();
+        if !self.session_cache.has_temp(&namespace, &scope_key) {
+            return false;
+        }
+        self.inventory_seq = self.inventory_seq.wrapping_add(1);
+        let seq = self.inventory_seq;
+        self.inventory_loading = true;
+        self.inventory_error = None;
+        let generation = self.data_generation;
+        let cache = self.session_cache.clone();
+        let tx = self.ui_tx.clone();
+        let event_scope = scope_key.clone();
+        self.runtime.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || -> Result<RestoredPage, String> {
+                let Some(bytes) = cache.read_temp(&namespace, &scope_key) else {
+                    return Err("missing".into());
+                };
+                cache.remove_temp(&namespace, &scope_key);
+                let snapshot: InventorySpill =
+                    serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+                if snapshot.schema != INVENTORY_SPILL_SCHEMA {
+                    return Err("schema mismatch".into());
+                }
+                Ok(RestoredPage::Inventory(snapshot))
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
+            let _ = tx
+                .send(UiEvent::PageRestored {
+                    generation,
+                    seq,
+                    page: Page::Inventory,
+                    scope_key: event_scope,
+                    result,
+                })
+                .await;
+        });
+        true
+    }
+
+    fn ensure_inventory_loaded(&mut self) {
+        if self.demo {
+            self.restore_demo_inventory();
+            return;
+        }
+        if self.inventory_records.is_empty()
+            && !self.inventory_loading
+            && !self.start_inventory_restore()
+        {
+            self.load_inventory();
+        }
+    }
+
+    fn on_inventory_restored(
+        &mut self,
+        generation: u64,
+        seq: u64,
+        scope_key: String,
+        result: Result<RestoredPage, String>,
+    ) {
+        if generation != self.data_generation || seq != self.inventory_seq {
+            return;
+        }
+        if self.window_hidden || self.page != Page::Inventory {
+            self.inventory_loading = false;
+            return;
+        }
+        let snapshot = match result {
+            Ok(RestoredPage::Inventory(snapshot)) => snapshot,
+            Ok(RestoredPage::Discover(_)) | Err(_) => {
+                self.inventory_loading = false;
+                self.load_inventory();
+                return;
+            }
+        };
+        let valid = snapshot.schema == INVENTORY_SPILL_SCHEMA
+            && snapshot.generation == self.data_generation
+            && snapshot.owner == self.inventory_owner
+            && snapshot.root_path == self.inventory_root_path
+            && snapshot.path == self.inventory_path
+            && snapshot.search == self.inventory_search
+            && snapshot.view == self.inventory_view
+            && scope_key == self.inventory_scope_key();
+        if !valid {
+            self.inventory_loading = false;
+            self.load_inventory();
+            return;
+        }
+        self.inventory_owner_name = snapshot.owner_name;
+        self.inventory_root_label = snapshot.root_label;
+        self.inventory_read_only = snapshot.read_only;
+        self.inventory_trail = snapshot.trail;
+        self.inventory_records = Arc::new(snapshot.records);
+        self.inventory_selected = None;
+        self.inventory_storage = None;
+        self.inventory_upload = None;
+        self.inventory_list_view = None;
+        self.inventory_revision = self.inventory_revision.wrapping_add(1);
+        self.inventory_loading = false;
+        // Show the restored snapshot first, then refresh it in the background.
+        self.load_inventory();
     }
 
     pub(crate) fn open_personal_inventory(&mut self) {
@@ -5537,7 +5953,8 @@ impl Root {
         self.inventory_trail.clear();
         self.inventory_trail.push(self.inventory_root_location());
         self.inventory_selected = None;
-        self.inventory_records.clear();
+        self.inventory_records = Arc::new(Vec::new());
+        self.inventory_list_view = None;
         self.inventory_revision = self.inventory_revision.wrapping_add(1);
         self.inventory_upload = None;
         self.load_inventory();
@@ -5599,7 +6016,8 @@ impl Root {
         self.inventory_path = path;
         self.sync_inventory_trail();
         self.inventory_selected = None;
-        self.inventory_records.clear();
+        self.inventory_records = Arc::new(Vec::new());
+        self.inventory_list_view = None;
         self.inventory_revision = self.inventory_revision.wrapping_add(1);
         self.inventory_loading = true;
         self.inventory_error = None;
@@ -5686,7 +6104,8 @@ impl Root {
         self.inventory_root_label = location.root_label;
         self.inventory_read_only = location.read_only;
         self.inventory_path = location.path;
-        self.inventory_records.clear();
+        self.inventory_records = Arc::new(Vec::new());
+        self.inventory_list_view = None;
         self.inventory_revision = self.inventory_revision.wrapping_add(1);
         self.inventory_selected = None;
         self.inventory_upload = None;
@@ -5775,7 +6194,7 @@ impl Root {
         if self.demo {
             match crate::inventory::new_directory(&self.me_id, &path, &name) {
                 Ok(record) => {
-                    self.inventory_records.push(record);
+                    Arc::make_mut(&mut self.inventory_records).push(record);
                     self.inventory_revision = self.inventory_revision.wrapping_add(1);
                     self.dialog = Dialog::None;
                     self.notify_info(self.l10n.text("inventory-folder-created"));
@@ -5821,7 +6240,7 @@ impl Root {
         }
         self.dialog = Dialog::None;
         if self.demo {
-            self.inventory_records.retain(|record| record.id != id);
+            Arc::make_mut(&mut self.inventory_records).retain(|record| record.id != id);
             self.inventory_revision = self.inventory_revision.wrapping_add(1);
             if self.inventory_selected.as_deref() == Some(id.as_str()) {
                 self.inventory_selected = None;
@@ -5986,6 +6405,9 @@ impl Root {
     }
 
     pub(crate) fn clear_discover_caches(&mut self) {
+        if !self.demo && !self.discover_items.is_empty() {
+            self.spill_discover();
+        }
         self.discover_items = Arc::new(Vec::new());
         self.discover_selected = None;
         self.discover_loading = false;
@@ -5993,14 +6415,159 @@ impl Root {
         self.discover_seq = self.discover_seq.wrapping_add(1);
     }
 
-    pub(crate) fn clear_inventory_caches(&mut self) {
-        if self.demo && !self.inventory_records.is_empty() {
-            self.spill_demo_inventory();
+    fn discover_scope_key(&self) -> String {
+        let source = match self.discover_source {
+            DiscoverSource::All => "all",
+            DiscoverSource::UniPocket => "unipocket",
+            DiscoverSource::ResDex => "resdex",
+        };
+        let category = match self.discover_category {
+            DiscoverCategory::All => "all",
+            DiscoverCategory::Avatars => "avatars",
+            DiscoverCategory::Models => "models",
+            DiscoverCategory::Worlds => "worlds",
+            DiscoverCategory::Audio => "audio",
+            DiscoverCategory::Visuals => "visuals",
+            DiscoverCategory::Other => "other",
+        };
+        let scope = format!(
+            "{}\0{}\0{}\0{}",
+            self.discover_query,
+            source,
+            category,
+            self.l10n.language().code()
+        );
+        session_hash(&scope, "discover-page")
+    }
+
+    fn spill_discover(&self) {
+        if self.demo || self.discover_items.is_empty() {
+            return;
         }
-        self.inventory_records = Vec::new();
-        self.inventory_view_records = Arc::new(Vec::new());
-        self.inventory_view_key = None;
-        self.inventory_layout_cache = None;
+        let snapshot = crate::discover::DiscoverSpill {
+            schema: DISCOVER_SPILL_SCHEMA,
+            generation: self.data_generation,
+            query: self.discover_query.clone(),
+            source: self.discover_source,
+            category: self.discover_category,
+            language: self.l10n.language().code().to_string(),
+            items: self.discover_items.as_ref().clone(),
+        };
+        let Ok(bytes) = serde_json::to_vec(&snapshot) else {
+            return;
+        };
+        if bytes.len() > DISCOVER_SPILL_MAX_BYTES {
+            return;
+        }
+        self.session_cache.write_temp(
+            &format!("account:{}", self.me_id),
+            &self.discover_scope_key(),
+            &bytes,
+        );
+    }
+
+    fn start_discover_restore(&mut self) -> bool {
+        if self.demo {
+            return false;
+        }
+        let namespace = format!("account:{}", self.me_id);
+        let scope_key = self.discover_scope_key();
+        if !self.session_cache.has_temp(&namespace, &scope_key) {
+            return false;
+        }
+        self.discover_seq = self.discover_seq.wrapping_add(1);
+        let seq = self.discover_seq;
+        self.discover_loading = true;
+        self.discover_error = None;
+        let generation = self.data_generation;
+        let cache = self.session_cache.clone();
+        let tx = self.ui_tx.clone();
+        let event_scope = scope_key.clone();
+        self.runtime.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || -> Result<RestoredPage, String> {
+                let Some(bytes) = cache.read_temp(&namespace, &scope_key) else {
+                    return Err("missing".into());
+                };
+                cache.remove_temp(&namespace, &scope_key);
+                let snapshot: crate::discover::DiscoverSpill =
+                    serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+                if snapshot.schema != DISCOVER_SPILL_SCHEMA {
+                    return Err("schema mismatch".into());
+                }
+                Ok(RestoredPage::Discover(snapshot))
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
+            let _ = tx
+                .send(UiEvent::PageRestored {
+                    generation,
+                    seq,
+                    page: Page::Discover,
+                    scope_key: event_scope,
+                    result,
+                })
+                .await;
+        });
+        true
+    }
+
+    fn on_discover_restored(
+        &mut self,
+        generation: u64,
+        seq: u64,
+        scope_key: String,
+        result: Result<RestoredPage, String>,
+    ) {
+        if generation != self.data_generation || seq != self.discover_seq {
+            return;
+        }
+        if self.window_hidden || self.page != Page::Discover {
+            self.discover_loading = false;
+            return;
+        }
+        let snapshot = match result {
+            Ok(RestoredPage::Discover(snapshot)) => snapshot,
+            Ok(RestoredPage::Inventory(_)) | Err(_) => {
+                self.discover_loading = false;
+                self.reload_discover();
+                return;
+            }
+        };
+        let valid = snapshot.schema == DISCOVER_SPILL_SCHEMA
+            && snapshot.generation == self.data_generation
+            && snapshot.query == self.discover_query
+            && snapshot.source == self.discover_source
+            && snapshot.category == self.discover_category
+            && snapshot.language == self.l10n.language().code()
+            && scope_key == self.discover_scope_key();
+        if !valid {
+            self.discover_loading = false;
+            self.reload_discover();
+            return;
+        }
+        self.discover_items = Arc::new(snapshot.items);
+        self.discover_error = None;
+        self.discover_loading = false;
+        if self.discover_selected.as_ref().is_some_and(|selected| {
+            !self
+                .discover_items
+                .iter()
+                .any(|item| item.matches_key(selected))
+        }) {
+            self.discover_selected = None;
+        }
+    }
+
+    pub(crate) fn clear_inventory_caches(&mut self) {
+        if self.demo {
+            if !self.inventory_records.is_empty() {
+                self.spill_demo_inventory();
+            }
+        } else {
+            self.spill_real_inventory();
+        }
+        self.inventory_records = Arc::new(Vec::new());
+        self.inventory_list_view = None;
         self.inventory_storage = None;
         self.inventory_selected = None;
         self.inventory_loading = false;
@@ -6010,7 +6577,10 @@ impl Root {
     }
 
     fn spill_demo_inventory(&self) {
-        let Ok(bytes) = serde_json::to_vec(&self.inventory_records) else {
+        if !self.demo {
+            return;
+        }
+        let Ok(bytes) = serde_json::to_vec(self.inventory_records.as_slice()) else {
             return;
         };
         self.session_cache
@@ -6030,26 +6600,42 @@ impl Root {
         let Ok(records) = serde_json::from_slice::<Vec<Record>>(&bytes) else {
             return;
         };
-        self.inventory_records = records;
+        self.inventory_records = Arc::new(records);
         self.inventory_revision = self.inventory_revision.wrapping_add(1);
     }
 
     pub(crate) fn clear_activity_caches(&mut self) {
         self.events = Vec::new();
         self.activity_view_cache = None;
-        self.community_events = Arc::new(Vec::new());
-        self.community_events_cache = None;
-        self.community_events_loading = false;
-        self.community_events_error = None;
-        self.community_events_seq = self.community_events_seq.wrapping_add(1);
+        self.clear_community_events();
         self.activity_dirty = false;
         self.events_dirty = false;
         self.activity_revision = self.activity_revision.wrapping_add(1);
     }
 
+    pub(crate) fn clear_community_events(&mut self) {
+        self.community_events_cache = None;
+        self.community_events_request = None;
+        self.community_events_loading = false;
+        self.community_events_error = None;
+        self.community_events_seq = self.community_events_seq.wrapping_add(1);
+    }
+
     pub(crate) fn clear_mods_caches(&mut self) {
         self.mods.stop_watching();
         self.mods.invalidate_pending();
+        self.refresh_mods_prereq_summary();
+        let uninstall_open = matches!(
+            &self.dialog,
+            Dialog::UninstallMod { mod_id }
+                if self
+                    .mods_uninstall_target
+                    .as_ref()
+                    .is_some_and(|target| target.id == *mod_id)
+        );
+        if !uninstall_open {
+            self.mods_uninstall_target = None;
+        }
         self.mods_map = resonite_mod::ModIndex::new();
         self.mods_view_cache = None;
         self.mods_detail_cache = None;
@@ -6069,6 +6655,7 @@ impl Root {
     }
 
     pub(crate) fn clear_status_caches(&mut self) {
+        clear_status_view_cache();
         self.status_data = None;
         self.status_loading = false;
         self.status_error = None;
@@ -6109,8 +6696,8 @@ impl Root {
         self.events_dirty = true;
         self.activity_revision = self.activity_revision.wrapping_add(1);
         self.activity_view_cache = None;
-        self.community_events = Arc::new(Vec::new());
         self.community_events_cache = None;
+        self.community_events_request = None;
         self.community_events_loading = false;
         self.community_events_error = None;
         self.status_data = None;
@@ -6183,23 +6770,22 @@ impl Root {
                 }
             }
             Page::Inventory => {
-                if self.inventory_records.is_empty() {
-                    if self.demo {
-                        self.restore_demo_inventory();
-                    } else {
-                        self.load_inventory();
-                    }
+                if self.inventory_records.is_empty() && !self.inventory_loading {
+                    self.ensure_inventory_loaded();
                 }
             }
             Page::Discover => {
-                if self.discover_items.is_empty() && !self.discover_loading {
+                if self.discover_items.is_empty()
+                    && !self.discover_loading
+                    && !self.start_discover_restore()
+                {
                     self.reload_discover();
                 }
             }
             Page::Activity => {
                 self.refresh_events();
                 if self.activity_tab == ActivityTab::Events
-                    && self.community_events.is_empty()
+                    && self.community_events_cache.is_none()
                     && !self.community_events_loading
                 {
                     self.load_community_events();
@@ -6954,6 +7540,7 @@ impl Root {
                 });
                 self.events.insert(position, row);
                 self.events.truncate(200);
+                self.activity_view_cache = None;
                 self.activity_dirty = true;
             } else {
                 self.events_dirty = true;
@@ -6964,17 +7551,23 @@ impl Root {
     pub(crate) fn set_activity_tab(&mut self, tab: ActivityTab) {
         let changed = self.activity_tab != tab;
         if changed {
-            self.community_events = Arc::new(Vec::new());
-            self.community_events_cache = None;
-            self.community_events_loading = false;
-            self.community_events_error = None;
-            self.community_events_seq = self.community_events_seq.wrapping_add(1);
+            // Switching tabs drops the previous tab's rows and caches; each
+            // tab reloads lazily from SQLite or the events feed.
+            self.events = Vec::new();
+            self.activity_view_cache = None;
+            self.activity_dirty = false;
+            self.events_dirty = true;
+            self.clear_community_events();
         }
         self.activity_tab = tab;
         self.prefs.activity_tab = Some(tab.code().to_string());
         self.prefs.save();
-        if tab == ActivityTab::Events && self.community_events.is_empty() {
-            self.load_community_events();
+        if !self.window_hidden && self.page == Page::Activity {
+            if tab == ActivityTab::Feed {
+                self.refresh_events();
+            } else if self.community_events_cache.is_none() && !self.community_events_loading {
+                self.load_community_events();
+            }
         }
     }
 
@@ -6984,8 +7577,20 @@ impl Root {
         }
         self.community_events_seq = self.community_events_seq.wrapping_add(1);
         let seq = self.community_events_seq;
+        let language = self.l10n.language();
+        let offset_seconds = format::local_offset_seconds();
+        self.community_events_request = Some((language, offset_seconds));
         if self.demo {
-            self.community_events = Arc::new(crate::demo::community_events());
+            let cards = crate::views::activity::build_event_cards(
+                &crate::demo::community_events(),
+                language,
+                offset_seconds,
+            );
+            self.community_events_cache = Some(crate::views::activity::CommunityEventsCache {
+                language,
+                offset_seconds,
+                cards: Arc::new(cards),
+            });
             self.community_events_loading = false;
             self.community_events_error = None;
             return;
@@ -6996,10 +7601,20 @@ impl Root {
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let result = crate::events::fetch().await;
+            let result = match result {
+                Ok(events) => tokio::task::spawn_blocking(move || {
+                    crate::views::activity::build_event_cards(&events, language, offset_seconds)
+                })
+                .await
+                .map_err(|error| error.to_string()),
+                Err(error) => Err(error),
+            };
             let _ = tx
                 .send(UiEvent::Events {
                     seq,
                     generation,
+                    language,
+                    offset_seconds,
                     result,
                 })
                 .await;
@@ -7155,13 +7770,16 @@ impl Root {
         self.prefs.save();
         if page == Page::Activity {
             self.refresh_events();
-            if self.activity_tab == ActivityTab::Events && self.community_events.is_empty() {
+            if self.activity_tab == ActivityTab::Events
+                && self.community_events_cache.is_none()
+                && !self.community_events_loading
+            {
                 self.load_community_events();
             }
         }
         if page == Page::Inventory {
-            if self.demo {
-                self.restore_demo_inventory();
+            if self.inventory_records.is_empty() && !self.inventory_loading {
+                self.ensure_inventory_loaded();
             } else {
                 self.load_inventory();
             }
@@ -7176,7 +7794,11 @@ impl Root {
                 self.reload_worlds();
             }
         }
-        if page == Page::Discover && self.discover_items.is_empty() && !self.discover_loading {
+        if page == Page::Discover
+            && self.discover_items.is_empty()
+            && !self.discover_loading
+            && !self.start_discover_restore()
+        {
             self.reload_discover();
         }
         if page == Page::Status && self.status_data.is_none() && !self.status_loading {
@@ -7317,6 +7939,7 @@ impl Root {
         self.discover_error = None;
         Arc::make_mut(&mut self.discover_items).clear();
 
+        self.discover_seq = self.discover_seq.wrapping_add(1);
         if self.demo {
             let mut items = crate::discover::demo_items(self.l10n.language());
             items.retain(|item| match self.discover_source {
@@ -7332,7 +7955,6 @@ impl Root {
             return;
         }
 
-        self.discover_seq += 1;
         let seq = self.discover_seq;
         let generation = self.data_generation;
         let source = self.discover_source;
@@ -7429,16 +8051,16 @@ impl Root {
     }
 
     fn rebuild_theme_choices(&mut self) {
-        let choices = theme::available_theme_choices();
-        self.theme_options = choices
-            .iter()
-            .map(|choice| (choice.id.clone(), choice.name.clone()))
+        // Fallback only needs built-ins immediately; custom themes are picked
+        // up again the next time the Appearance tab rescans.
+        self.theme_options = theme::builtin_theme_choices()
+            .into_iter()
+            .map(|choice| (choice.id, choice.name))
             .collect();
-        self.theme_choices = choices;
+        self.theme_choices_loaded = false;
     }
 
-    pub(crate) fn refresh_theme_choices(&mut self) {
-        let choices = theme::available_theme_choices();
+    fn apply_theme_choices(&mut self, choices: Vec<theme::ThemeChoice>) {
         let active = theme::active_theme_id();
         let requested = self.prefs.theme_id().to_string();
         let active_missing = !choices.iter().any(|choice| choice.id == active);
@@ -7457,11 +8079,16 @@ impl Root {
             theme::set_theme(&active);
         }
         self.theme_options = choices
-            .iter()
-            .map(|choice| (choice.id.clone(), choice.name.clone()))
+            .into_iter()
+            .map(|choice| (choice.id, choice.name))
             .collect();
-        self.theme_choices = choices;
+        self.theme_choices_loaded = true;
         self.applied_theme_key = None;
+    }
+
+    pub(crate) fn refresh_theme_choices(&mut self) {
+        let choices = theme::available_theme_choices();
+        self.apply_theme_choices(choices);
     }
 
     pub(crate) fn set_window_opacity(&mut self, opacity: f32) {
@@ -7699,6 +8326,7 @@ impl Root {
         let language = choice.unwrap_or_else(Language::detect);
         self.l10n = Localizer::new(language);
         self.page_labels = None;
+        clear_status_view_cache();
         crate::tray::set_labels(
             self.tray.as_ref(),
             &self.l10n.text("tray-show"),
@@ -7707,6 +8335,14 @@ impl Root {
         self.refresh_threads();
         if self.page == Page::Discover {
             self.reload_discover();
+        }
+        if self.page == Page::Activity && self.activity_tab == ActivityTab::Events {
+            if self.community_events_cache.is_some() || self.community_events_request.is_some() {
+                self.clear_community_events();
+                if !self.window_hidden {
+                    self.load_community_events();
+                }
+            }
         }
     }
 
@@ -7860,6 +8496,7 @@ impl Root {
         self.thread_view_key = None;
         self.thread_view_rows = Arc::new(Vec::new());
         self.events = Vec::new();
+        self.activity_view_cache = None;
         self.events_dirty = false;
         self.activity_dirty = false;
         self.activity_revision = self.activity_revision.wrapping_add(1);
@@ -8539,16 +9176,13 @@ mod demo_isolation_tests {
         root.load_community_events();
         assert!(!root.community_events_loading);
         assert!(root.community_events_error.is_none());
-        assert!((3..=4).contains(&root.community_events.len()));
+        let cards = &root.community_events_cache.as_ref().unwrap().cards;
+        assert!((3..=4).contains(&cards.len()));
+        assert!(cards.iter().all(|card| card.id.starts_with("demo-event-")));
         assert!(
-            root.community_events
+            cards
                 .iter()
-                .all(|event| event.id.starts_with("demo-event-"))
-        );
-        assert!(
-            root.community_events
-                .iter()
-                .all(|event| event.web_url().is_none() && event.image_url().is_none())
+                .all(|card| card.web_url.is_none() && card.image_url.is_none())
         );
     }
 
@@ -9056,9 +9690,9 @@ mod cpui_harness_tests {
         let (mut harness, _rt) =
             variant_harness(Setup::new().size(1280.0, 900.0), Page::Inventory, None);
         let inv_url = "https://example.invalid/inventory.png".to_string();
-        harness.app.inventory_records = vec![object_record("R-inv", &inv_url)];
+        harness.app.inventory_records = Arc::new(vec![object_record("R-inv", &inv_url)]);
         harness.app.inventory_selected = None;
-        harness.app.inventory_view_key = None;
+        harness.app.inventory_list_view = None;
         harness.app.inventory_revision = harness.app.inventory_revision.wrapping_add(1);
         clear_assets(&mut harness.app);
         harness.frame();
@@ -9144,8 +9778,16 @@ mod cpui_harness_tests {
         .expect("event");
         harness.app.page = Page::Activity;
         harness.app.activity_tab = ActivityTab::Events;
-        harness.app.community_events = Arc::new(vec![event]);
-        harness.app.community_events_cache = None;
+        let cards = crate::views::activity::build_event_cards(
+            &[event],
+            harness.app.l10n.language(),
+            format::local_offset_seconds(),
+        );
+        harness.app.community_events_cache = Some(crate::views::activity::CommunityEventsCache {
+            language: harness.app.l10n.language(),
+            offset_seconds: format::local_offset_seconds(),
+            cards: Arc::new(cards),
+        });
         clear_assets(&mut harness.app);
         harness.frame();
         assert!(
@@ -9495,7 +10137,16 @@ mod view_scope_tests {
             "endTime": "2026-01-02T17:00:00Z"
         }))
         .expect("event");
-        root.community_events = Arc::new(vec![event]);
+        let cards = crate::views::activity::build_event_cards(
+            &[event],
+            root.l10n.language(),
+            format::local_offset_seconds(),
+        );
+        root.community_events_cache = Some(crate::views::activity::CommunityEventsCache {
+            language: root.l10n.language(),
+            offset_seconds: format::local_offset_seconds(),
+            cards: Arc::new(cards),
+        });
         let first = root.community_event_cards();
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].title, "Party");
@@ -10371,11 +11022,11 @@ mod optimization_tests {
             language: Language::En,
             revision: 0,
             offset_seconds: 0,
-            rows: Arc::new(Vec::new()),
+            indices: Arc::new(Vec::new()),
+            localized: Arc::new(Vec::new()),
             feed: Arc::new(Vec::new()),
         });
         root.community_events_cache = Some(crate::views::activity::CommunityEventsCache {
-            source: Arc::new(Vec::new()),
             language: Language::En,
             offset_seconds: 0,
             cards: Arc::new(Vec::new()),
@@ -11805,6 +12456,14 @@ mod lifecycle_tests {
         .expect("event")
     }
 
+    fn community_card(id: &str, image: Option<&str>) -> crate::views::activity::CommunityEventCard {
+        let event = community_event(id, image);
+        crate::views::activity::build_event_cards(&[event], Language::En, 0)
+            .into_iter()
+            .next()
+            .expect("card")
+    }
+
     fn server_status_with_incident(id: u64) -> net::ServerStatusData {
         let mut feed = StatusFeed::default();
         feed.page = StatusPage {
@@ -11988,9 +12647,14 @@ mod lifecycle_tests {
         root.inventory_path = "Inventory\\Keep".into();
         root.inventory_search = "keep-inv".into();
         root.inventory_owner = me.clone();
-        root.inventory_records = vec![record("R-inv", None)];
-        root.inventory_view_key = Some(("q".into(), 1));
-        root.inventory_view_records = Arc::new(vec![record("R-inv", None)]);
+        root.inventory_records = Arc::new(vec![record("R-inv", None)]);
+        root.inventory_list_view = Some(InventoryListView {
+            search: "q".into(),
+            revision: 1,
+            order: Arc::new(vec![0]),
+            folders: Arc::new(Vec::new()),
+            files: Arc::new(vec![0]),
+        });
         root.inventory_storage = Some(StorageQuota {
             used_bytes: 1,
             quota_bytes: 2,
@@ -12003,9 +12667,7 @@ mod lifecycle_tests {
         let inventory_rev = root.inventory_revision;
         root.set_page(Page::Activity);
         assert!(root.inventory_records.is_empty());
-        assert!(root.inventory_view_records.is_empty());
-        assert!(root.inventory_view_key.is_none());
-        assert!(root.inventory_layout_cache.is_none());
+        assert!(root.inventory_list_view.is_none());
         assert!(root.inventory_storage.is_none());
         assert!(root.inventory_selected.is_none());
         assert!(!root.inventory_loading);
@@ -12043,12 +12705,11 @@ mod lifecycle_tests {
             language: Language::En,
             revision: 0,
             offset_seconds: 0,
-            rows: Arc::new(Vec::new()),
+            indices: Arc::new(Vec::new()),
+            localized: Arc::new(Vec::new()),
             feed: Arc::new(Vec::new()),
         });
-        root.community_events = Arc::new(vec![community_event("E-1", None)]);
         root.community_events_cache = Some(crate::views::activity::CommunityEventsCache {
-            source: Arc::new(Vec::new()),
             language: Language::En,
             offset_seconds: 0,
             cards: Arc::new(Vec::new()),
@@ -12059,7 +12720,6 @@ mod lifecycle_tests {
         root.set_page(Page::Settings);
         assert!(root.events.is_empty());
         assert!(root.activity_view_cache.is_none());
-        assert!(root.community_events.is_empty());
         assert!(root.community_events_cache.is_none());
         assert!(!root.community_events_loading);
         assert!(root.community_events_error.is_none());
@@ -12234,7 +12894,7 @@ mod lifecycle_tests {
         assert!(root.events.is_empty());
         assert!(root.events_dirty);
         assert!(!root.activity_dirty);
-        assert!(root.community_events.is_empty());
+        assert!(root.community_events_cache.is_none());
         assert!(root.status_data.is_none());
         assert!(root.mods_map.is_empty());
         assert!(root.mods_operations.contains_key("op"));
@@ -12576,12 +13236,15 @@ mod lifecycle_tests {
         root.community_events_seq = 50;
         root.community_events_loading = true;
         root.window_hidden = true;
+        let offset = format::local_offset_seconds();
         root.on_ui_event(UiEvent::Events {
             seq: 50,
             generation: generation,
-            result: Ok(vec![community_event("E-hidden", None)]),
+            language: Language::En,
+            offset_seconds: offset,
+            result: Ok(vec![community_card("E-hidden", None)]),
         });
-        assert!(root.community_events.is_empty());
+        assert!(root.community_events_cache.is_none());
         assert!(!root.community_events_loading);
         root.window_hidden = false;
         root.community_events_seq = 51;
@@ -12589,29 +13252,36 @@ mod lifecycle_tests {
         root.on_ui_event(UiEvent::Events {
             seq: 51,
             generation: generation.wrapping_sub(1),
-            result: Ok(vec![community_event("E-stale-generation", None)]),
+            language: Language::En,
+            offset_seconds: offset,
+            result: Ok(vec![community_card("E-stale-generation", None)]),
         });
         assert!(root.community_events_loading);
-        assert!(root.community_events.is_empty());
+        assert!(root.community_events_cache.is_none());
         root.on_ui_event(UiEvent::Events {
             seq: 51,
             generation: generation,
-            result: Ok(vec![community_event("E-ok", None)]),
+            language: Language::En,
+            offset_seconds: offset,
+            result: Ok(vec![community_card("E-ok", None)]),
         });
-        assert_eq!(root.community_events.len(), 1);
-        assert_eq!(root.community_events[0].id, "E-ok");
+        let cards = &root.community_events_cache.as_ref().unwrap().cards;
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].id, "E-ok");
         root.activity_tab = ActivityTab::Feed;
         root.community_events_seq = 52;
         root.community_events_loading = true;
         root.on_ui_event(UiEvent::Events {
             seq: 52,
             generation: generation,
-            result: Ok(vec![community_event("E-feed", None)]),
+            language: Language::En,
+            offset_seconds: offset,
+            result: Ok(vec![community_card("E-feed", None)]),
         });
         assert!(
-            root.community_events
-                .iter()
-                .all(|event| event.id != "E-feed")
+            root.community_events_cache
+                .as_ref()
+                .is_none_or(|cache| cache.cards.iter().all(|card| card.id != "E-feed"))
         );
         assert!(!root.community_events_loading);
 
@@ -12667,7 +13337,7 @@ mod lifecycle_tests {
         root.people.reserve(16);
         root.contacts.reserve(16);
         root.events.reserve(16);
-        root.inventory_records = Vec::with_capacity(32);
+        root.inventory_records = Arc::new(Vec::with_capacity(32));
         root.worlds = Arc::new(Vec::with_capacity(16));
         root.thread_messages = Arc::new(ThreadMessages {
             messages: Vec::with_capacity(16),
@@ -12724,12 +13394,10 @@ mod lifecycle_tests {
         assert_eq!(root.people.capacity(), 0);
         assert_eq!(root.contacts.capacity(), 0);
         assert_eq!(root.inventory_records.capacity(), 0);
-        assert_eq!(root.inventory_view_records.capacity(), 0);
         assert_eq!(root.thread_messages.messages.capacity(), 0);
         assert_eq!(root.thread_view_rows.capacity(), 0);
         assert_eq!(root.worlds.capacity(), 0);
         assert_eq!(root.discover_items.capacity(), 0);
-        assert_eq!(root.community_events.capacity(), 0);
         assert_eq!(root.profile_worlds.capacity(), 0);
         assert_eq!(root.sessions_list.capacity(), 0);
         assert_eq!(root.fetched_threads.capacity(), 0);
@@ -13130,3 +13798,6 @@ mod lifecycle_tests {
         assert!(!root.has_asset_image(&url, AssetVariant::Contain));
     }
 }
+
+#[cfg(test)]
+mod ram_secondary_tests;

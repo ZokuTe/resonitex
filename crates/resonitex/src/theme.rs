@@ -1302,14 +1302,20 @@ fn custom_theme_choices(themes_dir: &Path, config_dir: &Path) -> Vec<ThemeChoice
     custom
 }
 
-fn available_theme_choices_in(themes_dir: &Path, config_dir: &Path) -> Vec<ThemeChoice> {
-    let mut choices: Vec<ThemeChoice> = BUILTINS
+/// Built-in themes only. This never touches the filesystem, so it is safe to
+/// use while constructing the app before the settings page is opened.
+pub fn builtin_theme_choices() -> Vec<ThemeChoice> {
+    BUILTINS
         .iter()
         .map(|theme| ThemeChoice {
             id: theme.id.to_string(),
             name: theme.name.to_string(),
         })
-        .collect();
+        .collect()
+}
+
+pub(crate) fn available_theme_choices_in(themes_dir: &Path, config_dir: &Path) -> Vec<ThemeChoice> {
+    let mut choices = builtin_theme_choices();
     choices.extend(custom_theme_choices(themes_dir, config_dir));
     choices
 }

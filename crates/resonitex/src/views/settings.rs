@@ -307,6 +307,9 @@ impl Root {
     }
 
     fn settings_appearance(&mut self, ui: &mut Ui<'_>) {
+        if !self.theme_choices_loaded {
+            self.refresh_theme_choices();
+        }
         let card = ui.theme();
         ui.column()
             .w_fill()

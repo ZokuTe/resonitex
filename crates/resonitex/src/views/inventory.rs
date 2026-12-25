@@ -12,13 +12,6 @@ use crate::ui::widgets::{
     card_media_state, card_shell, icon_button, pane_frame_style, pane_style, section_label,
 };
 
-pub(crate) struct InventoryLayoutCache {
-    pub search: String,
-    pub revision: u64,
-    pub folders: Arc<Vec<usize>>,
-    pub files: Arc<Vec<usize>>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GridRow {
     FolderHeader,
@@ -91,37 +84,6 @@ pub(crate) fn record_size(record: &Record, l10n: &Localizer) -> String {
 }
 
 impl Root {
-    fn inventory_layout(&mut self, records: &[Record]) -> (Arc<Vec<usize>>, Arc<Vec<usize>>) {
-        let revision = self.inventory_revision;
-        if let Some(cache) = &self.inventory_layout_cache
-            && cache.revision == revision
-            && cache.search == self.inventory_search
-        {
-            return (cache.folders.clone(), cache.files.clone());
-        }
-        let folders: Vec<usize> = records
-            .iter()
-            .enumerate()
-            .filter(|(_, record)| record.is_directory() || record.is_link())
-            .map(|(index, _)| index)
-            .collect();
-        let files: Vec<usize> = records
-            .iter()
-            .enumerate()
-            .filter(|(_, record)| !record.is_directory() && !record.is_link())
-            .map(|(index, _)| index)
-            .collect();
-        let folders = Arc::new(folders);
-        let files = Arc::new(files);
-        self.inventory_layout_cache = Some(InventoryLayoutCache {
-            search: self.inventory_search.clone(),
-            revision,
-            folders: folders.clone(),
-            files: files.clone(),
-        });
-        (folders, files)
-    }
-
     pub(crate) fn render_inventory(&mut self, ui: &mut Ui<'_>) {
         let compact = ui.available_width() < 1000.0;
         let detail_open = self.inventory_detail_open && !compact;
@@ -136,10 +98,15 @@ impl Root {
             None
         };
         let compact_detail = compact && selected.is_some();
-        let records = if compact_detail {
-            Arc::new(Vec::new())
+        let records = self.inventory_records.clone();
+        let (order, folders, files) = if compact_detail {
+            (
+                Arc::new(Vec::new()),
+                Arc::new(Vec::new()),
+                Arc::new(Vec::new()),
+            )
         } else {
-            self.inventory_view_records()
+            self.inventory_list_view()
         };
         let view = self.inventory_view;
         let loading = self.inventory_loading;
@@ -160,10 +127,10 @@ impl Root {
             }
             ui.container(pane_style(&t).w_fill().min_w(0))
                 .children(|ui| {
-                    self.render_inventory_header(ui, &records);
+                    self.render_inventory_header(ui);
                     self.render_storage_bar(ui);
                     self.render_upload_progress(ui);
-                    if loading && self.inventory_records.is_empty() {
+                    if loading && records.is_empty() {
                         ui.column()
                             .fill()
                             .justify_center()
@@ -180,14 +147,18 @@ impl Root {
                                 self.refresh_inventory();
                             }
                         });
-                    } else if records.is_empty() {
+                    } else if order.is_empty() {
                         ui.empty(self.l10n.text("inventory-empty"))
                             .icon(cpui::IconName::Folder)
                             .description(self.l10n.text("inventory-empty-body"));
                     } else {
                         match view {
-                            InventoryView::Icons => self.render_icons(ui, &records),
-                            InventoryView::Details => self.render_details_list(ui, &records),
+                            InventoryView::Icons => {
+                                self.render_icons(ui, records.as_slice(), &folders, &files)
+                            }
+                            InventoryView::Details => {
+                                self.render_details_list(ui, records.as_slice(), &order)
+                            }
                         }
                     }
                 });
@@ -225,7 +196,7 @@ impl Root {
         }
     }
 
-    fn render_inventory_header(&mut self, ui: &mut Ui<'_>, _records: &[Record]) {
+    fn render_inventory_header(&mut self, ui: &mut Ui<'_>) {
         let trail = self.inventory_trail.clone();
         let read_only = self.inventory_read_only;
         let view = self.inventory_view;
@@ -451,14 +422,17 @@ impl Root {
             });
     }
 
-    fn render_icons(&mut self, ui: &mut Ui<'_>, records: &[Record]) {
+    fn render_icons(
+        &mut self,
+        ui: &mut Ui<'_>,
+        records: &[Record],
+        folders: &[usize],
+        files: &[usize],
+    ) {
         let selected = self.inventory_selected.clone();
         let me = self.me_id.clone();
-        let (folder_indices, file_indices) = self.inventory_layout(records);
         let inner = (ui.available_width() - 28.0).max(180.0);
         let columns = (((inner + 12.0) / (180.0 + 12.0)).floor() as usize).max(1);
-        let folders = folder_indices.as_slice();
-        let files = file_indices.as_slice();
         let rows = grid_row_count(folders, files, columns);
 
         let folders_label = self.l10n.text("inventory-folders");
@@ -683,8 +657,11 @@ impl Root {
         });
     }
 
-    fn render_details_list(&mut self, ui: &mut Ui<'_>, records: &[Record]) {
+    fn render_details_list(&mut self, ui: &mut Ui<'_>, records: &[Record], order: &[usize]) {
         let selected = self.inventory_selected.clone();
+        let selected_index = order
+            .iter()
+            .position(|&index| selected.as_deref() == Some(records[index].id.as_str()));
         ui.scroll().fill().children(|ui| {
             ui.column().fill().p(14).children(|ui| {
                 let name_label = self.l10n.text("inventory-name");
@@ -697,17 +674,15 @@ impl Root {
                     cpui::TableColumn::new(&modified_label),
                     cpui::TableColumn::new(&size_label),
                 ];
-                let mut selected_index = records
-                    .iter()
-                    .position(|record| selected.as_deref() == Some(record.id.as_str()));
+                let mut selected_index = selected_index;
                 let clicked_record = std::cell::RefCell::new(None);
                 let double_record = std::cell::RefCell::new(None);
                 let response = ui
-                    .table(&columns, records.len())
+                    .table(&columns, order.len())
                     .h_fill()
                     .selected(&mut selected_index)
                     .show(|row, index| {
-                        let record = &records[index];
+                        let record = &records[order[index]];
                         let typ = record_type_label(&self.l10n, record.kind());
                         let modified = record
                             .last_modification_time

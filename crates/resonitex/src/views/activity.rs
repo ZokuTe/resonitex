@@ -26,11 +26,26 @@ pub(crate) struct CommunityEventCard {
     pub web_url: Option<String>,
 }
 
+pub(crate) const COMMUNITY_EVENT_DESC_CHARS: usize = 240;
+pub(crate) const COMMUNITY_EVENT_TITLE_CHARS: usize = 160;
+pub(crate) const COMMUNITY_EVENT_TAG_LIMIT: usize = 2;
+
 pub(crate) struct CommunityEventsCache {
-    pub source: std::sync::Arc<Vec<Event>>,
     pub language: Language,
     pub offset_seconds: i32,
     pub cards: std::sync::Arc<Vec<CommunityEventCard>>,
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut output: String = text.chars().take(max.saturating_sub(1)).collect();
+    output.push('…');
+    output
 }
 
 fn fixed_offset(offset_seconds: i32) -> FixedOffset {
@@ -65,6 +80,7 @@ fn event_date_in(
     Some((local.day().to_string(), month))
 }
 
+#[cfg(test)]
 pub(crate) fn group_activity_rows(
     rows: &[(crate::store::EventRow, String)],
     offset_seconds: i32,
@@ -79,6 +95,28 @@ pub(crate) fn group_activity_rows(
             feed.push(ActivityFeedRow::Day(event.at));
         }
         feed.push(ActivityFeedRow::Event(index));
+    }
+    feed
+}
+
+pub(crate) fn group_activity_indices(
+    events: &[crate::store::EventRow],
+    indices: &[usize],
+    offset_seconds: i32,
+) -> Vec<ActivityFeedRow> {
+    let offset = fixed_offset(offset_seconds);
+    let mut feed = Vec::new();
+    let mut last_day = None;
+    for (position, &event_index) in indices.iter().enumerate() {
+        let Some(event) = events.get(event_index) else {
+            continue;
+        };
+        let day = event.at.with_timezone(&offset).date_naive();
+        if last_day != Some(day) {
+            last_day = Some(day);
+            feed.push(ActivityFeedRow::Day(event.at));
+        }
+        feed.push(ActivityFeedRow::Event(position));
     }
     feed
 }
@@ -125,12 +163,19 @@ pub(crate) fn build_event_cards(
             }
             CommunityEventCard {
                 id: event.id.clone(),
-                title: event.name.clone(),
-                description: plain_text(&event.description),
+                title: truncate_chars(&event.name, COMMUNITY_EVENT_TITLE_CHARS),
+                description: truncate_chars(
+                    &plain_text(&event.description),
+                    COMMUNITY_EVENT_DESC_CHARS,
+                ),
                 when,
                 date,
                 meta,
-                tags: event.tags(),
+                tags: event
+                    .tags()
+                    .into_iter()
+                    .take(COMMUNITY_EVENT_TAG_LIMIT)
+                    .collect(),
                 image_url: event.image_url(),
                 web_url: event.web_url(),
             }
@@ -139,34 +184,41 @@ pub(crate) fn build_event_cards(
 }
 
 impl Root {
-    pub(crate) fn community_event_cards(&mut self) -> std::sync::Arc<Vec<CommunityEventCard>> {
-        let offset_seconds = format::local_offset_seconds();
-        let language = self.l10n.language();
-        if let Some(cache) = &self.community_events_cache
-            && std::sync::Arc::ptr_eq(&cache.source, &self.community_events)
-            && cache.language == language
-            && cache.offset_seconds == offset_seconds
+    pub(crate) fn ensure_community_events_locale(&mut self) {
+        if self.window_hidden
+            || self.page != crate::state::Page::Activity
+            || self.activity_tab != ActivityTab::Events
         {
-            return cache.cards.clone();
+            return;
         }
-        let cards = std::sync::Arc::new(build_event_cards(
-            &self.community_events,
-            language,
-            offset_seconds,
-        ));
-        self.community_events_cache = Some(CommunityEventsCache {
-            source: self.community_events.clone(),
-            language,
-            offset_seconds,
-            cards: cards.clone(),
-        });
-        cards
+        let language = self.l10n.language();
+        let offset_seconds = format::local_offset_seconds();
+        let mismatch = self.community_events_cache.as_ref().is_some_and(|cache| {
+            cache.language != language || cache.offset_seconds != offset_seconds
+        }) || self.community_events_request.is_some_and(
+            |(requested_language, requested_offset)| {
+                requested_language != language || requested_offset != offset_seconds
+            },
+        );
+        if mismatch {
+            self.clear_community_events();
+            self.load_community_events();
+        }
     }
 
-    fn activity_feed_rows(
+    pub(crate) fn community_event_cards(&mut self) -> std::sync::Arc<Vec<CommunityEventCard>> {
+        self.ensure_community_events_locale();
+        self.community_events_cache.as_ref().map_or_else(
+            || std::sync::Arc::new(Vec::new()),
+            |cache| cache.cards.clone(),
+        )
+    }
+
+    pub(crate) fn activity_feed_rows(
         &mut self,
     ) -> (
-        std::sync::Arc<Vec<(crate::store::EventRow, String)>>,
+        std::sync::Arc<Vec<usize>>,
+        std::sync::Arc<Vec<String>>,
         std::sync::Arc<Vec<ActivityFeedRow>>,
     ) {
         let filter = self.activity_filter;
@@ -179,17 +231,27 @@ impl Root {
             && cache.revision == revision
             && cache.offset_seconds == offset_seconds
         {
-            return (cache.rows.clone(), cache.feed.clone());
+            return (
+                cache.indices.clone(),
+                cache.localized.clone(),
+                cache.feed.clone(),
+            );
         }
-        let rows: Vec<(crate::store::EventRow, String)> = self
+        let indices: Vec<usize> = self
             .events
             .iter()
-            .filter(|event| match filter {
+            .enumerate()
+            .filter(|(_, event)| match filter {
                 ActivityFilter::All => true,
                 ActivityFilter::Presence => event.kind == "presence",
                 ActivityFilter::Contacts => event.kind == "contact",
             })
-            .map(|event| {
+            .map(|(index, _)| index)
+            .collect();
+        let localized: Vec<String> = indices
+            .iter()
+            .map(|&index| {
+                let event = &self.events[index];
                 let localized = match (event.i18n_key.as_deref(), event.i18n_args.as_deref()) {
                     (Some(key), Some(args)) => {
                         serde_json::from_str::<std::collections::HashMap<String, String>>(args)
@@ -198,23 +260,26 @@ impl Root {
                     }
                     _ => None,
                 };
-                (
-                    event.clone(),
-                    localized.unwrap_or_else(|| event.detail.clone()),
-                )
+                localized.unwrap_or_else(|| event.detail.clone())
             })
             .collect();
-        let rows = std::sync::Arc::new(rows);
-        let feed = std::sync::Arc::new(group_activity_rows(&rows, offset_seconds));
+        let indices = std::sync::Arc::new(indices);
+        let localized = std::sync::Arc::new(localized);
+        let feed = std::sync::Arc::new(group_activity_indices(
+            &self.events,
+            &indices,
+            offset_seconds,
+        ));
         self.activity_view_cache = Some(crate::state::ActivityViewCache {
             filter,
             language,
             revision,
             offset_seconds,
-            rows: rows.clone(),
+            indices: indices.clone(),
+            localized: localized.clone(),
             feed: feed.clone(),
         });
-        (rows, feed)
+        (indices, localized, feed)
     }
 
     pub(crate) fn render_activity(&mut self, ui: &mut Ui<'_>) {
@@ -251,7 +316,7 @@ impl Root {
 
     fn render_activity_feed(&mut self, ui: &mut Ui<'_>) {
         let filter = self.activity_filter;
-        let (events, feed) = self.activity_feed_rows();
+        let (indices, localized, feed) = self.activity_feed_rows();
         let l10n_title = self.l10n.text("activity-title");
         let l10n_sub = self.l10n.text("activity-subtitle");
         ui.column().fill().children(|ui| {
@@ -292,7 +357,7 @@ impl Root {
                     });
             });
             ui.separator();
-            if events.is_empty() {
+            if indices.is_empty() {
                 ui.empty(self.l10n.text("activity-empty-title"))
                     .icon(cpui::IconName::History)
                     .description(self.l10n.text("activity-empty-body"));
@@ -314,21 +379,26 @@ impl Root {
                                                     section_label(ui, &label);
                                                 });
                                         }
-                                        ActivityFeedRow::Event(index) => {
-                                            let (event, detail) = &events[*index];
-                                            let icon_name = if event.kind == "contact" {
-                                                "users"
-                                            } else {
-                                                "world"
+                                        ActivityFeedRow::Event(position) => {
+                                            let event_index = indices[*position];
+                                            let (event_at, is_contact, user_id) = {
+                                                let event = &self.events[event_index];
+                                                (
+                                                    event.at,
+                                                    event.kind == "contact",
+                                                    event.user_id.clone(),
+                                                )
                                             };
+                                            let detail = &localized[*position];
+                                            let icon_name =
+                                                if is_contact { "users" } else { "world" };
                                             let theme = ui.theme();
-                                            let color = if event.kind == "contact" {
+                                            let color = if is_contact {
                                                 theme.accent
                                             } else {
                                                 theme::c(theme::BLUE)
                                             };
-                                            let person = event
-                                                .user_id
+                                            let person = user_id
                                                 .as_ref()
                                                 .and_then(|id| self.people.get(id))
                                                 .cloned();
@@ -346,7 +416,7 @@ impl Root {
                                                 .hover(move |s| s.bg(tt.muted))
                                                 .active(move |s| s.bg(tt.secondary))
                                                 .children_with_response(|ui| {
-                                                    ui.text(format::clock(event.at))
+                                                    ui.text(format::clock(event_at))
                                                         .text_size(11.0)
                                                         .muted()
                                                         .w(44);
@@ -376,7 +446,7 @@ impl Root {
                                                     );
                                                 });
                                             if row.clicked() {
-                                                if let Some(user_id) = event.user_id.clone() {
+                                                if let Some(user_id) = user_id {
                                                     if self.people.contains_key(&user_id) {
                                                         self.open_contact(user_id);
                                                     }
@@ -633,7 +703,7 @@ mod tests {
         assert_eq!(card.when, "2 January 2026 · 15:30–17:00");
         assert_eq!(card.date.as_deref(), Some("2 JAN"));
         assert_eq!(card.meta, "Resonite · VR");
-        assert_eq!(card.tags, ["music", "social", "extra"].map(str::to_string));
+        assert_eq!(card.tags, ["music", "social"].map(str::to_string));
         assert_eq!(card.image_url.as_deref(), Some("https://img.example/a.png"));
         assert_eq!(card.web_url.as_deref(), Some("https://session.example/1"));
     }
@@ -660,5 +730,73 @@ mod tests {
         assert_eq!(card.meta, "Resonite");
         assert!(card.tags.is_empty());
         assert_eq!(card.web_url.as_deref(), Some("https://community.example"));
+    }
+    #[test]
+    fn build_event_cards_bounds_title_description_and_tags() {
+        let long_title = "é".repeat(COMMUNITY_EVENT_TITLE_CHARS + 40);
+        let long_description = format!("<b>{}</b>", "界".repeat(COMMUNITY_EVENT_DESC_CHARS + 30));
+        let event = Event {
+            id: "E-long".into(),
+            name: long_title,
+            description: long_description,
+            session_image: Some("https://img.example/a.png".into()),
+            location_str: None,
+            location_web_session_url: Some("https://session.example/1".into()),
+            start_time: "2026-01-02T15:30:00Z".into(),
+            end_time: None,
+            community_name: "Resonite".into(),
+            community_url: None,
+            tags: "one, two, three, four".into(),
+        };
+        let cards = build_event_cards(&[event], Language::En, 0);
+        let card = &cards[0];
+        assert_eq!(card.title.chars().count(), COMMUNITY_EVENT_TITLE_CHARS);
+        assert!(card.title.ends_with('…'));
+        assert_eq!(card.description.chars().count(), COMMUNITY_EVENT_DESC_CHARS);
+        assert!(card.description.ends_with('…'));
+        assert!(!card.description.contains('<'));
+        assert_eq!(card.tags, ["one", "two"].map(str::to_string));
+        assert_eq!(card.image_url.as_deref(), Some("https://img.example/a.png"));
+        assert_eq!(card.web_url.as_deref(), Some("https://session.example/1"));
+    }
+
+    #[test]
+    fn grouped_indices_match_grouped_rows_for_filtered_subsets() {
+        let events: Vec<EventRow> = [
+            "2026-01-01T23:50:00Z",
+            "2026-01-01T23:55:00Z",
+            "2026-01-02T00:05:00Z",
+            "2026-01-02T12:00:00Z",
+        ]
+        .into_iter()
+        .map(|value| EventRow {
+            id: 0,
+            at: at(value),
+            kind: "presence".into(),
+            user_id: None,
+            detail: value.into(),
+            i18n_key: None,
+            i18n_args: None,
+        })
+        .collect();
+        let indices = vec![1usize, 3];
+        let rows = vec![
+            (events[1].clone(), "second".to_string()),
+            (events[3].clone(), "fourth".to_string()),
+        ];
+        for offset in [0, 3600, -1800] {
+            let expected = group_activity_rows(&rows, offset);
+            let actual = group_activity_indices(&events, &indices, offset);
+            assert_eq!(actual.len(), expected.len());
+            for (actual_row, expected_row) in actual.iter().zip(expected.iter()) {
+                match (actual_row, expected_row) {
+                    (ActivityFeedRow::Day(a), ActivityFeedRow::Day(b)) => assert_eq!(a, b),
+                    (ActivityFeedRow::Event(a), ActivityFeedRow::Event(b)) => {
+                        assert_eq!(indices[*a], indices[*b])
+                    }
+                    _ => panic!("feed marker kind mismatch"),
+                }
+            }
+        }
     }
 }

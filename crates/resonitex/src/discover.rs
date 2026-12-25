@@ -46,7 +46,7 @@ async fn read_json<T: DeserializeOwned>(
     serde_json::from_slice(&body).map_err(|error| format!("{source}: {error}"))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DiscoverSource {
     All,
     UniPocket,
@@ -65,7 +65,7 @@ impl DiscoverSource {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DiscoverCategory {
     All,
     Avatars,
@@ -105,7 +105,7 @@ impl DiscoverCategory {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct DiscoverItem {
     pub item_id: Option<String>,
     pub title: String,
@@ -127,6 +127,17 @@ pub struct DiscoverItem {
     pub resolved_category: Option<DiscoverCategory>,
     pub source_unipocket: bool,
     pub source_resdex: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DiscoverSpill {
+    pub schema: u32,
+    pub generation: u64,
+    pub query: String,
+    pub source: DiscoverSource,
+    pub category: DiscoverCategory,
+    pub language: String,
+    pub items: Vec<DiscoverItem>,
 }
 
 impl DiscoverItem {
