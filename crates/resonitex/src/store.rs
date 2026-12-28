@@ -1208,6 +1208,41 @@ impl Store {
         events
     }
 
+    /// Returns whether a stored event with this localization key already has
+    /// the given argument value. Used to keep one-time session activity
+    /// entries idempotent across app restarts.
+    pub fn has_event_i18n_arg(&self, i18n_key: &str, arg: &str, value: &str) -> bool {
+        let mut stmt = match self
+            .conn
+            .prepare("SELECT i18n_args FROM events WHERE i18n_key = ?")
+        {
+            Ok(stmt) => stmt,
+            Err(error) => {
+                warn_store("has_event_i18n_arg prepare", &error);
+                return false;
+            }
+        };
+        let rows = match stmt.query_map([i18n_key], |row| row.get::<_, Option<String>>(0)) {
+            Ok(rows) => rows,
+            Err(error) => {
+                warn_store("has_event_i18n_arg query", &error);
+                return false;
+            }
+        };
+        for row in rows {
+            let Some(args) = row.ok().flatten() else {
+                continue;
+            };
+            let Some(parsed) = serde_json::from_str::<serde_json::Value>(&args).ok() else {
+                continue;
+            };
+            if parsed.get(arg).and_then(|value| value.as_str()) == Some(value) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn cached_avatar(&self, user_id: &str, url: &str) -> Option<(String, Vec<u8>)> {
         match self
             .conn

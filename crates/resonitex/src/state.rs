@@ -1411,6 +1411,9 @@ pub struct Root {
     pub(crate) people: HashMap<String, Arc<Person>>,
     pub(crate) statuses: HashMap<String, Status>,
     pub(crate) sessions: HashMap<String, Arc<Session>>,
+    opened_session_ids: HashSet<String>,
+    ended_session_ids: HashSet<String>,
+    presence_session_ids: HashMap<String, String>,
     live_statuses: HashSet<String>,
     presence_session_cache: HashMap<String, PresenceSessionCacheEntry>,
     pub(crate) threads: Vec<Arc<ThreadView>>,
@@ -1799,6 +1802,9 @@ impl Root {
             people: HashMap::new(),
             statuses: HashMap::new(),
             sessions: HashMap::new(),
+            opened_session_ids: HashSet::new(),
+            ended_session_ids: HashSet::new(),
+            presence_session_ids: HashMap::new(),
             live_statuses: HashSet::new(),
             presence_session_cache: HashMap::new(),
             threads: Vec::new(),
@@ -3082,14 +3088,21 @@ impl Root {
                         .sessions_list
                         .iter()
                         .position(|known| known.session_id.as_deref() == Some(id.as_str()));
-                    let known = position.is_some();
                     if let Some(index) = position {
                         self.sessions_list[index] = Arc::clone(&session);
                     } else if session.is_live() {
                         self.sessions_list.push(Arc::clone(&session));
                     }
-                    if !known && session.is_live() {
-                        self.log_session_event("event-session-opened", &session);
+                    // The hub re-sends `ReceiveSessionUpdate` on status
+                    // refreshes, not only when a session starts, and page
+                    // caches (including `sessions_list`) are cleared when
+                    // leaving Worlds. Remember opened ids independently so
+                    // repeated updates never log the same opening twice.
+                    if session.is_live()
+                        && !self.opened_session_ids.contains(&id)
+                        && self.log_session_event("event-session-opened", &session)
+                    {
+                        self.opened_session_ids.insert(id.clone());
                     }
                     self.sessions.insert(id.clone(), session);
                     self.bump_sessions_revision();
@@ -3119,7 +3132,13 @@ impl Root {
                 {
                     let session = self.sessions_list.remove(index);
                     sessions_changed = true;
-                    self.log_session_event("event-session-ended", &session);
+                    // Duplicate or transient `RemoveSession` events are
+                    // common; log a session ending only once.
+                    if !self.ended_session_ids.contains(&id)
+                        && self.log_session_event("event-session-ended", &session)
+                    {
+                        self.ended_session_ids.insert(id.clone());
+                    }
                 }
                 if self
                     .selected_session
@@ -3639,6 +3658,8 @@ impl Root {
                     .iter()
                     .filter_map(|session| Some((session.session_id.clone()?, Arc::clone(session))))
                     .collect();
+                self.opened_session_ids
+                    .extend(self.sessions.keys().cloned());
                 self.sessions_list = sessions;
                 if self.selected_session.as_ref().is_some_and(|selected| {
                     !self
@@ -3798,6 +3819,9 @@ impl Root {
         self.contacts_revision = self.contacts_revision.wrapping_add(1);
         self.statuses = HashMap::new();
         self.sessions = HashMap::new();
+        self.opened_session_ids.clear();
+        self.ended_session_ids.clear();
+        self.presence_session_ids.clear();
         self.live_statuses = HashSet::new();
         self.presence_session_cache = HashMap::new();
         self.threads = Vec::new();
@@ -4339,12 +4363,15 @@ impl Root {
 
     fn apply_status(&mut self, status: Status, window_active: bool) {
         let id = status.user_id.clone();
+        let status_explicit_no_session = status.current_session_index < 0;
         let previous_online = self.statuses.get(&id).map(|s| s.online_status.is_online());
         let old_presence = self.people.get(&id).and_then(|p| p.presence.clone());
-        let previous_session = old_presence
-            .as_ref()
-            .and_then(|p| p.session.as_ref())
-            .and_then(|s| s.session_id.clone());
+        let previous_session = self.presence_session_ids.get(&id).cloned().or_else(|| {
+            old_presence
+                .as_ref()
+                .and_then(|p| p.session.as_ref())
+                .and_then(|s| s.session_id.clone())
+        });
         self.statuses.insert(id.clone(), status);
         // The first live status per user is a baseline, not a transition; this
         // keeps cached contact snapshots from filling the log on every launch.
@@ -4352,6 +4379,7 @@ impl Root {
         let presence = self.resolve_presence(&id);
         if !self.people.contains_key(&id) {
             self.presence_session_cache.remove(&id);
+            self.presence_session_ids.remove(&id);
         }
         let mut presence_diff = false;
         if let Some(person) = self.people.get_mut(&id) {
@@ -4396,7 +4424,7 @@ impl Root {
                     }
                 } else if now_online && !first_live {
                     let session_id = presence.session.as_ref().and_then(|s| s.session_id.clone());
-                    if session_id != previous_session {
+                    if session_id.is_some() && session_id != previous_session {
                         let session_name = presence
                             .session
                             .as_ref()
@@ -4433,6 +4461,20 @@ impl Root {
                 }
             }
         }
+        if let Some(session_id) = presence
+            .as_ref()
+            .and_then(|presence| presence.session.as_ref())
+            .and_then(|session| session.session_id.clone())
+        {
+            self.presence_session_ids.insert(id.clone(), session_id);
+        } else if presence.as_ref().is_none_or(|presence| !presence.online)
+            || status_explicit_no_session
+        {
+            // Keep the last session id through partial status updates that
+            // omit session metadata; only a genuinely offline or explicitly
+            // session-less status resets it.
+            self.presence_session_ids.remove(&id);
+        }
         let is_contact = self
             .people
             .get(&id)
@@ -4454,21 +4496,40 @@ impl Root {
         self.recompute_presence_ids(&ids);
         self.presence_session_cache
             .retain(|id, _| self.people.contains_key(id));
+        self.presence_session_ids
+            .retain(|id, _| self.people.contains_key(id));
     }
 
     fn recompute_presence_ids(&mut self, ids: &[String]) {
         let mut changed = false;
+        let mut sessions: Vec<(String, Option<String>)> = Vec::new();
         for id in ids {
             if !self.people.contains_key(id) {
                 self.presence_session_cache.remove(id);
+                self.presence_session_ids.remove(id);
                 continue;
             }
             let presence = self.resolve_presence(id);
+            let session_id = presence
+                .as_ref()
+                .and_then(|presence| presence.session.as_ref())
+                .and_then(|session| session.session_id.clone());
+            let offline = presence.as_ref().is_none_or(|presence| !presence.online);
             if let Some(person) = self.people.get_mut(id) {
                 if presence_changed(person.presence.as_ref(), presence.as_ref()) {
                     Arc::make_mut(person).presence = presence;
                     changed = true;
                 }
+            }
+            if session_id.is_some() || offline {
+                sessions.push((id.clone(), session_id));
+            }
+        }
+        for (id, session_id) in sessions {
+            if let Some(session_id) = session_id {
+                self.presence_session_ids.insert(id, session_id);
+            } else {
+                self.presence_session_ids.remove(&id);
             }
         }
         if changed {
@@ -5883,6 +5944,11 @@ impl Root {
         self.worlds_has_more = false;
         let sessions: Vec<Arc<Session>> =
             crate::demo::sessions().into_iter().map(Arc::new).collect();
+        self.opened_session_ids.extend(
+            sessions
+                .iter()
+                .filter_map(|session| session.session_id.clone()),
+        );
         self.sessions_list = sessions;
         self.bump_sessions_revision();
         if self.world_category.is_sessions() {
@@ -7665,7 +7731,7 @@ impl Root {
             .count()
     }
 
-    fn log_session_event(&mut self, key: &str, session: &Session) {
+    fn log_session_event(&mut self, key: &str, session: &Session) -> bool {
         let Some((friend_id, friend_name)) = session.session_users.iter().find_map(|user| {
             let id = user.user_id.as_deref()?;
             let person = self.people.get(id)?;
@@ -7677,15 +7743,29 @@ impl Root {
                 crate::ui::rtf::plain_text(&person.display_name),
             ))
         }) else {
-            return;
+            return false;
         };
+        let session_id = session.session_id.clone().unwrap_or_default();
+        if !session_id.is_empty()
+            && self
+                .store
+                .as_ref()
+                .is_some_and(|store| store.has_event_i18n_arg(key, "sessionId", &session_id))
+        {
+            return true;
+        }
         let session_name = crate::ui::rtf::plain_text(session.name());
         self.log_event(
             "presence",
             Some(&friend_id),
             key,
-            &[("name", friend_name), ("session", session_name)],
+            &[
+                ("name", friend_name),
+                ("session", session_name),
+                ("sessionId", session_id),
+            ],
         );
+        true
     }
 
     fn log_event(&mut self, kind: &str, user_id: Option<&str>, key: &str, args: &[(&str, String)]) {
@@ -12694,6 +12774,120 @@ mod optimization_tests {
                 .unwrap()
                 > offline_seen
         );
+    }
+
+    #[test]
+    fn session_open_activity_is_logged_once_across_cache_clears_and_updates() {
+        let (mut root, _runtime) = quiet_root();
+        root.page = Page::Activity;
+        root.activity_tab = ActivityTab::Feed;
+        root.on_net(net::Event::Contacts(vec![contact(
+            "U-A", "a", "A", "Accepted", true, None,
+        )]));
+        let live: Session = serde_json::from_value(serde_json::json!({
+            "sessionId": "S-1",
+            "name": "World",
+            "hostUserId": "U-A",
+            "hostUsername": "a",
+            "hasEnded": false,
+            "isValid": true,
+            "sessionUsers": [{ "userId": "U-A", "username": "a" }],
+        }))
+        .expect("session");
+        let count = |root: &Root, key: &str| {
+            root.store
+                .as_ref()
+                .unwrap()
+                .events(200)
+                .into_iter()
+                .filter(|event| event.i18n_key.as_deref() == Some(key))
+                .count()
+        };
+
+        root.on_net(net::Event::Session(live.clone()));
+        assert_eq!(count(&root, "event-session-opened"), 1);
+
+        let mut update = live.clone();
+        update.active_users = 2;
+        root.on_net(net::Event::Session(update));
+        root.on_net(net::Event::Session(live.clone()));
+        assert_eq!(count(&root, "event-session-opened"), 1);
+
+        // Leaving Worlds (or suspending the window) clears the page caches,
+        // including `sessions_list`; a repeated hub update must not look new.
+        root.clear_worlds_caches();
+        root.on_net(net::Event::Session(live.clone()));
+        assert_eq!(count(&root, "event-session-opened"), 1);
+
+        // A transient RemoveSession followed by another live update must not
+        // duplicate either the ending or the opening.
+        root.on_net(net::Event::SessionRemoved("S-1".into()));
+        assert_eq!(count(&root, "event-session-ended"), 1);
+        root.on_net(net::Event::Session(live.clone()));
+        root.on_net(net::Event::SessionRemoved("S-1".into()));
+        assert_eq!(count(&root, "event-session-opened"), 1);
+        assert_eq!(count(&root, "event-session-ended"), 1);
+
+        // A partial first update without session users must not consume the
+        // one-time opening before the friend list arrives.
+        let mut partial = live.clone();
+        partial.session_id = Some("S-2".into());
+        partial.session_users.clear();
+        root.on_net(net::Event::Session(partial));
+        assert_eq!(count(&root, "event-session-opened"), 1);
+        let mut full = live.clone();
+        full.session_id = Some("S-2".into());
+        root.on_net(net::Event::Session(full));
+        assert_eq!(count(&root, "event-session-opened"), 2);
+
+        // Clearing in-memory dedupe (as on app restart) must not duplicate an
+        // opening that is already recorded in the persisted activity store.
+        root.opened_session_ids.clear();
+        root.on_net(net::Event::Session(live));
+        assert_eq!(count(&root, "event-session-opened"), 2);
+    }
+
+    #[test]
+    fn repeated_status_updates_do_not_repeat_session_presence_activity() {
+        let (mut root, _runtime) = quiet_root();
+        root.page = Page::Activity;
+        root.activity_tab = ActivityTab::Feed;
+        root.on_net(net::Event::Contacts(vec![contact(
+            "U-A", "a", "A", "Accepted", true, None,
+        )]));
+        let salt = "salt";
+        let hash = session_hash("S-1", salt);
+
+        root.on_net(net::Event::Status(status(
+            "U-A",
+            "Online",
+            salt,
+            &[&hash],
+            0,
+        )));
+        root.on_net(net::Event::Session(session("S-1", "U-A", "World")));
+
+        // Hub status refreshes may temporarily omit session metadata; the
+        // following full refresh must not log the same session move again.
+        for _ in 0..3 {
+            root.on_net(net::Event::Status(status("U-A", "Online", salt, &[], 0)));
+            root.on_net(net::Event::Status(status(
+                "U-A",
+                "Online",
+                salt,
+                &[&hash],
+                0,
+            )));
+        }
+        let session_events = root
+            .store
+            .as_ref()
+            .unwrap()
+            .events(200)
+            .into_iter()
+            .filter(|event| event.i18n_key.as_deref() == Some("event-session"))
+            .count();
+        assert_eq!(session_events, 0);
     }
 
     #[test]
