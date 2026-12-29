@@ -415,18 +415,30 @@ fn collect_resdex_filter_results(
 ) -> Result<Vec<DiscoverItem>, String> {
     let mut items = Vec::new();
     let mut seen = HashSet::new();
+    let mut errors = Vec::new();
     for result in results {
-        let batch = result?;
-        for item in batch {
-            if seen.insert(item.key()) {
-                items.push(item);
-                if items.len() >= limit {
-                    return Ok(items);
+        match result {
+            Ok(batch) => {
+                for item in batch {
+                    if seen.insert(item.key()) {
+                        items.push(item);
+                        if items.len() >= limit {
+                            return Ok(items);
+                        }
+                    }
                 }
             }
+            Err(error) => errors.push(error),
         }
     }
-    Ok(items)
+    // A multi-query category (Visuals runs texture/video/photo separately) can
+    // lose one request without losing the others. Only report failure when no
+    // result at all was produced.
+    if items.is_empty() && !errors.is_empty() {
+        Err(errors.join(" · "))
+    } else {
+        Ok(items)
+    }
 }
 
 fn combine_resdex_query(query: &str, filter: &str) -> String {
@@ -1122,15 +1134,15 @@ mod tests {
     }
 
     #[test]
-    fn collect_resdex_filter_results_returns_late_errors_before_the_limit() {
+    fn collect_resdex_filter_results_keeps_successful_filters_when_one_fails() {
         let results = vec![
             Ok(vec![keyed_item("U-1", "R-1")]),
             Err("late failure".into()),
+            Ok(vec![keyed_item("U-2", "R-2")]),
         ];
-        assert_eq!(
-            collect_resdex_filter_results(results, 2).unwrap_err(),
-            "late failure"
-        );
+        let items = collect_resdex_filter_results(results, 2).unwrap();
+        let keys: Vec<String> = items.iter().map(DiscoverItem::key).collect();
+        assert_eq!(keys, ["U-1/R-1", "U-2/R-2"]);
     }
 
     #[test]

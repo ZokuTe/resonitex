@@ -1,14 +1,29 @@
 use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 
 use chrono::Local;
-use cpui::{FontWeight, Style, Ui};
+use cpui::{Bitmap, Color, CursorIcon, FontWeight, Key, Place, Style, Ui};
 
 use crate::format;
-use crate::state::{MessagePayload, Root, parse_record};
+use crate::state::{ImagePreview, MessagePayload, OriginalImageState, Root, parse_record};
 use crate::store::{Delivery, MessageKind, StoredMessage};
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
 use crate::ui::widgets::{icon_button, pane_style};
+
+/// Square action area reserved beside every message for its hover action.
+const MESSAGE_ACTION_RAIL: f32 = 28.0;
+/// Gap between the message bubble column and its action rail.
+const MESSAGE_ROW_GAP: f32 = 9.0;
+
+/// Minimum and maximum magnification relative to the fit-to-window size.
+const IMAGE_PREVIEW_MIN_ZOOM: f32 = 0.25;
+const IMAGE_PREVIEW_MAX_ZOOM: f32 = 16.0;
+/// Margin around the fitted image and the space kept clear for the top toolbar.
+const IMAGE_PREVIEW_MARGIN: f32 = 24.0;
+const IMAGE_PREVIEW_TOP: f32 = 56.0;
+/// Wheel distance that doubles or halves the zoom (matches CPUI's own wheel pinch).
+const IMAGE_PREVIEW_WHEEL_ZOOM: f32 = 200.0;
 
 impl Root {
     pub(crate) fn render_thread_list(&mut self, ui: &mut Ui<'_>) {
@@ -361,7 +376,7 @@ impl Root {
         let t = ui.theme();
         ui.row()
             .w_fill()
-            .gap(9)
+            .gap(MESSAGE_ROW_GAP)
             .mt(if grouped { 4 } else { 12 })
             .children(|ui| {
                 if outgoing {
@@ -373,20 +388,25 @@ impl Root {
                 }
                 let card_bg = t.surface;
                 let card_border = t.border;
+                let action_reserve = MESSAGE_ACTION_RAIL + MESSAGE_ROW_GAP;
                 let max_col = if outgoing {
-                    (pane - 8.0).clamp(160.0, 560.0)
+                    (pane - 8.0 - action_reserve).clamp(160.0, 560.0)
                 } else {
-                    (pane - 41.0).clamp(160.0, 560.0)
+                    (pane - 41.0 - action_reserve).clamp(160.0, 560.0)
                 };
-                let mut column = Style::column().max_w(max_col).gap(3);
+                let header_offset = if outgoing { action_reserve } else { 0.0 };
+                let mut column = Style::column().max_w(max_col + action_reserve).gap(3);
                 if outgoing {
                     column = column.items_end();
                 }
+                let show_delivery =
+                    outgoing && (show_receipt || message.delivery != Delivery::Sent);
                 ui.container(column).children(|ui| {
                     if !grouped {
                         ui.row()
                             .gap(6)
                             .items_center()
+                            .mr(header_offset)
                             .text_size(10.5)
                             .muted()
                             .children(|ui| {
@@ -403,106 +423,163 @@ impl Root {
                                     .muted();
                             });
                     }
-                    match message.kind() {
-                        MessageKind::Text => {
-                            if outgoing {
-                                ui.container(
-                                    Style::column()
-                                        .p(9)
-                                        .px(12)
-                                        .rounded(14.0)
-                                        .bg(t.muted)
-                                        .border(1, t.border),
-                                )
-                                .children(|ui| {
-                                    rtf_label(
-                                        ui,
-                                        &message.body,
-                                        RtfOptions::new(13.2, 19.5, theme::TEXT)
-                                            .message()
-                                            .selectable(true),
-                                    );
+                    ui.row().gap(MESSAGE_ROW_GAP).items_end().children(|ui| {
+                        let mut bubble_column = Style::column().max_w(max_col);
+                        if outgoing {
+                            bubble_column = bubble_column.items_end();
+                        }
+                        let (_, bubble_box) =
+                            ui.container(bubble_column)
+                                .children_with_response(|ui| match message.kind() {
+                                    MessageKind::Text => {
+                                        if outgoing {
+                                            ui.container(
+                                                Style::column()
+                                                    .p(9)
+                                                    .px(12)
+                                                    .rounded(14.0)
+                                                    .bg(t.muted)
+                                                    .border(1, t.border),
+                                            )
+                                            .children(
+                                                |ui| {
+                                                    rtf_label(
+                                                        ui,
+                                                        &message.body,
+                                                        RtfOptions::new(13.2, 19.5, theme::TEXT)
+                                                            .message()
+                                                            .selectable(true),
+                                                    );
+                                                },
+                                            );
+                                        } else {
+                                            ui.container(
+                                                Style::column()
+                                                    .p(9)
+                                                    .px(12)
+                                                    .rounded(14.0)
+                                                    .bg(card_bg)
+                                                    .border(1, card_border),
+                                            )
+                                            .children(
+                                                |ui| {
+                                                    rtf_label(
+                                                        ui,
+                                                        &message.body,
+                                                        RtfOptions::new(13.2, 19.5, theme::TEXT)
+                                                            .message()
+                                                            .selectable(true),
+                                                    );
+                                                },
+                                            );
+                                        }
+                                    }
+                                    MessageKind::Invite => {
+                                        self.render_invite_bubble(
+                                            ui,
+                                            &message.body,
+                                            payload,
+                                            card_bg,
+                                            card_border,
+                                            max_col,
+                                        );
+                                    }
+                                    MessageKind::Sound => {
+                                        self.render_sound_bubble(
+                                            ui,
+                                            message,
+                                            payload,
+                                            card_bg,
+                                            card_border,
+                                            max_col,
+                                        );
+                                    }
+                                    MessageKind::Object => {
+                                        self.render_object_bubble(
+                                            ui,
+                                            message,
+                                            payload,
+                                            card_bg,
+                                            card_border,
+                                            max_col,
+                                        );
+                                    }
+                                    MessageKind::InviteRequest => {
+                                        meta_bubble(
+                                            ui,
+                                            "user-plus",
+                                            &self.l10n.text("message-join"),
+                                            card_bg,
+                                            card_border,
+                                        );
+                                    }
+                                    MessageKind::Credit => {
+                                        meta_bubble(
+                                            ui,
+                                            "check",
+                                            &self.l10n.text("message-credit"),
+                                            card_bg,
+                                            card_border,
+                                        );
+                                    }
+                                    MessageKind::Other => {
+                                        meta_bubble(
+                                            ui,
+                                            "alert",
+                                            &self.l10n.text("message-unsupported"),
+                                            card_bg,
+                                            card_border,
+                                        );
+                                    }
                                 });
-                            } else {
-                                ui.container(
-                                    Style::column()
-                                        .p(9)
-                                        .px(12)
-                                        .rounded(14.0)
-                                        .bg(card_bg)
-                                        .border(1, card_border),
-                                )
-                                .children(|ui| {
-                                    rtf_label(
-                                        ui,
-                                        &message.body,
-                                        RtfOptions::new(13.2, 19.5, theme::TEXT)
-                                            .message()
-                                            .selectable(true),
-                                    );
-                                });
+
+                        // The rail shares the bubble's row so its bottom edge
+                        // lines up with the message card's bottom edge.
+                        let show_actions = pointer_over_message(ui.pointer(), bubble_box.rect());
+                        ui.container(
+                            Style::row()
+                                .w(MESSAGE_ACTION_RAIL)
+                                .h(MESSAGE_ACTION_RAIL)
+                                .items_center()
+                                .justify_center(),
+                        )
+                        .children(|ui| {
+                            if show_actions {
+                                if matches!(message.kind(), MessageKind::Object) {
+                                    if let MessagePayload::Object(Some(object)) = payload {
+                                        let label = self.l10n.text("inventory-download");
+                                        if ui
+                                            .button(label.clone())
+                                            .ghost()
+                                            .small()
+                                            .icon(crate::ui::widgets::map_icon("download"))
+                                            .icon_only()
+                                            .tooltip(label)
+                                            .clicked()
+                                        {
+                                            self.download_object_to_downloads(object);
+                                        }
+                                    }
+                                } else {
+                                    let copy_text = message_copy_text(message, payload, &self.l10n);
+                                    if !copy_text.is_empty() {
+                                        let label = self.l10n.text("message-copy");
+                                        if ui
+                                            .button(label.clone())
+                                            .ghost()
+                                            .small()
+                                            .icon(crate::ui::widgets::map_icon("copy"))
+                                            .icon_only()
+                                            .tooltip(label)
+                                            .clicked()
+                                        {
+                                            self.copy_to_clipboard(copy_text);
+                                        }
+                                    }
+                                }
                             }
-                        }
-                        MessageKind::Invite => {
-                            self.render_invite_bubble(
-                                ui,
-                                &message.body,
-                                payload,
-                                card_bg,
-                                card_border,
-                                max_col,
-                            );
-                        }
-                        MessageKind::Sound => {
-                            self.render_sound_bubble(
-                                ui,
-                                message,
-                                payload,
-                                card_bg,
-                                card_border,
-                                max_col,
-                            );
-                        }
-                        MessageKind::Object => {
-                            self.render_object_bubble(
-                                ui,
-                                message,
-                                payload,
-                                card_bg,
-                                card_border,
-                                max_col,
-                            );
-                        }
-                        MessageKind::InviteRequest => {
-                            meta_bubble(
-                                ui,
-                                "user-plus",
-                                &self.l10n.text("message-join"),
-                                card_bg,
-                                card_border,
-                            );
-                        }
-                        MessageKind::Credit => {
-                            meta_bubble(
-                                ui,
-                                "check",
-                                &self.l10n.text("message-credit"),
-                                card_bg,
-                                card_border,
-                            );
-                        }
-                        MessageKind::Other => {
-                            meta_bubble(
-                                ui,
-                                "alert",
-                                &self.l10n.text("message-unsupported"),
-                                card_bg,
-                                card_border,
-                            );
-                        }
-                    }
-                    let show_delivery =
-                        outgoing && (show_receipt || message.delivery != Delivery::Sent);
+                        });
+                    });
                     if show_delivery {
                         let read = message.delivery == Delivery::Sent && message.read_at.is_some();
                         let (label, color) = match message.delivery {
@@ -513,22 +590,349 @@ impl Root {
                             Delivery::Sent if read => (self.l10n.text("message-read"), t.accent),
                             Delivery::Sent => (self.l10n.text("message-sent"), t.muted_foreground),
                         };
-                        ui.row().gap(4).items_center().children(|ui| {
-                            ui.text(label).text_size(10.5).text_color(color);
-                            if message.delivery == Delivery::Failed {
-                                if ui
-                                    .button(self.l10n.text("common-retry"))
-                                    .link()
-                                    .small()
-                                    .clicked()
-                                {
-                                    self.retry_message(&message.id);
+                        ui.row()
+                            .gap(4)
+                            .mr(header_offset)
+                            .items_center()
+                            .children(|ui| {
+                                ui.text(label).text_size(10.5).text_color(color);
+                                if message.delivery == Delivery::Failed {
+                                    if ui
+                                        .button(self.l10n.text("common-retry"))
+                                        .link()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        self.retry_message(&message.id);
+                                    }
                                 }
-                            }
-                        });
+                            });
                     }
                 });
             });
+    }
+
+    pub(crate) fn open_image_preview(
+        &mut self,
+        url: String,
+        title: String,
+        source_url: Option<String>,
+        original_url: Option<String>,
+        download_url: Option<String>,
+        download_name: String,
+    ) {
+        let original_state = if original_url.as_deref() == Some(url.as_str()) {
+            crate::state::OriginalImageState::Ready
+        } else {
+            crate::state::OriginalImageState::Idle
+        };
+        self.image_preview = Some(ImagePreview {
+            url,
+            title,
+            source_url,
+            original_url,
+            download_url,
+            download_name,
+            original_state,
+            original_request: None,
+            zoom: 1.0,
+            pan: (0.0, 0.0),
+            dragging: false,
+            last_pointer: None,
+        });
+    }
+
+    pub(crate) fn render_image_preview(&mut self, ui: &mut Ui<'_>) {
+        let Some(mut preview) = self.image_preview.take() else {
+            return;
+        };
+        if ui.take_key(Key::Escape) {
+            return;
+        }
+        ui.clear_focus();
+
+        self.ensure_asset_image(&preview.url, crate::media::AssetVariant::Preview);
+        // Keep the already decoded card image visible until the high-resolution
+        // preview decode arrives, so opening the viewer never flashes empty.
+        let bitmap = self
+            .asset_image(&preview.url, crate::media::AssetVariant::Preview)
+            .or_else(|| self.asset_image(&preview.url, crate::media::AssetVariant::Original));
+        let failed = bitmap.is_none() && self.asset_image_failed.contains(&preview.url);
+        let dims = bitmap
+            .as_ref()
+            .map(Bitmap::size)
+            .or_else(|| self.asset_image_dims(&preview.url));
+        let (window_w, window_h) = ui.window_size();
+        let area_w = (window_w - 2.0 * IMAGE_PREVIEW_MARGIN).max(1.0);
+        let area_h = (window_h - IMAGE_PREVIEW_TOP - IMAGE_PREVIEW_MARGIN).max(1.0);
+        let center = (window_w / 2.0, IMAGE_PREVIEW_TOP + area_h / 2.0);
+        let pointer = ui.pointer();
+        let mut display_size: Option<(f32, f32)> = None;
+
+        if let Some((image_width, image_height)) = dims {
+            let image_width = image_width.max(1) as f32;
+            let image_height = image_height.max(1) as f32;
+            let fit = (area_w / image_width).min(area_h / image_height).min(1.0);
+            let base = (image_width * fit, image_height * fit);
+
+            // Plain wheel zooms around the pointer; the overlay blocks the page's
+            // own scroll area, so this is the only consumer of the wheel here.
+            let scroll = ui.input().scroll;
+            if scroll != 0.0 {
+                let factor = (-scroll / IMAGE_PREVIEW_WHEEL_ZOOM).exp();
+                let next =
+                    (preview.zoom * factor).clamp(IMAGE_PREVIEW_MIN_ZOOM, IMAGE_PREVIEW_MAX_ZOOM);
+                let ratio = next / preview.zoom;
+                if (ratio - 1.0).abs() > f32::EPSILON {
+                    let anchor = pointer.unwrap_or(center);
+                    preview.pan.0 = preview.pan.0 * ratio + (anchor.0 - center.0) * (1.0 - ratio);
+                    preview.pan.1 = preview.pan.1 * ratio + (anchor.1 - center.1) * (1.0 - ratio);
+                    preview.zoom = next;
+                }
+            }
+
+            // Left-button drag pans the zoomed image.
+            if preview.dragging {
+                if ui.input().down {
+                    if let (Some(current), Some(last)) = (pointer, preview.last_pointer) {
+                        preview.pan.0 += current.0 - last.0;
+                        preview.pan.1 += current.1 - last.1;
+                    }
+                    preview.last_pointer = pointer;
+                } else {
+                    preview.dragging = false;
+                    preview.last_pointer = None;
+                }
+            } else if ui.input().pressed && pointer.is_some_and(|(_, y)| y >= IMAGE_PREVIEW_TOP) {
+                preview.dragging = true;
+                preview.last_pointer = pointer;
+            }
+
+            let width = base.0 * preview.zoom;
+            let height = base.1 * preview.zoom;
+            let max_pan_x = ((width - area_w) / 2.0).max(0.0);
+            let max_pan_y = ((height - area_h) / 2.0).max(0.0);
+            preview.pan.0 = preview.pan.0.clamp(-max_pan_x, max_pan_x);
+            preview.pan.1 = preview.pan.1.clamp(-max_pan_y, max_pan_y);
+            display_size = Some((width, height));
+        }
+
+        let image_left = center.0 + preview.pan.0 - display_size.map_or(0.0, |size| size.0 / 2.0);
+        let image_top = center.1 + preview.pan.1 - display_size.map_or(0.0, |size| size.1 / 2.0);
+        let pointer_inside_image = pointer.is_some_and(|(x, y)| {
+            display_size.is_some_and(|(width, height)| {
+                x >= image_left
+                    && x <= image_left + width
+                    && y >= image_top
+                    && y <= image_top + height
+            })
+        });
+        let shown_title = if preview.title.trim().is_empty() {
+            self.l10n.text("message-item")
+        } else {
+            preview.title.clone()
+        };
+        let copy_label = self.l10n.text("image-copy");
+        let save_label = self.l10n.text("image-save");
+        let original_label = self.l10n.text("image-original");
+        let original_loading_label = self.l10n.text("image-original-loading");
+        let original_failed_label = self.l10n.text("image-original-failed");
+        let not_image_label = self.l10n.text("image-not-image");
+        let close_label = self.l10n.text("window-close");
+        let unavailable = self.l10n.text("image-unavailable");
+        let scrim = Color::hex(0x000000).alpha(0.86);
+        let mut close = false;
+
+        ui.overlay(Place::Fill).children(|ui| {
+            let (_, stage) = ui
+                .container(Style::column().fill().bg(scrim).overflow_hidden())
+                .children_with_response(|ui| match (&bitmap, display_size) {
+                    (Some(image), Some((width, height))) => {
+                        ui.container(
+                            Style::default()
+                                .absolute()
+                                .left(image_left)
+                                .top(image_top)
+                                .w(width)
+                                .h(height),
+                        )
+                        .children(|ui| {
+                            ui.image(image).size(width, height).alt(shown_title.clone());
+                        });
+                    }
+                    (None, _) if failed => {
+                        ui.container(Style::row().fill().justify_center().items_center())
+                            .children(|ui| {
+                                let color = ui.theme().foreground;
+                                ui.text(unavailable.clone()).text_color(color).text_sm();
+                            });
+                    }
+                    _ => {
+                        ui.container(Style::row().fill().justify_center().items_center())
+                            .children(|ui| {
+                                ui.spinner().size(24);
+                            });
+                    }
+                });
+            ui.grab(&stage);
+            if stage.hovered() {
+                ui.set_cursor(if preview.dragging {
+                    CursorIcon::Grabbing
+                } else if pointer_inside_image {
+                    CursorIcon::Grab
+                } else {
+                    CursorIcon::Default
+                });
+            }
+            if stage.clicked() && pointer.is_some() && !pointer_inside_image {
+                close = true;
+            }
+            let t = ui.theme();
+            let status = match preview.original_state {
+                OriginalImageState::Loading => Some(original_loading_label.clone()),
+                OriginalImageState::NotImage => Some(not_image_label.clone()),
+                OriginalImageState::Failed => Some(original_failed_label.clone()),
+                _ => None,
+            };
+            if let Some(status) = status {
+                ui.container(
+                    Style::row()
+                        .absolute()
+                        .left(12.0)
+                        .top(12.0)
+                        .p(6)
+                        .px(10)
+                        .items_center()
+                        .rounded(10.0)
+                        .bg(t.surface)
+                        .border(1, t.border),
+                )
+                .children(|ui| {
+                    ui.text(status).text_size(12.5).font_medium();
+                });
+            }
+            let (_, _) = ui
+                .container(
+                    Style::row()
+                        .absolute()
+                        .right(12.0)
+                        .top(12.0)
+                        .max_w((window_w - 24.0).max(120.0).min(420.0))
+                        .p(6)
+                        .px(10)
+                        .gap(8)
+                        .items_center()
+                        .rounded(10.0)
+                        .bg(t.surface)
+                        .border(1, t.border),
+                )
+                .children_with_response(|ui| {
+                    ui.text(shown_title.clone())
+                        .text_size(12.5)
+                        .font_medium()
+                        .truncate();
+                    ui.text(format!("{}%", (preview.zoom * 100.0).round() as i32))
+                        .text_size(11.0)
+                        .muted();
+                    let original_disabled = matches!(
+                        preview.original_state,
+                        OriginalImageState::Loading | OriginalImageState::Ready
+                    );
+                    if ui
+                        .button(original_label.clone())
+                        .ghost()
+                        .small()
+                        .icon(crate::ui::widgets::map_icon("image"))
+                        .icon_only()
+                        .tooltip(original_label.clone())
+                        .disabled(original_disabled)
+                        .clicked()
+                    {
+                        self.start_preview_original(&mut preview);
+                    }
+                    if ui
+                        .button(copy_label.clone())
+                        .ghost()
+                        .small()
+                        .icon(crate::ui::widgets::map_icon("copy"))
+                        .icon_only()
+                        .tooltip(copy_label.clone())
+                        .disabled(bitmap.is_none())
+                        .clicked()
+                        && let Some(image) = bitmap.as_ref()
+                        && let Some(clipboard) = cpui::ClipboardImage::from_bitmap(image)
+                    {
+                        ui.copy_image(clipboard);
+                    }
+                    let save_available = bitmap.is_some()
+                        || preview.source_url.is_some()
+                        || preview.original_url.is_some()
+                        || preview.download_url.is_some();
+                    if ui
+                        .button(save_label.clone())
+                        .ghost()
+                        .small()
+                        .icon(crate::ui::widgets::map_icon("download"))
+                        .icon_only()
+                        .tooltip(save_label.clone())
+                        .disabled(!save_available)
+                        .clicked()
+                        && !self.save_preview_original(&preview, &shown_title)
+                        && let Some(image) = bitmap.as_ref()
+                    {
+                        self.save_preview_image(image, &shown_title);
+                    }
+                    if ui
+                        .button(close_label.clone())
+                        .ghost()
+                        .small()
+                        .icon(crate::ui::widgets::map_icon("x"))
+                        .icon_only()
+                        .tooltip(close_label.clone())
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                });
+        });
+
+        if !close {
+            self.image_preview = Some(preview);
+        }
+    }
+
+    fn save_preview_image(&mut self, bitmap: &Bitmap, title: &str) {
+        let dir = self.prefs.image_save_dir();
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            let error = error.to_string();
+            let text = self
+                .l10n
+                .text_with("image-save-failed", &[("error", error.as_str())]);
+            self.notify_error(text);
+            return;
+        }
+        let path = unique_png_path(&dir, title);
+        let (width, height) = bitmap.size();
+        let Some(image) = image::RgbaImage::from_raw(width, height, bitmap.rgba().to_vec()) else {
+            self.notify_error(self.l10n.text("image-save-failed-invalid"));
+            return;
+        };
+        match image.save_with_format(&path, image::ImageFormat::Png) {
+            Ok(()) => {
+                let path = path.display().to_string();
+                let text = self
+                    .l10n
+                    .text_with("image-saved", &[("path", path.as_str())]);
+                self.notify_info(text);
+            }
+            Err(error) => {
+                let error = error.to_string();
+                let text = self
+                    .l10n
+                    .text_with("image-save-failed", &[("error", error.as_str())]);
+                self.notify_error(text);
+            }
+        }
     }
 
     fn render_invite_bubble(
@@ -743,6 +1147,14 @@ impl Root {
         let image = thumbnail_url
             .and_then(|url| self.asset_image(url, crate::media::AssetVariant::Original));
         let dims = thumbnail_url.and_then(|url| self.asset_image_dims(url));
+        let preview_title = {
+            let plain = plain_text(title);
+            if plain.trim().is_empty() {
+                self.l10n.text("message-item")
+            } else {
+                plain
+            }
+        };
         let (mut display_w, mut display_h) = image_size(dims);
         if display_w > max_w {
             let scale = max_w / display_w;
@@ -761,15 +1173,33 @@ impl Root {
         )
         .children(|ui| {
             if let Some(image) = image {
-                ui.container(
-                    Style::column()
-                        .w(display_w)
-                        .h(display_h)
-                        .bg(ui.theme().muted),
-                )
-                .children(|ui| {
-                    ui.image(&image).size(display_w, display_h);
-                });
+                let (_, image_hit) = ui
+                    .container(
+                        Style::column()
+                            .w(display_w)
+                            .h(display_h)
+                            .bg(ui.theme().muted),
+                    )
+                    .children_with_response(|ui| {
+                        ui.image(&image)
+                            .size(display_w, display_h)
+                            .alt(preview_title.clone());
+                    });
+                if image_hit.hovered() {
+                    ui.set_cursor(CursorIcon::ZoomIn);
+                }
+                if image_hit.clicked()
+                    && let Some(url) = thumbnail_url
+                {
+                    self.open_image_preview(
+                        url.to_string(),
+                        preview_title.clone(),
+                        object.source_url.clone(),
+                        object.original_url.clone(),
+                        object.download_url.clone(),
+                        object.download_name.clone(),
+                    );
+                }
             } else {
                 ui.container(
                     Style::row()
@@ -958,6 +1388,110 @@ impl Root {
                         });
                 });
             });
+    }
+}
+
+fn sanitize_image_stem(title: &str) -> String {
+    let mut stem = String::new();
+    for character in title.chars() {
+        let valid = !character.is_control()
+            && !matches!(
+                character,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            );
+        stem.push(if valid { character } else { '_' });
+    }
+    let trimmed = stem.trim().trim_matches('.');
+    let stem: String = if trimmed.is_empty() {
+        "Resonitex image".to_string()
+    } else {
+        trimmed.chars().take(80).collect()
+    };
+    stem.trim_end_matches([' ', '.']).to_string()
+}
+
+fn unique_png_path(dir: &Path, title: &str) -> PathBuf {
+    let stem = sanitize_image_stem(title);
+    let first = dir.join(format!("{stem}.png"));
+    if !first.exists() {
+        return first;
+    }
+    for index in 2.. {
+        let candidate = dir.join(format!("{stem} {index}.png"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!("numbered image path space exhausted")
+}
+
+fn pointer_over_message(pointer: Option<(f32, f32)>, rect: cpui::Rect) -> bool {
+    let Some((x, y)) = pointer else {
+        return false;
+    };
+    rect.w > 0.0
+        && rect.h > 0.0
+        && x >= rect.x
+        && x <= rect.x + rect.w + MESSAGE_ROW_GAP + MESSAGE_ACTION_RAIL
+        && y >= rect.y
+        && y <= rect.y + rect.h
+}
+
+/// The plain text the message's copy action puts on the clipboard. Mirrors what
+/// the message shows: markup is stripped from text, while rich message kinds
+/// use their readable fields instead of their raw record body.
+fn message_copy_text(
+    message: &StoredMessage,
+    payload: &MessagePayload,
+    l10n: &crate::i18n::Localizer,
+) -> String {
+    match message.kind() {
+        MessageKind::Text => plain_text(&message.body),
+        MessageKind::Invite => match payload {
+            MessagePayload::Invite(Some(invite)) => {
+                let mut lines = Vec::new();
+                if let Some(name) = invite.name.as_deref() {
+                    let name = plain_text(name);
+                    if !name.trim().is_empty() {
+                        lines.push(name);
+                    }
+                }
+                if let Some(description) = invite.description.as_deref() {
+                    let description = plain_text(description);
+                    if !description.trim().is_empty() {
+                        lines.push(description);
+                    }
+                }
+                if !invite.meta.is_empty() {
+                    lines.push(invite.meta.clone());
+                }
+                if let Some(url) = invite.url.as_deref()
+                    && !url.is_empty()
+                {
+                    lines.push(url.to_string());
+                }
+                lines.join("\n")
+            }
+            _ => plain_text(&message.body),
+        },
+        MessageKind::Sound => match payload {
+            MessagePayload::Sound(Some(name)) if !name.trim().is_empty() => plain_text(name),
+            _ => l10n.text("message-voice"),
+        },
+        MessageKind::Object => match payload {
+            MessagePayload::Object(Some(object)) => {
+                let name = plain_text(&object.name);
+                match object.resrec_url.as_deref().filter(|url| !url.is_empty()) {
+                    Some(url) if !name.trim().is_empty() => format!("{name}\n{url}"),
+                    Some(url) => url.to_string(),
+                    None => name,
+                }
+            }
+            _ => l10n.text("message-item"),
+        },
+        MessageKind::InviteRequest => l10n.text("message-join"),
+        MessageKind::Credit => l10n.text("message-credit"),
+        MessageKind::Other => l10n.text("message-unsupported"),
     }
 }
 

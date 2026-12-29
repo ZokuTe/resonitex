@@ -1094,6 +1094,48 @@ impl Root {
                     self.dialog = Dialog::ClearHistory;
                 }
             });
+        let default_dir = crate::prefs::default_image_save_dir().display().to_string();
+        let label = self.l10n.text("settings-image-save-path");
+        let description = self.l10n.text_with(
+            "settings-image-save-path-description",
+            &[("path", default_dir.as_str())],
+        );
+        let choose_label = self.l10n.text("game-path-choose");
+        let open_label = self.l10n.text("settings-image-open-folder");
+        ui.container(surface_card_style(&t, 12.0, 10.0))
+            .children(|ui| {
+                ui.text(label.clone()).font_medium();
+                ui.text(description).text_sm().muted();
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    let changed = ui
+                        .text_input(&mut self.image_save_path)
+                        .placeholder(default_dir.as_str())
+                        .aria_label(label.as_str())
+                        .w_fill()
+                        .changed();
+                    if changed {
+                        let path = self.image_save_path.trim().to_string();
+                        self.prefs.image_save_dir = (!path.is_empty()).then_some(path);
+                        self.prefs.save();
+                    }
+                    if icon_button(ui, "folder", choose_label.as_str()) {
+                        self.pick_image_save_folder();
+                    }
+                    if icon_button(ui, "external", open_label.as_str()) {
+                        let dir = self.prefs.image_save_dir();
+                        match std::fs::create_dir_all(&dir) {
+                            Ok(()) => crate::state::open_external(dir),
+                            Err(error) => {
+                                let error = error.to_string();
+                                let text = self
+                                    .l10n
+                                    .text_with("image-save-failed", &[("error", error.as_str())]);
+                                self.notify_error(text);
+                            }
+                        }
+                    }
+                });
+            });
     }
 
     fn settings_about(&mut self, ui: &mut Ui<'_>) {

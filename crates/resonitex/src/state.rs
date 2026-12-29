@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -581,6 +581,85 @@ fn presence_changed(old: Option<&PresenceView>, new: Option<&PresenceView>) -> b
     }
 }
 
+/// The freshest server-side timestamp on a status snapshot, if any.
+fn status_timestamp(status: &Status) -> Option<DateTime<Utc>> {
+    match (status.last_status_change, status.last_presence_timestamp) {
+        (Some(changed), Some(presence)) => Some(changed.max(presence)),
+        (changed, presence) => changed.or(presence),
+    }
+}
+
+/// Whether `candidate` is at least as fresh as `existing`. Statuses without
+/// timestamps cannot be ordered, so a snapshot still replaces them to repair
+/// stale cached state; a timestamped status is never replaced by an older one.
+fn status_is_at_least_as_fresh(candidate: &Status, existing: &Status) -> bool {
+    match (status_timestamp(candidate), status_timestamp(existing)) {
+        (Some(new), Some(old)) => new >= old,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => true,
+    }
+}
+
+/// Merge the status snapshot carried by a contact (REST contacts refresh or a
+/// hub `InitializeContacts` / `ContactAddedOrUpdated` payload) into `statuses`.
+/// Reconnect snapshots are the only complete presence refresh the client gets,
+/// so they must be able to correct a status missed while disconnected; the
+/// timestamp check keeps an older snapshot from overwriting a newer live
+/// `ReceiveStatusUpdate`.
+fn merge_status_snapshot(
+    statuses: &mut HashMap<String, Status>,
+    user_id: &str,
+    candidate: Option<&Status>,
+) -> bool {
+    let Some(candidate) = candidate else {
+        return false;
+    };
+    let mut candidate = candidate.clone();
+    candidate.user_id = user_id.to_string();
+    match statuses.get(user_id) {
+        Some(existing) if !status_is_at_least_as_fresh(&candidate, existing) => false,
+        _ => {
+            statuses.insert(user_id.to_string(), candidate);
+            true
+        }
+    }
+}
+
+/// Session names come from the session list, which is dropped while the app is
+/// suspended. When a status still points at the previously resolved session
+/// and the list is unavailable, keep the known session instead of showing a
+/// bare "Online" until the list is fetched again.
+fn presence_with_carried_session(
+    mut resolved: Option<PresenceView>,
+    status: Option<&Status>,
+    previous: Option<&PresenceView>,
+) -> Option<PresenceView> {
+    let (Some(presence), Some(status), Some(previous)) = (resolved.as_mut(), status, previous)
+    else {
+        return resolved;
+    };
+    if !presence.online || presence.session.is_some() || !status.online_status.is_online() {
+        return resolved;
+    }
+    if status.current_session_index < 0 {
+        return resolved;
+    }
+    let Some(meta) = status.sessions.get(status.current_session_index as usize) else {
+        return resolved;
+    };
+    let Some(session) = previous.session.as_ref() else {
+        return resolved;
+    };
+    let Some(previous_id) = session.session_id.as_deref() else {
+        return resolved;
+    };
+    if session_hash(previous_id, &status.hash_salt).eq_ignore_ascii_case(&meta.session_hash) {
+        presence.session = Some(Arc::clone(session));
+    }
+    resolved
+}
+
 #[derive(Debug, Clone)]
 pub struct Person {
     pub id: String,
@@ -724,16 +803,28 @@ pub struct ObjectPayload {
     pub kind: RecordKind,
     pub size_bytes: u64,
     pub preview_url: Option<String>,
+    pub original_url: Option<String>,
+    pub source_url: Option<String>,
+    pub download_url: Option<String>,
+    pub download_name: String,
     pub resrec_url: Option<String>,
 }
 
 impl ObjectPayload {
     pub(crate) fn from_record(record: Record) -> Self {
+        let original_url = record.image_url();
+        let download_url = record
+            .download_uri()
+            .and_then(|uri| resonite_api::models::asset_url(&uri));
         Self {
             name: record.name.clone(),
             kind: record.kind(),
             size_bytes: record.size_bytes(),
-            preview_url: record.image_url().or_else(|| record.thumbnail_url()),
+            preview_url: original_url.clone().or_else(|| record.thumbnail_url()),
+            original_url,
+            source_url: record.asset_url(),
+            download_url,
+            download_name: record.download_name(),
             resrec_url: record.resrec_url(),
         }
     }
@@ -873,6 +964,39 @@ pub enum Dialog {
     UninstallMod { mod_id: String },
 }
 
+/// Whether the original image behind a chat item has been resolved yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum OriginalImageState {
+    #[default]
+    Idle,
+    Loading,
+    Ready,
+    NotImage,
+    Failed,
+}
+
+/// State of the full-window image viewer opened from a chat image.
+#[derive(Debug, Clone)]
+pub(crate) struct ImagePreview {
+    pub(crate) url: String,
+    pub(crate) title: String,
+    /// Full object payload URL, used to inspect and unpack wrapped images.
+    pub(crate) source_url: Option<String>,
+    /// Known source image URL from the record tags, when present.
+    pub(crate) original_url: Option<String>,
+    /// Fallback source-file URL when the record already exposes one.
+    pub(crate) download_url: Option<String>,
+    pub(crate) download_name: String,
+    pub(crate) original_state: OriginalImageState,
+    pub(crate) original_request: Option<u64>,
+    /// Scale relative to the fit-to-window size; 1.0 fits the image.
+    pub(crate) zoom: f32,
+    /// Offset in logical pixels from the centred position.
+    pub(crate) pan: (f32, f32),
+    pub(crate) dragging: bool,
+    pub(crate) last_pointer: Option<(f32, f32)>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BannerTone {
     Info,
@@ -900,6 +1024,7 @@ pub(crate) enum FileDialogRequest {
     Download { url: String, name: String },
     Media { peer_id: String },
     GamePath { field: crate::game::GamePathField },
+    ImageSavePath,
     ModsPath,
 }
 
@@ -983,6 +1108,13 @@ pub enum UiEvent {
         name: String,
         path: PathBuf,
         error: Option<String>,
+    },
+    OriginalImageReady {
+        request: u64,
+        result: Result<Option<String>, String>,
+    },
+    PreviewImageSaved {
+        result: Result<Option<PathBuf>, String>,
     },
     AudioReady {
         request: u64,
@@ -1216,6 +1348,10 @@ pub struct AudioState {
     pub error: Option<String>,
     pub error_id: Option<String>,
     worker: Option<std::sync::mpsc::Sender<AudioCommand>>,
+    /// Serializes sender probes/sends with the worker's idle-exit decision so
+    /// a command can never be queued into a worker that is dropping its
+    /// receiver.
+    worker_gate: Arc<Mutex<()>>,
 }
 
 pub(crate) struct ModSearchEntry {
@@ -1623,6 +1759,9 @@ pub struct Root {
     pub(crate) show_password: bool,
     pub(crate) dialog: Dialog,
     pub(crate) dialog_shown: Option<&'static str>,
+    pub(crate) image_preview: Option<ImagePreview>,
+    image_preview_seq: u64,
+    pub(crate) image_save_path: String,
     pub(crate) update_calls: u32,
     pub(crate) toast_seq: u64,
     pub(crate) add_results: Vec<User>,
@@ -2024,6 +2163,9 @@ impl Root {
             show_password: false,
             dialog: Dialog::None,
             dialog_shown: None,
+            image_preview: None,
+            image_preview_seq: 0,
+            image_save_path: prefs.image_save_dir.clone().unwrap_or_default(),
             update_calls: 0,
             toast_seq: 0,
             add_results: Vec::new(),
@@ -2591,6 +2733,57 @@ impl Root {
                     );
                 }
             }
+            UiEvent::OriginalImageReady { request, result } => {
+                let Some(preview) = self.image_preview.as_mut() else {
+                    return;
+                };
+                if preview.original_request != Some(request) {
+                    return;
+                }
+                preview.original_request = None;
+                match result {
+                    Ok(Some(url)) => {
+                        preview.url = url.clone();
+                        preview.original_url = Some(url);
+                        preview.original_state = OriginalImageState::Ready;
+                        preview.zoom = 1.0;
+                        preview.pan = (0.0, 0.0);
+                    }
+                    Ok(None) => {
+                        preview.original_state = OriginalImageState::NotImage;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not inspect item source for an image");
+                        preview.original_state = OriginalImageState::Failed;
+                    }
+                }
+            }
+            UiEvent::PreviewImageSaved { result } => match result {
+                Ok(Some(path)) => {
+                    let path = path.display().to_string();
+                    let text = self
+                        .l10n
+                        .text_with("image-saved", &[("path", path.as_str())]);
+                    self.notify_info(text);
+                }
+                Ok(None) => {
+                    self.notify_error(self.l10n.text("image-not-image"));
+                    if let Some(preview) = self.image_preview.as_mut() {
+                        preview.original_state = OriginalImageState::NotImage;
+                        preview.original_request = None;
+                    }
+                }
+                Err(error) => {
+                    let text = self
+                        .l10n
+                        .text_with("image-save-failed", &[("error", error.as_str())]);
+                    self.notify_error(text);
+                    if let Some(preview) = self.image_preview.as_mut() {
+                        preview.original_state = OriginalImageState::Failed;
+                        preview.original_request = None;
+                    }
+                }
+            },
             UiEvent::AudioReady {
                 request,
                 id,
@@ -3121,6 +3314,27 @@ impl Root {
                     && self.world_category.is_sessions()
                     && !self.window_hidden
                 {
+                    // The list row is verified against `/sessions` before it
+                    // disappears, but activity history and presence must not
+                    // miss the ending (a friend may still be online in another
+                    // world or browsing).
+                    if let Some(index) = self
+                        .sessions_list
+                        .iter()
+                        .position(|session| session.session_id.as_deref() == Some(id.as_str()))
+                    {
+                        let session = Arc::clone(&self.sessions_list[index]);
+                        if !self.ended_session_ids.contains(&id)
+                            && self.log_session_event("event-session-ended", &session)
+                        {
+                            self.ended_session_ids.insert(id.clone());
+                        }
+                    }
+                    if self.sessions.remove(&id).is_some() {
+                        self.bump_sessions_revision();
+                        let affected = self.presence_affected_by_session(&id, false);
+                        self.recompute_presence_ids(&affected);
+                    }
                     self.load_sessions(false);
                     return;
                 }
@@ -3845,6 +4059,8 @@ impl Root {
         self.add_seq = self.add_seq.wrapping_add(1);
         self.dialog = Dialog::None;
         self.dialog_shown = None;
+        self.image_preview = None;
+        self.image_save_path = self.prefs.image_save_dir.clone().unwrap_or_default();
         self.file_dialog_request = None;
         self.file_dialog_active = None;
         self.fetched_threads = HashSet::new();
@@ -4143,16 +4359,14 @@ impl Root {
         let mut person = Person::from_contact(Arc::clone(&contact), meta);
         person.presence = presence;
         person.registered_at = registered_at;
-        if person.presence.is_none() {
-            if let Some(status) = &contact.user_status {
-                self.statuses.insert(id.clone(), status.clone());
-            }
-        }
+        merge_status_snapshot(&mut self.statuses, &id, contact.user_status.as_ref());
         let new_username = person.username.clone();
         let new_display_name = person.display_name.clone();
         let new_icon_url = person.icon_url.clone();
         self.people.insert(id.clone(), Arc::new(person));
         let resolved = self.resolve_presence(&id);
+        let resolved =
+            presence_with_carried_session(resolved, self.statuses.get(&id), old_presence.as_ref());
         let mut changed = old_person.is_none()
             || old_flags != Some(flags)
             || presence_changed(old_presence.as_ref(), resolved.as_ref());
@@ -4218,11 +4432,7 @@ impl Root {
             let mut person = Person::from_contact(Arc::clone(contact), meta);
             person.presence = presence;
             person.registered_at = registered_at;
-            if person.presence.is_none() {
-                if let Some(status) = &contact.user_status {
-                    self.statuses.insert(id.clone(), status.clone());
-                }
-            }
+            merge_status_snapshot(&mut self.statuses, &id, contact.user_status.as_ref());
             people.insert(id, Arc::new(person));
         }
         let thread_peers: HashSet<&str> = self.threads.iter().map(|t| t.peer_id.as_str()).collect();
@@ -4376,7 +4586,9 @@ impl Root {
         // The first live status per user is a baseline, not a transition; this
         // keeps cached contact snapshots from filling the log on every launch.
         let first_live = self.live_statuses.insert(id.clone());
-        let presence = self.resolve_presence(&id);
+        let resolved = self.resolve_presence(&id);
+        let presence =
+            presence_with_carried_session(resolved, self.statuses.get(&id), old_presence.as_ref());
         if !self.people.contains_key(&id) {
             self.presence_session_cache.remove(&id);
             self.presence_session_ids.remove(&id);
@@ -4485,8 +4697,20 @@ impl Root {
             && ((now_online && previous_online != Some(true))
                 || (!now_online && previous_online == Some(true)))
         {
+            let now = Utc::now();
             if let Some(store) = &self.store {
-                store.touch_seen_online(&id, Utc::now());
+                store.touch_seen_online(&id, now);
+            }
+            let mut meta_changed = false;
+            if let Some(person) = self.people.get_mut(&id)
+                && let person = Arc::make_mut(person)
+                && person.meta.last_seen_online != Some(now)
+            {
+                person.meta.last_seen_online = Some(now);
+                meta_changed = true;
+            }
+            if meta_changed {
+                self.people_revision = self.people_revision.wrapping_add(1);
             }
         }
     }
@@ -6499,6 +6723,146 @@ impl Root {
         self.file_dialog_request = Some(FileDialogRequest::Upload);
     }
 
+    pub(crate) fn start_preview_original(&mut self, preview: &mut ImagePreview) {
+        if matches!(
+            preview.original_state,
+            OriginalImageState::Loading | OriginalImageState::Ready
+        ) {
+            return;
+        }
+        if let Some(original_url) = preview.original_url.clone() {
+            if original_url != preview.url {
+                preview.url = original_url;
+                preview.zoom = 1.0;
+                preview.pan = (0.0, 0.0);
+            }
+            preview.original_state = OriginalImageState::Ready;
+            return;
+        }
+        let Some(source_url) = preview.source_url.clone() else {
+            preview.original_state = OriginalImageState::NotImage;
+            return;
+        };
+        self.image_preview_seq = self.image_preview_seq.wrapping_add(1);
+        let request = self.image_preview_seq;
+        preview.original_state = OriginalImageState::Loading;
+        preview.original_request = Some(request);
+        let runtime = self.runtime.clone();
+        let tx = self.ui_tx.clone();
+        runtime.spawn(async move {
+            let result = async {
+                let (_, inspection) = read_object_source(&source_url).await?;
+                let media = inspection?;
+                match media.image_uri {
+                    Some(uri) => {
+                        let url = resonite_api::models::asset_url(&uri)
+                            .ok_or_else(|| "Invalid image asset URI".to_string())?;
+                        Ok(Some(url))
+                    }
+                    None => Ok(None),
+                }
+            }
+            .await;
+            let _ = tx
+                .send(UiEvent::OriginalImageReady { request, result })
+                .await;
+        });
+    }
+
+    /// Start an asynchronous save of the original image behind an item. Returns
+    /// false when the record has no object source and the caller should fall
+    /// back to saving the currently decoded (thumbnail) bitmap.
+    pub(crate) fn save_preview_original(&mut self, preview: &ImagePreview, title: &str) -> bool {
+        if preview.original_state == OriginalImageState::NotImage {
+            self.notify_error(self.l10n.text("image-not-image"));
+            return true;
+        }
+        let source_url = preview.source_url.clone();
+        let original_url = preview.original_url.clone();
+        let download_url = preview.download_url.clone();
+        if source_url.is_none() && original_url.is_none() && download_url.is_none() {
+            return false;
+        }
+        let dir = self.prefs.image_save_dir();
+        let title = {
+            let name = preview.download_name.trim();
+            if name.is_empty() {
+                title.to_string()
+            } else {
+                strip_filename_extension(name).to_string()
+            }
+        };
+        let runtime = self.runtime.clone();
+        let tx = self.ui_tx.clone();
+        runtime.spawn(async move {
+            let result = async {
+                let image = if let Some(source_url) = source_url {
+                    let (_, inspection) = read_object_source(&source_url).await?;
+                    let media = inspection?;
+                    let Some(uri) = media.image_uri else {
+                        return Ok(None);
+                    };
+                    let url = resonite_api::models::asset_url(&uri)
+                        .ok_or_else(|| "Invalid image asset URI".to_string())?;
+                    let bytes = fetch_asset_bytes(&url).await?;
+                    Some((uri, bytes))
+                } else if let Some(url) = original_url {
+                    let bytes = fetch_asset_bytes(&url).await?;
+                    Some((url, bytes))
+                } else if let Some(url) = download_url {
+                    let bytes = fetch_asset_bytes(&url).await?;
+                    Some((url, bytes))
+                } else {
+                    None
+                };
+                let Some((uri, bytes)) = image else {
+                    return Ok(None);
+                };
+                let ext = image_file_extension(&uri, &bytes, "png");
+                let path = write_unique_download(&dir, &title, &ext, &bytes).await?;
+                Ok(Some(path))
+            }
+            .await;
+            let _ = tx.send(UiEvent::PreviewImageSaved { result }).await;
+        });
+        true
+    }
+
+    /// Download an item's source file directly into the system Downloads folder.
+    pub(crate) fn download_object_to_downloads(&mut self, object: &ObjectPayload) {
+        let source_url = object.source_url.clone();
+        let download_url = object.download_url.clone();
+        if source_url.is_none() && download_url.is_none() {
+            self.notify_error(self.l10n.text("inventory-no-download"));
+            return;
+        }
+        let title = {
+            let plain = crate::ui::rtf::plain_text(&object.name);
+            if plain.trim().is_empty() {
+                self.l10n.text("message-item")
+            } else {
+                plain
+            }
+        };
+        let dir = crate::prefs::default_downloads_dir();
+        let runtime = self.runtime.clone();
+        let tx = self.ui_tx.clone();
+        runtime.spawn(async move {
+            let result = save_object_download(source_url, download_url, &title, &dir).await;
+            let (path, error) = match result {
+                Ok(path) => (path, None),
+                Err(error) => (PathBuf::new(), Some(error)),
+            };
+            let _ = tx
+                .send(UiEvent::DownloadReady {
+                    name: title,
+                    path,
+                    error,
+                })
+                .await;
+        });
+    }
+
     pub(crate) fn download_inventory_record(&mut self, id: &str) {
         let Some(record) = self
             .inventory_records
@@ -6981,6 +7345,10 @@ impl Root {
         if self.window_hidden || self.screen != Screen::Main {
             return;
         }
+        // Presence can have gone stale while suspended (OS sleep or a network
+        // flap may have silently killed the hub socket). Ask for a fresh
+        // status snapshot; a reconnect does the same through `InitializeContacts`.
+        self.net.send(Command::RefreshPresence);
         if self.threads_dirty {
             self.refresh_threads();
         }
@@ -7182,13 +7550,20 @@ impl Root {
             } else {
                 AudioCommand::Pause
             };
-            if self
+            match self
                 .audio
                 .worker
                 .as_ref()
-                .is_some_and(|worker| worker.send(command).is_ok())
+                .map(|worker| worker.send(command))
             {
-                self.audio.paused = !self.audio.paused;
+                Some(Ok(())) => self.audio.paused = !self.audio.paused,
+                _ => {
+                    // The worker exited while idle; clear the dead playback so
+                    // the next tap starts a fresh load instead of getting stuck.
+                    self.audio.worker = None;
+                    self.audio.playing = None;
+                    self.audio.paused = false;
+                }
             }
             return;
         }
@@ -7270,15 +7645,30 @@ impl Root {
     }
 
     fn ensure_audio_worker(&mut self) {
-        if self.audio.worker.is_some() {
-            return;
+        if let Some(worker) = self.audio.worker.as_ref() {
+            // Workers exit after 45s of inactivity. Probe under the worker gate
+            // so an exit decision and this send cannot interleave. A Stop probe
+            // is harmless before a new Play.
+            let alive = {
+                let _gate = self
+                    .audio
+                    .worker_gate
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                worker.send(AudioCommand::Stop).is_ok()
+            };
+            if alive {
+                return;
+            }
+            self.audio.worker = None;
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let ui_tx = self.ui_tx.clone();
         let latest = self.audio_latest.clone();
+        let worker_gate = Arc::clone(&self.audio.worker_gate);
         match std::thread::Builder::new()
             .name("resonitex-audio".into())
-            .spawn(move || audio_worker_thread(rx, ui_tx, latest))
+            .spawn(move || audio_worker_thread(rx, ui_tx, latest, worker_gate))
         {
             Ok(_) => self.audio.worker = Some(tx),
             Err(error) => {
@@ -7682,6 +8072,7 @@ impl Root {
 
     pub(crate) fn refresh_contacts(&mut self) {
         self.net.send(Command::RefreshContacts);
+        self.net.send(Command::RefreshPresence);
         self.notify_info(self.l10n.text("notice-refreshing"));
     }
 
@@ -7982,6 +8373,7 @@ impl Root {
         }
         if self.page != page {
             let old = self.page;
+            self.image_preview = None;
             self.clear_page_caches(old);
             self.evict_media_caches();
             self.stop_audio_playback();
@@ -8464,6 +8856,10 @@ impl Root {
         self.file_dialog_request = Some(FileDialogRequest::GamePath { field });
     }
 
+    pub(crate) fn pick_image_save_folder(&mut self) {
+        self.file_dialog_request = Some(FileDialogRequest::ImageSavePath);
+    }
+
     pub(crate) fn open_game_migration_dialog(&mut self) {
         if self.game_migration.running {
             return;
@@ -8930,6 +9326,7 @@ fn audio_worker_thread(
     rx: std::sync::mpsc::Receiver<AudioCommand>,
     tx: Sender<UiEvent>,
     latest: Arc<AtomicU64>,
+    worker_gate: Arc<Mutex<()>>,
 ) {
     let mut active: Option<(u64, String, AudioPlayback)> = None;
     loop {
@@ -8951,7 +9348,26 @@ fn audio_worker_thread(
         } else {
             match rx.recv_timeout(Duration::from_secs(45)) {
                 Ok(command) => Some(command),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    // Exit atomically with the empty check: hold the gate while
+                    // draining, drop the receiver before releasing it, and let
+                    // senders observe a closed channel instead of queuing into
+                    // a dying worker.
+                    let _gate = worker_gate
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match rx.try_recv() {
+                        Ok(command) => {
+                            drop(_gate);
+                            Some(command)
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            drop(rx);
+                            return;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                    }
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         };
@@ -9022,6 +9438,186 @@ pub(crate) fn asset_hash_from_url(url: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+const MAX_OBJECT_SOURCE_BYTES: usize = 64 * 1024 * 1024;
+
+async fn fetch_asset_bytes(url: &str) -> std::result::Result<Vec<u8>, String> {
+    let validated =
+        crate::media::validated_media_url(url).ok_or_else(|| "Invalid asset URL".to_string())?;
+    let response = crate::media::image_client()
+        .get(validated)
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("Asset download failed ({})", response.status()));
+    }
+    let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_OBJECT_SOURCE_BYTES {
+        return Err("Asset is too large".into());
+    }
+    Ok(bytes.to_vec())
+}
+
+async fn read_object_source(
+    source_url: &str,
+) -> std::result::Result<
+    (
+        Vec<u8>,
+        std::result::Result<crate::inventory::BrsonMedia, String>,
+    ),
+    String,
+> {
+    let bytes = fetch_asset_bytes(source_url).await?;
+    let inspect_bytes = bytes.clone();
+    let inspection =
+        tokio::task::spawn_blocking(move || crate::inventory::inspect_brson(&inspect_bytes))
+            .await
+            .map_err(|error| error.to_string())?;
+    Ok((bytes, inspection))
+}
+
+fn normalize_image_extension(ext: &str) -> String {
+    match ext.to_ascii_lowercase().as_str() {
+        "jpeg" => "jpg".into(),
+        other => other.into(),
+    }
+}
+
+fn image_file_extension(uri: &str, bytes: &[u8], fallback: &str) -> String {
+    if let Some(ext) = resonite_api::models::extension_of(uri) {
+        return normalize_image_extension(&ext);
+    }
+    if let Some(format) = crate::media::detect_format(bytes, uri) {
+        return normalize_image_extension(format);
+    }
+    fallback.to_string()
+}
+
+fn strip_filename_extension(name: &str) -> &str {
+    let Some((stem, extension)) = name.rsplit_once('.') else {
+        return name;
+    };
+    if !stem.is_empty()
+        && !extension.is_empty()
+        && extension.len() <= 16
+        && extension
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric())
+    {
+        stem
+    } else {
+        name
+    }
+}
+
+fn strip_matching_extension<'a>(name: &'a str, ext: &str) -> &'a str {
+    let suffix = format!(".{ext}");
+    let bytes = name.as_bytes();
+    let suffix_bytes = suffix.as_bytes();
+    if bytes.len() > suffix_bytes.len()
+        && bytes[bytes.len() - suffix_bytes.len()..].eq_ignore_ascii_case(suffix_bytes)
+    {
+        &name[..name.len() - suffix_bytes.len()]
+    } else {
+        name
+    }
+}
+
+fn sanitize_download_stem(title: &str) -> String {
+    let mut stem = String::new();
+    for character in title.chars() {
+        let valid = !character.is_control()
+            && !matches!(
+                character,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            );
+        stem.push(if valid { character } else { '_' });
+    }
+    let trimmed = stem.trim().trim_matches('.');
+    let stem: String = if trimmed.is_empty() {
+        "Resonitex item".to_string()
+    } else {
+        trimmed.chars().take(80).collect()
+    };
+    stem.trim_end_matches([' ', '.']).to_string()
+}
+
+fn unique_download_path(dir: &Path, title: &str, ext: &str) -> PathBuf {
+    let title = strip_matching_extension(title, ext);
+    let stem = sanitize_download_stem(title);
+    let first = dir.join(format!("{stem}.{ext}"));
+    if !first.exists() {
+        return first;
+    }
+    for index in 2.. {
+        let candidate = dir.join(format!("{stem} {index}.{ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!("numbered download path space exhausted")
+}
+
+async fn write_unique_download(
+    dir: &Path,
+    title: &str,
+    ext: &str,
+    bytes: &[u8],
+) -> std::result::Result<PathBuf, String> {
+    tokio::fs::create_dir_all(dir)
+        .await
+        .map_err(|error| error.to_string())?;
+    let path = unique_download_path(dir, title, ext);
+    tokio::fs::write(&path, bytes)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(path)
+}
+
+async fn save_object_download(
+    source_url: Option<String>,
+    download_url: Option<String>,
+    title: &str,
+    dir: &Path,
+) -> std::result::Result<PathBuf, String> {
+    let mut source_error = None;
+    if let Some(source_url) = source_url {
+        match read_object_source(&source_url).await {
+            Ok((source_bytes, inspection)) => {
+                if let Ok(media) = inspection {
+                    for (uri, fallback_ext) in [(media.image_uri, "png"), (media.file_uri, "bin")] {
+                        let Some(uri) = uri else {
+                            continue;
+                        };
+                        let Some(url) = resonite_api::models::asset_url(&uri) else {
+                            continue;
+                        };
+                        if let Ok(bytes) = fetch_asset_bytes(&url).await {
+                            let ext = image_file_extension(&uri, &bytes, fallback_ext);
+                            return write_unique_download(dir, title, &ext, &bytes).await;
+                        }
+                    }
+                }
+                let ext = resonite_api::models::extension_of(&source_url)
+                    .map(|ext| normalize_image_extension(&ext))
+                    .unwrap_or_else(|| "brson".into());
+                return write_unique_download(dir, title, &ext, &source_bytes).await;
+            }
+            Err(error) => source_error = Some(error),
+        }
+    }
+    if let Some(download_url) = download_url {
+        let bytes = fetch_asset_bytes(&download_url).await?;
+        let ext = resonite_api::models::extension_of(&download_url)
+            .or_else(|| crate::media::detect_format(&bytes, &download_url).map(str::to_string))
+            .map(|ext| normalize_image_extension(&ext))
+            .unwrap_or_else(|| "bin".into());
+        return write_unique_download(dir, title, &ext, &bytes).await;
+    }
+    Err(source_error.unwrap_or_else(|| "Invalid asset URL".into()))
 }
 
 async fn download_asset(url: &str, path: &std::path::Path) -> std::result::Result<(), String> {
@@ -10430,6 +11026,272 @@ mod cpui_harness_tests {
                 .contains(&(chat_url.clone(), AssetVariant::Contain))
         );
     }
+
+    #[test]
+    fn ctrl_c_copies_selected_message_text() {
+        let (mut harness, _rt) = demo_harness(Setup::new().size(1280.0, 1400.0), Page::Chats, None);
+        harness.frame();
+        // Focus the composer first, as after typing.
+        let input = harness.get(Role::TextInput, "Write a message");
+        harness.click_at(input.center());
+        let label = harness
+            .all(Role::Label)
+            .into_iter()
+            .find(|l| l.name().is_some_and(|n| n.contains("told you")))
+            .expect("message label");
+        let r = label.rect();
+        let from = (r.x + 2.0, r.y + r.h / 2.0);
+        let to = (r.x + r.w - 2.0, r.y + r.h / 2.0);
+        harness.move_to(from);
+        harness.press_at(from);
+        harness.move_to(to);
+        harness.release_at(to);
+        let out = harness.shortcut(cpui::Shortcut::command('c'));
+        assert_eq!(
+            out.clipboard.as_deref(),
+            Some("told you. two lamps and a bit of patience")
+        );
+    }
+
+    #[test]
+    fn hovering_a_message_shows_copy_action_outside_the_bubble() {
+        let (mut harness, _rt) = demo_harness(Setup::new().size(1280.0, 1400.0), Page::Chats, None);
+        harness.frame();
+        let copy_label = harness.app.l10n.text("message-copy");
+        assert!(harness.find(Role::Button, &copy_label).is_none());
+        let body = "the light rig you showed me actually worked";
+        harness.hover(Role::Label, body);
+        let button = harness.get(Role::Button, &copy_label);
+        let body_rect = harness.get(Role::Label, body).rect();
+        let button_rect = button.rect();
+        assert!(
+            button_rect.x >= body_rect.x + body_rect.w,
+            "action should sit outside the bubble"
+        );
+        // The bubble's 9px bottom padding puts the card bottom 9px below the
+        // text label. The action's bottom must match it.
+        let bubble_bottom = body_rect.y + body_rect.h + 9.0;
+        assert!(
+            (button_rect.y + button_rect.h - bubble_bottom).abs() <= 0.5,
+            "action bottom {} should align with bubble bottom {bubble_bottom}",
+            button_rect.y + button_rect.h
+        );
+        let out = harness.click_at(button.center());
+        assert_eq!(out.clipboard.as_deref(), Some(body));
+        harness.leave();
+        assert!(harness.find(Role::Button, &copy_label).is_none());
+    }
+
+    fn object_message_harness(
+        setup: Setup,
+        title: &str,
+        url: &str,
+    ) -> (Harness<Root>, tokio::runtime::Runtime) {
+        let (mut harness, runtime) = demo_harness(setup, Page::Chats, None);
+        let record: Record = serde_json::from_value(serde_json::json!({
+            "id": title,
+            "ownerId": "U-Demo",
+            "name": title,
+            "recordType": "object",
+            "thumbnailUri": url,
+        }))
+        .expect("record");
+        let body = serde_json::to_string(&record).unwrap();
+        harness.app.selected_peer = Some("U-DemoMori".into());
+        harness.app.thread_messages = Arc::new(ThreadMessages::new(vec![StoredMessage {
+            id: "MSG-image".into(),
+            sender_id: "U-DemoMori".into(),
+            kind: "Object".into(),
+            body,
+            sent_at: Utc::now(),
+            read_at: None,
+            delivery: Delivery::Sent,
+        }]));
+        harness.frame();
+        (harness, runtime)
+    }
+
+    fn insert_test_bitmap(harness: &mut Harness<Root>, url: &str, width: u32, height: u32) {
+        let bitmap =
+            Bitmap::from_rgba(width, height, vec![255; (width * height * 4) as usize]).unwrap();
+        harness.app.asset_cache.insert(
+            url,
+            crate::media::AssetVariantEntry {
+                bitmap,
+                dims: Some((width, height)),
+                variant: AssetVariant::Original,
+            },
+        );
+    }
+
+    #[test]
+    fn image_preview_zooms_pans_and_copies_the_image() {
+        let url = "https://example.invalid/chat-image.png";
+        let (mut harness, _rt) =
+            object_message_harness(Setup::new().size(1280.0, 900.0), "R-image", url);
+        insert_test_bitmap(&mut harness, url, 400, 300);
+        harness.frame();
+        let bubble_image = harness.get(Role::Image, "R-image");
+        harness.click_at(bubble_image.center());
+        assert!(harness.app.image_preview.is_some());
+
+        let copy_label = harness.app.l10n.text("image-copy");
+        let save_label = harness.app.l10n.text("image-save");
+        let close_label = harness.app.l10n.text("window-close");
+        let copy_button = harness.get(Role::Button, &copy_label);
+        let copy_out = harness.click_at(copy_button.center());
+        let clipboard_image = copy_out.clipboard_image.expect("clipboard image");
+        assert_eq!(clipboard_image.size(), (400, 300));
+        assert!(clipboard_image.png().starts_with(b"\x89PNG"));
+
+        harness.scroll_at((640.0, 450.0), 0.0, -300.0);
+        let zoom = harness
+            .app
+            .image_preview
+            .as_ref()
+            .expect("preview open")
+            .zoom;
+        assert!(zoom > 1.0);
+        harness.press_at((640.0, 450.0));
+        harness.move_to((690.0, 470.0));
+        harness.release_at((690.0, 470.0));
+        let pan = harness
+            .app
+            .image_preview
+            .as_ref()
+            .expect("preview open")
+            .pan;
+        assert!(
+            pan.0 > 0.0 && pan.1 > 0.0,
+            "dragging should pan, got {pan:?}"
+        );
+
+        harness.get(Role::Button, &copy_label);
+        harness.get(Role::Button, &save_label);
+        harness.get(Role::Button, &close_label);
+        harness.key(cpui::Key::Escape);
+        assert!(harness.app.image_preview.is_none());
+        assert!(harness.find(Role::Button, &copy_label).is_none());
+    }
+
+    #[test]
+    fn image_preview_saves_png_to_configured_folder() {
+        let url = "https://example.invalid/chat-save.png";
+        let dir = std::env::temp_dir().join(format!(
+            "resonitex-image-save-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (mut harness, _rt) =
+                object_message_harness(Setup::new().size(1280.0, 900.0), "R-save", url);
+            insert_test_bitmap(&mut harness, url, 12, 8);
+            harness.app.prefs.image_save_dir = Some(dir.display().to_string());
+            harness.frame();
+            let bubble_image = harness.get(Role::Image, "R-save");
+            harness.click_at(bubble_image.center());
+            let save_label = harness.app.l10n.text("image-save");
+            let save_button = harness.get(Role::Button, &save_label);
+            harness.click_at(save_button.center());
+            let first = dir.join("R-save.png");
+            assert!(first.is_file(), "saved image missing: {}", first.display());
+            let bytes = std::fs::read(&first).unwrap();
+            assert!(bytes.starts_with(b"\x89PNG"));
+            let decoded = image::open(&first).unwrap();
+            assert_eq!(decoded.width(), 12);
+            assert_eq!(decoded.height(), 8);
+            let save_button = harness.get(Role::Button, &save_label);
+            harness.click_at(save_button.center());
+            assert!(dir.join("R-save 2.png").is_file());
+        }));
+        let _ = std::fs::remove_dir_all(&dir);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[test]
+    fn object_hover_action_downloads_instead_of_copying_message() {
+        let url = "https://example.invalid/chat-item.png";
+        let (mut harness, _rt) =
+            object_message_harness(Setup::new().size(1280.0, 900.0), "R-item", url);
+        insert_test_bitmap(&mut harness, url, 40, 30);
+        harness.frame();
+        let copy_label = harness.app.l10n.text("message-copy");
+        let download_label = harness.app.l10n.text("inventory-download");
+        assert!(harness.find(Role::Button, &copy_label).is_none());
+        harness.hover(Role::Image, "R-item");
+        let _download = harness.get(Role::Button, &download_label);
+        assert!(
+            harness.find(Role::Button, &copy_label).is_none(),
+            "object cards keep their own copy action and offer download on hover"
+        );
+    }
+
+    #[test]
+    fn preview_original_reports_when_an_item_is_not_an_image() {
+        let url = "https://example.invalid/chat-not-image.png";
+        let (mut harness, _rt) =
+            object_message_harness(Setup::new().size(1280.0, 900.0), "R-not-image", url);
+        insert_test_bitmap(&mut harness, url, 40, 30);
+        harness.frame();
+        let bubble_image = harness.get(Role::Image, "R-not-image");
+        harness.click_at(bubble_image.center());
+        harness.frame();
+        let original_label = harness.app.l10n.text("image-original");
+        let button = harness.get(Role::Button, &original_label);
+        harness.click_at(button.center());
+        harness.frame();
+        assert_eq!(
+            harness.app.image_preview.as_ref().unwrap().original_state,
+            OriginalImageState::NotImage
+        );
+        let not_image_label = harness.app.l10n.text("image-not-image");
+        harness.get(Role::Label, &not_image_label);
+    }
+
+    #[test]
+    fn preview_original_switches_to_the_unpacked_image_url() {
+        let url = "https://example.invalid/chat-thumb.png";
+        let (mut harness, _rt) =
+            object_message_harness(Setup::new().size(1280.0, 900.0), "R-unpack", url);
+        insert_test_bitmap(&mut harness, url, 40, 30);
+        harness.frame();
+        let bubble_image = harness.get(Role::Image, "R-unpack");
+        harness.click_at(bubble_image.center());
+        harness.frame();
+        let original = "https://example.invalid/chat-original.png".to_string();
+        {
+            let preview = harness.app.image_preview.as_mut().expect("preview open");
+            preview.original_state = OriginalImageState::Loading;
+            preview.original_request = Some(7);
+        }
+        harness.app.on_ui_event(UiEvent::OriginalImageReady {
+            request: 7,
+            result: Ok(Some(original.clone())),
+        });
+        let preview = harness.app.image_preview.as_ref().expect("preview open");
+        assert_eq!(preview.url, original);
+        assert_eq!(preview.original_url.as_deref(), Some(original.as_str()));
+        assert_eq!(preview.original_state, OriginalImageState::Ready);
+    }
+
+    #[test]
+    fn data_settings_shows_image_save_folder() {
+        let (mut harness, _rt) = demo_harness(
+            Setup::new().size(1280.0, 900.0),
+            Page::Settings,
+            Some(SettingsTab::Data),
+        );
+        harness.frame();
+        let label = harness.app.l10n.text("settings-image-save-path");
+        let input = harness.get(Role::TextInput, &label);
+        assert!(input.name() == Some(label.as_str()));
+        let choose = harness.app.l10n.text("game-path-choose");
+        harness.get(Role::Button, &choose);
+        let open = harness.app.l10n.text("settings-image-open-folder");
+        harness.get(Role::Button, &open);
+    }
 }
 
 #[cfg(test)]
@@ -11657,6 +12519,16 @@ mod optimization_tests {
         .expect("status")
     }
 
+    fn status_at(user_id: &str, online: &str, at: &str) -> Status {
+        let mut status = status(user_id, online, "", &[], -1);
+        status.last_status_change = Some(
+            DateTime::parse_from_rfc3339(at)
+                .expect("timestamp")
+                .with_timezone(&Utc),
+        );
+        status
+    }
+
     fn session(id: &str, host: &str, name: &str) -> Session {
         serde_json::from_value(serde_json::json!({
             "sessionId": id,
@@ -12527,6 +13399,158 @@ mod optimization_tests {
     }
 
     #[test]
+    fn contact_snapshots_repair_stale_presence_after_reconnect() {
+        let (mut root, _runtime) = quiet_root();
+        root.on_net(net::Event::Contacts(vec![contact(
+            "U-A", "a", "A", "Accepted", true, None,
+        )]));
+        // Live status seen before the hub connection dropped.
+        root.on_net(net::Event::Status(status_at(
+            "U-A",
+            "Online",
+            "2026-12-25T10:00:00Z",
+        )));
+        assert!(
+            root.people["U-A"]
+                .presence
+                .as_ref()
+                .is_some_and(|p| p.online)
+        );
+
+        // Reconnect: `InitializeContacts` / `ContactAddedOrUpdated` carries a
+        // newer snapshot than anything received while disconnected.
+        let mut snapshot = contact("U-A", "a", "A", "Accepted", true, None);
+        snapshot.user_status = Some(status_at("U-A", "Offline", "2026-12-25T10:05:00Z"));
+        root.on_net(net::Event::ContactUpdated(snapshot));
+        assert!(
+            !root.people["U-A"]
+                .presence
+                .as_ref()
+                .expect("presence")
+                .online,
+            "a newer contact snapshot must repair stale presence"
+        );
+
+        // A delayed older snapshot must not flip the repaired status back.
+        let mut older = contact("U-A", "a", "A", "Accepted", true, None);
+        older.user_status = Some(status_at("U-A", "Online", "2026-12-25T10:00:00Z"));
+        root.on_net(net::Event::ContactUpdated(older));
+        assert!(
+            !root.people["U-A"]
+                .presence
+                .as_ref()
+                .expect("presence")
+                .online
+        );
+    }
+
+    #[test]
+    fn full_contacts_refresh_replaces_stale_user_status_snapshot() {
+        let (mut root, _runtime) = quiet_root();
+        let mut cached = contact("U-A", "a", "A", "Accepted", true, None);
+        cached.user_status = Some(status("U-A", "Online", "", &[], -1));
+        root.on_net(net::Event::Contacts(vec![cached]));
+        assert!(
+            root.people["U-A"]
+                .presence
+                .as_ref()
+                .is_some_and(|p| p.online)
+        );
+
+        let mut fresh = contact("U-A", "a", "A", "Accepted", true, None);
+        fresh.user_status = Some(status("U-A", "Offline", "", &[], -1));
+        root.on_net(net::Event::Contacts(vec![fresh]));
+        assert!(
+            !root.people["U-A"]
+                .presence
+                .as_ref()
+                .expect("presence")
+                .online,
+            "a full contacts refresh must not preserve a stale status"
+        );
+    }
+
+    #[test]
+    fn presence_keeps_known_session_when_the_session_list_is_suspended() {
+        let (mut root, _runtime) = quiet_root();
+        root.on_net(net::Event::Contacts(vec![contact(
+            "U-A", "a", "A", "Accepted", true, None,
+        )]));
+        let salt = "salt";
+        let hash = session_hash("S-1", salt);
+        root.on_net(net::Event::Status(status(
+            "U-A",
+            "Online",
+            salt,
+            &[&hash],
+            0,
+        )));
+        root.on_net(net::Event::Session(session("S-1", "U-A", "World")));
+
+        root.window_hidden = true;
+        root.suspend_session();
+        assert!(root.sessions.is_empty());
+
+        // A status refresh arriving while the session list is gone keeps the
+        // resolved session because the hash still identifies the same session.
+        root.on_net(net::Event::Status(status(
+            "U-A",
+            "Online",
+            salt,
+            &[&hash],
+            0,
+        )));
+        let presence = root.people["U-A"].presence.as_ref().unwrap();
+        assert_eq!(
+            presence.session.as_ref().expect("carried session").name(),
+            "World"
+        );
+
+        // Moving to another session does not carry the old session over.
+        let other = session_hash("S-2", salt);
+        root.on_net(net::Event::Status(status(
+            "U-A",
+            "Online",
+            salt,
+            &[&other],
+            0,
+        )));
+        assert!(
+            root.people["U-A"]
+                .presence
+                .as_ref()
+                .unwrap()
+                .session
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn status_transitions_refresh_in_memory_last_seen() {
+        let (mut root, _runtime) = quiet_root();
+        root.on_net(net::Event::Contacts(vec![contact(
+            "U-A", "a", "A", "Accepted", true, None,
+        )]));
+        root.on_net(net::Event::Status(status("U-A", "Online", "", &[], -1)));
+        let first_seen = root.people["U-A"].meta.last_seen_online;
+        assert!(first_seen.is_some());
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        root.on_net(net::Event::Status(status("U-A", "Offline", "", &[], -1)));
+        let offline_seen = root.people["U-A"].meta.last_seen_online;
+        assert!(offline_seen > first_seen);
+        assert_eq!(
+            offline_seen.map(|at| at.timestamp_millis()),
+            root.store
+                .as_ref()
+                .unwrap()
+                .contact_meta("U-A")
+                .last_seen_online
+                .map(|at| at.timestamp_millis())
+        );
+    }
+
+    #[test]
     fn visible_sessions_cache_tracks_contact_revision() {
         let (mut root, _runtime) = quiet_root();
         root.contacts = vec![Arc::new(contact(
@@ -12845,6 +13869,75 @@ mod optimization_tests {
         root.opened_session_ids.clear();
         root.on_net(net::Event::Session(live));
         assert_eq!(count(&root, "event-session-opened"), 2);
+    }
+
+    #[test]
+    fn session_removed_on_sessions_page_logs_ending_and_clears_presence() {
+        let (mut root, _runtime) = quiet_root();
+        root.page = Page::Activity;
+        root.activity_tab = ActivityTab::Feed;
+        root.on_net(net::Event::Contacts(vec![contact(
+            "U-A", "a", "A", "Accepted", true, None,
+        )]));
+        let salt = "salt";
+        let hash = session_hash("S-1", salt);
+        root.on_net(net::Event::Status(status(
+            "U-A",
+            "Online",
+            salt,
+            &[&hash],
+            0,
+        )));
+        let live: Session = serde_json::from_value(serde_json::json!({
+            "sessionId": "S-1",
+            "name": "World",
+            "hostUserId": "U-A",
+            "hostUsername": "a",
+            "hasEnded": false,
+            "isValid": true,
+            "sessionUsers": [{ "userId": "U-A", "username": "a" }],
+        }))
+        .expect("session");
+        root.on_net(net::Event::Session(live));
+        assert!(
+            root.people["U-A"]
+                .presence
+                .as_ref()
+                .unwrap()
+                .session
+                .is_some()
+        );
+
+        // On Worlds -> Sessions, the list row waits for `/sessions` to confirm
+        // removal, but the ending activity and presence still apply at once.
+        root.page = Page::Worlds;
+        root.world_category = WorldCategory::ActiveSessions;
+        root.window_hidden = false;
+        root.on_net(net::Event::SessionRemoved("S-1".into()));
+        let ended = root
+            .store
+            .as_ref()
+            .unwrap()
+            .events(200)
+            .into_iter()
+            .filter(|event| event.i18n_key.as_deref() == Some("event-session-ended"))
+            .count();
+        assert_eq!(ended, 1);
+        assert!(
+            root.people["U-A"]
+                .presence
+                .as_ref()
+                .unwrap()
+                .session
+                .is_none()
+        );
+        assert!(!root.sessions.contains_key("S-1"));
+        assert!(
+            root.sessions_list
+                .iter()
+                .any(|session| session.session_id.as_deref() == Some("S-1")),
+            "the list row is reconciled against /sessions instead of flickering"
+        );
     }
 
     #[test]
@@ -14366,6 +15459,20 @@ mod lifecycle_tests {
         });
         assert!(root.mods_loading);
         assert!(root.mods_error.is_none());
+    }
+
+    #[test]
+    fn idle_exited_audio_worker_is_replaced() {
+        let (mut root, _runtime) = quiet_root();
+        let (tx, rx) = std::sync::mpsc::channel::<AudioCommand>();
+        drop(rx); // The worker exited after its idle timeout.
+        root.audio.worker = Some(tx);
+        root.ensure_audio_worker();
+        let worker = root.audio.worker.as_ref().expect("fresh worker");
+        assert!(
+            worker.send(AudioCommand::Shutdown).is_ok(),
+            "a dead idle-exited worker must be replaced, not reused"
+        );
     }
 
     #[test]

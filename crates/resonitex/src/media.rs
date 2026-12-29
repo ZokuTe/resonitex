@@ -23,15 +23,18 @@ use crate::ui::widgets::CARD_MEDIA_ASPECT;
 
 /// Maximum side length, in pixels, of a stored (asset) bitmap.
 pub const ASSET_MAX_SIDE: u32 = 512;
+/// Maximum side length of a full-screen preview bitmap.
+pub const PREVIEW_MAX_SIDE: u32 = 4096;
 /// Maximum side length, in pixels, of a decoded avatar bitmap.
 pub const AVATAR_MAX_SIDE: u32 = 128;
-/// In-memory byte budget for decoded asset variants.
-pub const ASSET_CACHE_BUDGET_BYTES: usize = 48 * 1024 * 1024;
+/// In-memory byte budget for decoded asset variants. Large enough to hold a
+/// full 4096x4096 preview bitmap alongside smaller thumbnails.
+pub const ASSET_CACHE_BUDGET_BYTES: usize = 96 * 1024 * 1024;
 /// In-memory byte budget for decoded avatars.
 pub const AVATAR_CACHE_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 
 const DECODE_MAX_SIDE: u32 = 8192;
-const DECODE_MAX_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+const DECODE_MAX_ALLOC_BYTES: u64 = 80 * 1024 * 1024;
 const DECODE_CONCURRENCY: usize = 2;
 const MAX_ASSET_RESPONSE_BYTES: usize = 25 * 1024 * 1024;
 const MAX_THUMBNAIL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -44,6 +47,8 @@ pub enum AssetVariant {
     Original,
     Cover,
     Contain,
+    /// High-resolution decode for the full-screen image viewer.
+    Preview,
 }
 
 impl AssetVariant {
@@ -53,6 +58,14 @@ impl AssetVariant {
             Self::Original => "o",
             Self::Cover => "c",
             Self::Contain => "t",
+            Self::Preview => "p",
+        }
+    }
+
+    pub(crate) fn max_side(self) -> u32 {
+        match self {
+            Self::Preview => PREVIEW_MAX_SIDE,
+            _ => ASSET_MAX_SIDE,
         }
     }
 }
@@ -75,7 +88,7 @@ impl AssetVariantEntry {
     /// variants resize/crop only the requested representation.
     pub fn derived(source: &Bitmap, dims: Option<(u32, u32)>, variant: AssetVariant) -> Self {
         let bitmap = match variant {
-            AssetVariant::Original => source.clone(),
+            AssetVariant::Original | AssetVariant::Preview => source.clone(),
             AssetVariant::Cover => crate::ui::widgets::cover_bitmap(source, CARD_MEDIA_ASPECT),
             AssetVariant::Contain => crate::ui::widgets::contain_bitmap(source, CARD_MEDIA_ASPECT),
         };
@@ -437,7 +450,7 @@ pub fn load_asset_cached_variant(
             variant,
         });
     }
-    if variant != AssetVariant::Original
+    if matches!(variant, AssetVariant::Cover | AssetVariant::Contain)
         && let Some((original, dims)) = cache.read_asset(url, AssetVariant::Original)
     {
         let entry = AssetVariantEntry::derived(&original, dims, variant);
@@ -446,7 +459,7 @@ pub fn load_asset_cached_variant(
     }
     let store_path = store_path?;
     let (format, bytes) = with_background_store(store_path, |store| store.cached_image(url))??;
-    let source = decode_bitmap(&format, &bytes, ASSET_MAX_SIDE)?;
+    let source = decode_bitmap(&format, &bytes, variant.max_side())?;
     let dims = crate::inventory::image_dimensions(&bytes);
     let entry = AssetVariantEntry::derived(&source, dims, variant);
     cache.write_asset(url, variant, &entry.bitmap, dims);
@@ -464,7 +477,7 @@ pub fn decode_and_store_asset_variant(
     cache: &SessionCache,
     store_path: Option<&Path>,
 ) -> Option<AssetVariantEntry> {
-    let source = decode_bitmap(format, bytes, ASSET_MAX_SIDE)?;
+    let source = decode_bitmap(format, bytes, variant.max_side())?;
     let dims = crate::inventory::image_dimensions(bytes);
     let entry = AssetVariantEntry::derived(&source, dims, variant);
     cache.write_asset(url, variant, &entry.bitmap, dims);
@@ -1119,6 +1132,39 @@ mod tests {
             .expect("encode png");
         let asset = decode_asset("png", &png).expect("asset");
         assert_eq!(asset.size(), (300, 200));
+    }
+
+    #[test]
+    fn preview_variant_keeps_more_detail_than_the_card_bitmap() {
+        let mut png = Vec::new();
+        let image = image::RgbaImage::from_pixel(800, 400, image::Rgba([9, 8, 7, 255]));
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode png");
+        let base = temp_base("preview-variant");
+        let cache = SessionCache::new_at(&base);
+        let url = "https://example.test/preview.png";
+
+        let original =
+            decode_and_store_asset_variant(url, "png", &png, AssetVariant::Original, &cache, None)
+                .expect("card variant");
+        assert_eq!(original.bitmap.size(), (512, 256));
+
+        let preview =
+            decode_and_store_asset_variant(url, "png", &png, AssetVariant::Preview, &cache, None)
+                .expect("preview variant");
+        assert_eq!(preview.bitmap.size(), (800, 400));
+        assert_eq!(preview.variant, AssetVariant::Preview);
+        assert_eq!(AssetVariant::Preview.cache_tag(), "p");
+        assert_eq!(AssetVariant::Preview.max_side(), 4096);
+        assert!(ASSET_CACHE_BUDGET_BYTES > (PREVIEW_MAX_SIDE as usize).pow(2) * 4);
+
+        // A cached card bitmap must not satisfy a high-resolution preview.
+        let loaded = load_asset_cached_variant(url, AssetVariant::Preview, &cache, None)
+            .expect("load preview cache");
+        assert_eq!(loaded.bitmap.size(), (800, 400));
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

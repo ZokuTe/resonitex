@@ -136,7 +136,7 @@ pub struct Contact {
     pub profile: Option<Profile>,
     #[serde(default, deserialize_with = "de_optional_time")]
     pub latest_message_time: Option<DateTime<Utc>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_optional_status")]
     pub user_status: Option<Status>,
 }
 
@@ -605,6 +605,18 @@ where
     Ok(raw.as_deref().and_then(parse_api_time))
 }
 
+/// `userStatus` is optional and can arrive as `null`, `{}` (the server's
+/// placeholder for "no status attached"), or a full status object. A malformed
+/// placeholder must not fail deserialization of the entire contact, which
+/// would drop live contact updates and reconnect snapshots.
+fn de_optional_status<'de, D>(deserializer: D) -> Result<Option<Status>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    Ok(raw.and_then(|value| serde_json::from_value::<Status>(value).ok()))
+}
+
 fn parse_api_time(raw: &str) -> Option<DateTime<Utc>> {
     let raw = raw.trim();
     if raw.is_empty() || raw.starts_with("0001-01-01") {
@@ -823,6 +835,27 @@ mod tests {
         assert_eq!(
             c.profile.unwrap().icon_asset_url().as_deref(),
             Some("https://assets.resonite.com/abc")
+        );
+    }
+
+    #[test]
+    fn empty_contact_user_status_is_ignored_without_failing_the_contact() {
+        let contact: Contact = serde_json::from_str(
+            r#"{"id":"U-abc","contactUsername":"alice","contactStatus":"Accepted",
+                "isAccepted":true,"userStatus":{}}"#,
+        )
+        .expect("contact with placeholder status");
+        assert_eq!(contact.id, "U-abc");
+        assert!(contact.user_status.is_none());
+
+        let contact: Contact = serde_json::from_str(
+            r#"{"id":"U-abc","contactUsername":"alice","contactStatus":"Accepted",
+                "isAccepted":true,"userStatus":{"userId":"U-abc","onlineStatus":"Away"}}"#,
+        )
+        .expect("contact with status");
+        assert_eq!(
+            contact.user_status.map(|status| status.online_status),
+            Some(OnlineStatus::Away)
         );
     }
 

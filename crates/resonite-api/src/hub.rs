@@ -28,6 +28,11 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const STABLE_CONNECTION: Duration = Duration::from_secs(30);
+/// The server sends SignalR heartbeat records every ~15 seconds. A socket that
+/// has produced no inbound frame for this long is treated as dead instead of
+/// sitting half-open after a network flap or a long OS suspend, which would
+/// leave cached presence frozen at its pre-disconnect value.
+const INBOUND_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 const MAX_BACKOFF_SECS: u64 = 20;
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -246,6 +251,40 @@ impl Hub {
                     arguments,
                 })
                 .is_ok()
+    }
+
+    async fn send_command(&self, command: Command) -> bool {
+        if !self.is_connected() {
+            return false;
+        }
+        matches!(
+            tokio::time::timeout(HUB_SEND_TIMEOUT, self.tx.send(command)).await,
+            Ok(Ok(()))
+        )
+    }
+
+    /// Queue a fire-and-forget invocation, waiting briefly for capacity in the
+    /// bounded command queue instead of dropping it. Used for post-reconnect
+    /// resync calls that must not be lost to a momentarily full queue.
+    pub async fn send_async(&self, target: &str, arguments: Vec<Value>) -> bool {
+        self.send_command(Command::Invoke {
+            target: target.to_string(),
+            arguments,
+            reply: None,
+            receipt: None,
+        })
+        .await
+    }
+
+    /// Queue a server-to-client stream, waiting briefly for command queue
+    /// capacity like [`Self::send_async`].
+    pub async fn stream_async(&self, label: &str, target: &str, arguments: Vec<Value>) -> bool {
+        self.send_command(Command::Stream {
+            label: label.to_string(),
+            target: target.to_string(),
+            arguments,
+        })
+        .await
     }
 }
 
@@ -529,10 +568,16 @@ async fn connect_once(
         }
     }
 
+    let mut last_inbound = tokio::time::Instant::now();
     let end: std::result::Result<ConnectedEnd, Error> = loop {
+        let idle_deadline = tokio::time::sleep_until(last_inbound + INBOUND_IDLE_TIMEOUT);
+        tokio::pin!(idle_deadline);
         tokio::select! {
             _ = events.closed() => {
                 break Ok(ConnectedEnd::Shutdown);
+            }
+            _ = &mut idle_deadline => {
+                break Err(Error::Hub("hub connection timed out".into()));
             }
             frame = source.next() => {
                 let Some(frame) = frame else {
@@ -542,6 +587,7 @@ async fn connect_once(
                     Ok(frame) => frame,
                     Err(error) => break Err(error.into()),
                 };
+                last_inbound = tokio::time::Instant::now();
                 if frame.is_close() {
                     break Ok(ConnectedEnd::Closed("server closed the connection".into()));
                 }
@@ -1012,6 +1058,34 @@ mod tests {
         assert!(hub.send("First", vec![]));
         assert!(!hub.send("Second", vec![]));
         assert!(!hub.stream("contacts", "InitializeContacts", vec![]));
+    }
+
+    #[tokio::test]
+    async fn async_send_waits_for_capacity_instead_of_dropping() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let hub = Hub {
+            tx,
+            connected: Arc::new(AtomicBool::new(true)),
+        };
+        assert!(hub.send("First", vec![]));
+        // Fire-and-forget drops when the bounded queue is full...
+        assert!(!hub.send("Second", vec![]));
+        // ...but the awaiting form waits for the hub task to drain a slot.
+        let sender = {
+            let hub = hub.clone();
+            tokio::spawn(async move { hub.send_async("Second", vec![]).await })
+        };
+        let first = rx.recv().await.expect("first command");
+        let second = rx.recv().await.expect("second command");
+        assert!(matches!(first, Command::Invoke { target, .. } if target == "First"));
+        assert!(matches!(second, Command::Invoke { target, .. } if target == "Second"));
+        assert!(sender.await.expect("join"));
+    }
+
+    #[test]
+    fn inbound_idle_timeout_covers_several_missed_server_heartbeats() {
+        assert!(INBOUND_IDLE_TIMEOUT >= Duration::from_secs(45));
+        assert!(INBOUND_IDLE_TIMEOUT <= Duration::from_secs(120));
     }
 
     #[test]

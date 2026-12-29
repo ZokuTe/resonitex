@@ -573,6 +573,10 @@ pub struct Prefs {
     /// Optional custom Resonite mod manifest URL.
     #[serde(default)]
     pub mods_manifest_url: Option<String>,
+    /// Optional directory where saved chat images are stored. `None` uses the
+    /// Resonite folder inside the system Pictures directory.
+    #[serde(default)]
+    pub image_save_dir: Option<String>,
     #[serde(default)]
     pub mods_show_deprecated: bool,
     #[serde(default)]
@@ -616,6 +620,7 @@ impl Default for Prefs {
             activity_tab: None,
             mods_path: None,
             mods_manifest_url: None,
+            image_save_dir: None,
             mods_show_deprecated: false,
             mods_auto_discovered: false,
             mods_rml_launch: None,
@@ -639,6 +644,90 @@ fn select_config_base(
         return fallback;
     }
     PathBuf::from(".")
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME");
+    home.map(PathBuf::from).filter(|path| path.is_absolute())
+}
+
+/// Parses a `user-dirs.dirs` entry without relying on a shell, supporting the
+/// `$HOME/...` form that the XDG specification writes.
+fn parse_xdg_user_dir(contents: &str, home: &Path, key: &str) -> Option<PathBuf> {
+    let prefix = format!("{key}=");
+    for line in contents.lines() {
+        let line = line.trim();
+        let Some(value) = line.strip_prefix(&prefix) else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"').trim_matches('\'');
+        if let Some(rest) = value.strip_prefix("$HOME/") {
+            return Some(home.join(rest));
+        }
+        if value == "$HOME" {
+            return Some(home.to_path_buf());
+        }
+        let path = PathBuf::from(value);
+        if path.is_absolute() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Parses `XDG_PICTURES_DIR` from a `user-dirs.dirs` file.
+#[cfg(test)]
+fn parse_xdg_pictures_dir(contents: &str, home: &Path) -> Option<PathBuf> {
+    parse_xdg_user_dir(contents, home, "XDG_PICTURES_DIR")
+}
+
+#[cfg(test)]
+fn parse_xdg_download_dir(contents: &str, home: &Path) -> Option<PathBuf> {
+    parse_xdg_user_dir(contents, home, "XDG_DOWNLOAD_DIR")
+}
+
+fn xdg_user_dir(env_key: &str, xdg_key: &str, fallback: &str) -> PathBuf {
+    let home = user_home_dir();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(path) = std::env::var_os(env_key)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+        {
+            return path;
+        }
+        if let Some(home) = home.as_deref() {
+            let config = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .unwrap_or_else(|| home.join(".config"));
+            if let Ok(contents) = std::fs::read_to_string(config.join("user-dirs.dirs"))
+                && let Some(path) = parse_xdg_user_dir(&contents, home, xdg_key)
+            {
+                return path;
+            }
+        }
+    }
+    home.map(|home| home.join(fallback))
+        .unwrap_or_else(|| PathBuf::from(fallback))
+}
+
+fn pictures_dir() -> PathBuf {
+    xdg_user_dir("XDG_PICTURES_DIR", "XDG_PICTURES_DIR", "Pictures")
+}
+
+/// Default directory where saved chat images are written: `Pictures/Resonite`
+/// under the user's home (or the XDG Pictures directory on Linux).
+pub fn default_image_save_dir() -> PathBuf {
+    pictures_dir().join("Resonite")
+}
+
+/// System Downloads folder, used when item-card downloads bypass the save dialog.
+pub fn default_downloads_dir() -> PathBuf {
+    xdg_user_dir("XDG_DOWNLOAD_DIR", "XDG_DOWNLOAD_DIR", "Downloads")
 }
 
 fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -800,6 +889,17 @@ impl Prefs {
             WindowFrame::System => true,
             WindowFrame::Auto => cfg!(target_os = "linux") && linux_desktop_hides_decorations(),
         }
+    }
+
+    /// Where saved chat images go: the configured directory, or the Resonite
+    /// folder inside the system Pictures directory.
+    pub fn image_save_dir(&self) -> PathBuf {
+        self.image_save_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(default_image_save_dir)
     }
 
     pub fn path() -> PathBuf {
@@ -1654,5 +1754,53 @@ mod tests {
         assert!(Prefs::default().persist);
         let encoded = serde_json::to_string(&Prefs::default()).unwrap();
         assert!(!encoded.contains("persist"));
+    }
+
+    #[test]
+    fn xdg_pictures_dir_supports_home_and_absolute_values() {
+        let home = Path::new("/home/tester");
+        assert_eq!(
+            parse_xdg_pictures_dir("XDG_PICTURES_DIR=\"$HOME/图 片\"\n", home),
+            Some(home.join("图 片"))
+        );
+        assert_eq!(
+            parse_xdg_pictures_dir("# comment\nXDG_PICTURES_DIR=\"/mnt/pictures\"\n", home),
+            Some(PathBuf::from("/mnt/pictures"))
+        );
+        assert_eq!(
+            parse_xdg_pictures_dir("XDG_DOCUMENTS_DIR=\"$HOME/Documents\"\n", home),
+            None
+        );
+    }
+
+    #[test]
+    fn xdg_download_dir_supports_home_and_absolute_values() {
+        let home = Path::new("/home/tester");
+        assert_eq!(
+            parse_xdg_download_dir("XDG_DOWNLOAD_DIR=\"$HOME/下载\"\n", home),
+            Some(home.join("下载"))
+        );
+        assert_eq!(
+            parse_xdg_download_dir("XDG_DOWNLOAD_DIR=\"/mnt/downloads\"\n", home),
+            Some(PathBuf::from("/mnt/downloads"))
+        );
+        assert_eq!(
+            parse_xdg_download_dir("XDG_PICTURES_DIR=\"$HOME/Pictures\"\n", home),
+            None
+        );
+    }
+
+    #[test]
+    fn image_save_dir_prefers_explicit_setting() {
+        let prefs = Prefs {
+            image_save_dir: Some("/tmp/custom-images".into()),
+            ..Prefs::default()
+        };
+        assert_eq!(prefs.image_save_dir(), PathBuf::from("/tmp/custom-images"));
+        let fallback = Prefs::default().image_save_dir();
+        assert_eq!(
+            fallback.file_name().and_then(|n| n.to_str()),
+            Some("Resonite")
+        );
     }
 }

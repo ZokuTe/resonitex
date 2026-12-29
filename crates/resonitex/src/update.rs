@@ -59,7 +59,9 @@ pub struct UpdateState {
 
 #[derive(Debug, Deserialize)]
 struct ReleasePayload {
+    #[serde(default)]
     tag_name: String,
+    #[serde(default)]
     html_url: String,
     #[serde(default)]
     draft: bool,
@@ -95,7 +97,7 @@ pub async fn check() -> Result<Option<UpdateInfo>, String> {
 fn newest_newer(releases: Vec<ReleasePayload>, current: &Version) -> Option<UpdateInfo> {
     let mut newest: Option<(Version, UpdateInfo)> = None;
     for release in releases {
-        if release.draft {
+        if release.draft || release.html_url.is_empty() {
             continue;
         }
         let Some(raw) = release.tag_name.strip_prefix('v') else {
@@ -132,7 +134,8 @@ mod tests {
             {"tag_name": "v0.2.0-alpha.1", "html_url": "alpha2"},
             {"tag_name": "v0.2.0", "html_url": "stable"},
             {"tag_name": "v0.3.0", "html_url": "draft", "draft": true},
-            {"tag_name": "not-a-version", "html_url": "bad"}
+            {"tag_name": "not-a-version", "html_url": "bad"},
+            {"tag_name": "v0.4.0"}
         ]))
         .unwrap();
         let current = Version::parse("0.1.0-alpha.1").unwrap();

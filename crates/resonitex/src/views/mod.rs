@@ -371,6 +371,15 @@ impl Root {
                     .filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
                     .filter("Audio", &["wav", "ogg", "mp3", "flac"]),
                 FileDialogRequest::GamePath { .. } => FileDialog::open_folder(),
+                FileDialogRequest::ImageSavePath => {
+                    let dialog = FileDialog::open_folder();
+                    let current = self.prefs.image_save_dir();
+                    if current.is_dir() {
+                        dialog.directory(current)
+                    } else {
+                        dialog
+                    }
+                }
                 FileDialogRequest::ModsPath => {
                     FileDialog::open_folder().title("Select Resonite folder")
                 }
@@ -402,6 +411,12 @@ impl Root {
                     }
                     FileDialogRequest::GamePath { field } => {
                         self.on_ui_event(UiEvent::GamePathPicked { field, path });
+                    }
+                    FileDialogRequest::ImageSavePath => {
+                        let text = path.display().to_string();
+                        self.image_save_path = text.clone();
+                        self.prefs.image_save_dir = Some(text);
+                        self.prefs.save();
                     }
                     FileDialogRequest::ModsPath => {
                         self.on_ui_event(UiEvent::ModsPathPicked(Some(path)));
@@ -1112,6 +1127,11 @@ impl Root {
     }
 
     fn render_overlays(&mut self, ui: &mut Ui<'_>) {
+        self.render_dialogs(ui);
+        self.render_image_preview(ui);
+    }
+
+    fn render_dialogs(&mut self, ui: &mut Ui<'_>) {
         let key = self.dialog_key();
         if key != self.dialog_shown {
             if let Some(old) = self.dialog_shown {

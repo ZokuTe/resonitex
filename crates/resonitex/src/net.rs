@@ -103,7 +103,8 @@ pub enum Command {
         seq: u64,
         user_id: String,
     },
-    Ping,
+    /// Ask the hub for a fresh presence snapshot for all contacts.
+    RefreshPresence,
     SetOnlineStatus(OnlineStatus),
     HeartbeatStatus,
     LoadInventory {
@@ -592,6 +593,9 @@ impl Net {
         let heartbeat_tx = tx.clone();
         runtime.spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(30));
+            // After OS sleep or a long suspend, do not replay every missed
+            // heartbeat in a burst; one fresh heartbeat is enough.
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 ticker.tick().await;
                 if heartbeat_tx.send(Command::HeartbeatStatus).is_err() {
@@ -602,6 +606,7 @@ impl Net {
         let keepalive_tx = tx.clone();
         runtime.spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(30 * 60));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // Skip the interval's immediate first tick.
             ticker.tick().await;
             loop {
@@ -784,7 +789,7 @@ impl Actor {
 
     /// Tell the hub where this client is present. `Invisible` is broadcast as
     /// an offline/absent status, matching Resonite's own chat clients.
-    fn broadcast_status(&self) {
+    async fn broadcast_status(&self) {
         if !self.hub_connected {
             return;
         }
@@ -815,7 +820,9 @@ impl Actor {
             "hashSalt": self.status_hash_salt,
         });
         let routing = json!({"group": 1, "targetIds": null});
-        let _ = hub.send("BroadcastStatus", vec![status, routing]);
+        let _ = hub
+            .send_async("BroadcastStatus", vec![status, routing])
+            .await;
     }
 
     fn emit(&self, event: Event) {
@@ -857,10 +864,10 @@ impl Actor {
                 Input::Internal(Some(internal)) => self.on_internal(internal),
                 Input::Internal(None) => {}
                 Input::Hub(Some(event)) => {
-                    self.on_hub(event);
+                    self.on_hub(event).await;
                     if self.pending_catch_up && self.hub_connected {
                         self.pending_catch_up = false;
-                        self.catch_up().await;
+                        self.catch_up();
                     }
                 }
                 Input::Hub(None) => {
@@ -1491,21 +1498,23 @@ impl Actor {
                     .await;
                 });
             }
-            Command::Ping => {
-                if let Some(hub) = &self.hub {
-                    let _ = hub.send(
-                        "RequestStatus",
-                        vec![Value::Null, json!(self.online_is_invisible())],
-                    );
+            Command::RefreshPresence => {
+                if let Some(hub) = self.hub.as_ref().filter(|hub| hub.is_connected()).cloned() {
+                    let _ = hub
+                        .send_async(
+                            "RequestStatus",
+                            vec![Value::Null, json!(self.online_is_invisible())],
+                        )
+                        .await;
                 }
             }
             Command::SetOnlineStatus(status) => {
                 self.online_status = status;
-                self.broadcast_status();
+                self.broadcast_status().await;
             }
             Command::HeartbeatStatus => {
                 if !self.online_is_invisible() {
-                    self.broadcast_status();
+                    self.broadcast_status().await;
                 }
             }
         }
@@ -1575,14 +1584,21 @@ impl Actor {
     }
 
     /// The hub only delivers live events; after a reconnect, pull the tail of
-    /// the message history so anything missed while offline shows up.
-    async fn catch_up(&mut self) {
-        if let Ok(messages) = self.client.recent_messages(100).await {
-            self.emit(Event::Thread {
-                peer_id: String::new(),
-                messages,
-            });
-        }
+    /// the message history so anything missed while offline shows up. Runs off
+    /// the actor so a slow/flaky HTTP catch-up never delays queued hub status
+    /// and contact events from being applied.
+    fn catch_up(&mut self) {
+        self.spawn_keyed(RequestKey::CatchUp, |client, bg| async move {
+            if let Ok(messages) = client.recent_messages(100).await {
+                bg.finish(move |actor| {
+                    actor.emit(Event::Thread {
+                        peer_id: String::new(),
+                        messages,
+                    })
+                })
+                .await;
+            }
+        });
     }
 
     async fn refresh_stats(&self) {
@@ -1623,7 +1639,7 @@ impl Actor {
         self.hub_connected = false;
     }
 
-    fn on_hub(&mut self, event: HubEvent) {
+    async fn on_hub(&mut self, event: HubEvent) {
         match event {
             HubEvent::Connected => {
                 let first = !self.had_hub;
@@ -1636,12 +1652,20 @@ impl Actor {
                 self.emit(Event::HubConnected);
                 let hub = self.hub.as_ref().filter(|hub| hub.is_connected()).cloned();
                 if let Some(hub) = hub {
-                    hub.stream("contacts", "InitializeContacts", Vec::new());
-                    let _ = hub.send(
-                        "RequestStatus",
-                        vec![Value::Null, json!(self.online_is_invisible())],
-                    );
-                    self.broadcast_status();
+                    // Presence and contact snapshots are re-requested on every
+                    // (re)connect. Await queueing so a momentarily full command
+                    // queue cannot silently lose the resync and leave stale
+                    // statuses behind.
+                    let _ = hub
+                        .stream_async("contacts", "InitializeContacts", Vec::new())
+                        .await;
+                    let _ = hub
+                        .send_async(
+                            "RequestStatus",
+                            vec![Value::Null, json!(self.online_is_invisible())],
+                        )
+                        .await;
+                    self.broadcast_status().await;
                     self.flush_pending_reads();
                 }
             }
@@ -1675,11 +1699,13 @@ impl Actor {
                 if let Some(message) = event.message("ReceiveMessage") {
                     let sender = message.sender_id.clone();
                     self.emit(Event::Incoming(message));
-                    if let Some(hub) = &self.hub {
-                        let _ = hub.send(
-                            "RequestStatus",
-                            vec![json!(sender), json!(self.online_is_invisible())],
-                        );
+                    if let Some(hub) = self.hub.as_ref().filter(|hub| hub.is_connected()).cloned() {
+                        let _ = hub
+                            .send_async(
+                                "RequestStatus",
+                                vec![json!(sender), json!(self.online_is_invisible())],
+                            )
+                            .await;
                     }
                 }
                 if let Some(message) = event.message("MessageSent") {
@@ -1697,9 +1723,9 @@ impl Actor {
                             keys_to_listen.push(key.clone());
                         }
                     }
-                    if let Some(hub) = &self.hub {
+                    if let Some(hub) = self.hub.as_ref().filter(|hub| hub.is_connected()).cloned() {
                         for key in keys_to_listen {
-                            let _ = hub.send("ListenOnKey", vec![json!(key)]);
+                            let _ = hub.send_async("ListenOnKey", vec![json!(key)]).await;
                         }
                     }
                     self.emit(Event::Status(status));

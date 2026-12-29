@@ -6,7 +6,7 @@
 //! for the source asset, file name, and image aspect ratio.
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Cursor, Read, Write};
 
 use chrono::Utc;
 use resonite_api::models::{DBAsset, Record, RecordVersion};
@@ -638,6 +638,114 @@ fn brson_feature_flags() -> bson::Document {
     flags
 }
 
+/// Media embedded inside a Resonite object wrapper.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BrsonMedia {
+    /// The source texture referenced by a wrapped image object.
+    pub image_uri: Option<String>,
+    /// The source file referenced by a wrapped generic-file object.
+    pub file_uri: Option<String>,
+}
+
+/// Decode a BRSON DataTree and pull out the wrapped image or file source.
+///
+/// Resonite stores inventory items as a compressed BSON object tree. Image and
+/// file wrappers point at their real asset through a `StaticTexture2D` or
+/// `StaticBinary` component's `URL.Data` field; inspecting that field is the
+/// only reliable way to know whether an arbitrary item is a wrapped image.
+pub(crate) fn inspect_brson(data: &[u8]) -> Result<BrsonMedia, String> {
+    const HEADER_LEN: usize = 9;
+    const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+    if data.len() <= HEADER_LEN || !data.starts_with(b"FrDT") {
+        return Err("Invalid BRSON header".into());
+    }
+    let mut decompressed = Vec::new();
+    brotli::Decompressor::new(&data[HEADER_LEN..], 4096)
+        .take(MAX_DECOMPRESSED_BYTES + 1)
+        .read_to_end(&mut decompressed)
+        .map_err(|error| format!("BRSON decompression failed: {error}"))?;
+    if decompressed.len() as u64 > MAX_DECOMPRESSED_BYTES {
+        return Err("BRSON payload is too large".into());
+    }
+    let document = bson::Document::from_reader(Cursor::new(&decompressed))
+        .map_err(|error| format!("BRSON decode failed: {error}"))?;
+    let types: Vec<String> = document
+        .get("Types")
+        .and_then(|value| match value {
+            bson::Bson::Array(items) => Some(
+                items
+                    .iter()
+                    .filter_map(|item| match item {
+                        bson::Bson::String(name) => Some(name.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let mut media = BrsonMedia::default();
+    if let Some(object) = document.get("Object") {
+        inspect_brson_node(object, &types, &mut media);
+    }
+    Ok(media)
+}
+
+fn inspect_brson_node(value: &bson::Bson, types: &[String], media: &mut BrsonMedia) {
+    match value {
+        bson::Bson::Document(document) => {
+            if let (Some(component_type), Some(component_data)) =
+                (document.get("Type"), document.get("Data"))
+            {
+                let type_name = match component_type {
+                    bson::Bson::String(name) => Some(name.as_str()),
+                    bson::Bson::Int32(index) => usize::try_from(*index)
+                        .ok()
+                        .and_then(|index| types.get(index))
+                        .map(String::as_str),
+                    bson::Bson::Int64(index) => usize::try_from(*index)
+                        .ok()
+                        .and_then(|index| types.get(index))
+                        .map(String::as_str),
+                    _ => None,
+                };
+                if let Some(type_name) = type_name {
+                    let lower = type_name.to_ascii_lowercase();
+                    if media.image_uri.is_none() && lower.contains("statictexture2d") {
+                        media.image_uri = component_url_data(component_data);
+                    } else if media.file_uri.is_none() && lower.contains("staticbinary") {
+                        media.file_uri = component_url_data(component_data);
+                    }
+                }
+            }
+            for (_, child) in document.iter() {
+                inspect_brson_node(child, types, media);
+            }
+        }
+        bson::Bson::Array(items) => {
+            for item in items {
+                inspect_brson_node(item, types, media);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn component_url_data(value: &bson::Bson) -> Option<String> {
+    let bson::Bson::Document(data) = value else {
+        return None;
+    };
+    let bson::Bson::Document(url) = data.get("URL")? else {
+        return None;
+    };
+    let bson::Bson::String(raw) = url.get("Data")? else {
+        return None;
+    };
+    let uri = raw.trim().strip_prefix('@').unwrap_or(raw.trim()).trim();
+    (uri.starts_with("resdb://") || uri.starts_with("https://") || uri.starts_with("http://"))
+        .then(|| uri.to_string())
+}
+
 fn encode_brson_datatree(mut rendered: Value) -> Result<Vec<u8>, String> {
     let mut types = Vec::new();
     index_component_types(&mut rendered["Object"], &mut types);
@@ -775,6 +883,38 @@ mod tests {
             upload.record.path.as_deref(),
             Some("Inventory\\Screenshots")
         );
+    }
+
+    #[test]
+    fn inspect_brson_unwraps_image_and_file_sources() {
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0";
+        let upload = prepare_upload(
+            "U-me",
+            "machine",
+            "Inventory",
+            "shot.png",
+            "image/png",
+            png.to_vec(),
+        )
+        .expect("image upload");
+        let media = inspect_brson(&upload.assets[1].data).expect("inspect image wrapper");
+        assert_eq!(media.image_uri, Some(upload.assets[0].uri.clone()));
+        assert_eq!(media.file_uri, None);
+
+        let upload = prepare_upload(
+            "U-me",
+            "machine",
+            "Inventory",
+            "notes.txt",
+            "text/plain",
+            b"hello".to_vec(),
+        )
+        .expect("file upload");
+        let media = inspect_brson(&upload.assets[1].data).expect("inspect file wrapper");
+        assert_eq!(media.image_uri, None);
+        assert_eq!(media.file_uri, Some(upload.assets[0].uri.clone()));
+
+        assert!(inspect_brson(b"not a brson payload").is_err());
     }
 
     #[test]
