@@ -174,6 +174,7 @@ impl Root {
                     .text_input(&mut self.discover_search)
                     .placeholder(search_label.clone())
                     .aria_label(search_label)
+                    .reject_multiline_paste()
                     .response();
                 if input.submitted() {
                     self.run_discover_search();

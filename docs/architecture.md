@@ -12,7 +12,7 @@ crates/resonite-api/   typed REST client, models, SignalR JSON client
 crates/resonite-mod/   manifest, mod models, store, download, deletion, discovery
 crates/resonitex/
   src/net.rs           network actor: auth, HTTP, hub, reconnects
-  src/game.rs          Resonite/Steam directory discovery, logs, launch args
+  src/game.rs          Resonite/Steam directory discovery, logs, launch args, Linux URL handler
   src/store.rs         per-account SQLite cache
   src/update.rs        GitHub Releases update check
   src/discover.rs      UniPocket and ResDex read-only clients
@@ -57,10 +57,14 @@ UI thread; the directory is removed on exit and leftovers from crashed sessions
 are cleaned on startup.
 
 Each account gets its own SQLite database. The app stores contacts, message
-history, per-contact notes and tags, last-seen data, activity entries, and
-cached avatar metadata there. The session token prefers the system keyring with
-a plaintext fallback in `prefs.json`, which also holds small preferences; see
-[development.md](development.md#sign-in-and-local-data).
+history, per-contact notes and tags, last-seen data, activity entries, saved
+composer drafts, favorite worlds, recently viewed worlds and cached avatar
+metadata there. `prefs.json` holds the saved-account list (the active account
+is `auth`, and `accounts` keeps every account token) alongside small
+preferences. Session tokens prefer the system keyring with a plaintext fallback
+in `prefs.json`; see [development.md](development.md#sign-in-and-local-data).
+Switching accounts detaches the network actor locally without revoking the old
+token, clears in-memory account state and opens the target account's database.
 
 Mod management is machine-level rather than per-account. `ModsHandle` owns a
 `tokio::sync::Mutex<resonite_mod::ModManager>` and spawns Tokio tasks for

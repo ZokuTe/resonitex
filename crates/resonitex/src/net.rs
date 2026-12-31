@@ -63,6 +63,9 @@ pub enum Command {
     Resume {
         auth: StoredAuth,
     },
+    /// Drops the current session locally without revoking the token or
+    /// emitting `LoggedOut`; used while switching or adding accounts.
+    Detach,
     KeepAlive,
     Logout,
     RefreshContacts,
@@ -625,7 +628,7 @@ impl Net {
     pub fn send(&self, command: Command) {
         if matches!(
             &command,
-            Command::Login { .. } | Command::Resume { .. } | Command::Logout
+            Command::Login { .. } | Command::Resume { .. } | Command::Detach | Command::Logout
         ) {
             bump_generation(&self.generation);
         }
@@ -943,6 +946,11 @@ impl Actor {
             Command::Resume { auth } => {
                 self.advance_generation();
                 self.reset_offload();
+                self.hub = None;
+                self.hub_events = None;
+                self.hub_connected = false;
+                self.had_hub = false;
+                self.pending_catch_up = false;
                 let session = Auth {
                     user_id: auth.user_id.clone(),
                     token: auth.token.clone(),
@@ -973,6 +981,18 @@ impl Actor {
                         }
                     });
                 }
+            }
+            Command::Detach => {
+                self.advance_generation();
+                self.reset_offload();
+                self.client.set_auth(None);
+                self.auth = None;
+                self.me = None;
+                self.hub = None;
+                self.hub_events = None;
+                self.hub_connected = false;
+                self.had_hub = false;
+                self.pending_catch_up = false;
             }
             Command::Logout => {
                 // Revocation is best-effort: clear local state and tell the UI

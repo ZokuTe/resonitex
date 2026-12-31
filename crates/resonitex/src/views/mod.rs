@@ -74,6 +74,7 @@ mod discover;
 pub(crate) mod inventory;
 mod login;
 mod mods;
+pub(crate) mod palette;
 mod settings;
 mod status;
 mod worlds;
@@ -172,6 +173,16 @@ impl App for Root {
                 }
                 _ => {}
             }
+        }
+        if ui.action(crate::AppCommand::CommandPalette) {
+            if self.palette_open {
+                self.close_palette();
+            } else {
+                self.open_palette();
+            }
+        }
+        if ui.action(crate::AppCommand::FindInChat) {
+            self.open_chat_search();
         }
         self.process_file_dialog(ui);
         self.render_root(ui);
@@ -552,7 +563,13 @@ impl Root {
                 ui.spacer();
                 if let Some((fraction, details)) = storage {
                     ui.text(details).text_size(11.0).text_color(muted);
-                    ui.progress(Some(fraction as f64)).w(72);
+                    if fraction >= 0.9 {
+                        ui.progress(Some(fraction as f64))
+                            .w(72)
+                            .tone(cpui::Tone::Danger);
+                    } else {
+                        ui.progress(Some(fraction as f64)).w(72);
+                    }
                 }
                 ui.text(VERSION).text_size(11.0).text_color(muted);
             });
@@ -1022,7 +1039,43 @@ impl Root {
                     });
             }
         });
+        let accounts: Vec<(String, String, bool)> = self
+            .prefs
+            .accounts
+            .iter()
+            .filter(|account| !account.token.is_empty())
+            .map(|account| {
+                (
+                    account.user_id.clone(),
+                    account.username.clone(),
+                    account.user_id == self.me_id,
+                )
+            })
+            .collect();
+        let active_status = self.online_status;
+        let mut switch_to: Option<String> = None;
+        let mut add_account = false;
         ui.dropdown_menu(&trigger).children(|ui| {
+            if accounts.len() > 1 {
+                ui.menu_label(self.l10n.text("account-switch-title"));
+                for (user_id, username, active) in &accounts {
+                    let label = if username.trim().is_empty() {
+                        format!("@{user_id}")
+                    } else {
+                        format!("@{username}")
+                    };
+                    if ui
+                        .menu_item(label)
+                        .checked(*active)
+                        .keep_open(false)
+                        .clicked()
+                        && !*active
+                    {
+                        switch_to = Some(user_id.clone());
+                    }
+                }
+                ui.menu_separator();
+            }
             for status in [
                 OnlineStatus::Sociable,
                 OnlineStatus::Online,
@@ -1031,11 +1084,25 @@ impl Root {
                 OnlineStatus::Invisible,
             ] {
                 let text = self.online_status_text(status);
-                if ui.menu_item(text).clicked() {
+                let checked = status == active_status;
+                if ui
+                    .menu_item(text)
+                    .checked(checked)
+                    .keep_open(false)
+                    .clicked()
+                    && !checked
+                {
                     self.set_online_status(status);
                 }
             }
             ui.menu_separator();
+            if ui
+                .menu_item(self.l10n.text("account-add"))
+                .disabled(self.demo)
+                .clicked()
+            {
+                add_account = true;
+            }
             if ui.menu_item(self.l10n.text("menu-copy-id")).clicked() {
                 let id = self.me_id.clone();
                 self.copy_to_clipboard(id);
@@ -1044,6 +1111,12 @@ impl Root {
                 self.logout_stored();
             }
         });
+        if let Some(user_id) = switch_to {
+            self.switch_account(&user_id);
+        }
+        if add_account {
+            self.begin_add_account();
+        }
     }
 
     fn status_dot_color(&self) -> cpui::Color {
@@ -1129,6 +1202,7 @@ impl Root {
     fn render_overlays(&mut self, ui: &mut Ui<'_>) {
         self.render_dialogs(ui);
         self.render_image_preview(ui);
+        self.render_command_palette(ui);
     }
 
     fn render_dialogs(&mut self, ui: &mut Ui<'_>) {
@@ -1159,6 +1233,7 @@ impl Root {
                                 .text_input(&mut self.add_search)
                                 .placeholder(search_label.clone())
                                 .aria_label(search_label)
+                                .reject_multiline_paste()
                                 .autofocus();
                             if input.changed() {
                                 self.queue_add_search();
@@ -1252,6 +1327,7 @@ impl Root {
                                 .text_input(&mut self.folder_input)
                                 .placeholder(folder_label.clone())
                                 .aria_label(folder_label)
+                                .reject_multiline_paste()
                                 .autofocus()
                                 .submitted();
                             if submitted {
@@ -1301,6 +1377,7 @@ impl Root {
                                 ui.text_input(&mut self.delete_confirm)
                                     .placeholder(delete_label.as_str())
                                     .aria_label(delete_label.as_str())
+                                    .reject_multiline_paste()
                                     .autofocus();
                             } else {
                                 let body = self.l10n.text_with(
@@ -1357,6 +1434,7 @@ impl Root {
                             ui.text_input(&mut self.game_migration_phrase)
                                 .placeholder(phrase_label.as_str())
                                 .aria_label(phrase_label.as_str())
+                                .reject_multiline_paste()
                                 .autofocus();
                             if self.game_migration.running {
                                 let label = self.game_migration.label.clone();

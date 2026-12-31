@@ -5,7 +5,9 @@ use chrono::Local;
 use cpui::{Bitmap, Color, CursorIcon, FontWeight, Key, Place, Style, Ui};
 
 use crate::format;
-use crate::state::{ImagePreview, MessagePayload, OriginalImageState, Root, parse_record};
+use crate::state::{
+    ImagePreview, MessagePayload, OriginalImageState, ReplyTarget, Root, parse_record,
+};
 use crate::store::{Delivery, MessageKind, StoredMessage};
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
@@ -59,6 +61,7 @@ impl Root {
                 ui.text_input(&mut self.chat_search)
                     .placeholder(search_label.clone())
                     .aria_label(search_label)
+                    .reject_multiline_paste()
                     .w_fill();
             });
             if threads.is_empty() {
@@ -191,6 +194,10 @@ impl Root {
             ui.container(pane_style(&t).w_fill().min_w(0))
                 .children(|ui| {
                     self.render_chat_header(ui, &peer);
+                    if self.chat_search_open {
+                        ui.separator();
+                        self.render_chat_search_bar(ui);
+                    }
                     ui.separator();
                     self.render_messages(ui, &peer);
                     self.render_composer(ui);
@@ -302,6 +309,13 @@ impl Root {
         let last_outgoing = thread.messages.iter().rposition(|m| m.is_outgoing(&me));
         let pane = self.chat_pane_width(ui);
         let len = thread.messages.len();
+        let active_match = if self.chat_search_open {
+            self.chat_search_matches
+                .get(self.chat_search_index)
+                .copied()
+        } else {
+            None
+        };
         ui.row()
             .w_fill()
             .h_fill()
@@ -315,7 +329,8 @@ impl Root {
                     .h_fill()
                     .min_h(0)
                     .children(|ui| {
-                        ui.list(len)
+                        let list = ui
+                            .list(len)
                             .estimated_row_height(72)
                             .fill()
                             .stick_to_end()
@@ -346,12 +361,146 @@ impl Root {
                                         outgoing,
                                         grouped,
                                         Some(index) == last_outgoing,
+                                        active_match == Some(index),
                                         pane,
                                     );
                                 });
                             });
+                        if let Some(target) = self.chat_search_scroll_to.take() {
+                            ui.scroll_to_row(&list, target);
+                        }
                     });
             });
+    }
+
+    fn render_chat_search_bar(&mut self, ui: &mut Ui<'_>) {
+        if ui.take_key(Key::Escape) {
+            self.close_chat_search();
+            return;
+        }
+        let placeholder = self.l10n.text("chat-search-placeholder");
+        let mut query_changed = false;
+        let mut submitted = false;
+        let mut input_response = None;
+        ui.row()
+            .w_fill()
+            .px(16)
+            .py(8)
+            .gap(6)
+            .items_center()
+            .children(|ui| {
+                let muted = ui.theme().muted_foreground;
+                crate::ui::widgets::icon(ui, "search", 14.0, muted);
+                let response = ui
+                    .text_input(&mut self.chat_search_query)
+                    .placeholder(placeholder.clone())
+                    .aria_label(placeholder)
+                    .reject_multiline_paste()
+                    .w_fill()
+                    .response();
+                query_changed = response.changed();
+                submitted = response.submitted();
+                input_response = Some(response);
+            });
+        if let Some(response) = &input_response
+            && self.chat_search_focus
+        {
+            ui.focus(response);
+            self.chat_search_focus = false;
+        }
+        let query = self.chat_search_query.trim().to_lowercase();
+        if query_changed || query != self.chat_search_applied {
+            self.chat_search_applied = query.clone();
+            self.chat_search_matches.clear();
+            if !query.is_empty() {
+                let thread = self.thread_messages.clone();
+                for (index, message) in thread.messages.iter().enumerate() {
+                    let text = message_copy_text(message, thread.payload(index), &self.l10n)
+                        .to_lowercase();
+                    if text.contains(&query) {
+                        self.chat_search_matches.push(index);
+                    }
+                }
+            }
+            self.chat_search_index = self.chat_search_matches.len().saturating_sub(1);
+            self.chat_search_scroll_to = self.chat_search_matches.last().copied();
+        }
+        let total = self.chat_search_matches.len();
+        let count_label = if query.is_empty() {
+            String::new()
+        } else if total == 0 {
+            self.l10n.text("chat-search-no-results")
+        } else {
+            format!("{} / {total}", self.chat_search_index.min(total - 1) + 1)
+        };
+        let prev_label = self.l10n.text("chat-search-prev");
+        let next_label = self.l10n.text("chat-search-next");
+        let close_label = self.l10n.text("chat-search-close");
+        let mut prev_clicked = false;
+        let mut next_clicked = false;
+        ui.row()
+            .w_fill()
+            .px(16)
+            .pb(8)
+            .gap(6)
+            .items_center()
+            .children(|ui| {
+                if !count_label.is_empty() {
+                    ui.text(count_label.clone()).text_size(11.0).muted();
+                }
+                ui.spacer();
+                if ui
+                    .button(prev_label.clone())
+                    .ghost()
+                    .small()
+                    .icon(crate::ui::widgets::map_icon("chevron-up"))
+                    .icon_only()
+                    .tooltip(prev_label)
+                    .disabled(total == 0)
+                    .clicked()
+                {
+                    prev_clicked = true;
+                }
+                if ui
+                    .button(next_label.clone())
+                    .ghost()
+                    .small()
+                    .icon(crate::ui::widgets::map_icon("chevron-down"))
+                    .icon_only()
+                    .tooltip(next_label)
+                    .disabled(total == 0)
+                    .clicked()
+                {
+                    next_clicked = true;
+                }
+                if ui
+                    .button(close_label.clone())
+                    .ghost()
+                    .small()
+                    .icon(crate::ui::widgets::map_icon("x"))
+                    .icon_only()
+                    .tooltip(close_label)
+                    .clicked()
+                {
+                    self.close_chat_search();
+                }
+            });
+        let mut step = 0i32;
+        if submitted {
+            step = if ui.input().shift { -1 } else { 1 };
+        }
+        if prev_clicked {
+            step = -1;
+        }
+        if next_clicked {
+            step = 1;
+        }
+        if step != 0 && total > 0 {
+            let current = self.chat_search_index.min(total - 1) as i32;
+            let next = (current + step).rem_euclid(total as i32) as usize;
+            self.chat_search_index = next;
+            self.chat_search_scroll_to = self.chat_search_matches.get(next).copied();
+        }
     }
 
     fn chat_pane_width(&self, ui: &mut Ui<'_>) -> f32 {
@@ -362,6 +511,7 @@ impl Root {
         ui.available_width().min(estimated)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_message_ui(
         &mut self,
         ui: &mut Ui<'_>,
@@ -371,6 +521,7 @@ impl Root {
         outgoing: bool,
         grouped: bool,
         show_receipt: bool,
+        highlighted: bool,
         pane: f32,
     ) {
         let t = ui.theme();
@@ -387,7 +538,7 @@ impl Root {
                     crate::ui::widgets::avatar_cache(ui, &self.avatars, person, 28.0, false);
                 }
                 let card_bg = t.surface;
-                let card_border = t.border;
+                let card_border = if highlighted { t.accent } else { t.border };
                 let action_reserve = MESSAGE_ACTION_RAIL + MESSAGE_ROW_GAP;
                 let max_col = if outgoing {
                     (pane - 8.0 - action_reserve).clamp(160.0, 560.0)
@@ -428,51 +579,29 @@ impl Root {
                         if outgoing {
                             bubble_column = bubble_column.items_end();
                         }
+                        let mut rtf_response = None;
                         let (_, bubble_box) =
                             ui.container(bubble_column)
                                 .children_with_response(|ui| match message.kind() {
                                     MessageKind::Text => {
-                                        if outgoing {
-                                            ui.container(
-                                                Style::column()
-                                                    .p(9)
-                                                    .px(12)
-                                                    .rounded(14.0)
-                                                    .bg(t.muted)
-                                                    .border(1, t.border),
-                                            )
-                                            .children(
-                                                |ui| {
-                                                    rtf_label(
-                                                        ui,
-                                                        &message.body,
-                                                        RtfOptions::new(13.2, 19.5, theme::TEXT)
-                                                            .message()
-                                                            .selectable(true),
-                                                    );
-                                                },
-                                            );
-                                        } else {
-                                            ui.container(
-                                                Style::column()
-                                                    .p(9)
-                                                    .px(12)
-                                                    .rounded(14.0)
-                                                    .bg(card_bg)
-                                                    .border(1, card_border),
-                                            )
-                                            .children(
-                                                |ui| {
-                                                    rtf_label(
-                                                        ui,
-                                                        &message.body,
-                                                        RtfOptions::new(13.2, 19.5, theme::TEXT)
-                                                            .message()
-                                                            .selectable(true),
-                                                    );
-                                                },
-                                            );
-                                        }
+                                        let bg = if outgoing { t.muted } else { card_bg };
+                                        ui.container(
+                                            Style::column()
+                                                .p(9)
+                                                .px(12)
+                                                .rounded(14.0)
+                                                .bg(bg)
+                                                .border(1, card_border),
+                                        )
+                                        .children(|ui| {
+                                            rtf_response = Some(rtf_label(
+                                                ui,
+                                                &message.body,
+                                                RtfOptions::new(13.2, 19.5, theme::TEXT)
+                                                    .message()
+                                                    .selectable(true),
+                                            ));
+                                        });
                                     }
                                     MessageKind::Invite => {
                                         self.render_invite_bubble(
@@ -533,6 +662,28 @@ impl Root {
                                     }
                                 });
 
+                        let copy_text = message_copy_text(message, payload, &self.l10n);
+                        let copy_label = self.l10n.text("message-copy");
+                        let reply_label = self.l10n.text("message-reply");
+                        let mut menu_copy = false;
+                        let mut menu_reply = false;
+                        let menu_target = rtf_response.unwrap_or(bubble_box);
+                        ui.context_menu(&menu_target).children(|ui| {
+                            if !copy_text.is_empty() && ui.menu_item(copy_label.as_str()).clicked()
+                            {
+                                menu_copy = true;
+                            }
+                            if ui.menu_item(reply_label.as_str()).clicked() {
+                                menu_reply = true;
+                            }
+                        });
+                        if menu_copy {
+                            self.copy_to_clipboard(copy_text.clone());
+                        }
+                        if menu_reply {
+                            self.start_reply_to(message, payload, peer, outgoing);
+                        }
+
                         // The rail shares the bubble's row so its bottom edge
                         // lines up with the message card's bottom edge.
                         let show_actions = pointer_over_message(ui.pointer(), bubble_box.rect());
@@ -560,22 +711,13 @@ impl Root {
                                             self.download_object_to_downloads(object);
                                         }
                                     }
-                                } else {
-                                    let copy_text = message_copy_text(message, payload, &self.l10n);
-                                    if !copy_text.is_empty() {
-                                        let label = self.l10n.text("message-copy");
-                                        if ui
-                                            .button(label.clone())
-                                            .ghost()
-                                            .small()
-                                            .icon(crate::ui::widgets::map_icon("copy"))
-                                            .icon_only()
-                                            .tooltip(label)
-                                            .clicked()
-                                        {
-                                            self.copy_to_clipboard(copy_text);
-                                        }
-                                    }
+                                } else if !copy_text.is_empty() {
+                                    ui.copy_button(copy_text.clone())
+                                        .small()
+                                        .aria_label(copy_label.clone());
+                                }
+                                if icon_button(ui, "quote", reply_label.clone()) {
+                                    self.start_reply_to(message, payload, peer, outgoing);
                                 }
                             }
                         });
@@ -1227,20 +1369,46 @@ impl Root {
                     ui.spacer();
                     if let Some(url) = url {
                         let copy_label = self.l10n.text("common-copy-id");
-                        if ui
-                            .button(copy_label.clone())
-                            .ghost()
-                            .small()
-                            .icon(crate::ui::widgets::map_icon("copy"))
-                            .icon_only()
-                            .tooltip(copy_label)
-                            .clicked()
-                        {
-                            self.copy_to_clipboard(url.to_string());
-                        }
+                        ui.copy_button(url).small().aria_label(copy_label);
                     }
                 });
             });
+        });
+    }
+
+    fn start_reply_to(
+        &mut self,
+        message: &StoredMessage,
+        payload: &MessagePayload,
+        peer: &str,
+        outgoing: bool,
+    ) {
+        let text = message_copy_text(message, payload, &self.l10n);
+        let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut snippet: String = single.chars().take(90).collect();
+        if single.chars().count() > 90 {
+            snippet.push('…');
+        }
+        if snippet.is_empty() {
+            snippet = self.l10n.text("message-unsupported");
+        }
+        let author = if outgoing {
+            self.me
+                .as_ref()
+                .map(|user| plain_text(user.display_name()))
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| self.l10n.text("message-reply-you"))
+        } else {
+            self.people
+                .get(peer)
+                .map(|person| plain_text(&person.display_name))
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_default()
+        };
+        self.reply_target = Some(ReplyTarget {
+            message_id: message.id.clone(),
+            author,
+            snippet,
         });
     }
 
@@ -1290,6 +1458,47 @@ impl Root {
                         .border(1, t.border),
                 )
                 .children(|ui| {
+                    if let Some(reply) = self.reply_target.clone() {
+                        let cancel_label = self.l10n.text("composer-reply-cancel");
+                        let heading = self
+                            .l10n
+                            .text_with("composer-reply-to", &[("name", reply.author.as_str())]);
+                        ui.container(
+                            Style::row()
+                                .w_fill()
+                                .gap(8)
+                                .items_center()
+                                .px(8)
+                                .py(6)
+                                .rounded(8.0)
+                                .bg(t.background)
+                                .border(1, t.border),
+                        )
+                        .children(|ui| {
+                            crate::ui::widgets::icon(ui, "quote", 12.0, t.accent);
+                            ui.column().w_fill().min_w(0).gap(1).children(|ui| {
+                                ui.text(heading)
+                                    .text_size(11.0)
+                                    .text_color(t.accent)
+                                    .truncate();
+                                ui.text(reply.snippet.clone())
+                                    .text_size(11.0)
+                                    .muted()
+                                    .truncate();
+                            });
+                            if ui
+                                .button(cancel_label.clone())
+                                .ghost()
+                                .small()
+                                .icon(crate::ui::widgets::map_icon("x"))
+                                .icon_only()
+                                .tooltip(cancel_label)
+                                .clicked()
+                            {
+                                self.reply_target = None;
+                            }
+                        });
+                    }
                     if let Some(progress) = progress {
                         ui.row()
                             .w_fill()

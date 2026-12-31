@@ -31,6 +31,8 @@ cpui::actions! {
     pub(crate) enum AppCommand {
         Refresh = "refresh",
         Back = "back",
+        CommandPalette = "command-palette",
+        FindInChat = "find-in-chat",
     }
 }
 
@@ -103,11 +105,14 @@ pub(crate) fn main_window_options(prefs: &Prefs) -> Options {
         .icon(tray::app_icon())
         .themes(light, dark)
         .appearance(appearance)
+        .pause_loading_when_unfocused(true)
         .keymap(
             Keymap::new()
                 .bind("f5", AppCommand::Refresh)
                 .bind("mod-r", AppCommand::Refresh)
-                .bind("alt-left", AppCommand::Back),
+                .bind("alt-left", AppCommand::Back)
+                .bind("mod-k", AppCommand::CommandPalette)
+                .bind("mod-f", AppCommand::FindInChat),
         )
 }
 

@@ -518,6 +518,9 @@ pub struct Prefs {
     pub machine_id: String,
     #[serde(default)]
     pub auth: Option<StoredAuth>,
+    /// Every saved account; `auth` is the active one.
+    #[serde(default)]
+    pub accounts: Vec<StoredAuth>,
     #[serde(default)]
     pub last_username: String,
     #[serde(default)]
@@ -596,6 +599,7 @@ impl Default for Prefs {
         Self {
             machine_id: String::new(),
             auth: None,
+            accounts: Vec::new(),
             last_username: String::new(),
             last_page: None,
             language: None,
@@ -964,19 +968,37 @@ impl Prefs {
             prefs.machine_id = uuid::Uuid::new_v4().to_string();
             dirty = true;
         }
-        if let Some(auth) = prefs.auth.as_mut() {
-            if auth.token.is_empty() {
-                if let Some(token) = store.load(&auth.user_id) {
-                    auth.token = token;
-                    auth.token_in_keyring = true;
-                }
-            } else if store.store(&auth.user_id, &auth.token) {
-                // Migrate tokens written by older versions (or by a previous
-                // plaintext fallback) out of prefs.json once the keyring works.
-                auth.token_in_keyring = true;
+        // Migrate the single-account layout into the account list.
+        if prefs.accounts.is_empty()
+            && let Some(auth) = prefs.auth.as_ref()
+        {
+            prefs.accounts.push(auth.clone());
+            dirty = true;
+        }
+        let mut accounts: Vec<StoredAuth> = Vec::with_capacity(prefs.accounts.len() + 1);
+        for mut account in std::mem::take(&mut prefs.accounts) {
+            if accounts.iter().any(|kept| kept.user_id == account.user_id) {
+                continue;
+            }
+            if resolve_account_token(&mut account, store) {
                 dirty = true;
             }
+            accounts.push(account);
         }
+        if let Some(auth) = prefs.auth.as_mut() {
+            if resolve_account_token(auth, store) {
+                dirty = true;
+            }
+            if let Some(saved) = accounts
+                .iter_mut()
+                .find(|saved| saved.user_id == auth.user_id)
+            {
+                *saved = auth.clone();
+            } else {
+                accounts.push(auth.clone());
+            }
+        }
+        prefs.accounts = accounts;
         if dirty && may_save {
             prefs.save_to(path);
         }
@@ -1058,39 +1080,72 @@ impl Prefs {
         token: &str,
         username: &str,
     ) {
-        if !self.persist {
-            self.auth = Some(StoredAuth {
-                user_id: user_id.to_string(),
-                token: token.to_string(),
-                username: username.to_string(),
-                token_in_keyring: false,
-            });
-            self.last_username = username.to_string();
-            self.save_to(path);
-            return;
-        }
-        let mut deleted_user = None;
-        if let Some(previous) = self.auth.take() {
-            store.delete(&previous.user_id);
-            deleted_user = Some(previous.user_id);
-        }
-        let token_in_keyring = store.store(user_id, token);
-        if !token_in_keyring && deleted_user.as_deref() != Some(user_id) {
-            store.delete(user_id);
-        }
-        self.auth = Some(StoredAuth {
+        let token_in_keyring = if self.persist {
+            let stored = store.store(user_id, token);
+            if !stored {
+                // A stale keyring token for this account would take precedence
+                // over the plaintext fallback saved below.
+                store.delete(user_id);
+            }
+            stored
+        } else {
+            false
+        };
+        let auth = StoredAuth {
             user_id: user_id.to_string(),
             token: token.to_string(),
             username: username.to_string(),
             token_in_keyring,
-        });
+        };
+        self.remember_account(auth.clone());
+        self.auth = Some(auth);
         self.last_username = username.to_string();
         self.save_to(path);
     }
 
+    fn remember_account(&mut self, auth: StoredAuth) {
+        self.accounts.retain(|saved| saved.user_id != auth.user_id);
+        self.accounts.push(auth);
+    }
+
+    /// Makes a saved account active again. Returns `None` when the account is
+    /// unknown, already active, or its token is unavailable.
+    pub fn switch_account(&mut self, user_id: &str) -> Option<StoredAuth> {
+        let path = Self::path();
+        self.switch_account_at(&path, user_id)
+    }
+
+    fn switch_account_at(&mut self, path: &Path, user_id: &str) -> Option<StoredAuth> {
+        if self
+            .auth
+            .as_ref()
+            .is_some_and(|auth| auth.user_id == user_id)
+        {
+            return None;
+        }
+        let account = self
+            .accounts
+            .iter()
+            .find(|saved| saved.user_id == user_id)?
+            .clone();
+        if account.token.is_empty() {
+            return None;
+        }
+        self.remember_account(account.clone());
+        self.auth = Some(account.clone());
+        self.last_username = account.username.clone();
+        if self.persist {
+            self.save_to(path);
+        }
+        Some(account)
+    }
+
     pub fn clear_auth(&mut self) {
         if !self.persist {
-            self.auth = None;
+            if let Some(previous) = self.auth.take() {
+                self.accounts
+                    .retain(|saved| saved.user_id != previous.user_id);
+            }
             return;
         }
         #[cfg(test)]
@@ -1100,12 +1155,33 @@ impl Prefs {
     }
 
     fn clear_auth_at(&mut self, path: &Path, store: &dyn SecretStore) {
-        if let Some(previous) = self.auth.take()
-            && self.persist
-        {
-            store.delete(&previous.user_id);
+        if let Some(previous) = self.auth.take() {
+            self.accounts
+                .retain(|saved| saved.user_id != previous.user_id);
+            if self.persist {
+                store.delete(&previous.user_id);
+            }
         }
         self.save_to(path);
+    }
+}
+
+/// Resolves a stored account's token against the keyring, migrating plaintext
+/// tokens into it where possible. Returns true when the on-disk form changed.
+fn resolve_account_token(auth: &mut StoredAuth, store: &dyn SecretStore) -> bool {
+    if auth.token.is_empty() {
+        if let Some(token) = store.load(&auth.user_id) {
+            auth.token = token;
+            auth.token_in_keyring = true;
+        }
+        false
+    } else if store.store(&auth.user_id, &auth.token) {
+        // Migrate tokens written by older versions (or by a previous plaintext
+        // fallback) out of prefs.json once the keyring works.
+        auth.token_in_keyring = true;
+        true
+    } else {
+        false
     }
 }
 
@@ -1473,7 +1549,7 @@ mod tests {
     }
 
     #[test]
-    fn replacing_or_clearing_account_removes_keyring_token() {
+    fn switching_accounts_keeps_keyring_tokens_and_clearing_removes_active() {
         let temp = TempPrefs::new("keyring-switch");
         let store = FakeStore::available();
         let mut prefs = Prefs::default();
@@ -1481,15 +1557,33 @@ mod tests {
         assert_eq!(store.stored("u1").as_deref(), Some("token-1"));
 
         prefs.set_auth_at(temp.path(), &store, "u2", "token-2", "Bob");
-        assert!(store.stored("u1").is_none());
+        assert_eq!(store.stored("u1").as_deref(), Some("token-1"));
         assert_eq!(store.stored("u2").as_deref(), Some("token-2"));
         let disk = temp.text();
         assert!(!disk.contains("token-1"));
         assert!(!disk.contains("token-2"));
         assert_eq!(prefs.auth.as_ref().unwrap().user_id, "u2");
+        assert_eq!(prefs.accounts.len(), 2);
 
-        prefs.clear_auth_at(temp.path(), &store);
-        assert!(store.stored("u2").is_none());
+        let mut loaded = Prefs::load_from(temp.path(), &store);
+        let switched = loaded
+            .switch_account_at(temp.path(), "u1")
+            .expect("saved account");
+        assert_eq!(switched.user_id, "u1");
+        assert_eq!(switched.token, "token-1");
+        assert_eq!(loaded.resolved_auth().unwrap().user_id, "u1");
+        assert_eq!(loaded.accounts.len(), 2);
+        // Switching to the current account is a no-op.
+        assert!(loaded.switch_account_at(temp.path(), "u1").is_none());
+        assert!(loaded.switch_account_at(temp.path(), "missing").is_none());
+
+        loaded.clear_auth_at(temp.path(), &store);
+        assert!(store.stored("u1").is_none());
+        assert_eq!(store.stored("u2").as_deref(), Some("token-2"));
+        let reloaded = Prefs::load_from(temp.path(), &store);
+        assert!(reloaded.resolved_auth().is_none());
+        assert_eq!(reloaded.accounts.len(), 1);
+        assert_eq!(reloaded.accounts[0].user_id, "u2");
     }
 
     #[test]

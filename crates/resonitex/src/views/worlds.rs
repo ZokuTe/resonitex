@@ -8,7 +8,8 @@ use crate::state::{Root, WorldCategory};
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
 use crate::ui::widgets::{
-    card_media_state, card_shell, icon_button, pane_frame_style, pane_style, section_label,
+    card_media_state, card_shell, icon_button, map_icon, pane_frame_style, pane_style,
+    section_label,
 };
 
 const PANORAMA_ASPECT: f32 = 640.0 / 345.0;
@@ -92,11 +93,16 @@ impl Root {
                             &self.l10n.text("worlds-no-sessions-body"),
                         );
                     } else if !sessions_mode && worlds.is_empty() {
-                        empty(
-                            ui,
-                            &self.l10n.text("worlds-empty"),
-                            &self.l10n.text("worlds-empty-body"),
-                        );
+                        let (title_key, body_key) = match category {
+                            WorldCategory::Favorites => {
+                                ("worlds-empty-favorites", "worlds-empty-favorites-body")
+                            }
+                            WorldCategory::Recent => {
+                                ("worlds-empty-recent", "worlds-empty-recent-body")
+                            }
+                            _ => ("worlds-empty", "worlds-empty-body"),
+                        };
+                        empty(ui, &self.l10n.text(title_key), &self.l10n.text(body_key));
                     } else {
                         let inner = (ui.available_width() - 36.0).max(212.0);
                         let columns = (((inner + 12.0) / (212.0 + 12.0)).floor() as usize).max(1);
@@ -234,6 +240,8 @@ impl Root {
                     WorldCategory::Random,
                     WorldCategory::Mine,
                     WorldCategory::Groups,
+                    WorldCategory::Favorites,
+                    WorldCategory::Recent,
                 ],
             ),
         ];
@@ -340,6 +348,7 @@ impl Root {
                         .text_input(&mut self.world_search)
                         .placeholder(search_label.clone())
                         .aria_label(search_label)
+                        .reject_multiline_paste()
                         .submitted()
                     {
                         self.reload_worlds();
@@ -444,7 +453,7 @@ impl Root {
                 });
         });
         if card.clicked() {
-            self.open_world(world.clone());
+            self.view_world(world.clone());
         }
     }
 
@@ -561,6 +570,24 @@ impl Root {
                 .children(|ui| {
                     ui.text("360°").text_size(10.5).muted();
                     ui.spacer();
+                    let favorite = self.is_world_favorite(&world.id);
+                    let favorite_label = if favorite {
+                        self.l10n.text("worlds-favorite-remove")
+                    } else {
+                        self.l10n.text("worlds-favorite-add")
+                    };
+                    if ui
+                        .button(favorite_label.clone())
+                        .ghost()
+                        .small()
+                        .icon(map_icon("star"))
+                        .icon_only()
+                        .tooltip(favorite_label)
+                        .when(favorite, |b| b.primary())
+                        .clicked()
+                    {
+                        self.toggle_world_favorite(world);
+                    }
                     if icon_button(ui, "refresh", self.l10n.text("common-refresh")) {
                         self.reset_panorama();
                     }
@@ -877,6 +904,8 @@ fn world_category_icon(category: WorldCategory) -> &'static str {
         WorldCategory::Tutorial | WorldCategory::Education => "note",
         WorldCategory::Random => "shuffle",
         WorldCategory::Mine | WorldCategory::Groups => "folder",
+        WorldCategory::Favorites => "star",
+        WorldCategory::Recent => "clock",
         _ => "world",
     }
 }

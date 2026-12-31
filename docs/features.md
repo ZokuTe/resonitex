@@ -23,8 +23,17 @@ Everything below is user-facing behaviour. Implementation notes live in
 - Opening a chat refreshes it from Resonite in the background. The message
   endpoint caps a request at 100 items, so the window loads the latest 100
   messages per conversation.
-- Unsent composer text is kept per contact for the current run only; switching
-  conversations restores the draft, and a successful send clears it.
+- Ctrl+F (Command+F on macOS) searches the open conversation. Matching bubbles
+  get an accent outline, the counter and previous/next buttons cycle matches,
+  Enter jumps to the next match and Shift+Enter to the previous one, and Escape
+  closes the search bar.
+- Right-click a message for **Copy message** and **Reply**; hovering also shows
+  copy and reply icon buttons beside the bubble. Replying adds a quote bar above
+  the composer, and the sent message is prefixed with `> name: snippet`. Sending
+  or switching conversations clears the pending reply.
+- Unsent composer text is saved per contact in the account database, so drafts
+  survive restarts and account switches; reopening a conversation restores its
+  draft and a successful send clears it.
 
 ## Resonite rich text
 
@@ -96,8 +105,12 @@ sessions built from them.
 - **Categories**: all worlds, featured, MMC26, published worlds (all published
   worlds across Resonite), active sessions, friends' sessions, headless
   sessions, social, avatars, games, art, tutorials, education, random, my worlds
-  (your uploaded world records, including unpublished and unlisted ones), and
-  group worlds.
+  (your uploaded world records, including unpublished and unlisted ones),
+  group worlds, favorites and recently viewed worlds.
+- **Favorites and recent views**: the star button in a world's detail panel adds
+  it to **Favorites** or removes it. Opening a world records it in **Recently
+  viewed** (the newest 30). Both categories are stored per account, filter by
+  the search box, and open worlds in the same detail panel.
 - **Search and pagination**: the search box accepts a world name or tag. Server
   categories page 60 records; the range in the header is the current server
   window, and the arrows move between pages without resetting the category. My
@@ -308,6 +321,28 @@ the Resonite wiki:
 `https://wiki.resonite.com/Command_line_arguments` and
 `https://wiki.resonite.com/Tutorial:Relocating_and_deleting_cache_and_data`.
 
+## Accounts
+
+Several Resonite accounts can stay saved and be switched without typing a
+password again. The account menu lists every saved account and checks the
+current one; selecting another switches the network session, opens that
+account's own database (drafts, favorites and history), reloads the current
+page and shows a toast. **Add account…** opens the login screen without
+forgetting or revoking the current token; the login screen also lists saved
+accounts for quick resuming, and add-account mode has a back button to return
+to the active account. **Sign out** revokes the active token and removes it
+from the saved list. Tokens for all saved accounts live in the system keyring,
+with the same private `prefs.json` fallback as before; the account list is
+migrated from the older single-account layout automatically.
+
+## Command palette
+
+Ctrl+K (Command+K on macOS) opens the command palette from any main page. It
+searches and jumps to pages, settings tabs, contacts, loaded worlds, favorite
+worlds and recently viewed worlds; empty queries show pages, settings tabs and
+saved worlds first. Up/Down move the selection, Enter opens it, Escape or a
+press outside dismisses it.
+
 ## Online status
 
 Clicking the account avatar opens the status menu: **Looking to socialize**,
@@ -336,7 +371,10 @@ main navigation sidebar can be collapsed or expanded, stays out of the way at
 - **Notifications** keeps the per-event switches and test button.
 - **Game** discovers the Steam installation and the Resonite data/cache/log
   directories. Each detected directory has an open-folder button. The newest
-  regular log is shown in a scrollable monospace view.
+  regular log is shown in a scrollable monospace view. On Linux it also registers
+  the per-user `resrec://`, `ressession://`, `resdb` and `lnl-nat` protocol
+  handler by writing `resonite-protocol-handler.desktop` to the XDG applications
+  directory, so system links open Resonite while the game is running.
 - **Launch command** assembles the common switches (`-Screen`, `-Invisible`,
   `-Verbose`, `-SkipIntroTutorial`, `-NoUI`, `-Kiosk`, `-ForceNoVoice`) plus an
   editable extra-arguments field. The result can be copied straight into Steam's

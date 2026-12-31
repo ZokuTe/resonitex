@@ -11,8 +11,29 @@ impl Root {
         let error_field = self.login_error_field;
         let show_totp = self.show_totp;
         let show_password = self.show_password;
-        let title = self.l10n.text("login-heading");
-        let subtitle = self.l10n.text("login-subtitle");
+        let adding_account = self.adding_account;
+        let title = self.l10n.text(if adding_account {
+            "login-add-account-title"
+        } else {
+            "login-heading"
+        });
+        let subtitle = self.l10n.text(if adding_account {
+            "login-add-account-subtitle"
+        } else {
+            "login-subtitle"
+        });
+        let mut cancel_add = false;
+        let mut continue_account: Option<String> = None;
+        let saved_accounts: Vec<(String, String)> = if adding_account {
+            Vec::new()
+        } else {
+            self.prefs
+                .accounts
+                .iter()
+                .filter(|account| !account.token.is_empty())
+                .map(|account| (account.user_id.clone(), account.username.clone()))
+                .collect()
+        };
         let disclaimer = self.l10n.text("app-disclaimer");
         let username_error = error
             .clone()
@@ -100,6 +121,48 @@ impl Root {
                                             .text_size(12.5)
                                             .text_color(secondary);
                                     });
+                                    if !saved_accounts.is_empty() {
+                                        ui.column().w_fill().gap(6).children(|ui| {
+                                            crate::ui::widgets::section_label(
+                                                ui,
+                                                &self.l10n.text("login-saved-title"),
+                                            );
+                                            for (user_id, username) in &saved_accounts {
+                                                let name = if username.trim().is_empty() {
+                                                    user_id.as_str()
+                                                } else {
+                                                    username.as_str()
+                                                };
+                                                let label = self.l10n.text_with(
+                                                    "login-continue-as",
+                                                    &[("name", name)],
+                                                );
+                                                if ui
+                                                    .button(label)
+                                                    .outline()
+                                                    .w_fill()
+                                                    .icon(map_icon("user"))
+                                                    .disabled(busy)
+                                                    .clicked()
+                                                {
+                                                    continue_account = Some(user_id.clone());
+                                                }
+                                            }
+                                        });
+                                    }
+                                    if adding_account {
+                                        let back_label = self.l10n.text("login-add-account-cancel");
+                                        if ui
+                                            .button(back_label)
+                                            .ghost()
+                                            .small()
+                                            .icon(map_icon("chevron-left"))
+                                            .disabled(busy)
+                                            .clicked()
+                                        {
+                                            cancel_add = true;
+                                        }
+                                    }
 
                                     let mut focus_password = false;
                                     let mut submit_from_username = false;
@@ -117,6 +180,7 @@ impl Root {
                                             .children(|ui| {
                                                 let mut input = ui
                                                     .text_input(&mut self.username_input)
+                                                    .reject_multiline_paste()
                                                     .disabled(busy);
                                                 if autofocus_username {
                                                     input = input.autofocus();
@@ -190,6 +254,7 @@ impl Root {
                                                         let mut input = ui
                                                             .text_input(&mut self.password_input)
                                                             .placeholder(password_placeholder)
+                                                            .reject_multiline_paste()
                                                             .unframed()
                                                             .disabled(busy);
                                                         if !show_password {
@@ -258,6 +323,7 @@ impl Root {
                                                 ui.text_input(&mut self.totp_input)
                                                     .max_length(6)
                                                     .autofocus()
+                                                    .reject_multiline_paste()
                                                     .disabled(busy)
                                                     .response()
                                             });
@@ -333,5 +399,11 @@ impl Root {
                     });
                 });
         });
+        if cancel_add {
+            self.cancel_add_account();
+        }
+        if let Some(user_id) = continue_account {
+            self.continue_saved_account(&user_id);
+        }
     }
 }

@@ -2,6 +2,15 @@
 
 Notable changes for each release. Entries are written in English.
 
+## Unreleased
+
+- Updated to CPUI 0.5.0 and adopted its newer native widgets and options: copy buttons with confirmed clipboard feedback, native full-width settings switches, middle-truncated filenames and paths, striped inventory table with an empty state, progress tones, dashboard statistics, single-line paste rejection, checked menu items that close on choice, and paused loading animations when unfocused.
+- Settings → Game can register the per-user Linux URL protocol handler (`resrec`, `ressession`, `resdb`, `lnl-nat`) for the detected Resonite folder and reports whether a handler is already registered.
+- Chats: Ctrl+F in-conversation search with match navigation and highlighting, right-click Copy/Reply plus hover reply actions, a quote bar in the composer, and composer drafts persisted per account.
+- Multiple saved accounts: switch accounts from the account menu, add another account without revoking the current token, and resume saved accounts from the login screen.
+- Command palette (Ctrl+K): jump to pages, settings tabs, contacts, worlds, favorites and recently viewed worlds.
+- Worlds: favorite a world from its detail panel; new Favorites and Recently viewed categories stored per account.
+
 ## v1.0.0-beta.2 - 2026-12-24
 
 - Redesigned the sign-in page with a two-pane layout that matches the rest of the app, inline field validation, a keyboard-accessible password reveal, clearer focus and error handling, and improved text contrast across themes.

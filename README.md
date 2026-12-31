@@ -12,16 +12,16 @@ inventory, and Resonite mod management in one window.
 
 ## Features
 
-- **Chats** — Real-time conversations, image, file and voice attachments, session invites, delivery states.
+- **Chats** — Real-time conversations, in-chat search, quoted replies, saved drafts, image, file and voice attachments, session invites, delivery states.
 - **Contacts** — Friends and requests, live presence, private notes, tags and pinning.
 - **Inventory** — Browse, upload, download and manage your Resonite inventory and shared folders.
-- **Worlds** — Discovery, live sessions, and draggable 360° panoramas.
+- **Worlds** — Discovery, live sessions, favorites and recently viewed worlds, and draggable 360° panoramas.
 - **Discover** — Public item search across UniPocket and ResDex.
 - **Mods** — Install, update and verify Resonite mods from the official manifest.
 - **Activity** — Presence and contact log, plus the community events calendar.
 - **Status** — Live platform stats, service uptime and Steam updates.
-- **Desktop-native** — Notifications, tray, system keyring, CPU-rendered UI.
-- **Personal** — Curated colour themes, three languages, local-first storage, no telemetry.
+- **Desktop-native** — Notifications, tray, system keyring, command palette, CPU-rendered UI.
+- **Personal** — Curated colour themes, three languages, multi-account switching, local-first storage, no telemetry.
 
 ## Run
 
@@ -48,7 +48,6 @@ These are deliberate gaps rather than half-working features:
   10 MiB.
 - Mod management does not yet support enable/disable toggles, drag-and-drop
   installation, or dependency resolution.
-- One signed-in account at a time.
 
 ## License
 

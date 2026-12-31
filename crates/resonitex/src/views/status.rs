@@ -568,43 +568,16 @@ impl Root {
 }
 
 fn render_stats(ui: &mut Ui<'_>, l10n: &Localizer, stats: &OnlineStats) {
-    let theme = ui.theme();
-    let accent = theme.accent;
     let cards = [
-        (
-            "status-users",
-            compact(stats.users),
-            "users",
-            theme::c(theme::GREEN),
-        ),
-        (
-            "status-sessions",
-            compact(stats.sessions),
-            "activity",
-            accent,
-        ),
-        (
-            "status-active",
-            compact(stats.active_sessions),
-            "world",
-            theme::c(theme::BLUE),
-        ),
-        (
-            "status-instances",
-            compact(stats.instance_count),
-            "server",
-            theme.muted_foreground,
-        ),
-        (
-            "status-vr",
-            compact(stats.users_in_vr),
-            "panel",
-            theme::c(theme::YELLOW),
-        ),
+        ("status-users", compact(stats.users)),
+        ("status-sessions", compact(stats.sessions)),
+        ("status-active", compact(stats.active_sessions)),
+        ("status-instances", compact(stats.instance_count)),
+        ("status-vr", compact(stats.users_in_vr)),
     ];
     ui.row().w_fill().flex_wrap().gap(10).children(|ui| {
         let t = ui.theme();
-        for (label_key, value, icon_name, color) in cards {
+        for (label_key, value) in cards {
             ui.container(
                 Style::column()
                     .w(cpui::Sizing::Grow(1.0))
@@ -616,11 +589,7 @@ fn render_stats(ui: &mut Ui<'_>, l10n: &Localizer, stats: &OnlineStats) {
                     .border(1, t.border),
             )
             .children(|ui| {
-                ui.row().gap(6).items_center().children(|ui| {
-                    crate::ui::widgets::icon(ui, icon_name, 14.0, color);
-                    ui.text(l10n.text(label_key)).text_size(10.5).muted();
-                });
-                ui.text(value).text_size(25.0).font_bold();
+                ui.statistic(l10n.text(label_key), value);
             });
         }
     });

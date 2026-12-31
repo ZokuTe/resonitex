@@ -23,7 +23,7 @@ use crate::media::AssetVariant;
 use crate::mods::{ModAction, ModsEvent, ModsHandle};
 use crate::net::{self, Command, ContactAction, Net, UploadStage};
 use crate::prefs::{
-    CloseAction, FriendOnlineThreshold, NotificationKind, NotificationSetting, Prefs,
+    CloseAction, FriendOnlineThreshold, NotificationKind, NotificationSetting, Prefs, StoredAuth,
 };
 use crate::session_cache::SessionCache;
 use crate::store::{
@@ -300,10 +300,12 @@ pub enum WorldCategory {
     Random,
     Mine,
     Groups,
+    Favorites,
+    Recent,
 }
 
 impl WorldCategory {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 18] = [
         Self::All,
         Self::Featured,
         Self::Mmc26,
@@ -320,6 +322,8 @@ impl WorldCategory {
         Self::Random,
         Self::Mine,
         Self::Groups,
+        Self::Favorites,
+        Self::Recent,
     ];
 
     pub fn label_key(self) -> &'static str {
@@ -340,6 +344,8 @@ impl WorldCategory {
             Self::Random => "worlds-cat-random",
             Self::Mine => "worlds-cat-mine",
             Self::Groups => "worlds-cat-groups",
+            Self::Favorites => "worlds-cat-favorites",
+            Self::Recent => "worlds-cat-recent",
         }
     }
 
@@ -352,6 +358,11 @@ impl WorldCategory {
 
     pub fn is_group_worlds(self) -> bool {
         matches!(self, Self::Groups)
+    }
+
+    /// Locally stored categories: favorites and recently viewed worlds.
+    pub fn is_local(self) -> bool {
+        matches!(self, Self::Favorites | Self::Recent)
     }
 
     pub fn code(self) -> &'static str {
@@ -372,6 +383,8 @@ impl WorldCategory {
             Self::Random => "random",
             Self::Mine => "mine",
             Self::Groups => "groups",
+            Self::Favorites => "favorites",
+            Self::Recent => "recent",
         }
     }
 
@@ -925,6 +938,14 @@ fn parse_invite_payload(body: &str) -> Option<InvitePayload> {
     })
 }
 
+/// The message a composer is currently quoting in its reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReplyTarget {
+    pub message_id: String,
+    pub author: String,
+    pub snippet: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ThreadView {
     pub peer_id: String,
@@ -1141,6 +1162,11 @@ pub enum UiEvent {
         data_to: PathBuf,
         cache_to: PathBuf,
     },
+    UrlHandlerStatus(Option<String>),
+    UrlHandlerRegistered {
+        result: Result<PathBuf, String>,
+        status: Option<String>,
+    },
     UpdateCheck(Result<Option<crate::update::UpdateInfo>, String>),
     NotificationClicked {
         peer_id: String,
@@ -1185,6 +1211,15 @@ pub struct GameMigration {
     pub copied: u64,
     pub total: u64,
     pub error: Option<String>,
+}
+
+/// State of the Linux URL handler registration shown in Settings -> Game.
+#[derive(Debug, Clone, Default)]
+pub struct UrlHandlerState {
+    pub checked: bool,
+    pub checking: bool,
+    pub registering: bool,
+    pub handler: Option<String>,
 }
 
 pub(crate) const GAME_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -1527,6 +1562,7 @@ pub struct Root {
     pub(crate) game_cloud_profile: String,
     pub(crate) game_migration: GameMigration,
     pub(crate) game_migration_confirm: bool,
+    pub(crate) url_handler: UrlHandlerState,
     pub(crate) store: Option<Store>,
     pub(crate) message_count: Option<u64>,
     pub(crate) session_cache: Arc<SessionCache>,
@@ -1719,6 +1755,22 @@ pub struct Root {
 
     pub(crate) selected_peer: Option<String>,
     composer_drafts: HashMap<String, String>,
+    pub(crate) chat_search_open: bool,
+    pub(crate) chat_search_query: String,
+    pub(crate) chat_search_applied: String,
+    pub(crate) chat_search_matches: Vec<usize>,
+    pub(crate) chat_search_index: usize,
+    pub(crate) chat_search_focus: bool,
+    pub(crate) chat_search_scroll_to: Option<usize>,
+    pub(crate) reply_target: Option<ReplyTarget>,
+    pub(crate) palette_open: bool,
+    pub(crate) palette_query: String,
+    pub(crate) palette_index: usize,
+    pub(crate) palette_focus: bool,
+    pub(crate) palette_scroll_to: Option<usize>,
+    pub(crate) world_favorites: Vec<Record>,
+    pub(crate) world_recents: Vec<Record>,
+    pub(crate) adding_account: bool,
     pub(crate) page_contact: Option<String>,
     pub(crate) thread_messages: Arc<ThreadMessages>,
     pub(crate) thread_loading: bool,
@@ -1812,6 +1864,8 @@ impl Root {
             Screen::Login
         };
         let mut root = Self::with_backend(backend, store, me_id, screen);
+        root.load_composer_drafts();
+        root.load_world_lists();
         if quarantined {
             let text = root.l10n.text("notice-store-quarantined");
             root.notify_error(text);
@@ -1923,6 +1977,7 @@ impl Root {
             game_cloud_profile: game_launch.cloud_profile.clone(),
             game_migration: GameMigration::default(),
             game_migration_confirm: false,
+            url_handler: UrlHandlerState::default(),
             store,
             message_count: None,
             session_cache: backend.session_cache.clone(),
@@ -1951,6 +2006,22 @@ impl Root {
             loaded_once: false,
             selected_peer: None,
             composer_drafts: HashMap::new(),
+            chat_search_open: false,
+            chat_search_query: String::new(),
+            chat_search_applied: String::new(),
+            chat_search_matches: Vec::new(),
+            chat_search_index: 0,
+            chat_search_focus: false,
+            chat_search_scroll_to: None,
+            reply_target: None,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_index: 0,
+            palette_focus: false,
+            palette_scroll_to: None,
+            world_favorites: Vec::new(),
+            world_recents: Vec::new(),
+            adding_account: false,
             page_contact: None,
             thread_messages: Arc::new(ThreadMessages::default()),
             thread_loading: false,
@@ -2969,6 +3040,25 @@ impl Root {
                     }
                 }
             }
+            UiEvent::UrlHandlerStatus(status) => {
+                self.url_handler.checking = false;
+                self.url_handler.checked = true;
+                self.url_handler.handler = status;
+            }
+            UiEvent::UrlHandlerRegistered { result, status } => {
+                self.url_handler.registering = false;
+                self.url_handler.checked = true;
+                self.url_handler.handler = status;
+                match result {
+                    Ok(_) => self.notify_info(self.l10n.text("game-url-handler-done")),
+                    Err(error) => {
+                        let text = self
+                            .l10n
+                            .text_with("game-url-handler-failed", &[("error", error.as_str())]);
+                        self.notify_error(text);
+                    }
+                }
+            }
             UiEvent::RetryAsset(url) => {
                 self.asset_image_retry_at.remove(&url);
             }
@@ -3081,6 +3171,9 @@ impl Root {
                 };
                 self.me_id = user_id;
                 self.reset_data();
+                self.adding_account = false;
+                self.load_composer_drafts();
+                self.load_world_lists();
                 self.screen = Screen::Main;
                 self.conn = ConnState::Connecting;
                 self.load_cached();
@@ -3120,6 +3213,7 @@ impl Root {
             }
             net::Event::LoggedOut => {
                 let was_signed_in = self.screen != Screen::Login;
+                self.adding_account = false;
                 self.prefs.clear_auth();
                 self.store = None;
                 if !self.me_id.is_empty() {
@@ -4052,6 +4146,21 @@ impl Root {
         self.folder_input = String::new();
         self.delete_confirm = String::new();
         self.composer_drafts = HashMap::new();
+        self.chat_search_open = false;
+        self.chat_search_query.clear();
+        self.chat_search_applied.clear();
+        self.chat_search_matches.clear();
+        self.chat_search_index = 0;
+        self.chat_search_focus = false;
+        self.chat_search_scroll_to = None;
+        self.reply_target = None;
+        self.palette_open = false;
+        self.palette_query.clear();
+        self.palette_index = 0;
+        self.palette_focus = false;
+        self.palette_scroll_to = None;
+        self.world_favorites.clear();
+        self.world_recents.clear();
         self.composer = String::new();
         self.add_results = Vec::new();
         self.add_search = String::new();
@@ -4987,6 +5096,8 @@ impl Root {
             self.stash_composer_draft();
             let draft = self.composer_drafts.get(&peer).cloned().unwrap_or_default();
             self.composer = draft;
+            self.close_chat_search();
+            self.reply_target = None;
         }
         self.selected_peer = Some(peer.clone());
         if self.page != Page::Chats {
@@ -5082,11 +5193,7 @@ impl Root {
             return;
         };
         let text = self.composer.to_string();
-        if text.is_empty() {
-            self.composer_drafts.remove(&peer);
-        } else {
-            self.composer_drafts.insert(peer, text);
-        }
+        self.save_composer_draft(&peer, &text);
     }
 
     pub(crate) fn sync_composer_draft(&mut self) {
@@ -5094,11 +5201,147 @@ impl Root {
             return;
         };
         let text = self.composer.to_string();
+        self.save_composer_draft(&peer, &text);
+    }
+
+    fn save_composer_draft(&mut self, peer: &str, text: &str) {
         if text.is_empty() {
-            self.composer_drafts.remove(&peer);
+            self.composer_drafts.remove(peer);
         } else {
-            self.composer_drafts.insert(peer, text);
+            self.composer_drafts
+                .insert(peer.to_string(), text.to_string());
         }
+        if let Some(store) = &self.store {
+            store.set_draft(peer, text);
+        }
+    }
+
+    /// Loads saved composer drafts for the signed-in account from its store.
+    pub(crate) fn load_composer_drafts(&mut self) {
+        self.composer_drafts = self
+            .store
+            .as_ref()
+            .map(|store| store.drafts())
+            .unwrap_or_default();
+    }
+
+    /// Loads the account's favorite and recently viewed worlds from its store.
+    pub(crate) fn load_world_lists(&mut self) {
+        if let Some(store) = &self.store {
+            self.world_favorites = store.world_favorites();
+            self.world_recents = store.world_recents();
+        } else {
+            self.world_favorites.clear();
+            self.world_recents.clear();
+        }
+    }
+
+    pub(crate) fn is_world_favorite(&self, id: &str) -> bool {
+        self.world_favorites.iter().any(|record| record.id == id)
+    }
+
+    pub(crate) fn toggle_world_favorite(&mut self, record: &Record) {
+        let favorite = self.store.as_ref().map_or_else(
+            || !self.is_world_favorite(&record.id),
+            |store| !store.world_favorite(&record.id),
+        );
+        if let Some(store) = &self.store {
+            store.set_world_favorite(record, favorite);
+        }
+        self.world_favorites.retain(|saved| saved.id != record.id);
+        if favorite {
+            self.world_favorites.insert(0, record.clone());
+            self.notify_info(self.l10n.text("worlds-favorite-added"));
+        } else {
+            self.notify_info(self.l10n.text("worlds-favorite-removed"));
+        }
+        if self.world_category == WorldCategory::Favorites {
+            self.refresh_local_worlds();
+        }
+    }
+
+    /// Opens a world the user chose explicitly and records it in recent views.
+    pub(crate) fn view_world(&mut self, record: impl Into<Arc<Record>>) {
+        let record = record.into();
+        self.record_world_view(record.as_ref());
+        self.open_world(record);
+    }
+
+    fn record_world_view(&mut self, record: &Record) {
+        if let Some(store) = &self.store {
+            store.record_world_recent(record);
+        }
+        self.world_recents.retain(|saved| saved.id != record.id);
+        self.world_recents.insert(0, record.clone());
+        if self.world_recents.len() > 30 {
+            self.world_recents.truncate(30);
+        }
+        if self.world_category == WorldCategory::Recent {
+            self.refresh_local_worlds();
+        }
+    }
+
+    /// Rebuilds the visible list for locally stored world categories without
+    /// clearing the current selection.
+    fn refresh_local_worlds(&mut self) {
+        if !self.world_category.is_local() {
+            return;
+        }
+        let source = match self.world_category {
+            WorldCategory::Favorites => &self.world_favorites,
+            _ => &self.world_recents,
+        };
+        let query = self.world_search.trim().to_lowercase();
+        let worlds: Vec<Record> = source
+            .iter()
+            .filter(|record| {
+                query.is_empty()
+                    || record.name.to_lowercase().contains(&query)
+                    || record
+                        .tags
+                        .iter()
+                        .any(|tag| tag.to_lowercase().contains(&query))
+            })
+            .cloned()
+            .collect();
+        self.worlds = Arc::new(worlds);
+    }
+
+    pub(crate) fn open_chat_search(&mut self) {
+        if self.screen != Screen::Main || self.page != Page::Chats || self.selected_peer.is_none() {
+            return;
+        }
+        self.chat_search_open = true;
+        self.chat_search_focus = true;
+    }
+
+    pub(crate) fn close_chat_search(&mut self) {
+        self.chat_search_open = false;
+        self.chat_search_query.clear();
+        self.chat_search_applied.clear();
+        self.chat_search_matches.clear();
+        self.chat_search_index = 0;
+        self.chat_search_focus = false;
+        self.chat_search_scroll_to = None;
+    }
+
+    pub(crate) fn open_palette(&mut self) {
+        if self.screen != Screen::Main {
+            return;
+        }
+        self.palette_open = true;
+        self.palette_focus = true;
+        self.palette_query.clear();
+        self.palette_index = 0;
+        self.palette_scroll_to = None;
+    }
+
+    pub(crate) fn close_palette(&mut self) {
+        self.palette_open = false;
+        self.palette_query.clear();
+        self.palette_index = 0;
+        self.palette_focus = false;
+        self.palette_scroll_to = None;
     }
 
     pub(crate) fn send_current(&mut self) {
@@ -5112,8 +5355,13 @@ impl Root {
         if text.is_empty() {
             return;
         }
-        if self.send_to(&peer, &text) {
-            self.composer_drafts.remove(&peer);
+        let body = match &self.reply_target {
+            Some(reply) => format!("> {}: {}\n{text}", reply.author, reply.snippet),
+            None => text,
+        };
+        if self.send_to(&peer, &body) {
+            self.save_composer_draft(&peer, "");
+            self.reply_target = None;
             self.composer.clear();
         }
     }
@@ -5595,6 +5843,15 @@ impl Root {
 
         if self.demo {
             self.load_demo_worlds();
+            return;
+        }
+
+        if self.world_category.is_local() {
+            self.refresh_local_worlds();
+            self.worlds_loading = false;
+            self.worlds_has_more = false;
+            self.worlds_seq += 1;
+            self.finish_worlds_loaded();
             return;
         }
 
@@ -6163,6 +6420,13 @@ impl Root {
     }
 
     fn load_demo_worlds(&mut self) {
+        if self.world_category.is_local() {
+            self.worlds_loading = false;
+            self.worlds_has_more = false;
+            self.refresh_local_worlds();
+            self.finish_worlds_loaded();
+            return;
+        }
         self.worlds = Arc::new(crate::demo::worlds());
         self.worlds_loading = false;
         self.worlds_has_more = false;
@@ -8762,6 +9026,54 @@ impl Root {
             .unwrap_or(fallback);
         let _ = (data, cache, logs);
         self.invalidate_game_derived();
+        self.refresh_url_handler_status();
+    }
+
+    pub(crate) fn refresh_url_handler_status(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            if self.demo {
+                self.url_handler.checked = true;
+                return;
+            }
+            if self.url_handler.checking || self.url_handler.registering {
+                return;
+            }
+            self.url_handler.checking = true;
+            let tx = self.ui_tx.clone();
+            std::thread::spawn(move || {
+                let status = crate::game::url_handler_status();
+                let _ = tx.send_blocking(UiEvent::UrlHandlerStatus(status));
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.url_handler.checked = true;
+        }
+    }
+
+    pub(crate) fn register_url_handler(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            if self.demo || self.url_handler.registering {
+                return;
+            }
+            let Some(game_dir) = self.game.game_dir.clone() else {
+                self.notify_error(self.l10n.text("game-url-handler-no-game"));
+                return;
+            };
+            self.url_handler.registering = true;
+            let tx = self.ui_tx.clone();
+            std::thread::spawn(move || {
+                let result = crate::game::register_url_handler(&game_dir);
+                let status = crate::game::url_handler_status();
+                let _ = tx.send_blocking(UiEvent::UrlHandlerRegistered { result, status });
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = &self.url_handler;
+        }
     }
 
     pub(crate) fn invalidate_game_derived(&mut self) {
@@ -9195,6 +9507,7 @@ impl Root {
     }
 
     pub(crate) fn logout_stored(&mut self) {
+        self.adding_account = false;
         self.prefs.clear_auth();
         self.net.send(Command::Logout);
         self.store = None;
@@ -9226,6 +9539,132 @@ impl Root {
         } else {
             LoginField::Password
         });
+    }
+
+    /// Stops the current account's session locally and clears all in-memory
+    /// account state without touching the saved account list.
+    fn leave_account_data(&mut self) {
+        if !self.me_id.is_empty() {
+            self.session_cache
+                .clear_namespace(&format!("account:{}", self.me_id));
+        }
+        self.session_cache.clear_private_state();
+        self.store = None;
+        self.me_id.clear();
+        self.reset_data();
+        crate::ui::rtf::clear_caches();
+    }
+
+    /// Opens the account's local store, loads cached data and starts its
+    /// network session. Used when switching accounts or returning from the
+    /// add-account login screen.
+    fn enter_account(&mut self, auth: &StoredAuth) {
+        let mut report = Store::open_recovering(&user_db_path(&auth.user_id));
+        self.store = report.store.take();
+        if report.quarantined {
+            let text = self.l10n.text("notice-store-quarantined");
+            self.notify_error(text);
+        } else if self.store.is_none() {
+            let text = self.l10n.text("notice-store-unavailable");
+            self.notify_error(text);
+        }
+        self.me_id = auth.user_id.clone();
+        self.adding_account = false;
+        self.load_composer_drafts();
+        self.load_world_lists();
+        self.screen = Screen::Main;
+        self.conn = ConnState::Connecting;
+        self.login_busy = false;
+        self.login_error = None;
+        self.net.send(Command::Resume { auth: auth.clone() });
+        self.load_cached();
+        if self.page == Page::Inventory {
+            self.load_inventory();
+        } else {
+            self.net.send(Command::RefreshStorage);
+        }
+        if self.page == Page::Worlds {
+            self.reload_worlds();
+        }
+        if self.page == Page::Discover {
+            self.reload_discover();
+        }
+        if self.page == Page::Status {
+            self.load_server_status();
+        }
+        if self.page == Page::Mods && !self.mods_loaded {
+            self.reload_mods(false);
+        }
+        if self.page == Page::Contacts {
+            self.refresh_contacts();
+        }
+        if self.page == Page::Chats {
+            self.reload_open_thread_after_enter();
+        }
+    }
+
+    pub(crate) fn switch_account(&mut self, user_id: &str) {
+        if self.demo || self.screen != Screen::Main || self.login_busy || self.me_id == user_id {
+            return;
+        }
+        let Some(auth) = self.prefs.switch_account(user_id) else {
+            self.notify_error(self.l10n.text("account-switch-unavailable"));
+            return;
+        };
+        self.net.send(Command::Detach);
+        self.leave_account_data();
+        self.enter_account(&auth);
+        let name = auth.username.clone();
+        let text = self
+            .l10n
+            .text_with("account-switched", &[("name", name.as_str())]);
+        self.notify_info(text);
+    }
+
+    pub(crate) fn continue_saved_account(&mut self, user_id: &str) {
+        if self.demo || self.login_busy {
+            return;
+        }
+        let Some(auth) = self.prefs.switch_account(user_id) else {
+            self.notify_error(self.l10n.text("account-switch-unavailable"));
+            return;
+        };
+        self.adding_account = false;
+        self.leave_account_data();
+        self.enter_account(&auth);
+    }
+
+    pub(crate) fn begin_add_account(&mut self) {
+        if self.demo || self.screen != Screen::Main || self.adding_account || self.login_busy {
+            return;
+        }
+        self.adding_account = true;
+        self.net.send(Command::Detach);
+        self.leave_account_data();
+        self.screen = Screen::Login;
+        self.conn = ConnState::Offline;
+        self.login_busy = false;
+        self.login_error = None;
+        self.login_error_field = None;
+        self.username_input.clear();
+        self.password_input.clear();
+        self.totp_input.clear();
+        self.show_totp = false;
+        self.show_password = false;
+        self.login_focus = Some(LoginField::Username);
+    }
+
+    pub(crate) fn cancel_add_account(&mut self) {
+        if !self.adding_account {
+            return;
+        }
+        self.adding_account = false;
+        self.reset_login_form();
+        let Some(auth) = self.prefs.resolved_auth().cloned() else {
+            self.screen = Screen::Login;
+            return;
+        };
+        self.enter_account(&auth);
     }
 }
 
@@ -11168,7 +11607,15 @@ mod cpui_harness_tests {
 
         harness.get(Role::Button, &copy_label);
         harness.get(Role::Button, &save_label);
-        harness.get(Role::Button, &close_label);
+        // Both the window control and the preview toolbar close button use
+        // this label; the preview one sits below the title bar.
+        assert!(
+            harness
+                .all(Role::Button)
+                .iter()
+                .any(|button| button.name() == Some(close_label.as_str())
+                    && button.rect().y > 12.0)
+        );
         harness.key(cpui::Key::Escape);
         assert!(harness.app.image_preview.is_none());
         assert!(harness.find(Role::Button, &copy_label).is_none());
@@ -11993,6 +12440,47 @@ mod game_save_tests {
         assert_eq!(root.rml_installed_cache, Some(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn url_handler_events_update_state_and_report_result() {
+        let (mut root, _runtime) = demo_root();
+        root.url_handler.checking = true;
+        root.on_ui_event(UiEvent::UrlHandlerStatus(Some(
+            "resonite-protocol-handler.desktop".into(),
+        )));
+        assert!(!root.url_handler.checking);
+        assert!(root.url_handler.checked);
+        assert_eq!(
+            root.url_handler.handler.as_deref(),
+            Some("resonite-protocol-handler.desktop")
+        );
+
+        root.url_handler.registering = true;
+        let before = root.banner_seq;
+        root.on_ui_event(UiEvent::UrlHandlerRegistered {
+            result: Err("boom".into()),
+            status: None,
+        });
+        assert!(!root.url_handler.registering);
+        assert!(root.url_handler.checked);
+        assert_eq!(root.url_handler.handler, None);
+        assert_eq!(root.banner_seq, before + 1);
+        assert!(root.banner.as_ref().unwrap().text.contains("boom"));
+
+        root.url_handler.registering = true;
+        let before = root.banner_seq;
+        root.on_ui_event(UiEvent::UrlHandlerRegistered {
+            result: Ok(PathBuf::from("/tmp/resonite-protocol-handler.desktop")),
+            status: Some("resonite-protocol-handler.desktop".into()),
+        });
+        assert!(!root.url_handler.registering);
+        assert_eq!(
+            root.url_handler.handler.as_deref(),
+            Some("resonite-protocol-handler.desktop")
+        );
+        assert_eq!(root.banner_seq, before + 1);
+        assert_eq!(root.banner.as_ref().unwrap().tone, BannerTone::Info);
+    }
 }
 
 #[cfg(test)]
@@ -12416,6 +12904,172 @@ mod media_state_tests {
         assert!(!root.inventory_loading);
         assert_eq!(root.inventory_error.as_deref(), Some("link loop"));
         assert!(root.inventory_upload.is_none());
+    }
+}
+
+#[cfg(test)]
+mod feature_state_tests {
+    use super::*;
+    use crate::views::palette::PaletteAction;
+
+    fn demo_root() -> (Root, tokio::runtime::Runtime) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let (raw_tx, raw_rx) = async_channel::unbounded::<UiEvent>();
+        let (net_tx, _net_rx) = tokio::sync::mpsc::unbounded_channel();
+        let net = Net::spawn(&handle, "U-test".into(), net_tx).expect("net");
+        let mods = ModsHandle::new(handle.clone(), raw_tx.clone(), true);
+        let backend = Backend {
+            runtime: handle,
+            net,
+            mods,
+            tx: raw_tx,
+            rx: Some(raw_rx),
+            prefs: Prefs::for_demo(),
+            demo: true,
+            wake: Arc::new(Mutex::new(None)),
+            session_cache: test_session_cache(),
+        };
+        let mut root = Root::demo(backend);
+        root.l10n = Localizer::new(Language::En);
+        root.me_id = "U-me".into();
+        (root, runtime)
+    }
+
+    fn sample_world(id: &str, name: &str) -> Record {
+        Record {
+            id: id.into(),
+            owner_id: Some("U-owner".into()),
+            name: name.into(),
+            record_type: Some("world".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn composer_drafts_persist_and_clear_in_the_store() {
+        let (mut root, _runtime) = demo_root();
+        root.selected_peer = Some("U-peer".into());
+        root.composer = "unfinished".into();
+        root.sync_composer_draft();
+        root.composer_drafts.clear();
+        root.load_composer_drafts();
+        assert_eq!(
+            root.composer_drafts.get("U-peer").map(String::as_str),
+            Some("unfinished")
+        );
+
+        root.composer = "hello".into();
+        root.send_current();
+        assert!(root.composer.is_empty());
+        assert!(!root.composer_drafts.contains_key("U-peer"));
+        let stored = root.store.as_ref().unwrap().drafts();
+        assert!(!stored.contains_key("U-peer"));
+    }
+
+    #[test]
+    fn world_favorites_and_recents_update_the_store_and_lists() {
+        let (mut root, _runtime) = demo_root();
+        root.demo = false;
+        let world = sample_world("R-1", "Cozy Home");
+        assert!(!root.is_world_favorite("R-1"));
+        root.toggle_world_favorite(&world);
+        assert!(root.is_world_favorite("R-1"));
+        assert_eq!(root.world_favorites.len(), 1);
+        assert!(root.store.as_ref().unwrap().world_favorite("R-1"));
+
+        root.record_world_view(&world);
+        assert_eq!(root.world_recents[0].id, "R-1");
+        assert_eq!(root.store.as_ref().unwrap().world_recents().len(), 1);
+
+        root.toggle_world_favorite(&world);
+        assert!(!root.is_world_favorite("R-1"));
+        assert!(root.world_favorites.is_empty());
+        assert!(!root.store.as_ref().unwrap().world_favorite("R-1"));
+
+        root.world_category = WorldCategory::Favorites;
+        root.world_search = "cozy".into();
+        assert!(root.world_favorites.is_empty());
+        root.toggle_world_favorite(&world);
+        root.refresh_local_worlds();
+        assert_eq!(root.worlds.len(), 1);
+        root.world_search = "missing".into();
+        root.refresh_local_worlds();
+        assert!(root.worlds.is_empty());
+    }
+
+    #[test]
+    fn chat_search_opens_only_with_an_open_conversation() {
+        let (mut root, _runtime) = demo_root();
+        root.page = Page::Chats;
+        root.selected_peer = None;
+        root.open_chat_search();
+        assert!(!root.chat_search_open);
+        root.selected_peer = Some("U-peer".into());
+        root.open_chat_search();
+        assert!(root.chat_search_open);
+        assert!(root.chat_search_focus);
+        root.chat_search_query = "hi".into();
+        root.chat_search_matches = vec![2];
+        root.chat_search_index = 0;
+        root.close_chat_search();
+        assert!(!root.chat_search_open);
+        assert!(root.chat_search_query.is_empty());
+        assert!(root.chat_search_matches.is_empty());
+    }
+
+    #[test]
+    fn palette_entries_match_pages_settings_and_favorites() {
+        let (mut root, _runtime) = demo_root();
+        let world = sample_world("R-fav", "Moonlit Garden");
+        root.toggle_world_favorite(&world);
+
+        root.palette_query = "moonlit".into();
+        let entries = root.palette_entries();
+        assert!(entries.iter().any(|entry| entry.title == "Moonlit Garden"));
+
+        root.palette_query = "worlds".into();
+        let entries = root.palette_entries();
+        let page_entry = entries
+            .iter()
+            .position(|entry| matches!(entry.action, PaletteAction::Page(Page::Worlds)))
+            .expect("worlds page entry");
+        root.run_palette_action(&entries[page_entry]);
+        assert_eq!(root.page, Page::Worlds);
+
+        root.palette_query = "game".into();
+        let entries = root.palette_entries();
+        let tab_entry = entries
+            .iter()
+            .position(|entry| matches!(entry.action, PaletteAction::SettingsTab(SettingsTab::Game)))
+            .expect("game settings entry");
+        root.run_palette_action(&entries[tab_entry]);
+        assert_eq!(root.page, Page::Settings);
+        assert_eq!(root.settings_tab, SettingsTab::Game);
+    }
+
+    #[test]
+    fn add_account_mode_can_be_entered_and_cancelled_without_identity() {
+        let (mut root, _runtime) = demo_root();
+        root.demo = false;
+        root.screen = Screen::Main;
+        root.username_input = "someone".into();
+        root.begin_add_account();
+        assert!(root.adding_account);
+        assert_eq!(root.screen, Screen::Login);
+        assert!(root.username_input.is_empty());
+        // With no saved active account left in prefs, cancelling just stays
+        // on the login screen.
+        let mut prefs = Prefs::for_demo();
+        prefs.auth = None;
+        root.prefs = prefs;
+        root.cancel_add_account();
+        assert!(!root.adding_account);
+        assert_eq!(root.screen, Screen::Login);
     }
 }
 

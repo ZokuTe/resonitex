@@ -226,6 +226,134 @@ impl GameInfo {
     }
 }
 
+/// Per-user desktop entry written by [`register_url_handler`].
+pub const URL_HANDLER_DESKTOP_FILE: &str = "resonite-protocol-handler.desktop";
+
+/// URL schemes that Resonite's own protocol handler accepts.
+pub const URL_HANDLER_SCHEMES: [&str; 4] = ["resrec", "ressession", "resdb", "lnl-nat"];
+
+/// Quotes one value for the desktop entry `Exec` key.
+///
+/// Inside double quotes the desktop entry specification requires escaping
+/// `"`, backtick, `$` and `\`, and literal percent signs become `%%` so they
+/// are not mistaken for field codes.
+fn desktop_exec_quote(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 4);
+    quoted.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' | '`' | '$' | '\\' => {
+                quoted.push('\\');
+                quoted.push(ch);
+            }
+            '%' => quoted.push_str("%%"),
+            _ => quoted.push(ch),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// Builds the XDG desktop entry that forwards Resonite URL schemes to the
+/// game's own protocol handler, as described on the Resonite wiki.
+pub fn url_handler_desktop_entry(game_dir: &Path) -> String {
+    let dotnet = path_string(&game_dir.join("dotnet-runtime").join("dotnet"));
+    let handler = path_string(
+        &game_dir
+            .join("Tools")
+            .join("ResoniteProtocolHandler")
+            .join("ResoniteProtocolHandler.dll"),
+    );
+    let mime: String = URL_HANDLER_SCHEMES
+        .iter()
+        .map(|scheme| format!("x-scheme-handler/{scheme}"))
+        .collect::<Vec<_>>()
+        .join(";");
+    format!(
+        "[Desktop Entry]\n\
+         Name=Resonite\n\
+         Exec={} {} %u\n\
+         Icon=steam_icon_2519830\n\
+         Terminal=false\n\
+         NoDisplay=true\n\
+         Type=Application\n\
+         MimeType={mime}\n",
+        desktop_exec_quote(&dotnet),
+        desktop_exec_quote(&handler),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn url_handler_applications_dir() -> PathBuf {
+    xdg_dir("XDG_DATA_HOME", home_dir().join(".local/share")).join("applications")
+}
+
+/// Returns the desktop file currently handling Resonite URL schemes, if any.
+#[cfg(target_os = "linux")]
+pub fn url_handler_status() -> Option<String> {
+    for scheme in URL_HANDLER_SCHEMES {
+        let query = format!("x-scheme-handler/{scheme}");
+        let Ok(output) = std::process::Command::new("xdg-mime")
+            .args(["query", "default", query.as_str()])
+            .output()
+        else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let handler = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !handler.is_empty() {
+            return Some(handler);
+        }
+    }
+    let desktop = url_handler_applications_dir().join(URL_HANDLER_DESKTOP_FILE);
+    desktop
+        .is_file()
+        .then(|| URL_HANDLER_DESKTOP_FILE.to_string())
+}
+
+/// Writes a per-user desktop entry that routes Resonite URL schemes to the
+/// game's protocol handler and refreshes the desktop/MIME caches. Returns the
+/// path of the written desktop file.
+#[cfg(target_os = "linux")]
+pub fn register_url_handler(game_dir: &Path) -> Result<PathBuf, String> {
+    let dotnet = game_dir.join("dotnet-runtime").join("dotnet");
+    let handler = game_dir
+        .join("Tools")
+        .join("ResoniteProtocolHandler")
+        .join("ResoniteProtocolHandler.dll");
+    if !dotnet.is_file() {
+        return Err(format!(
+            "Resonite dotnet runtime not found: {}",
+            dotnet.display()
+        ));
+    }
+    if !handler.is_file() {
+        return Err(format!(
+            "Resonite protocol handler not found: {}",
+            handler.display()
+        ));
+    }
+    let dir = url_handler_applications_dir();
+    fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    let path = dir.join(URL_HANDLER_DESKTOP_FILE);
+    fs::write(&path, url_handler_desktop_entry(game_dir))
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    // Best effort: the desktop file is the actual handler; these tools only
+    // refresh the caches so the change is picked up without logging out.
+    let _ = std::process::Command::new("update-desktop-database")
+        .arg(&dir)
+        .output();
+    for scheme in URL_HANDLER_SCHEMES {
+        let query = format!("x-scheme-handler/{scheme}");
+        let _ = std::process::Command::new("xdg-mime")
+            .args(["default", URL_HANDLER_DESKTOP_FILE, query.as_str()])
+            .output();
+    }
+    Ok(path)
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct LogPaths {
     app_path: Option<PathBuf>,
@@ -911,6 +1039,27 @@ mod tests {
         assert!(command.contains("-Invisible"));
         assert!(command.contains("-DataPath \"/games/Resonite Data\""));
         assert!(command.ends_with("-Join Auto"));
+    }
+
+    #[test]
+    fn url_handler_desktop_entry_points_at_the_game_handler() {
+        let entry = url_handler_desktop_entry(Path::new("/games/Resonite"));
+        assert!(entry.starts_with("[Desktop Entry]\n"));
+        assert!(entry.contains(
+            "Exec=\"/games/Resonite/dotnet-runtime/dotnet\" \"/games/Resonite/Tools/ResoniteProtocolHandler/ResoniteProtocolHandler.dll\" %u\n"
+        ));
+        assert!(entry.contains(
+            "MimeType=x-scheme-handler/resrec;x-scheme-handler/ressession;x-scheme-handler/resdb;x-scheme-handler/lnl-nat\n"
+        ));
+        assert!(entry.contains("Icon=steam_icon_2519830\n"));
+        assert!(entry.contains("NoDisplay=true\n"));
+        assert!(entry.contains("Terminal=false\n"));
+    }
+
+    #[test]
+    fn desktop_exec_quote_escapes_specials_and_spaces() {
+        let quoted = desktop_exec_quote("a b/$c`d\"e%f\\g");
+        assert_eq!(quoted, "\"a b/\\$c\\`d\\\"e%%f\\\\g\"");
     }
 
     #[test]

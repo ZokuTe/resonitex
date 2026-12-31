@@ -3,13 +3,13 @@
 //! The Resonite API has no "notes" or "tags" and does not keep a friend log, so
 //! those live here and never leave the machine.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeZone, Utc};
-use resonite_api::models::{Contact, Message, MessageType};
+use resonite_api::models::{Contact, Message, MessageType, Record};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +20,7 @@ const STORE_IMAGE_MAX_BYTES: i64 = 96 * 1024 * 1024;
 const STORE_IMAGE_MAX_ROWS: i64 = 1024;
 const STORE_AVATAR_MAX_BYTES: i64 = 16 * 1024 * 1024;
 const STORE_AVATAR_MAX_ROWS: i64 = 1024;
+const WORLD_RECENTS_LIMIT: i64 = 30;
 
 fn warn_store(operation: &str, error: &rusqlite::Error) {
     tracing::warn!(%error, operation, "store operation failed");
@@ -342,6 +343,21 @@ impl Store {
                 bytes BLOB NOT NULL
             );
             CREATE INDEX IF NOT EXISTS events_at ON events(at DESC);
+            CREATE TABLE IF NOT EXISTS drafts (
+                peer_id TEXT PRIMARY KEY,
+                body TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS world_favorites (
+                id TEXT PRIMARY KEY,
+                json TEXT NOT NULL,
+                added_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS world_recents (
+                id TEXT PRIMARY KEY,
+                json TEXT NOT NULL,
+                viewed_at INTEGER NOT NULL
+            );
             "#,
         )
         .inspect_err(|error| warn_store("init schema", error))?;
@@ -981,6 +997,178 @@ impl Store {
             }
         }
         messages
+    }
+
+    /// Saved composer drafts by peer id (non-empty text only).
+    pub fn drafts(&self) -> HashMap<String, String> {
+        let mut stmt = match self
+            .conn
+            .prepare("SELECT peer_id, body FROM drafts ORDER BY peer_id")
+        {
+            Ok(stmt) => stmt,
+            Err(error) => {
+                warn_store("drafts prepare", &error);
+                return HashMap::new();
+            }
+        };
+        let rows = match stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?))) {
+            Ok(rows) => rows,
+            Err(error) => {
+                warn_store("drafts query", &error);
+                return HashMap::new();
+            }
+        };
+        let mut drafts = HashMap::new();
+        for row in rows {
+            match row {
+                Ok((peer, body)) => {
+                    drafts.insert(peer, body);
+                }
+                Err(error) => warn_store("drafts row", &error),
+            }
+        }
+        drafts
+    }
+
+    pub fn set_draft(&self, peer_id: &str, text: &str) {
+        if text.is_empty() {
+            if let Err(error) = self
+                .conn
+                .execute("DELETE FROM drafts WHERE peer_id = ?", [peer_id])
+            {
+                warn_store("set_draft delete", &error);
+            }
+            return;
+        }
+        let now = Utc::now().timestamp_millis();
+        if let Err(error) = self.conn.execute(
+            "INSERT INTO drafts(peer_id, body, updated_at) VALUES(?, ?, ?)
+             ON CONFLICT(peer_id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at",
+            params![peer_id, text, now],
+        ) {
+            warn_store("set_draft upsert", &error);
+        }
+    }
+
+    pub fn world_favorite(&self, id: &str) -> bool {
+        match self
+            .conn
+            .query_row("SELECT 1 FROM world_favorites WHERE id = ?", [id], |_| {
+                Ok(())
+            }) {
+            Ok(()) => true,
+            Err(rusqlite::Error::QueryReturnedNoRows) => false,
+            Err(error) => {
+                warn_store("world_favorite query", &error);
+                false
+            }
+        }
+    }
+
+    pub fn set_world_favorite(&self, record: &Record, favorite: bool) {
+        if !favorite {
+            if let Err(error) = self
+                .conn
+                .execute("DELETE FROM world_favorites WHERE id = ?", [&record.id])
+            {
+                warn_store("set_world_favorite delete", &error);
+            }
+            return;
+        }
+        let json = match serde_json::to_string(record) {
+            Ok(json) => json,
+            Err(error) => {
+                tracing::warn!(%error, "could not serialize favorite world");
+                return;
+            }
+        };
+        let now = Utc::now().timestamp_millis();
+        if let Err(error) = self.conn.execute(
+            "INSERT INTO world_favorites(id, json, added_at) VALUES(?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET json = excluded.json, added_at = excluded.added_at",
+            params![record.id, json, now],
+        ) {
+            warn_store("set_world_favorite upsert", &error);
+        }
+    }
+
+    pub fn world_favorites(&self) -> Vec<Record> {
+        self.stored_worlds(
+            "SELECT json FROM world_favorites ORDER BY added_at DESC, id",
+            "world_favorites",
+        )
+    }
+
+    /// Records a viewed world and keeps only the newest [`WORLD_RECENTS_LIMIT`]
+    /// entries.
+    pub fn record_world_recent(&self, record: &Record) {
+        let json = match serde_json::to_string(record) {
+            Ok(json) => json,
+            Err(error) => {
+                tracing::warn!(%error, "could not serialize recent world");
+                return;
+            }
+        };
+        let now = Utc::now().timestamp_millis();
+        let result = self
+            .conn
+            .execute(
+                "INSERT INTO world_recents(id, json, viewed_at) VALUES(?, ?, ?)
+                 ON CONFLICT(id) DO UPDATE SET json = excluded.json, viewed_at = excluded.viewed_at",
+                params![record.id, json, now],
+            )
+            .and_then(|_| {
+                self.conn.execute(
+                    "DELETE FROM world_recents WHERE id NOT IN (
+                         SELECT id FROM world_recents ORDER BY viewed_at DESC LIMIT ?1
+                     )",
+                    [WORLD_RECENTS_LIMIT],
+                )
+            });
+        if let Err(error) = result {
+            warn_store("record_world_recent", &error);
+        }
+    }
+
+    pub fn world_recents(&self) -> Vec<Record> {
+        self.stored_worlds(
+            "SELECT json FROM world_recents ORDER BY viewed_at DESC, id",
+            "world_recents",
+        )
+    }
+
+    fn stored_worlds(&self, sql: &str, operation: &str) -> Vec<Record> {
+        let mut stmt = match self.conn.prepare(sql) {
+            Ok(stmt) => stmt,
+            Err(error) => {
+                warn_store(&format!("{operation} prepare"), &error);
+                return Vec::new();
+            }
+        };
+        let rows = match stmt.query_map([], |row| row.get::<_, String>(0)) {
+            Ok(rows) => rows,
+            Err(error) => {
+                warn_store(&format!("{operation} query"), &error);
+                return Vec::new();
+            }
+        };
+        let mut records = Vec::new();
+        for row in rows {
+            let json = match row {
+                Ok(json) => json,
+                Err(error) => {
+                    warn_store(&format!("{operation} row"), &error);
+                    continue;
+                }
+            };
+            match serde_json::from_str::<Record>(&json) {
+                Ok(record) => records.push(record),
+                Err(error) => {
+                    tracing::warn!(%error, operation, "could not parse stored world");
+                }
+            }
+        }
+        records
     }
 
     pub fn mark_read(&self, ids: &[String]) {
@@ -2415,5 +2603,74 @@ mod media_cache_tests {
         drop(background);
         drop(store);
         cleanup_db(&path);
+    }
+}
+
+#[cfg(test)]
+mod drafts_and_favorites_tests {
+    use super::*;
+
+    fn world(id: &str) -> Record {
+        Record {
+            id: id.to_string(),
+            name: format!("World {id}"),
+            record_type: Some("world".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn drafts_upsert_and_delete() {
+        let store = Store::in_memory().expect("in-memory store");
+        assert!(store.drafts().is_empty());
+        store.set_draft("U-a", "first");
+        store.set_draft("U-b", "second");
+        assert_eq!(store.drafts().get("U-a").map(String::as_str), Some("first"));
+        store.set_draft("U-a", "edited");
+        assert_eq!(
+            store.drafts().get("U-a").map(String::as_str),
+            Some("edited")
+        );
+        store.set_draft("U-a", "");
+        let drafts = store.drafts();
+        assert!(!drafts.contains_key("U-a"));
+        assert_eq!(drafts.get("U-b").map(String::as_str), Some("second"));
+        store.set_draft("U-b", "");
+        assert!(store.drafts().is_empty());
+    }
+
+    #[test]
+    fn favorites_round_trip_and_toggle() {
+        let store = Store::in_memory().expect("in-memory store");
+        let record = world("R-1");
+        assert!(!store.world_favorite("R-1"));
+        store.set_world_favorite(&record, true);
+        assert!(store.world_favorite("R-1"));
+        let favorites = store.world_favorites();
+        assert_eq!(favorites.len(), 1);
+        assert_eq!(favorites[0].id, "R-1");
+        assert_eq!(favorites[0].name, "World R-1");
+        store.set_world_favorite(&record, false);
+        assert!(!store.world_favorite("R-1"));
+        assert!(store.world_favorites().is_empty());
+    }
+
+    #[test]
+    fn recents_are_ordered_by_last_view_and_capped() {
+        let store = Store::in_memory().expect("in-memory store");
+        for index in 0..(WORLD_RECENTS_LIMIT + 5) {
+            store.record_world_recent(&world(&format!("R-{index}")));
+            // Keep timestamps distinct so the recency order is deterministic.
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let recents = store.world_recents();
+        assert_eq!(recents.len() as i64, WORLD_RECENTS_LIMIT);
+        assert_eq!(recents[0].id, format!("R-{}", WORLD_RECENTS_LIMIT + 4));
+        assert!(recents.iter().all(|record| record.id != "R-0"));
+        // Viewing an entry that fell out of the window re-adds it at the front.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        store.record_world_recent(&world("R-1"));
+        assert_eq!(store.world_recents()[0].id, "R-1");
+        assert_eq!(store.world_recents().len() as i64, WORLD_RECENTS_LIMIT);
     }
 }

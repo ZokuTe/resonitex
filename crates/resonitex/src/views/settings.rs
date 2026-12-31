@@ -121,7 +121,8 @@ fn game_path_input(
     let input = ui
         .text_input(value)
         .placeholder(placeholder)
-        .aria_label(label);
+        .aria_label(label)
+        .reject_multiline_paste();
     if fill {
         input.w_fill().changed()
     } else {
@@ -269,7 +270,8 @@ impl Root {
                     ui.text(tagline_label.clone()).text_sm().muted();
                     ui.text_input(&mut self.profile_tagline)
                         .placeholder(self.l10n.text("profile-tagline-placeholder"))
-                        .aria_label(tagline_label);
+                        .aria_label(tagline_label)
+                        .reject_multiline_paste();
                     let bio_label = self.l10n.text("profile-bio");
                     ui.text(bio_label.clone()).text_sm().muted();
                     ui.text_input(&mut self.profile_bio)
@@ -704,7 +706,7 @@ impl Root {
                 ui.text(detected.unwrap_or_else(|| self.l10n.text("game-not-detected")))
                     .text_size(12.5)
                     .muted()
-                    .truncate();
+                    .truncate_middle();
                 ui.spacer();
                 if ui
                     .button(self.l10n.text("common-refresh"))
@@ -842,6 +844,55 @@ impl Root {
                 }
             }
 
+            #[cfg(target_os = "linux")]
+            {
+                divider_h(ui);
+                section_label(ui, &self.l10n.text("game-url-handler-title"));
+                let card = ui.theme();
+                ui.column()
+                    .w_fill()
+                    .p(12)
+                    .gap(8)
+                    .rounded(10.0)
+                    .bg(card.surface)
+                    .border(1, card.border)
+                    .children(|ui| {
+                        ui.text(self.l10n.text("game-url-handler-desc"))
+                            .text_size(11.5)
+                            .muted();
+                        let status = match (&self.url_handler.handler, self.url_handler.checked) {
+                            (Some(handler), _) => self.l10n.text_with(
+                                "game-url-handler-status-registered",
+                                &[("handler", handler.as_str())],
+                            ),
+                            (None, true) => self.l10n.text("game-url-handler-status-missing"),
+                            (None, false) => "…".to_string(),
+                        };
+                        let registering = self.url_handler.registering;
+                        let can_register =
+                            self.game.game_dir.is_some() && !registering && !self.demo;
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.text(status).text_sm().muted();
+                            ui.spacer();
+                            let label = if registering {
+                                self.l10n.text("game-url-handler-registering")
+                            } else {
+                                self.l10n.text("game-url-handler-register")
+                            };
+                            if ui
+                                .button(label)
+                                .small()
+                                .primary()
+                                .loading(registering)
+                                .disabled(!can_register)
+                                .clicked()
+                            {
+                                self.register_url_handler();
+                            }
+                        });
+                    });
+            }
+
             divider_h(ui);
             section_label(ui, &self.l10n.text("mods-manifest-label"));
             let card = ui.theme();
@@ -861,6 +912,7 @@ impl Root {
                         ui.text_input(&mut self.mods_manifest_input)
                             .placeholder(self.l10n.text("mods-manifest-placeholder"))
                             .aria_label(manifest_label)
+                            .reject_multiline_paste()
                             .w_fill();
                         if ui
                             .button(self.l10n.text("mods-manifest-save"))
@@ -947,6 +999,7 @@ impl Root {
                     .text_input(&mut self.game_extra_args)
                     .placeholder(self.l10n.text("placeholder-game-args"))
                     .aria_label(extra_label.as_str())
+                    .reject_multiline_paste()
                     .changed()
                 {
                     self.mark_game_options_changed();
@@ -1059,7 +1112,7 @@ impl Root {
                         .mono()
                         .text_size(11.0)
                         .muted()
-                        .truncate();
+                        .truncate_middle();
                     ui.spacer();
                     if ui
                         .button(self.l10n.text("common-copy-path"))
@@ -1111,6 +1164,7 @@ impl Root {
                         .text_input(&mut self.image_save_path)
                         .placeholder(default_dir.as_str())
                         .aria_label(label.as_str())
+                        .reject_multiline_paste()
                         .w_fill()
                         .changed();
                     if changed {

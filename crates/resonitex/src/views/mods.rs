@@ -1218,6 +1218,7 @@ impl Root {
                     ui.text_input(&mut self.mods_query)
                         .placeholder(search_label.clone())
                         .aria_label(search_label)
+                        .reject_multiline_paste()
                         .w_fill();
                 });
                 self.render_mods_filter_bar(ui);
@@ -1651,20 +1652,11 @@ impl Root {
                                 )
                                 .children(|ui| {
                                     ui.row().w_fill().gap(6).items_center().children(|ui| {
-                                        ui.text(artifact.display_name()).text_sm().truncate();
+                                        ui.text(artifact.display_name())
+                                            .text_sm()
+                                            .truncate_middle();
                                         ui.spacer();
-                                        let copy_label = self.l10n.text("mods-copy-id");
-                                        if ui
-                                            .button(copy_label.clone())
-                                            .ghost()
-                                            .small()
-                                            .icon(crate::ui::widgets::map_icon("copy"))
-                                            .icon_only()
-                                            .tooltip(copy_label)
-                                            .clicked()
-                                        {
-                                            self.copy_to_clipboard(artifact.sha256.clone());
-                                        }
+                                        ui.copy_button(artifact.sha256.clone()).small();
                                     });
                                     if let Some(location) = &artifact.install_location {
                                         ui.text(location).text_size(10.5).muted();

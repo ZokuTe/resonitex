@@ -285,6 +285,7 @@ impl Root {
                             ui.text_input(&mut self.inventory_search)
                                 .placeholder(search_label.clone())
                                 .aria_label(search_label)
+                                .reject_multiline_paste()
                                 .w_fill();
                             let icons_label = self.l10n.text("inventory-view-icons");
                             if ui
@@ -677,9 +678,12 @@ impl Root {
                 let mut selected_index = selected_index;
                 let clicked_record = std::cell::RefCell::new(None);
                 let double_record = std::cell::RefCell::new(None);
+                let empty_label = self.l10n.text("inventory-empty-items");
                 let response = ui
                     .table(&columns, order.len())
                     .h_fill()
+                    .striped()
+                    .empty(empty_label)
                     .selected(&mut selected_index)
                     .show(|row, index| {
                         let record = &records[order[index]];
@@ -806,7 +810,7 @@ impl Root {
             ui.text(path.clone())
                 .text_size(11.5)
                 .muted()
-                .truncate()
+                .truncate_middle()
                 .selectable();
             ui.row().w_fill().gap(6).flex_wrap().children(|ui| {
                 if can_download

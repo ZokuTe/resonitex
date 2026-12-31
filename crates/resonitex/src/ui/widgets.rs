@@ -242,9 +242,13 @@ pub fn map_icon(name: &str) -> IconName {
         "chat" => IconName::MessageSquare,
         "check" => IconName::Check,
         "compass" => IconName::Compass,
+        "arrow-down" => IconName::ArrowDown,
+        "bookmark" => IconName::Bookmark,
         "chevron-down" => IconName::ChevronDown,
         "chevron-left" => IconName::ChevronLeft,
         "chevron-right" => IconName::ChevronRight,
+        "chevron-up" => IconName::ChevronUp,
+        "clock" => IconName::Clock,
         "copy" => IconName::Copy,
         "download" => IconName::Download,
         "edit" => IconName::Edit,
@@ -272,6 +276,7 @@ pub fn map_icon(name: &str) -> IconName {
         "play" => IconName::Play,
         "pin" => IconName::Pin,
         "plus" => IconName::Plus,
+        "quote" => IconName::Quote,
         "refresh" => IconName::Refresh,
         "search" => IconName::Search,
         "send" => IconName::Send,
@@ -289,6 +294,7 @@ pub fn map_icon(name: &str) -> IconName {
         "window-maximize" => IconName::WindowMaximize,
         "window-restore" => IconName::WindowRestore,
         "shuffle" => IconName::Shuffle,
+        "star" => IconName::Star,
         "user" => IconName::User,
         _ => IconName::Circle,
     }
@@ -466,19 +472,7 @@ pub fn divider_h(ui: &mut Ui) {
 
 /// A settings row with a right-aligned switch and a visible label.
 pub fn switch_row(ui: &mut Ui, label: impl Display, value: &mut bool) -> bool {
-    let mut changed = false;
-    ui.row()
-        .w_fill()
-        .items_center()
-        .justify_between()
-        .children(|ui| {
-            ui.text(&label).text_size(13.0);
-            let response = ui.switch(value, "").aria_label(&label);
-            if response.changed() {
-                changed = true;
-            }
-        });
-    changed
+    ui.switch(value, label).label_left().w_fill().changed()
 }
 
 #[cfg(test)]

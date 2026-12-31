@@ -127,6 +127,7 @@ impl Root {
                 ui.text_input(&mut self.contact_search)
                     .placeholder(search_label.clone())
                     .aria_label(search_label)
+                    .reject_multiline_paste()
                     .w_fill();
             });
             let len = rows.len();
@@ -562,6 +563,7 @@ impl Root {
                         .text_input(&mut self.tag_input)
                         .placeholder(tag_label.clone())
                         .aria_label(tag_label)
+                        .reject_multiline_paste()
                         .submitted()
                     {
                         self.add_tag();
@@ -593,7 +595,8 @@ impl Root {
                     let note_label = self.l10n.text("placeholder-note");
                     ui.text_input(&mut self.note_input)
                         .placeholder(note_label.clone())
-                        .aria_label(note_label);
+                        .aria_label(note_label)
+                        .reject_multiline_paste();
                     ui.row().w_fill().justify_end().gap(8).children(|ui| {
                         if ui.button(self.l10n.text("common-cancel")).small().clicked() {
                             self.cancel_note_edit();
