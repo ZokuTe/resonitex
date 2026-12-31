@@ -1854,6 +1854,7 @@ mod tests {
         assert!(!encoded.contains("persist"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn xdg_pictures_dir_supports_home_and_absolute_values() {
         let home = Path::new("/home/tester");
@@ -1871,6 +1872,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn xdg_download_dir_supports_home_and_absolute_values() {
         let home = Path::new("/home/tester");

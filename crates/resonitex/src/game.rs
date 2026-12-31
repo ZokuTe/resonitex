@@ -1045,6 +1045,7 @@ mod tests {
         assert!(command.ends_with("-Join Auto"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn url_handler_desktop_entry_points_at_the_game_handler() {
         let entry = url_handler_desktop_entry(Path::new("/games/Resonite"));
