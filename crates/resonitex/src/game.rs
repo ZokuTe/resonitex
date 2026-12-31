@@ -14,6 +14,8 @@ use std::time::{Duration, Instant, SystemTime};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+// Only read by `steam_url` below, which the UI does not call yet.
+#[allow(dead_code)]
 const STEAM_APP_ID: &str = "2519830";
 const GAME_DIR_NAME: &str = "Resonite";
 const DATA_DIR_NAME: &str = "Yellow Dog Man Studios/Data";
@@ -221,6 +223,8 @@ impl GameInfo {
         parts.join(" ")
     }
 
+    // Steam launch URL helper; no view links to the Steam page yet.
+    #[allow(dead_code)]
     pub fn steam_url(&self) -> String {
         format!("steam://rungameid/{STEAM_APP_ID}")
     }

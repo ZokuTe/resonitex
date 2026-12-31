@@ -778,12 +778,16 @@ impl Root {
                     content_row.children(|ui| {
                         if split_list {
                             let width = self.split_list_width;
-                            ui.container(pane_style(&t).w(width)).children(|ui| {
-                                self.render_list(ui);
-                            });
-                            // A borderless divider that only shows on hover/press/focus,
-                            // matching the sidebar toggle strip used when the app draws
-                            // its own title bar (4px wide, 2px radius, accent tint).
+                            let (_, list_pane) = ui
+                                .container(pane_style(&t).w(width))
+                                .children_with_response(|ui| {
+                                    self.render_list(ui);
+                                });
+                            // A borderless divider that only shows while hovered or
+                            // dragged (or keyboard-focused), matching the sidebar toggle
+                            // strip used when the app draws its own title bar (4px wide,
+                            // 2px radius, accent tint).
+                            let list_left = list_pane.rect().x;
                             let resize_label = self.l10n.text("split-list-resize");
                             let mut divider_response = None;
                             ui.column().w(6).h_fill().children(|ui| {
@@ -805,7 +809,9 @@ impl Root {
                                             let response = p.response();
                                             let alpha = if response.pressed() {
                                                 0.75
-                                            } else if response.hovered() || response.focused() {
+                                            } else if response.hovered()
+                                                || response.focus_ring() > 0.0
+                                            {
                                                 0.5
                                             } else {
                                                 0.0
@@ -842,13 +848,6 @@ impl Root {
                                     new_width = 460.0;
                                 }
                             }
-                            if divider.pressed()
-                                && let Some((x, _)) = ui.pointer()
-                            {
-                                let list_left = divider.rect().x - width;
-                                new_width = x - list_left - 3.0;
-                            }
-                            new_width = new_width.clamp(220.0, 460.0).round();
                             let was_dragging = ui.local("split-list-dragging", || false);
                             let dragging = divider.pressed();
                             if was_dragging != dragging {
@@ -860,6 +859,28 @@ impl Root {
                                     },
                                 );
                             }
+                            // Track the press offset inside the 6px handle like CPUI's
+                            // own Resizable, and measure against the fixed left edge of
+                            // the list pane: never against the divider's own previous
+                            // rect, which moves with the width and causes feedback jitter.
+                            let mut grab = ui.local("split-list-grab", || 3.0_f32);
+                            if dragging
+                                && !was_dragging
+                                && let Some((x, _)) = ui.pointer()
+                            {
+                                grab = (x - divider.rect().x).clamp(0.0, 6.0);
+                                ui.local_mut(
+                                    "split-list-grab",
+                                    || 3.0_f32,
+                                    |saved| {
+                                        *saved = grab;
+                                    },
+                                );
+                            }
+                            if dragging && let Some((x, _)) = ui.pointer() {
+                                new_width = x - list_left - grab;
+                            }
+                            new_width = new_width.clamp(220.0, 460.0);
                             let mut persist = was_dragging && !dragging;
                             if new_width != self.split_list_width {
                                 self.split_list_width = new_width;

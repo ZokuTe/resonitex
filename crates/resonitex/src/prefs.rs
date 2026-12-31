@@ -108,6 +108,8 @@ pub enum CloseAction {
 impl CloseAction {
     pub const ALL: [Self; 2] = [Self::Quit, Self::Tray];
 
+    // Stable partner code for the close action; prefs persist the enum through serde instead.
+    #[allow(dead_code)]
     pub fn code(self) -> &'static str {
         match self {
             Self::Quit => "quit",
@@ -343,6 +345,8 @@ pub enum NotificationSetting {
 }
 
 impl NotificationSetting {
+    // Stable identifier for a notification setting; the settings view iterates the enum variants directly.
+    #[allow(dead_code)]
     pub fn id(self) -> &'static str {
         match self {
             Self::Enabled => "enabled",

@@ -103,6 +103,8 @@ fn weekday_short(weekday: chrono::Weekday, l10n: &Localizer) -> String {
     l10n.text(key)
 }
 
+// Kept as the shared count formatter; views/worlds.rs currently formats visit counts with its own helper.
+#[allow(dead_code)]
 pub fn number(n: u64) -> String {
     if n >= 1_000_000 {
         format!("{:.1}M", n as f64 / 1_000_000.0)

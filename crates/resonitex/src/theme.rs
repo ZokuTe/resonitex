@@ -25,6 +25,8 @@ pub const BASE_300: u32 = 0xb7b5ac;
 pub const BASE_400: u32 = 0x9f9d96;
 pub const BASE_500: u32 = 0x878580;
 pub const BASE_600: u32 = 0x6f6e69;
+// Unused Flexoki shade: kept so the palette stays a complete scale for custom themes and future views.
+#[allow(dead_code)]
 pub const BASE_700: u32 = 0x575653;
 pub const BASE_800: u32 = 0x403e3c;
 pub const BASE_850: u32 = 0x343331;
@@ -32,79 +34,161 @@ pub const BASE_900: u32 = 0x282726;
 pub const BASE_950: u32 = 0x1c1b1a;
 pub const BLACK: u32 = 0x100f0f;
 
+// Unused Flexoki shade: kept so the palette stays a complete scale for custom themes and future views.
+#[allow(dead_code)]
 pub const RED_300: u32 = 0xe8705f;
 pub const RED_400: u32 = 0xd14d41;
+// Unused Flexoki shade: kept so the palette stays a complete scale for custom themes and future views.
+#[allow(dead_code)]
 pub const RED_500: u32 = 0xc03e35;
 pub const RED_600: u32 = 0xaf3029;
+// Unused Flexoki shade: kept so the palette stays a complete scale for custom themes and future views.
+#[allow(dead_code)]
 pub const RED_700: u32 = 0x942822;
 
+// Unused Flexoki shade: kept so the palette stays a complete scale for custom themes and future views.
+#[allow(dead_code)]
 pub const ORANGE_300: u32 = 0xec8b49;
 pub const ORANGE_400: u32 = 0xda702c;
+// Unused Flexoki shade: kept so the palette stays a complete scale for custom themes and future views.
+#[allow(dead_code)]
 pub const ORANGE_500: u32 = 0xcb6120;
 pub const ORANGE_600: u32 = 0xbc5215;
+// Unused Flexoki shade: kept so the palette stays a complete scale for custom themes and future views.
+#[allow(dead_code)]
 pub const ORANGE_700: u32 = 0x9d4310;
 
+// Unused Flexoki shade: kept so the palette stays a complete scale for custom themes and future views.
+#[allow(dead_code)]
 pub const YELLOW_300: u32 = 0xdfb431;
 pub const YELLOW_400: u32 = 0xd0a215;
+// Unused Flexoki shade: kept so the palette stays a complete scale for custom themes and future views.
+#[allow(dead_code)]
 pub const YELLOW_500: u32 = 0xbe9207;
 pub const YELLOW_600: u32 = 0xad8301;
+// Unused Flexoki shade: kept so the palette stays a complete scale for custom themes and future views.
+#[allow(dead_code)]
 pub const YELLOW_700: u32 = 0x8e6b01;
 
+// Unused Flexoki shade: kept so the palette stays a complete scale for custom themes and future views.
+#[allow(dead_code)]
 pub const GREEN_300: u32 = 0xa0af54;
 pub const GREEN_400: u32 = 0x879a39;
 pub const GREEN_500: u32 = 0x768d21;
 pub const GREEN_600: u32 = 0x66800b;
+// Unused Flexoki shade: kept so the palette stays a complete scale for custom themes and future views.
+#[allow(dead_code)]
 pub const GREEN_700: u32 = 0x536907;
 
+// Unused Flexoki shade: kept so the palette stays a complete scale for custom themes and future views.
+#[allow(dead_code)]
 pub const CYAN_300: u32 = 0x5abdac;
 pub const CYAN_400: u32 = 0x3aa99f;
+// Unused Flexoki shade: kept so the palette stays a complete scale for custom themes and future views.
+#[allow(dead_code)]
 pub const CYAN_500: u32 = 0x2f968d;
 pub const CYAN_600: u32 = 0x24837b;
+// Unused Flexoki shade: kept so the palette stays a complete scale for custom themes and future views.
+#[allow(dead_code)]
 pub const CYAN_700: u32 = 0x1c6c66;
 
+// Unused Flexoki shade: kept so the palette stays a complete scale for custom themes and future views.
+#[allow(dead_code)]
 pub const BLUE_300: u32 = 0x66a0c8;
 pub const BLUE_400: u32 = 0x4385be;
+// Unused Flexoki shade: kept so the palette stays a complete scale for custom themes and future views.
+#[allow(dead_code)]
 pub const BLUE_500: u32 = 0x3171b2;
 pub const BLUE_600: u32 = 0x205ea6;
 pub const BLUE_700: u32 = 0x1a4f8c;
 
+// Unused Flexoki shade: kept so the palette stays a complete scale for custom themes and future views.
+#[allow(dead_code)]
 pub const PURPLE_300: u32 = 0xa699d0;
 pub const PURPLE_400: u32 = 0x8b7ec8;
+// Unused Flexoki shade: kept so the palette stays a complete scale for custom themes and future views.
+#[allow(dead_code)]
 pub const PURPLE_500: u32 = 0x735eb5;
 pub const PURPLE_600: u32 = 0x5e409d;
+// Unused Flexoki shade: kept so the palette stays a complete scale for custom themes and future views.
+#[allow(dead_code)]
 pub const PURPLE_700: u32 = 0x4f3685;
 
 // Surface tokens for the Flexoki palette. The dark values are used by rich
 // text helpers that receive a raw `u32` colour; `rtf_label` resolves these to
 // the active theme's dynamic colours so light mode stays readable.
+// Unused surface token: kept for raw-colour helpers and custom themes that resolve Flexoki surfaces.
+#[allow(dead_code)]
 pub const BG: u32 = BASE_950;
+// Unused surface token: kept for raw-colour helpers and custom themes that resolve Flexoki surfaces.
+#[allow(dead_code)]
 pub const RAIL: u32 = BLACK;
+// Unused surface token: kept for raw-colour helpers and custom themes that resolve Flexoki surfaces.
+#[allow(dead_code)]
 pub const SIDEBAR_LIGHT: u32 = BASE_50;
+// Unused surface token: kept for raw-colour helpers and custom themes that resolve Flexoki surfaces.
+#[allow(dead_code)]
 pub const FRAME_DARK: u32 = BLACK;
+// Unused surface token: kept for raw-colour helpers and custom themes that resolve Flexoki surfaces.
+#[allow(dead_code)]
 pub const FRAME_LIGHT: u32 = BASE_100;
+// Unused surface token: kept for raw-colour helpers and custom themes that resolve Flexoki surfaces.
+#[allow(dead_code)]
 pub const PANEL: u32 = BASE_900;
+// Unused surface token: kept for raw-colour helpers and custom themes that resolve Flexoki surfaces.
+#[allow(dead_code)]
 pub const PANEL_SOFT: u32 = BASE_850;
+// Unused surface token: kept for raw-colour helpers and custom themes that resolve Flexoki surfaces.
+#[allow(dead_code)]
 pub const CARD: u32 = BASE_900;
+// Unused surface token: kept for raw-colour helpers and custom themes that resolve Flexoki surfaces.
+#[allow(dead_code)]
 pub const HOVER: u32 = BASE_850;
+// Unused surface token: kept for raw-colour helpers and custom themes that resolve Flexoki surfaces.
+#[allow(dead_code)]
 pub const ACTIVE: u32 = BASE_800;
+// Unused surface token: kept for raw-colour helpers and custom themes that resolve Flexoki surfaces.
+#[allow(dead_code)]
 pub const BORDER: u32 = BASE_850;
+// Unused surface token: kept for raw-colour helpers and custom themes that resolve Flexoki surfaces.
+#[allow(dead_code)]
 pub const BORDER_STRONG: u32 = BASE_800;
 pub const TEXT: u32 = BASE_200;
 pub const TEXT_DIM: u32 = BASE_300;
 pub const TEXT_MUTED: u32 = BASE_400;
 pub const TEXT_FAINT: u32 = BASE_500;
 
+// Unused neutral alias: kept for themes and callers that still speak the legacy neutral names.
+#[allow(dead_code)]
 pub const NEUTRALS_DARK: u32 = BG;
+// Unused neutral alias: kept for themes and callers that still speak the legacy neutral names.
+#[allow(dead_code)]
 pub const NEUTRALS_MID: u32 = BORDER_STRONG;
+// Unused neutral alias: kept for themes and callers that still speak the legacy neutral names.
+#[allow(dead_code)]
 pub const NEUTRALS_MIDLIGHT: u32 = TEXT_MUTED;
+// Unused neutral alias: kept for themes and callers that still speak the legacy neutral names.
+#[allow(dead_code)]
 pub const NEUTRALS_LIGHT: u32 = TEXT;
 
 // Flexoki accent shades: 400 for dark surfaces, 600 for light surfaces.
+// Unused hero accent: kept for celebration and empty-state artwork.
+#[allow(dead_code)]
 pub const HERO_YELLOW: u32 = YELLOW_400;
+// Unused hero accent: kept for celebration and empty-state artwork.
+#[allow(dead_code)]
 pub const HERO_GREEN: u32 = GREEN_400;
+// Unused hero accent: kept for celebration and empty-state artwork.
+#[allow(dead_code)]
 pub const HERO_RED: u32 = RED_400;
+// Unused hero accent: kept for celebration and empty-state artwork.
+#[allow(dead_code)]
 pub const HERO_PURPLE: u32 = PURPLE_400;
+// Unused hero accent: kept for celebration and empty-state artwork.
+#[allow(dead_code)]
 pub const HERO_CYAN: u32 = CYAN_400;
+// Unused hero accent: kept for celebration and empty-state artwork.
+#[allow(dead_code)]
 pub const HERO_ORANGE: u32 = ORANGE_400;
 
 // Semantic tones that remain legible on both Flexoki paper and ink surfaces.
@@ -117,7 +201,11 @@ pub const GREEN: u32 = MID_GREEN;
 pub const YELLOW: u32 = MID_YELLOW;
 pub const RED: u32 = MID_RED;
 pub const BLUE: u32 = MID_CYAN;
+// Unused chat/overlay tone: kept for bubble and scrim helpers.
+#[allow(dead_code)]
 pub const INCOMING: u32 = PANEL;
+// Unused chat/overlay tone: kept for bubble and scrim helpers.
+#[allow(dead_code)]
 pub const OVERLAY: u32 = BLACK;
 
 // Functional inventory colours: owned folders use Flexoki yellow, shared and
@@ -146,20 +234,44 @@ pub const FOLDER_OTHER_LABEL_LIGHT: u32 = BLUE_700;
 pub const SHARED_MARK: u32 = CYAN_400;
 pub const SHARED_MARK_LIGHT: u32 = CYAN_600;
 
+// Unused layout metric: kept as part of the shared size-type and control-height scale.
+#[allow(dead_code)]
 pub const TITLEBAR_HEIGHT: f32 = 40.0;
+// Unused layout metric: kept as part of the shared size-type and control-height scale.
+#[allow(dead_code)]
 pub const HEADER_HEIGHT: f32 = 88.0;
+// Unused layout metric: kept as part of the shared size-type and control-height scale.
+#[allow(dead_code)]
 pub const CHAT_HEADER_HEIGHT: f32 = 72.0;
+// Unused layout metric: kept as part of the shared size-type and control-height scale.
+#[allow(dead_code)]
 pub const COMPACT_HEADER_HEIGHT: f32 = 56.0;
+// Unused layout metric: kept as part of the shared size-type and control-height scale.
+#[allow(dead_code)]
 pub const FS_MICRO: f32 = 10.5;
 pub const FS_SMALL: f32 = 12.2;
 pub const FS_BODY: f32 = 13.4;
+// Unused layout metric: kept as part of the shared size-type and control-height scale.
+#[allow(dead_code)]
 pub const FS_PAGE_TITLE: f32 = 21.0;
+// Unused layout metric: kept as part of the shared size-type and control-height scale.
+#[allow(dead_code)]
 pub const PAGE_TITLE_LINE: f32 = 26.0;
+// Unused layout metric: kept as part of the shared size-type and control-height scale.
+#[allow(dead_code)]
 pub const FS_PAGE_SUBTITLE: f32 = 11.2;
+// Unused layout metric: kept as part of the shared size-type and control-height scale.
+#[allow(dead_code)]
 pub const CONTROL_HEIGHT: f32 = 40.0;
 
+// Unused corner radius: kept so every surface stays on the shared radius scale.
+#[allow(dead_code)]
 pub const RADIUS_ISLAND: f32 = 12.0;
+// Unused corner radius: kept so every surface stays on the shared radius scale.
+#[allow(dead_code)]
 pub const RADIUS_CARD: f32 = 12.0;
+// Unused corner radius: kept so every surface stays on the shared radius scale.
+#[allow(dead_code)]
 pub const RADIUS_CONTROL: f32 = 8.0;
 
 /// The one accent used by the shell.
@@ -238,6 +350,8 @@ impl Accent {
 
     /// The accent colour on the active dark palette, used for theme-independent
     /// accents such as the tray icon.
+    // Kept for theme-independent accents (tray icon); no caller reads it yet.
+    #[allow(dead_code)]
     pub fn color(self) -> u32 {
         self.color_for(true)
     }

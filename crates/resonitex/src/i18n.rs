@@ -29,6 +29,8 @@ pub enum Language {
 }
 
 impl Language {
+    // Canonical list of supported languages, iterated by the localization tests; the settings picker lists them explicitly.
+    #[allow(dead_code)]
     pub const ALL: [Self; 3] = [Self::En, Self::Zh, Self::Ja];
 
     pub fn code(self) -> &'static str {

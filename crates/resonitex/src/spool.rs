@@ -194,6 +194,8 @@ impl SpooledUpload {
         Ok(bytes)
     }
 
+    // Explicit cleanup hook; the spool directory is removed on drop today, so nothing calls it.
+    #[allow(dead_code)]
     pub(crate) fn remove(&self) {
         self.inner.cleanup();
     }

@@ -48,6 +48,8 @@ enum RequestKey {
     SessionDetail,
     SearchUsers,
     UserWorlds,
+    // Reserved so a bootstrap reload gets its own cancellable key; no request issues it yet.
+    #[allow(dead_code)]
     Bootstrap,
     CatchUp,
 }
@@ -97,6 +99,8 @@ pub enum Command {
     SearchUsers {
         query: String,
     },
+    // Reserved for an explicit status-page refresh; the view does not dispatch it yet.
+    #[allow(dead_code)]
     RefreshStats,
     UpdateProfile {
         tagline: Option<String>,

@@ -447,6 +447,8 @@ impl Tag {
     }
 }
 
+// Test helper wrapping `parse_rtf_for` with text collection; production callers use `parse_rtf_for` directly.
+#[allow(dead_code)]
 fn parse_rtf(input: &str) -> RtfDocument {
     parse_rtf_for(input, true)
 }

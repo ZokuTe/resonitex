@@ -1715,7 +1715,10 @@ impl Root {
                                 ui.spacer();
                             });
                     }
+                    // Both flags are assigned from the widget response right below, so these initialisers are only placeholders.
+                    #[allow(unused_assignments)]
                     let mut input_changed = false;
+                    #[allow(unused_assignments)]
                     let mut input_submitted = false;
                     let input = ui
                         .text_input(&mut self.composer)

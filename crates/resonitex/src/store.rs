@@ -131,6 +131,8 @@ pub(crate) fn invite_name(body: &str) -> Option<String> {
 pub struct MessageSearchRow {
     pub peer_id: String,
     pub body: String,
+    // Kept with each search hit so callers can order or show message recency.
+    #[allow(dead_code)]
     pub sent_at: DateTime<Utc>,
 }
 
@@ -1341,6 +1343,8 @@ impl Store {
         }
     }
 
+    // Convenience wrapper around `log_event_row` used by the store tests; production flows call the localized/row variants.
+    #[allow(dead_code)]
     pub fn log_event(
         &self,
         kind: &str,

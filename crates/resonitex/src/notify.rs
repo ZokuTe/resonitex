@@ -110,6 +110,8 @@ impl Notifier {
         self.send_request(summary, body, urgency, None, None, None);
     }
 
+    // Called from the non-test notification path; compiled out under cfg(test), so the test build reports it as unused.
+    #[allow(dead_code)]
     #[allow(clippy::too_many_arguments)]
     pub fn send_message(
         &self,

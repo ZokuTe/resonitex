@@ -747,6 +747,8 @@ impl Person {
         self.presence.as_ref().map(|p| p.online).unwrap_or(false)
     }
 
+    // Avatar initial fallback; views render avatar images instead of letters for now.
+    #[allow(dead_code)]
     pub fn initial(&self) -> String {
         let name = crate::ui::rtf::plain_text(&self.display_name);
         let name = name.trim();
@@ -7666,6 +7668,8 @@ impl Root {
     }
 
     /// Alias kept for existing call sites/tests.
+    // No current caller uses the alias; kept so older call sites and tests keep their name.
+    #[allow(dead_code)]
     pub(crate) fn suspend_media_caches(&mut self) {
         self.suspend_session();
     }
@@ -7737,6 +7741,8 @@ impl Root {
         }
     }
 
+    // Alias for `resume_session`; kept for callers that still use the background name.
+    #[allow(dead_code)]
     pub(crate) fn resume_after_background(&mut self) {
         self.resume_session();
     }
@@ -8434,6 +8440,8 @@ impl Root {
         })
     }
 
+    // Convenience accessor for the selected person; views look the person up in `self.people` directly.
+    #[allow(dead_code)]
     pub(crate) fn selected_person(&self) -> Option<&Person> {
         self.selected_peer
             .as_ref()
@@ -8445,6 +8453,8 @@ impl Root {
         self.threads.iter().map(|t| t.unread).sum()
     }
 
+    // Count helper for the sidebar/status summary; no view calls it yet.
+    #[allow(dead_code)]
     pub(crate) fn online_contacts(&self) -> usize {
         self.people
             .values()
@@ -8819,6 +8829,8 @@ impl Root {
         self.prefs.save();
     }
 
+    // Width helper superseded by the inline `52.0..184.0` interpolation in views/mod.rs.
+    #[allow(dead_code)]
     pub(crate) fn sidebar_width(&self) -> f32 {
         if self.sidebar_expanded { 184.0 } else { 52.0 }
     }
@@ -9370,6 +9382,8 @@ impl Root {
         self.set_banner(text.into(), BannerTone::Error);
     }
 
+    // Helper to flip one notification setting; the settings view writes the preferences through the setting itself.
+    #[allow(dead_code)]
     pub(crate) fn toggle_notification(&mut self, setting: NotificationSetting) {
         let current = setting.get(&self.prefs.notifications);
         setting.set(&mut self.prefs.notifications, !current);
@@ -9510,6 +9524,8 @@ impl Root {
         self.banner_deadline = Some(std::time::Instant::now() + Duration::from_secs(4));
     }
 
+    // Banner clear helper; banners also expire on their own deadline, so only tests dismiss one early.
+    #[allow(dead_code)]
     pub(crate) fn dismiss_banner(&mut self) {
         self.banner = None;
         self.banner_deadline = None;
@@ -10952,12 +10968,17 @@ mod cpui_harness_tests {
         harness.move_to(start);
         harness.press_at(start);
         harness.move_to((start.0 + 40.0, start.1));
+        harness.frame();
+        let settled = harness.app.split_list_width;
+        // Holding the pointer still must not make the divider oscillate.
+        harness.frame();
+        assert_eq!(harness.app.split_list_width, settled);
         harness.release_at((start.0 + 40.0, start.1));
         harness.frame();
         let after_drag = harness.app.split_list_width;
         assert!(
-            after_drag >= initial + 30.0 && after_drag <= 460.0,
-            "drag should widen the list (initial {initial}, after {after_drag})"
+            (after_drag - (initial + 40.0)).abs() <= 0.5,
+            "drag should follow the pointer without jitter (initial {initial}, after {after_drag})"
         );
         let divider = harness.get(Role::Splitter, &label);
         harness.click_at(divider.center());

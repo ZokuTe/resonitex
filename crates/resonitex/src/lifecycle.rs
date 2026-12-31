@@ -111,7 +111,8 @@ impl LifecycleMachine {
         self.presented = true;
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    // Read-only accessor for the presented flag; lifecycle tests inspect the state directly instead.
+    #[allow(dead_code)]
     pub(crate) fn presented(&self) -> bool {
         self.presented
     }
