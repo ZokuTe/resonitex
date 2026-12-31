@@ -1,14 +1,25 @@
 //! Fluent-based interface localization.
 //!
-//! Every visible string lives in `locales/<language>/main.ftl`. The bundle is
-//! rebuilt when the language changes, so rendering can stay a pure read.
+//! Every visible string lives in `locales/<language>/main.ftl`. Parsed Fluent
+//! bundles are cached process-wide per [`Language`], so constructing a
+//! [`Localizer`] or switching language never reparses the FTL sources, while
+//! each localizer keeps its own formatting cache and lazy English fallback.
+//!
+//! [`Localizer::display`] (and its `display_*` variants) streams a formatted
+//! message directly into a [`std::fmt::Formatter`], avoiding the intermediate
+//! `String` allocation of [`Localizer::text`] for widgets that accept `Display`.
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
+use std::fmt;
+use std::sync::OnceLock;
 
-use fluent_bundle::{FluentArgs, FluentBundle, FluentResource};
+use fluent_bundle::concurrent::FluentBundle;
+use fluent_bundle::{FluentArgs, FluentResource};
 use fluent_langneg::{NegotiationStrategy, negotiate_languages};
 use unic_langid::LanguageIdentifier;
+
+type Bundle = FluentBundle<FluentResource>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Language {
@@ -122,10 +133,25 @@ fn detect_from(lookup: impl Fn(&str) -> Option<String>, system: Option<String>) 
     Language::from_locale(raw.as_deref().unwrap_or("en"))
 }
 
+/// Parsed bundle shared by every localizer of the same language.
+///
+/// `fluent_bundle::concurrent::FluentBundle` is `Send + Sync`, so the three
+/// bundles can be initialized lazily and read from parallel callers (and
+/// parallel tests) without locks on the no-argument formatting path.
+fn bundle_for(language: Language) -> &'static Bundle {
+    static BUNDLES: [OnceLock<Bundle>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    let slot = match language {
+        Language::En => &BUNDLES[0],
+        Language::Zh => &BUNDLES[1],
+        Language::Ja => &BUNDLES[2],
+    };
+    slot.get_or_init(|| make_bundle(language))
+}
+
 pub struct Localizer {
     language: Language,
-    bundle: FluentBundle<FluentResource>,
-    fallback: OnceCell<FluentBundle<FluentResource>>,
+    bundle: &'static Bundle,
+    fallback: OnceCell<&'static Bundle>,
     text_cache: RefCell<HashMap<String, String>>,
 }
 
@@ -133,7 +159,7 @@ impl Localizer {
     pub fn new(language: Language) -> Self {
         Self {
             language,
-            bundle: make_bundle(language),
+            bundle: bundle_for(language),
             fallback: OnceCell::new(),
             text_cache: RefCell::new(HashMap::new()),
         }
@@ -176,26 +202,143 @@ impl Localizer {
         self.format(key, Some(&fluent))
     }
 
+    /// A [`std::fmt::Display`] adapter for `key`, equivalent to [`text`](Self::text)
+    /// without allocating a `String` for no-argument messages.
+    #[allow(dead_code)] // Adopted by views in a follow-up pass.
+    pub fn display<'a>(&'a self, key: &'a str) -> Localized<'a> {
+        Localized {
+            l10n: self,
+            key,
+            args: LocalizedArgs::None,
+        }
+    }
+
+    /// A [`std::fmt::Display`] adapter equivalent to [`text_with`](Self::text_with).
+    #[allow(dead_code)] // Adopted by views in a follow-up pass.
+    pub fn display_with<'a>(
+        &'a self,
+        key: &'a str,
+        args: &'a [(&'a str, &'a str)],
+    ) -> Localized<'a> {
+        Localized {
+            l10n: self,
+            key,
+            args: LocalizedArgs::Str(args),
+        }
+    }
+
+    /// A [`std::fmt::Display`] adapter equivalent to [`text_count`](Self::text_count).
+    #[allow(dead_code)] // Adopted by views in a follow-up pass.
+    pub fn display_count<'a>(&'a self, key: &'a str, count: u64) -> Localized<'a> {
+        Localized {
+            l10n: self,
+            key,
+            args: LocalizedArgs::Count(count),
+        }
+    }
+
+    /// A [`std::fmt::Display`] adapter equivalent to [`text_map`](Self::text_map).
+    #[allow(dead_code)] // Adopted by views in a follow-up pass.
+    pub fn display_map<'a>(
+        &'a self,
+        key: &'a str,
+        args: &'a HashMap<String, String>,
+    ) -> Localized<'a> {
+        Localized {
+            l10n: self,
+            key,
+            args: LocalizedArgs::Map(args),
+        }
+    }
+
+    fn fallback_bundle(&self) -> &'static Bundle {
+        self.fallback.get_or_init(|| bundle_for(Language::En))
+    }
+
     fn format(&self, key: &str, args: Option<&FluentArgs<'_>>) -> String {
-        if let Some(value) = format_in(&self.bundle, key, args) {
+        if let Some(value) = format_in(self.bundle, key, args) {
             return value;
         }
-        if self.language != Language::En {
-            let fallback = self.fallback.get_or_init(|| make_bundle(Language::En));
-            if let Some(value) = format_in(fallback, key, args) {
-                return value;
-            }
+        if self.language != Language::En
+            && let Some(value) = format_in(self.fallback_bundle(), key, args)
+        {
+            return value;
         }
         key.to_string()
     }
+
+    #[allow(dead_code)] // Adopted by views in a follow-up pass.
+    fn write(
+        &self,
+        key: &str,
+        args: Option<&FluentArgs<'_>>,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        if let Some(result) = write_in(self.bundle, key, args, f) {
+            return result;
+        }
+        if self.language != Language::En
+            && let Some(result) = write_in(self.fallback_bundle(), key, args, f)
+        {
+            return result;
+        }
+        f.write_str(key)
+    }
 }
 
-fn make_bundle(language: Language) -> FluentBundle<FluentResource> {
+#[allow(dead_code)] // Adopted by views in a follow-up pass.
+enum LocalizedArgs<'a> {
+    None,
+    Str(&'a [(&'a str, &'a str)]),
+    Count(u64),
+    Map(&'a HashMap<String, String>),
+}
+
+/// Streaming display of a localized message.
+///
+/// Its output matches [`Localizer::text`], [`Localizer::text_with`],
+/// [`Localizer::text_count`] and [`Localizer::text_map`] exactly, including
+/// the fallback to English and then to the message id.
+#[allow(dead_code)] // Adopted by views in a follow-up pass.
+pub struct Localized<'a> {
+    l10n: &'a Localizer,
+    key: &'a str,
+    args: LocalizedArgs<'a>,
+}
+
+impl fmt::Display for Localized<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.args {
+            LocalizedArgs::None => self.l10n.write(self.key, None, f),
+            LocalizedArgs::Str(args) => {
+                let mut fluent = FluentArgs::new();
+                for (name, value) in args {
+                    fluent.set(*name, *value);
+                }
+                self.l10n.write(self.key, Some(&fluent), f)
+            }
+            LocalizedArgs::Count(count) => {
+                let mut fluent = FluentArgs::new();
+                fluent.set("count", count as i64);
+                self.l10n.write(self.key, Some(&fluent), f)
+            }
+            LocalizedArgs::Map(args) => {
+                let mut fluent = FluentArgs::new();
+                for (name, value) in args {
+                    fluent.set(name.as_str(), value.as_str());
+                }
+                self.l10n.write(self.key, Some(&fluent), f)
+            }
+        }
+    }
+}
+
+fn make_bundle(language: Language) -> Bundle {
     let locale: LanguageIdentifier = language
         .locale()
         .parse()
         .unwrap_or_else(|_| "en-US".parse().expect("static locale"));
-    let mut bundle = FluentBundle::new(vec![locale]);
+    let mut bundle = FluentBundle::new_concurrent(vec![locale]);
     bundle.set_use_isolating(false);
     let resource = match FluentResource::try_new(language.source().to_string()) {
         Ok(resource) => resource,
@@ -218,11 +361,7 @@ fn make_bundle(language: Language) -> FluentBundle<FluentResource> {
     bundle
 }
 
-fn format_in(
-    bundle: &FluentBundle<FluentResource>,
-    key: &str,
-    args: Option<&FluentArgs<'_>>,
-) -> Option<String> {
+fn format_in(bundle: &Bundle, key: &str, args: Option<&FluentArgs<'_>>) -> Option<String> {
     let message = bundle.get_message(key)?;
     let pattern = message.value()?;
     let mut errors = Vec::new();
@@ -231,6 +370,23 @@ fn format_in(
         tracing::warn!(%key, ?errors, "Fluent format error");
     }
     Some(value.into_owned())
+}
+
+#[allow(dead_code)] // Adopted by views in a follow-up pass.
+fn write_in(
+    bundle: &Bundle,
+    key: &str,
+    args: Option<&FluentArgs<'_>>,
+    f: &mut fmt::Formatter<'_>,
+) -> Option<fmt::Result> {
+    let message = bundle.get_message(key)?;
+    let pattern = message.value()?;
+    let mut errors = Vec::new();
+    let result = bundle.write_pattern(f, pattern, args, &mut errors);
+    if !errors.is_empty() {
+        tracing::warn!(%key, ?errors, "Fluent format error");
+    }
+    Some(result)
 }
 
 #[cfg(test)]
@@ -282,9 +438,12 @@ mod tests {
             );
         }
 
+        let mut empty = FluentBundle::new_concurrent(vec!["zh-CN".parse().unwrap()]);
+        empty.set_use_isolating(false);
+        let empty: &'static Bundle = Box::leak(Box::new(empty));
         let l10n = Localizer {
             language: Language::Zh,
-            bundle: FluentBundle::new(vec!["zh-CN".parse().unwrap()]),
+            bundle: empty,
             fallback: OnceCell::new(),
             text_cache: RefCell::new(HashMap::new()),
         };
@@ -390,18 +549,192 @@ mod tests {
     }
 
     #[test]
-    fn all_locales_define_the_same_keys() {
-        fn keys(source: &str) -> std::collections::BTreeSet<&str> {
-            source
-                .lines()
-                .filter(|line| !line.trim_start().starts_with('#'))
-                .filter_map(|line| line.split_once('=').map(|(key, _)| key.trim()))
-                .filter(|key| !key.is_empty())
-                .collect()
+    fn translations_are_complete() {
+        let translations = cpui::i18n::Translations::new()
+            .add("en", include_str!("../locales/en/main.ftl"))
+            .add("zh-CN", include_str!("../locales/zh-CN/main.ftl"))
+            .add("ja", include_str!("../locales/ja/main.ftl"));
+        assert_eq!(translations.check(), Vec::<String>::new());
+    }
+
+    fn leaked_localizer(language: Language, source: &str) -> Localizer {
+        let mut bundle =
+            FluentBundle::new_concurrent(vec![language.locale().parse().expect("static locale")]);
+        bundle.set_use_isolating(false);
+        let resource = match FluentResource::try_new(source.to_string()) {
+            Ok(resource) => resource,
+            Err((resource, errors)) => {
+                panic!("test FTL failed to parse: {errors:?}\n{resource:?}");
+            }
+        };
+        bundle
+            .add_resource(resource)
+            .expect("test FTL has no duplicate messages");
+        let bundle: &'static Bundle = Box::leak(Box::new(bundle));
+        Localizer {
+            language,
+            bundle,
+            fallback: OnceCell::new(),
+            text_cache: RefCell::new(HashMap::new()),
         }
-        let base = keys(Language::En.source());
+    }
+
+    #[test]
+    fn parsed_bundles_are_shared_per_language() {
+        let zh_a = Localizer::new(Language::Zh);
+        let zh_b = Localizer::new(Language::Zh);
+        let en = Localizer::new(Language::En);
+        let ja = Localizer::new(Language::Ja);
+        assert!(std::ptr::eq(zh_a.bundle, zh_b.bundle));
+        assert!(std::ptr::eq(zh_a.bundle, bundle_for(Language::Zh)));
+        assert!(!std::ptr::eq(zh_a.bundle, en.bundle));
+        assert!(!std::ptr::eq(zh_a.bundle, ja.bundle));
+    }
+
+    #[test]
+    fn display_matches_text_across_languages() {
+        let mut map = HashMap::new();
+        map.insert("name".to_string(), "Mika".to_string());
+
+        for language in Language::ALL {
+            let l10n = Localizer::new(language);
+            for key in ["app-name", "settings-title", "chats-none-selected"] {
+                assert_eq!(
+                    l10n.display(key).to_string(),
+                    l10n.text(key),
+                    "{}: {key}",
+                    language.code()
+                );
+            }
+
+            assert_eq!(
+                l10n.display_with("contacts-request-banner", &[("name", "Mika")])
+                    .to_string(),
+                l10n.text_with("contacts-request-banner", &[("name", "Mika")]),
+                "{}: with",
+                language.code()
+            );
+            assert_eq!(
+                l10n.display_map("contacts-request-banner", &map)
+                    .to_string(),
+                l10n.text_map("contacts-request-banner", &map),
+                "{}: map",
+                language.code()
+            );
+            assert_eq!(
+                l10n.display_with("contacts-request-banner", &[])
+                    .to_string(),
+                l10n.text_with("contacts-request-banner", &[]),
+                "{}: missing arg",
+                language.code()
+            );
+
+            for count in [0, 1, 3, 5] {
+                for key in ["time-minutes", "chats-conversations"] {
+                    assert_eq!(
+                        l10n.display_count(key, count).to_string(),
+                        l10n.text_count(key, count),
+                        "{}: {key} {count}",
+                        language.code()
+                    );
+                }
+            }
+
+            assert_eq!(
+                l10n.display("definitely-missing").to_string(),
+                l10n.text("definitely-missing"),
+                "{}: missing key",
+                language.code()
+            );
+            assert_eq!(
+                l10n.display_with("definitely-missing", &[("name", "Mika")])
+                    .to_string(),
+                l10n.text_with("definitely-missing", &[("name", "Mika")]),
+                "{}: missing key with args",
+                language.code()
+            );
+
+            // Also verify direct use in format_args!, as widgets do.
+            assert_eq!(
+                format!("{}", l10n.display("app-name")),
+                l10n.text("app-name")
+            );
+        }
+    }
+
+    #[test]
+    fn display_falls_back_to_english_lazily() {
         for language in [Language::Zh, Language::Ja] {
-            assert_eq!(base, keys(language.source()), "{}", language.code());
+            let l10n = leaked_localizer(language, "only-zh = 只有中文\n");
+            assert!(l10n.fallback.get().is_none());
+            assert_eq!(l10n.display("only-zh").to_string(), "只有中文");
+            assert!(l10n.fallback.get().is_none());
+
+            assert_eq!(l10n.display("app-name").to_string(), "Resonitex");
+            assert!(std::ptr::eq(
+                *l10n.fallback.get().expect("fallback initialized"),
+                bundle_for(Language::En)
+            ));
+            assert_eq!(
+                l10n.display_with("contacts-request-banner", &[("name", "Mika")])
+                    .to_string(),
+                "Mika sent you a contact request."
+            );
+            assert_eq!(l10n.display("still-missing").to_string(), "still-missing");
+        }
+    }
+
+    #[test]
+    fn display_preserves_escaping_and_special_argument_text() {
+        let l10n = leaked_localizer(
+            Language::En,
+            "escaped = { \"Value: \\\"quoted\\\" \\\\ backslash \\u5bd2\" }\n",
+        );
+        let expected = "Value: \"quoted\" \\ backslash 寒";
+        assert_eq!(l10n.text("escaped"), expected);
+        assert_eq!(l10n.display("escaped").to_string(), expected);
+
+        let special = "Mika {braced} \\ \"quoted\" <&>";
+        for language in Language::ALL {
+            let l10n = Localizer::new(language);
+            assert_eq!(
+                l10n.display_with("contacts-request-banner", &[("name", special)])
+                    .to_string(),
+                l10n.text_with("contacts-request-banner", &[("name", special)]),
+                "{}",
+                language.code()
+            );
+        }
+    }
+
+    #[test]
+    fn display_works_across_parallel_threads() {
+        let handles: Vec<_> = Language::ALL
+            .into_iter()
+            .map(|language| {
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        let l10n = Localizer::new(language);
+                        assert_eq!(l10n.display("app-name").to_string(), "Resonitex");
+                        assert_eq!(
+                            l10n.display_with("contacts-request-banner", &[("name", "Mika")])
+                                .to_string(),
+                            l10n.text_with("contacts-request-banner", &[("name", "Mika")])
+                        );
+                        assert_eq!(
+                            l10n.display_count("chats-conversations", 3).to_string(),
+                            l10n.text_count("chats-conversations", 3)
+                        );
+                        assert_eq!(
+                            l10n.display("definitely-missing").to_string(),
+                            "definitely-missing"
+                        );
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("parallel localizer thread panicked");
         }
     }
 

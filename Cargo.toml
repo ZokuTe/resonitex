@@ -11,7 +11,7 @@ license = "MIT"
 anyhow = "1.0.105"
 async-channel = "2.5.0"
 chrono = { version = "0.4.46", features = ["serde"] }
-cpui = { version = "0.5.0", features = ["jpeg", "webp"] }
+cpui = { version = "0.5.0", features = ["jpeg", "webp", "i18n"] }
 cpui-desktop = "0.5.0"
 futures-util = "0.3.34"
 hex = "0.4.3"
