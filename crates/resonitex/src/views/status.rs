@@ -291,87 +291,95 @@ impl Root {
                 });
             } else if let Some(data) = self.status_data.clone() {
                 let view = status_view_for(&data, &self.l10n);
-                ui.scroll().fill().children(|ui| {
-                    ui.row().w_fill().justify_center().children(|ui| {
-                        ui.column()
-                            .w_fill()
-                            .max_w(1140)
-                            .px(18)
-                            .py(14)
-                            .gap(14)
-                            .children(|ui| {
-                                let overall = view.overall;
-                                let color = status_color(overall);
-                                let tt = ui.theme();
-                                ui.container(
-                                    Style::row()
-                                        .w_fill()
-                                        .p(16)
-                                        .gap(14)
-                                        .items_center()
-                                        .rounded(10.0)
-                                        .bg(tt.surface)
-                                        .border(1, tt.border),
-                                )
+                ui.scroll()
+                    .fill()
+                    .scrollbar(cpui::Scrollbar::Auto)
+                    .children(|ui| {
+                        ui.row().w_fill().justify_center().children(|ui| {
+                            ui.column()
+                                .w_fill()
+                                .max_w(1140)
+                                .px(18)
+                                .py(14)
+                                .gap(14)
                                 .children(|ui| {
+                                    let overall = view.overall;
+                                    let color = status_color(overall);
+                                    let tt = ui.theme();
                                     ui.container(
                                         Style::row()
-                                            .w(44)
-                                            .h(44)
-                                            .rounded(999.0)
-                                            .bg(color.alpha(0.16))
-                                            .justify_center()
-                                            .items_center(),
+                                            .w_fill()
+                                            .p(16)
+                                            .gap(14)
+                                            .items_center()
+                                            .rounded(10.0)
+                                            .bg(tt.surface)
+                                            .border(1, tt.border),
                                     )
                                     .children(|ui| {
-                                        crate::ui::widgets::icon(
-                                            ui,
-                                            match overall {
-                                                0 => "alert",
-                                                1 => "check",
-                                                2 | 3 => "activity",
-                                                _ => "server",
-                                            },
-                                            20.0,
-                                            color,
-                                        );
+                                        ui.container(
+                                            Style::row()
+                                                .w(44)
+                                                .h(44)
+                                                .rounded(999.0)
+                                                .bg(color.alpha(0.16))
+                                                .justify_center()
+                                                .items_center(),
+                                        )
+                                        .children(|ui| {
+                                            crate::ui::widgets::icon(
+                                                ui,
+                                                match overall {
+                                                    0 => "alert",
+                                                    1 => "check",
+                                                    2 | 3 => "activity",
+                                                    _ => "server",
+                                                },
+                                                20.0,
+                                                color,
+                                            );
+                                        });
+                                        ui.column().gap(2).children(|ui| {
+                                            ui.text(view.overall_label.as_str())
+                                                .text_size(18.0)
+                                                .font_semibold()
+                                                .text_color(color);
+                                            ui.text(view.header.as_str())
+                                                .text_sm()
+                                                .muted()
+                                                .tabular_nums(true);
+                                        });
                                     });
-                                    ui.column().gap(2).children(|ui| {
-                                        ui.text(view.overall_label.as_str())
-                                            .text_size(18.0)
-                                            .font_semibold()
-                                            .text_color(color);
-                                        ui.text(view.header.as_str()).text_sm().muted();
-                                    });
+
+                                    if let Some(stats) = data.stats.as_ref() {
+                                        render_stats(ui, &self.l10n, stats);
+                                    }
+
+                                    let compact = ui.available_width() < 900.0;
+                                    if compact {
+                                        self.render_services(ui, view.as_ref());
+                                        self.render_incidents(ui, view.as_ref());
+                                        self.render_news(ui, view.as_ref());
+                                    } else {
+                                        ui.row().w_fill().gap(14).items_start().children(|ui| {
+                                            ui.column()
+                                                .w(cpui::Sizing::Grow(3.0))
+                                                .gap(14)
+                                                .children(|ui| {
+                                                    self.render_services(ui, view.as_ref());
+                                                });
+                                            ui.column()
+                                                .w(cpui::Sizing::Grow(2.0))
+                                                .gap(14)
+                                                .children(|ui| {
+                                                    self.render_incidents(ui, view.as_ref());
+                                                    self.render_news(ui, view.as_ref());
+                                                });
+                                        });
+                                    }
                                 });
-
-                                if let Some(stats) = data.stats.as_ref() {
-                                    render_stats(ui, &self.l10n, stats);
-                                }
-
-                                let compact = ui.available_width() < 900.0;
-                                if compact {
-                                    self.render_services(ui, view.as_ref());
-                                    self.render_incidents(ui, view.as_ref());
-                                    self.render_news(ui, view.as_ref());
-                                } else {
-                                    ui.row().w_fill().gap(14).items_start().children(|ui| {
-                                        ui.column().w(cpui::Sizing::Grow(3.0)).gap(14).children(
-                                            |ui| {
-                                                self.render_services(ui, view.as_ref());
-                                            },
-                                        );
-                                        ui.column().w(cpui::Sizing::Grow(2.0)).gap(14).children(
-                                            |ui| {
-                                                self.render_incidents(ui, view.as_ref());
-                                                self.render_news(ui, view.as_ref());
-                                            },
-                                        );
-                                    });
-                                }
-                            });
+                        });
                     });
-                });
             } else {
                 ui.empty(self.l10n.text("status-empty"))
                     .icon(cpui::IconName::Server)
@@ -467,8 +475,13 @@ impl Root {
                                 ui.text(monitor.uptime.as_str())
                                     .text_size(11.0)
                                     .muted()
+                                    .tabular_nums(true)
                                     .w(52);
-                                ui.text(monitor.ping.as_str()).text_size(11.0).muted().w(56);
+                                ui.text(monitor.ping.as_str())
+                                    .text_size(11.0)
+                                    .muted()
+                                    .tabular_nums(true)
+                                    .w(56);
                             });
                     }
                 }
@@ -515,7 +528,10 @@ impl Root {
                         if !incident.content.is_empty() {
                             ui.text(incident.content.as_str()).text_sm().muted();
                         }
-                        ui.text(incident.meta.as_str()).text_size(10.5).muted();
+                        ui.text(incident.meta.as_str())
+                            .text_size(10.5)
+                            .muted()
+                            .tabular_nums(true);
                     });
                 }
             });
@@ -547,10 +563,14 @@ impl Root {
                         .p(8)
                         .rounded(8.0)
                         .bg(t.background)
-                        .hover(|s| s.bg(t.muted))
+                        .hover(move |s| s.bg(t.muted))
+                        .active(move |s| s.bg(t.secondary))
                         .children_with_response(|ui| {
                             ui.text(item.title.as_str()).text_sm().font_medium();
-                            ui.text(item.meta.as_str()).text_size(10.5).muted();
+                            ui.text(item.meta.as_str())
+                                .text_size(10.5)
+                                .muted()
+                                .tabular_nums(true);
                             if !item.preview.is_empty() {
                                 ui.text(item.preview.as_str())
                                     .text_size(10.5)
@@ -588,6 +608,7 @@ fn render_stats(ui: &mut Ui<'_>, l10n: &Localizer, stats: &OnlineStats) {
                     .bg(t.surface)
                     .border(1, t.border),
             )
+            .tabular_nums(true)
             .children(|ui| {
                 ui.statistic(l10n.text(label_key), value);
             });

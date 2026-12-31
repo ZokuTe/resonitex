@@ -972,3 +972,13 @@ image-zoom-out = Zoom out
 image-preview-stage = Image preview
 image-preview-keys = + and − zoom · 0 resets · Esc closes
 chats-drop-hint = Drop files here to attach
+
+# Native CPUI 0.5 polish: palette key chips and disabled action reasons
+palette-key-choose = choose
+palette-key-open = open
+palette-key-close = close
+worlds-join-unavailable = This world has no resrec link to open.
+discover-copy-unavailable = This item has no record URI to copy.
+discover-open-unavailable = This item has no page to open.
+inventory-delete-confirm-reason = Type the confirmation phrase to delete.
+game-migration-running-reason = Wait for the running copy to finish.

@@ -377,6 +377,8 @@ impl Root {
                                 let key_indices = indices.clone();
                                 ui.list(feed.len())
                                     .estimated_row_height(48)
+                                    .scrollbar(cpui::Scrollbar::Auto)
+                                    .scrollbar_gutter()
                                     .fill()
                                     .row_key(move |row| match &key_feed[row] {
                                         ActivityFeedRow::Day(at) => {
@@ -446,6 +448,7 @@ impl Root {
                                                     ui.text(format::clock(event_at))
                                                         .text_size(11.0)
                                                         .muted()
+                                                        .tabular_nums(true)
                                                         .w(44);
                                                     if let Some(person) = &person {
                                                         self.ensure_person_avatar(person);
@@ -510,7 +513,10 @@ impl Root {
                 .children(|ui| {
                     ui.column().gap(1).children(|ui| {
                         ui.text(title.clone()).text_size(20.0).font_semibold();
-                        ui.text(subtitle.clone()).text_size(12.2).muted();
+                        ui.text(subtitle.clone())
+                            .text_size(12.2)
+                            .muted()
+                            .tabular_nums(true);
                     });
                     ui.spacer();
                     if icon_button(ui, "refresh", self.l10n.text("common-refresh")) {
@@ -552,6 +558,7 @@ impl Root {
                     .children(|ui| {
                         ui.list(rows)
                             .estimated_row_height(row_height)
+                            .scrollbar(cpui::Scrollbar::Auto)
                             .fill()
                             .row_key(move |row| {
                                 key_cards
@@ -610,10 +617,14 @@ impl Root {
                     ui.row().w_fill().items_center().children(|ui| {
                         ui.text(card.when.clone())
                             .text_size(10.5)
-                            .text_color(t.accent);
+                            .text_color(t.accent)
+                            .tabular_nums(true);
                         ui.spacer();
                         if let Some(date) = &card.date {
-                            ui.text(date.clone()).text_size(10.5).muted();
+                            ui.text(date.clone())
+                                .text_size(10.5)
+                                .muted()
+                                .tabular_nums(true);
                         }
                         let pin_label = if favorite {
                             self.l10n.text("common-unpin")
