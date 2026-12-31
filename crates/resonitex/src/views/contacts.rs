@@ -141,6 +141,8 @@ impl Root {
                     ui.list(len)
                         .estimated_row_height(64)
                         .fill()
+                        .scrollbar(cpui::Scrollbar::Auto)
+                        .scrollbar_gutter()
                         .row_key(|index| match &rows[index] {
                             ContactListRow::Empty => "empty".to_string(),
                             ContactListRow::Header(key) => format!("h:{key}"),
@@ -163,7 +165,16 @@ impl Root {
                                 let count = unread.get(&person.id).copied().unwrap_or(0);
                                 let t = ui.theme();
                                 let selected_bg = t.accent.alpha(0.13);
-                                let hover_bg = t.muted;
+                                let hover_bg = if is_active {
+                                    t.accent.alpha(0.19)
+                                } else {
+                                    t.muted
+                                };
+                                let active_bg = if is_active {
+                                    t.accent.alpha(0.25)
+                                } else {
+                                    t.secondary
+                                };
                                 ui.container(Style::default().w_fill().pb(4))
                                     .children(|ui| {
                                         let (_, row) = ui
@@ -176,15 +187,49 @@ impl Root {
                                             .rounded(10.0)
                                             .when(is_active, move |c| c.bg(selected_bg))
                                             .hover(move |s| s.bg(hover_bg))
+                                            .active(move |s| s.bg(active_bg))
                                             .children_with_response(|ui| {
                                                 self.ensure_person_avatar(person.as_ref());
-                                                crate::ui::widgets::avatar_cache(
+                                                let avatar = crate::ui::widgets::avatar_cache(
                                                     ui,
                                                     &self.avatars,
                                                     person.as_ref(),
                                                     36.0,
                                                     true,
                                                 );
+                                                let display_name = person.display_name.clone();
+                                                let username = person.username.clone();
+                                                let status_line = person.status_line(&self.l10n);
+                                                let presence_color =
+                                                    theme::presence_color(person.presence.as_ref());
+                                                ui.hover_card(&avatar).w(240).children(|ui| {
+                                                    rtf_label(
+                                                        ui,
+                                                        &display_name,
+                                                        RtfOptions::new(
+                                                            theme::FS_BODY,
+                                                            18.0,
+                                                            theme::TEXT,
+                                                        )
+                                                        .weight(FontWeight::MEDIUM),
+                                                    );
+                                                    ui.text(format!("@{username}"))
+                                                        .text_sm()
+                                                        .muted();
+                                                    ui.row().gap(5).items_center().children(|ui| {
+                                                        ui.container(
+                                                            Style::default()
+                                                                .w(6)
+                                                                .h(6)
+                                                                .rounded(999.0)
+                                                                .bg(presence_color),
+                                                        );
+                                                        ui.text(status_line.as_str())
+                                                            .text_sm()
+                                                            .muted()
+                                                            .tabular_nums(true);
+                                                    });
+                                                });
                                                 ui.column().w_fill().gap(1).children(|ui| {
                                                     ui.row()
                                                         .w_fill()
@@ -306,7 +351,31 @@ impl Root {
         ui.column().w_fill().p(16).gap(12).children(|ui| {
             ui.row().w_fill().items_start().gap(14).children(|ui| {
                 self.ensure_person_avatar(person);
-                crate::ui::widgets::avatar_cache(ui, &self.avatars, person, 62.0, true);
+                let avatar =
+                    crate::ui::widgets::avatar_cache(ui, &self.avatars, person, 62.0, true);
+                let panel_presence_color = theme::presence_color(presence);
+                ui.hover_card(&avatar).w(260).children(|ui| {
+                    rtf_label(
+                        ui,
+                        display,
+                        RtfOptions::new(theme::FS_BODY, 18.0, theme::TEXT)
+                            .weight(FontWeight::MEDIUM),
+                    );
+                    ui.text(format!("@{username}")).text_sm().muted();
+                    ui.row().gap(5).items_center().children(|ui| {
+                        ui.container(
+                            Style::default()
+                                .w(6)
+                                .h(6)
+                                .rounded(999.0)
+                                .bg(panel_presence_color),
+                        );
+                        ui.text(status_line.as_str())
+                            .text_sm()
+                            .muted()
+                            .tabular_nums(true);
+                    });
+                });
                 ui.column().w_fill().gap(3).children(|ui| {
                     rtf_label(
                         ui,
@@ -506,7 +575,14 @@ impl Root {
                             list.item(self.l10n.text("contacts-session"))
                                 .text(session_name);
                             list.item(self.l10n.text("contacts-population"))
-                                .text(format!("{} / {}", session.active_users, session.max_users));
+                                .children(|ui| {
+                                    ui.text(format!(
+                                        "{} / {}",
+                                        session.active_users, session.max_users
+                                    ))
+                                    .w_fill()
+                                    .tabular_nums(true);
+                                });
                         }
                         if let Some(app) = &presence.app_version {
                             list.item(self.l10n.text("contacts-client"))
@@ -522,12 +598,15 @@ impl Root {
                         {
                             let ago = format::ago(last, &self.l10n);
                             let date = format::full_date(last, &self.l10n);
-                            list.item(self.l10n.text("contacts-last-seen")).text(
-                                self.l10n.text_with(
-                                    "contacts-last-seen-value",
-                                    &[("ago", ago.as_str()), ("date", date.as_str())],
-                                ),
-                            );
+                            list.item(self.l10n.text("contacts-last-seen"))
+                                .children(|ui| {
+                                    ui.text(self.l10n.text_with(
+                                        "contacts-last-seen-value",
+                                        &[("ago", ago.as_str()), ("date", date.as_str())],
+                                    ))
+                                    .w_fill()
+                                    .tabular_nums(true);
+                                });
                         }
                     });
                 });
@@ -634,11 +713,19 @@ impl Root {
                     list.item(self.l10n.text("contacts-user-id")).text(peer);
                     if let Some(registered) = person.registered_at {
                         list.item(self.l10n.text("contacts-registered"))
-                            .text(format::full_date(registered, &self.l10n));
+                            .children(|ui| {
+                                ui.text(format::full_date(registered, &self.l10n))
+                                    .w_fill()
+                                    .tabular_nums(true);
+                            });
                     }
                     if let Some(thread) = self.threads.iter().find(|t| t.peer_id.as_str() == peer) {
                         list.item(self.l10n.text("contacts-last-message"))
-                            .text(format::list_time(thread.at, &self.l10n));
+                            .children(|ui| {
+                                ui.text(format::list_time(thread.at, &self.l10n))
+                                    .w_fill()
+                                    .tabular_nums(true);
+                            });
                     }
                 });
             });

@@ -1220,7 +1220,6 @@ impl Root {
             Dialog::NewFolder => Some("new-folder"),
             Dialog::DeleteRecord { .. } => Some("delete-record"),
             Dialog::GameMigration => Some("game-migration"),
-            Dialog::UninstallMod { .. } => Some("uninstall-mod"),
         }
     }
 
@@ -1507,41 +1506,6 @@ impl Root {
                         self.dialog = Dialog::None;
                         self.dialog_shown = None;
                     }
-                }
-            }
-            Dialog::UninstallMod { mod_id } => {
-                let title = self.l10n.text("mods-uninstall-confirm-title");
-                let (name, version) = self
-                    .mods_map
-                    .get(&mod_id)
-                    .map(|m| {
-                        (
-                            m.name.clone(),
-                            m.installed_version
-                                .as_ref()
-                                .map(|v| v.to_string())
-                                .unwrap_or_default(),
-                        )
-                    })
-                    .unwrap_or((mod_id.clone(), String::new()));
-                let body = self.l10n.text_with(
-                    "mods-uninstall-confirm-body",
-                    &[("name", name.as_str()), ("version", version.as_str())],
-                );
-                let dialog = ui
-                    .alert_dialog(key, title)
-                    .description(body)
-                    .confirm(self.l10n.text("mods-uninstall"))
-                    .danger();
-                if dialog.confirmed() {
-                    self.uninstall_mod(&mod_id);
-                    ui.close_dialog(key);
-                    self.dialog = Dialog::None;
-                    self.dialog_shown = None;
-                }
-                if ui.dialog_dismissed(key) {
-                    self.dialog = Dialog::None;
-                    self.dialog_shown = None;
                 }
             }
             Dialog::None => {}

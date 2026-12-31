@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use cpui::{FontWeight, Style, Ui};
+use cpui::{FontWeight, Response, Style, Ui};
 use resonite_api::models::{Record, RecordKind};
 
 use crate::format;
@@ -9,7 +9,7 @@ use crate::state::{InventoryView, Root};
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
 use crate::ui::widgets::{
-    card_media_state, card_shell, icon_button, pane_frame_style, pane_style, section_label,
+    card_media_state, icon_button, pane_frame_style, pane_style, section_label,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,7 +368,10 @@ impl Root {
             .gap(10)
             .items_center()
             .children(|ui| {
-                ui.text(stage).text_size(10.5).text_color(accent);
+                ui.text(stage)
+                    .text_size(10.5)
+                    .text_color(accent)
+                    .tabular_nums(true);
                 ui.progress(Some(fraction as f64)).w_fill();
             });
     }
@@ -417,7 +420,7 @@ impl Root {
             .gap(10)
             .items_center()
             .children(|ui| {
-                ui.text(text).text_size(11.0).muted();
+                ui.text(text).text_size(11.0).muted().tabular_nums(true);
                 ui.progress(Some(fraction as f64)).w(200);
                 let _ = color;
             });
@@ -553,6 +556,16 @@ impl Root {
                                             } else {
                                                 theme::c(theme::SHARED_MARK_LIGHT)
                                             };
+                                            let hover_bg_effective = if is_selected {
+                                                bg.mix(hover_bg, 0.6)
+                                            } else {
+                                                hover_bg
+                                            };
+                                            let active_bg_effective = if is_selected {
+                                                bg.mix(rt.accent, 0.22)
+                                            } else {
+                                                border_color
+                                            };
                                             let (_, card) = ui
                                                 .row()
                                                 .w_fill()
@@ -563,8 +576,8 @@ impl Root {
                                                 .rounded(10.0)
                                                 .bg(bg)
                                                 .border(1, border)
-                                                .hover(move |s| s.bg(hover_bg))
-                                                .active(move |s| s.bg(border_color))
+                                                .hover(move |s| s.bg(hover_bg_effective))
+                                                .active(move |s| s.bg(active_bg_effective))
                                                 .children_with_response(|ui| {
                                                     crate::ui::widgets::icon(
                                                         ui,
@@ -640,31 +653,32 @@ impl Root {
                                             let id_click = id.clone();
                                             let id_activate = id.clone();
                                             let kind = record.kind();
-                                            let card = card_shell(ui, is_selected, |ui| {
-                                                card_media_state(
-                                                    ui,
-                                                    image.as_ref(),
-                                                    loading,
-                                                    |ui| {
-                                                        let theme = ui.theme();
-                                                        crate::ui::widgets::icon(
-                                                            ui,
-                                                            record_icon(kind),
-                                                            30.0,
-                                                            record_icon_color(&theme, kind),
-                                                        );
-                                                    },
-                                                );
-                                                ui.container(
-                                                    Style::column().w_fill().h(40).px(4).pt(6),
-                                                )
-                                                .children(|ui| {
-                                                    ui.text(name)
-                                                        .text_sm()
-                                                        .font_medium()
-                                                        .line_clamp(2);
+                                            let card =
+                                                inventory_card_shell(ui, is_selected, |ui| {
+                                                    card_media_state(
+                                                        ui,
+                                                        image.as_ref(),
+                                                        loading,
+                                                        |ui| {
+                                                            let theme = ui.theme();
+                                                            crate::ui::widgets::icon(
+                                                                ui,
+                                                                record_icon(kind),
+                                                                30.0,
+                                                                record_icon_color(&theme, kind),
+                                                            );
+                                                        },
+                                                    );
+                                                    ui.container(
+                                                        Style::column().w_fill().h(40).px(4).pt(6),
+                                                    )
+                                                    .children(|ui| {
+                                                        ui.text(name)
+                                                            .text_sm()
+                                                            .font_medium()
+                                                            .line_clamp(2);
+                                                    });
                                                 });
-                                            });
                                             if card.clicked() {
                                                 self.select_inventory(id_click);
                                                 if card.double_clicked() {
@@ -684,6 +698,7 @@ impl Root {
         let selected_index = order
             .iter()
             .position(|&index| selected.as_deref() == Some(records[index].id.as_str()));
+        let mut sort = self.inventory_sort;
         ui.scroll().fill().children(|ui| {
             ui.column().fill().p(14).children(|ui| {
                 let name_label = self.l10n.text("inventory-name");
@@ -691,10 +706,12 @@ impl Root {
                 let modified_label = self.l10n.text("inventory-modified");
                 let size_label = self.l10n.text("inventory-size");
                 let columns = [
-                    cpui::TableColumn::new(&name_label),
-                    cpui::TableColumn::new(&type_label),
-                    cpui::TableColumn::new(&modified_label),
-                    cpui::TableColumn::new(&size_label),
+                    cpui::TableColumn::new(&name_label).sortable(),
+                    cpui::TableColumn::new(&type_label).sortable(),
+                    cpui::TableColumn::new(&modified_label).sortable(),
+                    cpui::TableColumn::new(&size_label)
+                        .sortable()
+                        .align(cpui::Align::End),
                 ];
                 let mut selected_index = selected_index;
                 let clicked_record = std::cell::RefCell::new(None);
@@ -706,6 +723,7 @@ impl Root {
                     .striped()
                     .empty(empty_label)
                     .selected(&mut selected_index)
+                    .sort(&mut sort)
                     .show(|row, index| {
                         let record = &records[order[index]];
                         let typ = record_type_label(&self.l10n, record.kind());
@@ -723,10 +741,13 @@ impl Root {
                         }
                         row.text(plain_text(&record.name).replace(['\n', '\r'], " "));
                         row.text(typ);
-                        row.text(modified);
-                        row.text(size);
+                        row.text(modified).tabular_nums(true);
+                        row.text(size).tabular_nums(true);
                     });
-                let _ = response;
+                if response.sort_changed() {
+                    self.inventory_sort = sort;
+                    self.inventory_list_view = None;
+                }
                 let clicked = clicked_record.into_inner();
                 let double = double_record.into_inner();
                 if let Some(id) = clicked {
@@ -865,10 +886,17 @@ impl Root {
             ui.separator();
             ui.description_list().children(|list| {
                 list.item(self.l10n.text("inventory-type")).text(kind);
-                list.item(self.l10n.text("inventory-size")).text(size);
+                list.item(self.l10n.text("inventory-size")).children(|ui| {
+                    ui.text(size.as_str()).w_fill().tabular_nums(true);
+                });
                 list.item(self.l10n.text("inventory-modified"))
-                    .text(modified);
-                list.item(self.l10n.text("inventory-created")).text(created);
+                    .children(|ui| {
+                        ui.text(modified.as_str()).w_fill().tabular_nums(true);
+                    });
+                list.item(self.l10n.text("inventory-created"))
+                    .children(|ui| {
+                        ui.text(created.as_str()).w_fill().tabular_nums(true);
+                    });
                 list.item(self.l10n.text("inventory-owner")).text(owner);
                 list.item(self.l10n.text("inventory-record-id"))
                     .text(id.clone());
@@ -908,6 +936,41 @@ impl Root {
             }
         });
     }
+}
+
+fn inventory_card_shell(
+    ui: &mut Ui<'_>,
+    selected: bool,
+    content: impl FnOnce(&mut Ui<'_>),
+) -> Response {
+    let t = ui.theme();
+    let border = if selected { t.accent } else { t.border };
+    let bg = if selected {
+        t.surface.mix(t.accent, 0.07)
+    } else {
+        t.surface
+    };
+    let hover_bg = if selected {
+        bg.mix(t.muted, 0.55)
+    } else {
+        t.muted
+    };
+    let active_bg = if selected {
+        bg.mix(t.accent, 0.16)
+    } else {
+        t.secondary
+    };
+    let (_, response) = ui
+        .column()
+        .w_fill()
+        .rounded(12.0)
+        .bg(bg)
+        .border(1, border)
+        .p(4.0)
+        .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(active_bg))
+        .children_with_response(content);
+    response
 }
 
 fn detail_image_size(dims: Option<(u32, u32)>) -> (f32, f32) {
