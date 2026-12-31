@@ -202,6 +202,7 @@ impl Root {
         let (window_w, window_h) = ui.window_size();
         let panel_w = (window_w - 48.0).clamp(320.0, 620.0);
         let panel_top = (window_h * 0.12).max(32.0).min(window_h * 0.3);
+        let panel_max_h = (window_h - panel_top - 24.0).max(160.0);
         let list_max = (window_h * 0.5).max(160.0);
         let list_h = ((entries.len().max(1) as f32) * PALETTE_ROW).min(list_max);
         let scrim = Color::hex(0x000000).alpha(0.55);
@@ -221,6 +222,7 @@ impl Root {
                         .container(
                             Style::column()
                                 .w(panel_w)
+                                .max_h(panel_max_h)
                                 .mt(panel_top)
                                 .rounded(12.0)
                                 .bg(t.surface)

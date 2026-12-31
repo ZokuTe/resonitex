@@ -26,6 +26,18 @@ fn warn_store(operation: &str, error: &rusqlite::Error) {
     tracing::warn!(%error, operation, "store operation failed");
 }
 
+/// Escapes `%`, `_` and `\` for a SQL `LIKE ... ESCAPE '\'` pattern.
+fn escape_like(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
 pub struct OpenReport {
     pub store: Option<Store>,
     pub quarantined: bool,
@@ -113,6 +125,13 @@ impl MessageKind {
 pub(crate) fn invite_name(body: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
     value.get("name")?.as_str().map(str::to_string)
+}
+
+#[derive(Debug, Clone)]
+pub struct MessageSearchRow {
+    pub peer_id: String,
+    pub body: String,
+    pub sent_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone)]
@@ -1171,6 +1190,48 @@ impl Store {
         records
     }
 
+    /// Text messages whose cached body contains `query`, newest first. Used
+    /// by the conversation list search so old messages are searchable too.
+    pub fn search_messages(&self, query: &str, limit: u32) -> Vec<MessageSearchRow> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let pattern = format!("%{}%", escape_like(query));
+        let mut stmt = match self.conn.prepare(
+            "SELECT peer_id, body, sent_at FROM messages
+             WHERE kind = 'Text' AND lower(body) LIKE lower(?1) ESCAPE '\\'
+             ORDER BY sent_at DESC LIMIT ?2",
+        ) {
+            Ok(stmt) => stmt,
+            Err(error) => {
+                warn_store("search_messages prepare", &error);
+                return Vec::new();
+            }
+        };
+        let rows = match stmt.query_map(params![pattern, limit], |row| {
+            Ok(MessageSearchRow {
+                peer_id: row.get(0)?,
+                body: row.get(1)?,
+                sent_at: from_millis(row.get(2)?).unwrap_or_else(Utc::now),
+            })
+        }) {
+            Ok(rows) => rows,
+            Err(error) => {
+                warn_store("search_messages query", &error);
+                return Vec::new();
+            }
+        };
+        let mut hits = Vec::new();
+        for row in rows {
+            match row {
+                Ok(hit) => hits.push(hit),
+                Err(error) => warn_store("search_messages row", &error),
+            }
+        }
+        hits
+    }
+
     pub fn mark_read(&self, ids: &[String]) {
         let tx = match self.conn.unchecked_transaction() {
             Ok(tx) => tx,
@@ -2147,6 +2208,53 @@ mod thread_summary_tests {
             "readTime": read.then(|| at.to_rfc3339()),
         }))
         .expect("test message")
+    }
+
+    #[test]
+    fn message_search_finds_old_messages_and_escapes_wildcards() {
+        let store = Store::in_memory().expect("in-memory store");
+        let base = Utc::now() - chrono::Duration::minutes(10);
+        store.upsert_messages(
+            "U-me",
+            &[
+                message(
+                    "M1",
+                    "U-peer",
+                    "U-me",
+                    "the OLD Lamp is hidden here",
+                    base,
+                    true,
+                ),
+                message(
+                    "M2",
+                    "U-me",
+                    "U-peer",
+                    "newest message",
+                    base + chrono::Duration::minutes(5),
+                    true,
+                ),
+                message("M3", "U-other", "U-me", "100% pure <b>lamp</b>", base, true),
+            ],
+        );
+        let hits = store.search_messages("lamp", 20);
+        assert_eq!(hits.len(), 2);
+        assert!(
+            hits.iter()
+                .any(|hit| hit.peer_id == "U-peer" && hit.body.contains("OLD Lamp"))
+        );
+        assert!(hits.iter().any(|hit| hit.peer_id == "U-other"));
+        // Newest match first across conversations.
+        assert_eq!(hits[0].peer_id, "U-peer");
+        assert!(
+            store
+                .search_messages("100%", 20)
+                .iter()
+                .any(|hit| hit.peer_id == "U-other")
+        );
+        // Wildcards match only literally.
+        assert!(store.search_messages("m_lamp", 20).is_empty());
+        assert_eq!(store.search_messages("%", 20).len(), 1);
+        assert!(store.search_messages("not-there", 20).is_empty());
     }
 
     #[test]

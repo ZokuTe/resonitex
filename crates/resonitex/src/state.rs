@@ -5001,19 +5001,43 @@ impl Root {
             return self.thread_view_rows.clone();
         }
         let query = self.chat_search.trim().to_lowercase();
+        let mut content_matches: HashMap<String, String> = HashMap::new();
+        if !query.is_empty()
+            && let Some(store) = &self.store
+        {
+            let raw_query = self.chat_search.trim();
+            for hit in store.search_messages(raw_query, 400) {
+                content_matches
+                    .entry(hit.peer_id)
+                    .or_insert_with(|| search_snippet(&hit.body, raw_query));
+            }
+        }
         let rows: Vec<Arc<ThreadView>> = self
             .threads
             .iter()
-            .filter(|thread| {
-                query.is_empty()
-                    || crate::ui::rtf::plain_text(&thread.name)
-                        .to_lowercase()
-                        .contains(&query)
-                    || crate::ui::rtf::plain_text(&thread.preview)
-                        .to_lowercase()
-                        .contains(&query)
+            .filter_map(|thread| {
+                if query.is_empty() {
+                    return Some(thread.clone());
+                }
+                let name_match = crate::ui::rtf::plain_text(&thread.name)
+                    .to_lowercase()
+                    .contains(&query);
+                let preview_match = crate::ui::rtf::plain_text(&thread.preview)
+                    .to_lowercase()
+                    .contains(&query);
+                let content_snippet = content_matches.get(&thread.peer_id);
+                if name_match || preview_match || content_snippet.is_some() {
+                    if let Some(snippet) = content_snippet {
+                        let mut updated = (**thread).clone();
+                        updated.preview = snippet.clone();
+                        Some(Arc::new(updated))
+                    } else {
+                        Some(thread.clone())
+                    }
+                } else {
+                    None
+                }
             })
-            .cloned()
             .collect();
         self.thread_view_rows = Arc::new(rows);
         self.thread_view_key = Some((self.chat_search.clone(), revision));
@@ -9701,6 +9725,34 @@ fn truncate_chars(text: &str, max: usize) -> String {
     output
 }
 
+/// A one-line preview centred around the first match of `query` in a message
+/// body, used in the conversation list while searching.
+fn search_snippet(body: &str, query: &str) -> String {
+    let plain = crate::ui::rtf::plain_text(body);
+    let collapsed = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = collapsed.chars().collect();
+    let max = THREAD_PREVIEW_MAX_CHARS;
+    if chars.len() <= max {
+        return collapsed;
+    }
+    let lowered = collapsed.to_lowercase();
+    let needle = query.to_lowercase();
+    let byte_pos = lowered.find(&needle).unwrap_or(0);
+    let char_pos = lowered[..byte_pos].chars().count();
+    let start = char_pos
+        .saturating_sub(max / 3)
+        .min(chars.len().saturating_sub(max));
+    let end = (start + max).min(chars.len());
+    let mut snippet: String = chars[start..end].iter().collect();
+    if start > 0 {
+        snippet.insert(0, '…');
+    }
+    if end < chars.len() {
+        snippet.push('…');
+    }
+    snippet
+}
+
 fn cap_thread_name(name: &str) -> String {
     if name.chars().count() <= THREAD_NAME_MAX_CHARS {
         name.to_string()
@@ -10841,6 +10893,29 @@ mod cpui_harness_tests {
         let bio_label = harness.app.l10n.text("profile-bio");
         harness.get(Role::MultilineTextInput, &bio_label);
         let _ = &mut harness;
+    }
+
+    #[test]
+    fn command_palette_renders_and_escape_closes_it() {
+        let (mut harness, _runtime) =
+            demo_harness(Setup::new().size(1160.0, 680.0), Page::Chats, None);
+        harness.frame();
+        harness.app.palette_open = true;
+        harness.app.palette_focus = true;
+        harness.frame();
+        let title = harness.app.l10n.text("palette-title");
+        let input = harness.get(Role::TextInput, &title);
+        assert!(
+            input.rect().h > 16.0,
+            "palette input should be visible, got {:?}",
+            input.rect()
+        );
+        let hint = harness.app.l10n.text("palette-hint");
+        let hint_label = harness.get(Role::Label, &hint);
+        assert!(hint_label.rect().h > 8.0);
+        harness.key(cpui::Key::Escape);
+        harness.frame();
+        assert!(!harness.app.palette_open);
     }
 
     #[test]
@@ -13000,6 +13075,39 @@ mod feature_state_tests {
         root.world_search = "missing".into();
         root.refresh_local_worlds();
         assert!(root.worlds.is_empty());
+    }
+
+    #[test]
+    fn conversation_search_matches_cached_message_bodies() {
+        let (mut root, _runtime) = demo_root();
+        let at = Utc::now();
+        let store = root.store.as_ref().unwrap();
+        store.insert_outgoing(
+            "U-me",
+            "U-peer",
+            "the OLD Lamp is hidden here",
+            "MSG-old",
+            at - chrono::Duration::minutes(5),
+            Delivery::Sent,
+        );
+        store.insert_outgoing(
+            "U-me",
+            "U-peer",
+            "newest message",
+            "MSG-new",
+            at,
+            Delivery::Sent,
+        );
+        root.refresh_threads();
+        root.chat_search = "lamp".into();
+        let rows = root.filtered_threads();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].peer_id, "U-peer");
+        assert!(rows[0].preview.to_lowercase().contains("lamp"));
+        root.chat_search = "newest".into();
+        assert_eq!(root.filtered_threads().len(), 1);
+        root.chat_search = "missing".into();
+        assert!(root.filtered_threads().is_empty());
     }
 
     #[test]

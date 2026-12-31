@@ -23,6 +23,9 @@ Everything below is user-facing behaviour. Implementation notes live in
 - Opening a chat refreshes it from Resonite in the background. The message
   endpoint caps a request at 100 items, so the window loads the latest 100
   messages per conversation.
+- The conversation list search matches contact names, the latest preview and every
+  cached message body across conversations; a conversation matched by message
+  content shows the matching snippet as its preview.
 - Ctrl+F (Command+F on macOS) searches the open conversation. Matching bubbles
   get an accent outline, the counter and previous/next buttons cycle matches,
   Enter jumps to the next match and Shift+Enter to the previous one, and Escape
