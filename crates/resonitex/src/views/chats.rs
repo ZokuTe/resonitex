@@ -35,12 +35,10 @@ impl Root {
         let thread_list = self.filtered_threads();
         let threads = &thread_list;
         let active = self.selected_peer.clone();
-        let title = self.l10n.text("chats-title");
-        let list_title = self.l10n.text("chats-list-title");
-        let empty = if query.is_empty() {
-            self.l10n.text("chats-empty")
+        let empty_key = if query.is_empty() {
+            "chats-empty"
         } else {
-            self.l10n.text("chats-no-match")
+            "chats-no-match"
         };
 
         ui.column().fill().children(|ui| {
@@ -53,22 +51,25 @@ impl Root {
                 .items_center()
                 .children(|ui| {
                     ui.column().gap(1).children(|ui| {
-                        ui.text(title).text_size(18.0).font_semibold();
-                        ui.text(list_title).text_size(11.0).muted();
+                        ui.text(self.l10n.display("chats-title"))
+                            .text_size(18.0)
+                            .font_semibold();
+                        ui.text(self.l10n.display("chats-list-title"))
+                            .text_size(11.0)
+                            .muted();
                     });
                     ui.spacer();
                 });
             ui.column().w_fill().px(16).pb(10).children(|ui| {
-                let search_label = self.l10n.text("placeholder-chat-search");
                 ui.text_input(&mut self.chat_search)
-                    .placeholder(search_label.clone())
-                    .aria_label(search_label)
+                    .placeholder(self.l10n.display("placeholder-chat-search"))
+                    .aria_label(self.l10n.display("placeholder-chat-search"))
                     .reject_multiline_paste()
                     .w_fill();
             });
             if threads.is_empty() {
                 ui.column().p(16).children(|ui| {
-                    ui.text(empty).text_sm().muted();
+                    ui.text(self.l10n.display(empty_key)).text_sm().muted();
                 });
             } else {
                 let len = threads.len();
@@ -207,9 +208,9 @@ impl Root {
         else {
             let t = ui.theme();
             ui.container(pane_style(&t).w_fill()).children(|ui| {
-                ui.empty(self.l10n.text("chats-none-selected"))
+                ui.empty(self.l10n.display("chats-none-selected"))
                     .icon(cpui::IconName::MessageSquare)
-                    .description(self.l10n.text("chats-none-selected-body"));
+                    .description(self.l10n.display("chats-none-selected-body"));
             });
             return;
         };
@@ -276,7 +277,6 @@ impl Root {
     }
 
     fn render_drop_overlay(&self, ui: &mut Ui<'_>) {
-        let hint = self.l10n.text("chats-drop-hint");
         let t = ui.theme();
         ui.overlay(Place::Fill).children(|ui| {
             ui.container(
@@ -300,7 +300,7 @@ impl Root {
                 )
                 .children(|ui| {
                     crate::ui::widgets::icon(ui, "paperclip", 16.0, t.accent);
-                    ui.text(hint)
+                    ui.text(self.l10n.display("chats-drop-hint"))
                         .text_size(theme::FS_SMALL)
                         .font_medium()
                         .text_color(t.foreground);
@@ -354,7 +354,7 @@ impl Root {
                             .font_semibold()
                             .truncate();
                         if self.demo {
-                            ui.badge(self.l10n.text("status-demo"));
+                            ui.badge(self.l10n.display("status-demo"));
                         }
                     });
                     ui.row()
@@ -372,15 +372,12 @@ impl Root {
                 if icon_button(
                     ui,
                     "pin",
-                    if pinned {
-                        self.l10n.text("common-unpin")
-                    } else {
-                        self.l10n.text("common-pin")
-                    },
+                    self.l10n
+                        .display(if pinned { "common-unpin" } else { "common-pin" }),
                 ) {
                     self.toggle_pin(peer);
                 }
-                if icon_button(ui, "panel", &self.l10n.text("contacts-details")) {
+                if icon_button(ui, "panel", self.l10n.display("contacts-details")) {
                     self.detail_open = !detail_open;
                     if !self.detail_open {
                         self.clear_profile_worlds();
@@ -395,18 +392,17 @@ impl Root {
         self.ensure_person_avatar_by_id(peer);
 
         if thread.messages.is_empty() {
-            let text = {
-                let name = self
-                    .people
-                    .get(peer)
-                    .map(|person| plain_text(&person.display_name))
-                    .unwrap_or_default();
+            let name = self
+                .people
+                .get(peer)
+                .map(|person| plain_text(&person.display_name))
+                .unwrap_or_default();
+            ui.empty(
                 self.l10n
-                    .text_with("chats-no-messages", &[("name", name.as_str())])
-            };
-            ui.empty(text)
-                .icon(cpui::IconName::MessageSquare)
-                .description(self.l10n.text("chats-send-first"));
+                    .display_with("chats-no-messages", &[("name", name.as_str())]),
+            )
+            .icon(cpui::IconName::MessageSquare)
+            .description(self.l10n.display("chats-send-first"));
             return;
         }
 
@@ -485,7 +481,6 @@ impl Root {
             self.close_chat_search();
             return;
         }
-        let placeholder = self.l10n.text("chat-search-placeholder");
         let mut query_changed = false;
         let mut submitted = false;
         let mut input_response = None;
@@ -500,8 +495,8 @@ impl Root {
                 crate::ui::widgets::icon(ui, "search", 14.0, muted);
                 let response = ui
                     .text_input(&mut self.chat_search_query)
-                    .placeholder(placeholder.clone())
-                    .aria_label(placeholder)
+                    .placeholder(self.l10n.display("chat-search-placeholder"))
+                    .aria_label(self.l10n.display("chat-search-placeholder"))
                     .reject_multiline_paste()
                     .w_fill()
                     .response();
@@ -540,9 +535,6 @@ impl Root {
         } else {
             format!("{} / {total}", self.chat_search_index.min(total - 1) + 1)
         };
-        let prev_label = self.l10n.text("chat-search-prev");
-        let next_label = self.l10n.text("chat-search-next");
-        let close_label = self.l10n.text("chat-search-close");
         let mut prev_clicked = false;
         let mut next_clicked = false;
         ui.row()
@@ -560,36 +552,36 @@ impl Root {
                 }
                 ui.spacer();
                 if ui
-                    .button(prev_label.clone())
+                    .button(self.l10n.display("chat-search-prev"))
                     .ghost()
                     .small()
                     .icon(crate::ui::widgets::map_icon("chevron-up"))
                     .icon_only()
-                    .tooltip(prev_label)
+                    .tooltip(self.l10n.display("chat-search-prev"))
                     .disabled(total == 0)
                     .clicked()
                 {
                     prev_clicked = true;
                 }
                 if ui
-                    .button(next_label.clone())
+                    .button(self.l10n.display("chat-search-next"))
                     .ghost()
                     .small()
                     .icon(crate::ui::widgets::map_icon("chevron-down"))
                     .icon_only()
-                    .tooltip(next_label)
+                    .tooltip(self.l10n.display("chat-search-next"))
                     .disabled(total == 0)
                     .clicked()
                 {
                     next_clicked = true;
                 }
                 if ui
-                    .button(close_label.clone())
+                    .button(self.l10n.display("chat-search-close"))
                     .ghost()
                     .small()
                     .icon(crate::ui::widgets::map_icon("x"))
                     .icon_only()
-                    .tooltip(close_label)
+                    .tooltip(self.l10n.display("chat-search-close"))
                     .clicked()
                 {
                     self.close_chat_search();
@@ -750,7 +742,7 @@ impl Root {
                                         meta_bubble(
                                             ui,
                                             "user-plus",
-                                            &self.l10n.text("message-join"),
+                                            self.l10n.display("message-join"),
                                             card_bg,
                                             card_border,
                                         );
@@ -759,7 +751,7 @@ impl Root {
                                         meta_bubble(
                                             ui,
                                             "check",
-                                            &self.l10n.text("message-credit"),
+                                            self.l10n.display("message-credit"),
                                             card_bg,
                                             card_border,
                                         );
@@ -768,7 +760,7 @@ impl Root {
                                         meta_bubble(
                                             ui,
                                             "alert",
-                                            &self.l10n.text("message-unsupported"),
+                                            self.l10n.display("message-unsupported"),
                                             card_bg,
                                             card_border,
                                         );
@@ -776,17 +768,16 @@ impl Root {
                                 });
 
                         let copy_text = message_copy_text(message, payload, &self.l10n);
-                        let copy_label = self.l10n.text("message-copy");
-                        let reply_label = self.l10n.text("message-reply");
                         let mut menu_copy = false;
                         let mut menu_reply = false;
                         let menu_target = rtf_response.unwrap_or(bubble_box);
                         ui.context_menu(&menu_target).children(|ui| {
-                            if !copy_text.is_empty() && ui.menu_item(copy_label.as_str()).clicked()
+                            if !copy_text.is_empty()
+                                && ui.menu_item(self.l10n.display("message-copy")).clicked()
                             {
                                 menu_copy = true;
                             }
-                            if ui.menu_item(reply_label.as_str()).clicked() {
+                            if ui.menu_item(self.l10n.display("message-reply")).clicked() {
                                 menu_reply = true;
                             }
                         });
@@ -811,14 +802,13 @@ impl Root {
                             if show_actions {
                                 if matches!(message.kind(), MessageKind::Object) {
                                     if let MessagePayload::Object(Some(object)) = payload {
-                                        let label = self.l10n.text("inventory-download");
                                         if ui
-                                            .button(label.clone())
+                                            .button(self.l10n.display("inventory-download"))
                                             .ghost()
                                             .small()
                                             .icon(crate::ui::widgets::map_icon("download"))
                                             .icon_only()
-                                            .tooltip(label)
+                                            .tooltip(self.l10n.display("inventory-download"))
                                             .clicked()
                                         {
                                             self.download_object_to_downloads(object);
@@ -827,9 +817,9 @@ impl Root {
                                 } else if !copy_text.is_empty() {
                                     ui.copy_button(copy_text.clone())
                                         .small()
-                                        .aria_label(copy_label.clone());
+                                        .aria_label(self.l10n.display("message-copy"));
                                 }
-                                if icon_button(ui, "quote", reply_label.clone()) {
+                                if icon_button(ui, "quote", self.l10n.display("message-reply")) {
                                     self.start_reply_to(message, payload, peer, outgoing);
                                 }
                             }
@@ -837,23 +827,23 @@ impl Root {
                     });
                     if show_delivery {
                         let read = message.delivery == Delivery::Sent && message.read_at.is_some();
-                        let (label, color) = match message.delivery {
-                            Delivery::Pending => {
-                                (self.l10n.text("message-sending"), t.muted_foreground)
-                            }
-                            Delivery::Failed => (self.l10n.text("message-failed"), t.danger),
-                            Delivery::Sent if read => (self.l10n.text("message-read"), t.accent),
-                            Delivery::Sent => (self.l10n.text("message-sent"), t.muted_foreground),
+                        let (label_key, color) = match message.delivery {
+                            Delivery::Pending => ("message-sending", t.muted_foreground),
+                            Delivery::Failed => ("message-failed", t.danger),
+                            Delivery::Sent if read => ("message-read", t.accent),
+                            Delivery::Sent => ("message-sent", t.muted_foreground),
                         };
                         ui.row()
                             .gap(4)
                             .mr(header_offset)
                             .items_center()
                             .children(|ui| {
-                                ui.text(label).text_size(10.5).text_color(color);
+                                ui.text(self.l10n.display(label_key))
+                                    .text_size(10.5)
+                                    .text_color(color);
                                 if message.delivery == Delivery::Failed {
                                     if ui
-                                        .button(self.l10n.text("common-retry"))
+                                        .button(self.l10n.display("common-retry"))
                                         .link()
                                         .small()
                                         .clicked()
@@ -945,17 +935,6 @@ impl Root {
         } else {
             shown_title.clone()
         };
-        let stage_keys = self.l10n.text("image-preview-keys");
-        let copy_label = self.l10n.text("image-copy");
-        let save_label = self.l10n.text("image-save");
-        let original_label = self.l10n.text("image-original");
-        let original_loading_label = self.l10n.text("image-original-loading");
-        let original_failed_label = self.l10n.text("image-original-failed");
-        let not_image_label = self.l10n.text("image-not-image");
-        let close_label = self.l10n.text("window-close");
-        let unavailable = self.l10n.text("image-unavailable");
-        let zoom_in_label = self.l10n.text("image-zoom-in");
-        let zoom_out_label = self.l10n.text("image-zoom-out");
         let scrim = ui.theme().scrim.alpha(0.86);
         let mut close = false;
         let mut pointer_inside_image = false;
@@ -973,7 +952,7 @@ impl Root {
                         .keys(&[Key::Escape])
                         .aria_role(cpui::accesskit::Role::Group)
                         .aria_label(stage_label.as_str())
-                        .aria_description(stage_keys.as_str())
+                        .aria_description(self.l10n.display("image-preview-keys"))
                         .response();
                     if focus_stage {
                         ui.focus(&area);
@@ -1077,7 +1056,9 @@ impl Root {
                             ui.container(Style::row().fill().justify_center().items_center())
                                 .children(|ui| {
                                     let color = ui.theme().foreground;
-                                    ui.text(unavailable.clone()).text_color(color).text_sm();
+                                    ui.text(self.l10n.display("image-unavailable"))
+                                        .text_color(color)
+                                        .text_sm();
                                 });
                         }
                         _ => {
@@ -1103,13 +1084,13 @@ impl Root {
                 close = true;
             }
             let t = ui.theme();
-            let status = match preview.original_state {
-                OriginalImageState::Loading => Some(original_loading_label.clone()),
-                OriginalImageState::NotImage => Some(not_image_label.clone()),
-                OriginalImageState::Failed => Some(original_failed_label.clone()),
+            let status_key = match preview.original_state {
+                OriginalImageState::Loading => Some("image-original-loading"),
+                OriginalImageState::NotImage => Some("image-not-image"),
+                OriginalImageState::Failed => Some("image-original-failed"),
                 _ => None,
             };
-            if let Some(status) = status {
+            if let Some(status_key) = status_key {
                 ui.container(
                     Style::row()
                         .absolute()
@@ -1123,7 +1104,9 @@ impl Root {
                         .border(1, t.border),
                 )
                 .children(|ui| {
-                    ui.text(status).text_size(12.5).font_medium();
+                    ui.text(self.l10n.display(status_key))
+                        .text_size(12.5)
+                        .font_medium();
                 });
             }
             let mut zoom_changed = false;
@@ -1147,17 +1130,17 @@ impl Root {
                         .text_size(12.5)
                         .font_medium()
                         .truncate();
-                    ui.text(format!("{}%", (preview.zoom * 100.0).round() as i32))
+                    ui.text(format_args!("{}%", (preview.zoom * 100.0).round() as i32))
                         .text_size(11.0)
                         .muted()
                         .tabular_nums(true);
                     if ui
-                        .button(zoom_out_label.clone())
+                        .button(self.l10n.display("image-zoom-out"))
                         .ghost()
                         .small()
                         .icon(crate::ui::widgets::map_icon("minus"))
                         .icon_only()
-                        .tooltip(zoom_out_label.clone())
+                        .tooltip(self.l10n.display("image-zoom-out"))
                         .repeat_on_hold()
                         .clicked()
                     {
@@ -1170,12 +1153,12 @@ impl Root {
                         zoom_changed = true;
                     }
                     if ui
-                        .button(zoom_in_label.clone())
+                        .button(self.l10n.display("image-zoom-in"))
                         .ghost()
                         .small()
                         .icon(crate::ui::widgets::map_icon("plus"))
                         .icon_only()
-                        .tooltip(zoom_in_label.clone())
+                        .tooltip(self.l10n.display("image-zoom-in"))
                         .repeat_on_hold()
                         .clicked()
                     {
@@ -1187,24 +1170,24 @@ impl Root {
                         OriginalImageState::Loading | OriginalImageState::Ready
                     );
                     if ui
-                        .button(original_label.clone())
+                        .button(self.l10n.display("image-original"))
                         .ghost()
                         .small()
                         .icon(crate::ui::widgets::map_icon("image"))
                         .icon_only()
-                        .tooltip(original_label.clone())
+                        .tooltip(self.l10n.display("image-original"))
                         .disabled(original_disabled)
                         .clicked()
                     {
                         self.start_preview_original(&mut preview);
                     }
                     if ui
-                        .button(copy_label.clone())
+                        .button(self.l10n.display("image-copy"))
                         .ghost()
                         .small()
                         .icon(crate::ui::widgets::map_icon("copy"))
                         .icon_only()
-                        .tooltip(copy_label.clone())
+                        .tooltip(self.l10n.display("image-copy"))
                         .disabled(bitmap.is_none())
                         .clicked()
                         && let Some(image) = bitmap.as_ref()
@@ -1217,12 +1200,12 @@ impl Root {
                         || preview.original_url.is_some()
                         || preview.download_url.is_some();
                     if ui
-                        .button(save_label.clone())
+                        .button(self.l10n.display("image-save"))
                         .ghost()
                         .small()
                         .icon(crate::ui::widgets::map_icon("download"))
                         .icon_only()
-                        .tooltip(save_label.clone())
+                        .tooltip(self.l10n.display("image-save"))
                         .disabled(!save_available)
                         .clicked()
                         && !self.save_preview_original(&preview, &shown_title)
@@ -1231,12 +1214,12 @@ impl Root {
                         self.save_preview_image(image, &shown_title);
                     }
                     if ui
-                        .button(close_label.clone())
+                        .button(self.l10n.display("window-close"))
                         .ghost()
                         .small()
                         .icon(crate::ui::widgets::map_icon("x"))
                         .icon_only()
-                        .tooltip(close_label.clone())
+                        .tooltip(self.l10n.display("window-close"))
                         .clicked()
                     {
                         close = true;
@@ -1338,7 +1321,7 @@ impl Root {
                 .text_color(accent)
                 .children(|ui| {
                     crate::ui::widgets::icon(ui, "world", 12.0, accent);
-                    ui.text(self.l10n.text("message-session-invite-label"))
+                    ui.text(self.l10n.display("message-session-invite-label"))
                         .text_color(accent)
                         .text_size(10.5);
                 });
@@ -1360,7 +1343,7 @@ impl Root {
             if let Some(url) = url
                 && !url.is_empty()
                 && ui
-                    .button(self.l10n.text("message-copy-session-link"))
+                    .button(self.l10n.display("message-copy-session-link"))
                     .link()
                     .small()
                     .clicked()
@@ -1471,7 +1454,7 @@ impl Root {
         let object = match payload {
             MessagePayload::Object(Some(payload)) => payload,
             MessagePayload::Object(None) => {
-                meta_bubble(ui, "package", &self.l10n.text("message-item"), bg, border);
+                meta_bubble(ui, "package", self.l10n.display("message-item"), bg, border);
                 return;
             }
             _ => match parse_record(&message.body) {
@@ -1480,7 +1463,7 @@ impl Root {
                     &fallback
                 }
                 None => {
-                    meta_bubble(ui, "package", &self.l10n.text("message-item"), bg, border);
+                    meta_bubble(ui, "package", self.l10n.display("message-item"), bg, border);
                     return;
                 }
             },
@@ -1573,7 +1556,7 @@ impl Root {
             }
             ui.column().w_fill().p(10).gap(2).children(|ui| {
                 if title.trim().is_empty() {
-                    ui.text(self.l10n.text("message-item")).font_medium();
+                    ui.text(self.l10n.display("message-item")).font_medium();
                 } else {
                     rtf_label(
                         ui,
@@ -1589,8 +1572,9 @@ impl Root {
                         .tabular_nums(true);
                     ui.spacer();
                     if let Some(url) = url {
-                        let copy_label = self.l10n.text("common-copy-id");
-                        ui.copy_button(url).small().aria_label(copy_label);
+                        ui.copy_button(url)
+                            .small()
+                            .aria_label(self.l10n.display("common-copy-id"));
                     }
                 });
             });
@@ -1678,10 +1662,6 @@ impl Root {
                 .focus_within(move |s| s.ring(3, t.ring))
                 .children(|ui| {
                     if let Some(reply) = self.reply_target.clone() {
-                        let cancel_label = self.l10n.text("composer-reply-cancel");
-                        let heading = self
-                            .l10n
-                            .text_with("composer-reply-to", &[("name", reply.author.as_str())]);
                         ui.container(
                             Style::row()
                                 .w_fill()
@@ -1696,22 +1676,25 @@ impl Root {
                         .children(|ui| {
                             crate::ui::widgets::icon(ui, "quote", 12.0, t.accent);
                             ui.column().w_fill().min_w(0).gap(1).children(|ui| {
-                                ui.text(heading)
-                                    .text_size(11.0)
-                                    .text_color(t.accent)
-                                    .truncate();
+                                ui.text(self.l10n.display_with(
+                                    "composer-reply-to",
+                                    &[("name", reply.author.as_str())],
+                                ))
+                                .text_size(11.0)
+                                .text_color(t.accent)
+                                .truncate();
                                 ui.text(reply.snippet.clone())
                                     .text_size(11.0)
                                     .muted()
                                     .truncate();
                             });
                             if ui
-                                .button(cancel_label.clone())
+                                .button(self.l10n.display("composer-reply-cancel"))
                                 .ghost()
                                 .small()
                                 .icon(crate::ui::widgets::map_icon("x"))
                                 .icon_only()
-                                .tooltip(cancel_label)
+                                .tooltip(self.l10n.display("composer-reply-cancel"))
                                 .clicked()
                             {
                                 self.reply_target = None;
@@ -1732,13 +1715,12 @@ impl Root {
                                 ui.spacer();
                             });
                     }
-                    let composer_label = self.l10n.text("placeholder-composer");
                     let mut input_changed = false;
                     let mut input_submitted = false;
                     let input = ui
                         .text_input(&mut self.composer)
-                        .placeholder(composer_label.as_str())
-                        .aria_label(composer_label.as_str())
+                        .placeholder(self.l10n.display("placeholder-composer"))
+                        .aria_label(self.l10n.display("placeholder-composer"))
                         .unframed()
                         .w_fill()
                         .response();
@@ -1771,7 +1753,7 @@ impl Root {
                                     .text_size(11.0)
                                     .tabular_nums(true);
                                 if ui
-                                    .button(self.l10n.text("common-cancel"))
+                                    .button(self.l10n.display("common-cancel"))
                                     .small()
                                     .ghost()
                                     .clicked()
@@ -1779,7 +1761,7 @@ impl Root {
                                     self.cancel_voice();
                                 }
                                 if ui
-                                    .button(self.l10n.text("common-stop"))
+                                    .button(self.l10n.display("common-stop"))
                                     .small()
                                     .danger()
                                     .clicked()
@@ -1787,40 +1769,37 @@ impl Root {
                                     self.toggle_voice();
                                 }
                             } else {
-                                let attach_label = self.l10n.text("message-item");
                                 if ui
-                                    .button(attach_label.clone())
+                                    .button(self.l10n.display("message-item"))
                                     .ghost()
                                     .small()
                                     .icon(crate::ui::widgets::map_icon("paperclip"))
                                     .icon_only()
-                                    .tooltip(attach_label)
+                                    .tooltip(self.l10n.display("message-item"))
                                     .clicked()
                                 {
                                     self.start_media_picker();
                                 }
-                                let voice_label = self.l10n.text("message-voice");
                                 if ui
-                                    .button(voice_label.clone())
+                                    .button(self.l10n.display("message-voice"))
                                     .ghost()
                                     .small()
                                     .icon(crate::ui::widgets::map_icon("mic"))
                                     .icon_only()
-                                    .tooltip(voice_label)
+                                    .tooltip(self.l10n.display("message-voice"))
                                     .clicked()
                                 {
                                     self.toggle_voice();
                                 }
                             }
                             ui.spacer();
-                            let send_label = self.l10n.text("message-send");
                             if ui
-                                .button(send_label.clone())
+                                .button(self.l10n.display("message-send"))
                                 .primary()
                                 .icon(crate::ui::widgets::map_icon("send"))
                                 .icon_only()
                                 .disabled(!can_send)
-                                .tooltip(send_label)
+                                .tooltip(self.l10n.display("message-send"))
                                 .clicked()
                             {
                                 self.send_current();
@@ -1852,7 +1831,10 @@ fn avatar_hover_card(
                 ui.text(title).font_semibold().truncate();
             }
             if !username.is_empty() {
-                ui.text(format!("@{username}")).text_sm().muted().truncate();
+                ui.text(format_args!("@{username}"))
+                    .text_sm()
+                    .muted()
+                    .truncate();
             }
             if !status.is_empty() {
                 ui.row().gap(5).items_center().children(|ui| {
@@ -2028,7 +2010,7 @@ fn day_divider(ui: &mut Ui<'_>, label: &str) {
 fn meta_bubble(
     ui: &mut Ui<'_>,
     icon_name: &str,
-    title: &str,
+    title: impl std::fmt::Display,
     bg: cpui::Color,
     border: cpui::Color,
 ) {
@@ -2043,9 +2025,7 @@ fn meta_bubble(
     )
     .children(|ui| {
         crate::ui::widgets::icon(ui, icon_name, 14.0, ui.theme().muted_foreground);
-        ui.text(title.to_string())
-            .text_size(theme::FS_SMALL)
-            .font_medium();
+        ui.text(title).text_size(theme::FS_SMALL).font_medium();
     });
 }
 

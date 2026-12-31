@@ -12,16 +12,6 @@ impl Root {
         let show_totp = self.show_totp;
         let show_password = self.show_password;
         let adding_account = self.adding_account;
-        let title = self.l10n.text(if adding_account {
-            "login-add-account-title"
-        } else {
-            "login-heading"
-        });
-        let subtitle = self.l10n.text(if adding_account {
-            "login-add-account-subtitle"
-        } else {
-            "login-subtitle"
-        });
         let mut cancel_add = false;
         let mut continue_account: Option<String> = None;
         let saved_accounts: Vec<(String, String)> = if adding_account {
@@ -34,7 +24,6 @@ impl Root {
                 .map(|account| (account.user_id.clone(), account.username.clone()))
                 .collect()
         };
-        let disclaimer = self.l10n.text("app-disclaimer");
         let username_error = error
             .clone()
             .filter(|_| error_field == Some(LoginField::Username));
@@ -60,14 +49,11 @@ impl Root {
 
         ui.row().fill().min_h(0).gap(6).children(|ui| {
             if !compact {
-                let app_name = self.l10n.text("app-name");
-                let tagline = self.l10n.text("app-tagline");
-                let intro = self.l10n.text("login-intro");
                 let features = [
-                    ("chat", self.l10n.text("login-feature-messages")),
-                    ("users", self.l10n.text("login-feature-contacts")),
-                    ("inbox", self.l10n.text("login-feature-inventory")),
-                    ("package", self.l10n.text("login-feature-mods")),
+                    ("chat", "login-feature-messages"),
+                    ("users", "login-feature-contacts"),
+                    ("inbox", "login-feature-inventory"),
+                    ("package", "login-feature-mods"),
                 ];
                 ui.container(pane_style(&t).w(360)).children(|ui| {
                     ui.scroll().fill().children(|ui| {
@@ -79,20 +65,22 @@ impl Root {
                             .gap(16)
                             .children(|ui| {
                                 ui.column().w_fill().gap(4).children(|ui| {
-                                    ui.text(app_name.as_str()).text_size(21.0).font_semibold();
-                                    ui.text(tagline.as_str())
+                                    ui.text(self.l10n.display("app-name"))
+                                        .text_size(21.0)
+                                        .font_semibold();
+                                    ui.text(self.l10n.display("app-tagline"))
                                         .text_size(12.5)
                                         .text_color(secondary);
                                 });
                                 ui.separator();
-                                ui.text(intro.as_str())
+                                ui.text(self.l10n.display("login-intro"))
                                     .text_size(12.5)
                                     .text_color(secondary);
                                 ui.column().w_fill().gap(9).children(|ui| {
-                                    for (icon_name, label) in features {
+                                    for (icon_name, label_key) in features {
                                         ui.row().items_center().gap(8).children(|ui| {
                                             icon(ui, icon_name, 14.0, t.accent);
-                                            ui.text(label.as_str())
+                                            ui.text(self.l10n.display(label_key))
                                                 .text_size(12.2)
                                                 .text_color(t.foreground);
                                         });
@@ -116,10 +104,20 @@ impl Root {
                                 .gap(18)
                                 .children(|ui| {
                                     ui.column().w_fill().gap(4).children(|ui| {
-                                        ui.text(title.as_str()).text_size(24.0).font_semibold();
-                                        ui.text(subtitle.as_str())
-                                            .text_size(12.5)
-                                            .text_color(secondary);
+                                        ui.text(self.l10n.display(if adding_account {
+                                            "login-add-account-title"
+                                        } else {
+                                            "login-heading"
+                                        }))
+                                        .text_size(24.0)
+                                        .font_semibold();
+                                        ui.text(self.l10n.display(if adding_account {
+                                            "login-add-account-subtitle"
+                                        } else {
+                                            "login-subtitle"
+                                        }))
+                                        .text_size(12.5)
+                                        .text_color(secondary);
                                     });
                                     if !saved_accounts.is_empty() {
                                         ui.column().w_fill().gap(6).children(|ui| {
@@ -133,12 +131,11 @@ impl Root {
                                                 } else {
                                                     username.as_str()
                                                 };
-                                                let label = self.l10n.text_with(
-                                                    "login-continue-as",
-                                                    &[("name", name)],
-                                                );
                                                 if ui
-                                                    .button(label)
+                                                    .button(self.l10n.display_with(
+                                                        "login-continue-as",
+                                                        &[("name", name)],
+                                                    ))
                                                     .outline()
                                                     .w_fill()
                                                     .icon(map_icon("user"))
@@ -151,9 +148,8 @@ impl Root {
                                         });
                                     }
                                     if adding_account {
-                                        let back_label = self.l10n.text("login-add-account-cancel");
                                         if ui
-                                            .button(back_label)
+                                            .button(self.l10n.display("login-add-account-cancel"))
                                             .ghost()
                                             .small()
                                             .icon(map_icon("chevron-left"))
@@ -169,11 +165,10 @@ impl Root {
                                     let mut username_response = None;
                                     let mut password_response = None;
                                     ui.column().w_fill().gap(14).children(|ui| {
-                                        let username_label = self.l10n.text("login-username");
                                         let autofocus_username =
                                             self.username_input.trim().is_empty();
                                         let response = ui
-                                            .field(username_label)
+                                            .field(self.l10n.display("login-username"))
                                             .when_some(username_error.as_deref(), |field, err| {
                                                 field.error(err)
                                             })
@@ -199,9 +194,6 @@ impl Root {
                                             }
                                         }
 
-                                        let password_label = self.l10n.text("login-password");
-                                        let password_placeholder =
-                                            self.l10n.text("login-password-placeholder");
                                         let password_invalid = password_error.is_some();
                                         let password_border =
                                             if password_invalid { t.danger } else { t.border };
@@ -218,15 +210,15 @@ impl Root {
                                             t.ring
                                         };
                                         let eye_tip = if show_password {
-                                            self.l10n.text("login-hide-password")
+                                            "login-hide-password"
                                         } else {
-                                            self.l10n.text("login-show-password")
+                                            "login-show-password"
                                         };
                                         let eye_icon =
                                             if show_password { "eye-off" } else { "eye" };
                                         let mut toggle_password = false;
                                         let response = ui
-                                            .field(password_label)
+                                            .field(self.l10n.display("login-password"))
                                             .when_some(password_error.as_deref(), |field, err| {
                                                 field.error(err)
                                             })
@@ -253,7 +245,9 @@ impl Root {
                                                     .children_with_response(|ui| {
                                                         let mut input = ui
                                                             .text_input(&mut self.password_input)
-                                                            .placeholder(password_placeholder)
+                                                            .placeholder(self.l10n.display(
+                                                                "login-password-placeholder",
+                                                            ))
                                                             .reject_multiline_paste()
                                                             .unframed()
                                                             .disabled(busy);
@@ -262,12 +256,12 @@ impl Root {
                                                         }
                                                         let input_response = input.response();
                                                         let eye = ui
-                                                            .button(eye_tip.clone())
+                                                            .button(self.l10n.display(eye_tip))
                                                             .ghost()
                                                             .small()
                                                             .icon(map_icon(eye_icon))
                                                             .icon_only()
-                                                            .tooltip(eye_tip.clone())
+                                                            .tooltip(self.l10n.display(eye_tip))
                                                             .disabled(busy)
                                                             .response();
                                                         eye_hovered = eye.hovered();
@@ -311,11 +305,9 @@ impl Root {
 
                                     let mut totp_response = None;
                                     if show_totp {
-                                        let totp_label = self.l10n.text("login-totp");
-                                        let totp_hint = self.l10n.text("login-totp-hint");
                                         let response = ui
-                                            .field(totp_label)
-                                            .description(totp_hint)
+                                            .field(self.l10n.display("login-totp"))
+                                            .description(self.l10n.display("login-totp-hint"))
                                             .when_some(totp_error.as_deref(), |field, err| {
                                                 field.error(err)
                                             })
@@ -335,7 +327,7 @@ impl Root {
                                         }
                                         totp_response = Some(response);
                                         if ui
-                                            .button(self.l10n.text("login-use-password"))
+                                            .button(self.l10n.display("login-use-password"))
                                             .link()
                                             .small()
                                             .disabled(busy)
@@ -347,7 +339,7 @@ impl Root {
                                             self.login_focus = Some(LoginField::Password);
                                         }
                                     } else if ui
-                                        .button(self.l10n.text("login-use-totp"))
+                                        .button(self.l10n.display("login-use-totp"))
                                         .link()
                                         .small()
                                         .disabled(busy)
@@ -362,15 +354,23 @@ impl Root {
                                         ui.alert(error).danger();
                                     }
 
-                                    let label = if busy {
-                                        self.l10n.text("login-submitting")
+                                    let label_key = if busy {
+                                        "login-submitting"
                                     } else {
-                                        self.l10n.text("login-submit")
+                                        "login-submit"
                                     };
-                                    if ui.button(label).primary().w_fill().loading(busy).clicked() {
+                                    if ui
+                                        .button(self.l10n.display(label_key))
+                                        .primary()
+                                        .w_fill()
+                                        .loading(busy)
+                                        .clicked()
+                                    {
                                         self.submit_login();
                                     }
-                                    ui.text(disclaimer).text_size(11.5).text_color(secondary);
+                                    ui.text(self.l10n.display("app-disclaimer"))
+                                        .text_size(11.5)
+                                        .text_color(secondary);
 
                                     if let Some(target) = self.login_focus {
                                         match target {
