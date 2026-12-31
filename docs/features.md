@@ -17,6 +17,8 @@ Everything below is user-facing behaviour. Implementation notes live in
   Resonite attachment records. Images and files are capped at 25 MiB; voice
   clips at 10 MiB. Attachments use the same preprocess/archive upload flow as
   the inventory, and failed sends stay in the conversation with a Retry state.
+  A clipboard image can be pasted straight into the composer, and supported
+  files dropped on an open conversation are attached the same way.
 - Voice messages are decoded and played in place (Ogg Vorbis, WAV, MP3, FLAC).
   Object messages show the record thumbnail, item name, size, and a copyable
   `resrec` link instead of a generic "sent an item" label.
@@ -72,7 +74,8 @@ The Inventory page is a small file manager for the signed-in account's own
 Resonite inventory. Folders, objects, worlds, voice clips, links, and public
 shared folders all appear without a separate catalog.
 
-- **Two views**: icons and a details table. The chosen view is remembered in
+- **Two views**: icons and a details table with sortable Name, Type, Modified
+  and Size columns. The chosen view is remembered in
   `prefs.json`.
 - **Folders live in their own strip** above the item grid, with the same card
   width but half the height. Your folders are faintly yellow; somebody else's
@@ -181,7 +184,8 @@ Manifest, with the same on-disk layout Resolute uses (`rml_mods/`, `rml_libs/`,
 - **Details**: version selector, description, authors, links, tags/platforms,
   artifact list with destination and copyable SHA-256, dependency/conflict
   lists, and changelog. Install, update, downgrade, reinstall and uninstall act
-  on the selected version; uninstall asks for confirmation.
+  on the selected version; uninstall asks for confirmation in a popconfirm
+  beside the button.
 - **Installation**: downloads each artifact to `<file>.new`, streams SHA-256,
   rejects checksum mismatches, backs up an existing file as `<file>.old`, and
   only replaces it after verification. A failure rolls back already finalized
