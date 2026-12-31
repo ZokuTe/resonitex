@@ -80,6 +80,10 @@ mod status;
 mod worlds;
 
 impl App for Root {
+    fn paint(&mut self, tag: u32, frame: &mut cpui::Frame<'_>, rect: cpui::Rect) {
+        crate::ui::loading::paint_logo(tag, frame, rect);
+    }
+
     fn ui(&mut self, ui: &mut Ui<'_>) {
         *self.waker_set.lock().unwrap() = Some(ui.waker());
 
