@@ -965,3 +965,10 @@ file-dialog-images = Images
 file-dialog-audio = Audio
 file-dialog-select-resonite = Select Resonite folder
 notifications-open-action = Open
+
+# Chat native CPUI 0.5 image preview and attachment drops
+image-zoom-in = Zoom in
+image-zoom-out = Zoom out
+image-preview-stage = Image preview
+image-preview-keys = + and − zoom · 0 resets · Esc closes
+chats-drop-hint = Drop files here to attach

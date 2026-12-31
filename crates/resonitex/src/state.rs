@@ -1014,8 +1014,6 @@ pub(crate) struct ImagePreview {
     pub(crate) zoom: f32,
     /// Offset in logical pixels from the centred position.
     pub(crate) pan: (f32, f32),
-    pub(crate) dragging: bool,
-    pub(crate) last_pointer: Option<(f32, f32)>,
     /// Clear the underlying page's focus once when the viewer opens, so typed
     /// keys cannot reach the hidden composer while its own buttons stay
     /// keyboard-focusable.
@@ -5493,6 +5491,21 @@ impl Root {
             return;
         };
         self.file_dialog_request = Some(FileDialogRequest::Media { peer_id: peer });
+    }
+
+    /// Attach a clipboard image to the open conversation through the regular
+    /// media preparation and upload pipeline, without a temporary file.
+    pub(crate) fn attach_clipboard_image(&mut self, peer_id: String, image: cpui::ClipboardImage) {
+        if peer_id.is_empty() || self.me_id.is_empty() {
+            return;
+        }
+        self.prepare_media_async(
+            peer_id,
+            "Clipboard image.png".to_string(),
+            "image/png".to_string(),
+            image.into_png(),
+            None,
+        );
     }
 
     pub(crate) fn toggle_voice(&mut self) {
@@ -11736,6 +11749,142 @@ mod cpui_harness_tests {
     }
 
     #[test]
+    fn image_preview_supports_keyboard_toolbar_and_pinch_zoom() {
+        let url = "https://example.invalid/chat-zoom.png";
+        let (mut harness, _rt) =
+            object_message_harness(Setup::new().size(1280.0, 900.0), "R-zoom", url);
+        insert_test_bitmap(&mut harness, url, 400, 300);
+        harness.frame();
+        let bubble_image = harness.get(Role::Image, "R-zoom");
+        harness.click_at(bubble_image.center());
+        assert!(harness.app.image_preview.is_some());
+        harness.frame();
+
+        let zoom_in = harness.app.l10n.text("image-zoom-in");
+        let zoom_out = harness.app.l10n.text("image-zoom-out");
+        let button = harness.get(Role::Button, &zoom_in);
+        harness.click_at(button.center());
+        let zoom = harness.app.image_preview.as_ref().unwrap().zoom;
+        assert!(zoom > 1.0, "zoom in button should zoom, got {zoom}");
+
+        harness.type_text("0");
+        let preview = harness.app.image_preview.as_ref().unwrap();
+        assert_eq!(preview.zoom, 1.0);
+        assert_eq!(preview.pan, (0.0, 0.0));
+
+        harness.type_text("=");
+        assert!(harness.app.image_preview.as_ref().unwrap().zoom > 1.0);
+        harness.type_text("0");
+        harness.type_text("-");
+        assert!(harness.app.image_preview.as_ref().unwrap().zoom < 1.0);
+
+        harness.type_text("0");
+        harness.type_text("+");
+        assert!(harness.app.image_preview.as_ref().unwrap().zoom > 1.0);
+        harness.type_text("0");
+        let zoom_out_button = harness.get(Role::Button, &zoom_out);
+        harness.click_at(zoom_out_button.center());
+        assert!(harness.app.image_preview.as_ref().unwrap().zoom < 1.0);
+
+        harness.type_text("0");
+        harness.frame();
+        harness.ctx.input.pinch = Some(cpui::Pinch {
+            factor: 1.5,
+            center: (640.0, 450.0),
+        });
+        harness.frame();
+        let zoom = harness.app.image_preview.as_ref().unwrap().zoom;
+        assert!(zoom > 1.0, "pinch should zoom, got {zoom}");
+
+        harness.key(cpui::Key::Escape);
+        assert!(harness.app.image_preview.is_none());
+    }
+
+    #[test]
+    fn chat_avatars_show_hover_cards_with_username_and_presence() {
+        let (mut harness, _rt) = demo_harness(Setup::new().size(1280.0, 900.0), Page::Chats, None);
+        harness.frame();
+        let avatar = harness
+            .all(Role::Image)
+            .into_iter()
+            .find(|element| element.name() == Some("Mori"))
+            .expect("Mori avatar");
+        let named = |harness: &Harness<Root>, name: &str| {
+            harness
+                .all(Role::Label)
+                .into_iter()
+                .filter(|element| element.name() == Some(name))
+                .count()
+        };
+        let before = named(&harness, "@mori");
+        harness.move_to(avatar.center());
+        harness.advance(Duration::from_millis(600));
+        assert!(
+            named(&harness, "@mori") > before,
+            "hovering the avatar should show its username card"
+        );
+    }
+
+    #[test]
+    fn dropping_files_on_chats_attaches_supported_media_and_other_pages_ignore_them() {
+        let dir = std::env::temp_dir().join(format!(
+            "resonitex-drop-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let image_path = dir.join("drop.png");
+        let text_path = dir.join("note.txt");
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]))
+            .save(&image_path)
+            .unwrap();
+        std::fs::write(&text_path, "hello").unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (mut harness, _rt) =
+                demo_harness(Setup::new().size(1280.0, 900.0), Page::Chats, None);
+            harness.frame();
+            harness.ctx.input.file_hover = true;
+            harness.frame();
+            let hint = harness.app.l10n.text("chats-drop-hint");
+            harness.get(Role::Label, &hint);
+            harness.ctx.input.file_hover = false;
+            harness.frame();
+
+            harness.ctx.input.dropped = vec![text_path.clone()];
+            harness.frame();
+            assert!(harness.app.media_progress.is_none());
+
+            let before = harness.app.thread_messages.messages.len();
+            harness.ctx.input.dropped = vec![text_path.clone(), image_path.clone()];
+            harness.frame();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                harness.frame();
+                if harness.app.media_progress.is_some()
+                    || harness.app.thread_messages.messages.len() > before
+                {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "dropped image was not attached"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            harness.app.media_progress = None;
+
+            harness.app.page = Page::Inventory;
+            harness.ctx.input.dropped = vec![image_path.clone()];
+            harness.frame();
+            assert!(harness.app.media_progress.is_none());
+        }));
+        let _ = std::fs::remove_dir_all(&dir);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[test]
     fn image_preview_saves_png_to_configured_folder() {
         let url = "https://example.invalid/chat-save.png";
         let dir = std::env::temp_dir().join(format!(
@@ -12899,6 +13048,20 @@ mod media_state_tests {
             done: 1,
             total: 2,
         })
+    }
+
+    #[test]
+    fn clipboard_image_attaches_through_media_pipeline() {
+        let (mut root, _runtime) = demo_root();
+        let bitmap = Bitmap::from_rgba(2, 2, vec![255; 16]).unwrap();
+        let image = cpui::ClipboardImage::from_bitmap(&bitmap).expect("clipboard image");
+        root.attach_clipboard_image("U-DemoMori".into(), image);
+        assert!(root.media_progress.is_some());
+        root.media_progress = None;
+        let bitmap = Bitmap::from_rgba(2, 2, vec![255; 16]).unwrap();
+        let image = cpui::ClipboardImage::from_bitmap(&bitmap).expect("clipboard image");
+        root.attach_clipboard_image(String::new(), image);
+        assert!(root.media_progress.is_none());
     }
 
     #[test]

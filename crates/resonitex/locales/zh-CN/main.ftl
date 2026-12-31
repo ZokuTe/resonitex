@@ -927,3 +927,10 @@ file-dialog-images = 图片
 file-dialog-audio = 音频
 file-dialog-select-resonite = 选择 Resonite 文件夹
 notifications-open-action = 打开
+
+# Chat native CPUI 0.5 image preview and attachment drops
+image-zoom-in = 放大
+image-zoom-out = 缩小
+image-preview-stage = 图片预览
+image-preview-keys = + 和 − 缩放 · 0 重置 · Esc 关闭
+chats-drop-hint = 将文件拖放到此处以添加附件
