@@ -98,9 +98,6 @@ impl Root {
     pub(crate) fn render_contact_list(&mut self, ui: &mut Ui<'_>) {
         let active = self.page_contact.clone();
         let (rows, unread) = self.cached_contact_rows();
-        let title = self.l10n.text("contacts-list-title");
-        let empty = self.l10n.text("contacts-empty");
-        let add_label = self.l10n.text("common-add-contact");
 
         ui.column().fill().children(|ui| {
             ui.row()
@@ -112,21 +109,22 @@ impl Root {
                 .items_center()
                 .children(|ui| {
                     ui.column().gap(1).children(|ui| {
-                        ui.text(title.clone()).text_size(18.0).font_semibold();
-                        ui.text(self.l10n.text("contacts-subtitle"))
+                        ui.text(self.l10n.display("contacts-list-title"))
+                            .text_size(18.0)
+                            .font_semibold();
+                        ui.text(self.l10n.display("contacts-subtitle"))
                             .text_size(11.0)
                             .muted();
                     });
                     ui.spacer();
-                    if icon_button(ui, "user-plus", &add_label) {
+                    if icon_button(ui, "user-plus", self.l10n.display("common-add-contact")) {
                         self.open_add_contact();
                     }
                 });
             ui.column().w_fill().px(16).pb(10).children(|ui| {
-                let search_label = self.l10n.text("placeholder-contact-search");
                 ui.text_input(&mut self.contact_search)
-                    .placeholder(search_label.clone())
-                    .aria_label(search_label)
+                    .placeholder(self.l10n.display("placeholder-contact-search"))
+                    .aria_label(self.l10n.display("placeholder-contact-search"))
                     .reject_multiline_paste()
                     .w_fill();
             });
@@ -151,7 +149,9 @@ impl Root {
                         .show(|ui, index| match &rows[index] {
                             ContactListRow::Empty => {
                                 ui.column().p(8).children(|ui| {
-                                    ui.text(empty.clone()).text_sm().muted();
+                                    ui.text(self.l10n.display("contacts-empty"))
+                                        .text_sm()
+                                        .muted();
                                 });
                             }
                             ContactListRow::Header(label_key) => {
@@ -213,7 +213,7 @@ impl Root {
                                                         )
                                                         .weight(FontWeight::MEDIUM),
                                                     );
-                                                    ui.text(format!("@{username}"))
+                                                    ui.text(format_args!("@{username}"))
                                                         .text_sm()
                                                         .muted();
                                                     ui.row().gap(5).items_center().children(|ui| {
@@ -291,9 +291,9 @@ impl Root {
         else {
             let t = ui.theme();
             ui.container(pane_style(&t).w_fill()).children(|ui| {
-                ui.empty(self.l10n.text("contacts-none-selected"))
+                ui.empty(self.l10n.display("contacts-none-selected"))
                     .icon(cpui::IconName::Users)
-                    .description(self.l10n.text("contacts-none-selected-body"));
+                    .description(self.l10n.display("contacts-none-selected-body"));
             });
             return;
         };
@@ -336,14 +336,14 @@ impl Root {
         let username = person.username.as_str();
         let display = person.display_name.as_str();
         let status_line = person.status_line(&self.l10n);
-        let status_label = if is_friend {
-            self.l10n.text("contact-status-friend")
+        let status_key = if is_friend {
+            "contact-status-friend"
         } else if is_incoming {
-            self.l10n.text("contact-status-incoming")
+            "contact-status-incoming"
         } else if is_outgoing {
-            self.l10n.text("contact-status-outgoing")
+            "contact-status-outgoing"
         } else {
-            self.l10n.text("contact-status-none")
+            "contact-status-none"
         };
         let is_contact = person.contact.is_some();
         let t = ui.theme();
@@ -361,7 +361,7 @@ impl Root {
                         RtfOptions::new(theme::FS_BODY, 18.0, theme::TEXT)
                             .weight(FontWeight::MEDIUM),
                     );
-                    ui.text(format!("@{username}")).text_sm().muted();
+                    ui.text(format_args!("@{username}")).text_sm().muted();
                     ui.row().gap(5).items_center().children(|ui| {
                         ui.container(
                             Style::default()
@@ -383,8 +383,8 @@ impl Root {
                         RtfOptions::new(22.0, 28.0, theme::TEXT).weight(FontWeight::SEMIBOLD),
                     );
                     ui.row().gap(6).items_center().children(|ui| {
-                        ui.text(format!("@{username}")).text_sm().muted();
-                        ui.text(status_label).text_sm().muted();
+                        ui.text(format_args!("@{username}")).text_sm().muted();
+                        ui.text(self.l10n.display(status_key)).text_sm().muted();
                     });
                     ui.row().gap(5).items_center().children(|ui| {
                         let color = theme::presence_color(presence);
@@ -411,15 +411,21 @@ impl Root {
                         .border(1, t.border),
                 )
                 .children(|ui| {
-                    let text = self
-                        .l10n
-                        .text_with("contacts-request-banner", &[("name", display)]);
-                    ui.text(text).text_sm().w_fill();
-                    if ui.button(self.l10n.text("common-ignore")).small().clicked() {
+                    ui.text(
+                        self.l10n
+                            .display_with("contacts-request-banner", &[("name", display)]),
+                    )
+                    .text_sm()
+                    .w_fill();
+                    if ui
+                        .button(self.l10n.display("common-ignore"))
+                        .small()
+                        .clicked()
+                    {
                         self.contact_action(peer, crate::net::ContactAction::Ignore);
                     }
                     if ui
-                        .button(self.l10n.text("common-accept"))
+                        .button(self.l10n.display("common-accept"))
                         .small()
                         .primary()
                         .clicked()
@@ -437,23 +443,26 @@ impl Root {
                 .children(|ui| {
                     if show_message
                         && ui
-                            .button(self.l10n.text("common-message"))
+                            .button(self.l10n.display("common-message"))
                             .primary()
                             .small()
                             .clicked()
                     {
                         self.open_thread(peer.to_string());
                     }
-                    let pin_label = if pinned {
-                        self.l10n.text("common-unpin")
-                    } else {
-                        self.l10n.text("common-pin")
-                    };
-                    if ui.button(pin_label).small().clicked() {
+                    if ui
+                        .button(self.l10n.display(if pinned {
+                            "common-unpin"
+                        } else {
+                            "common-pin"
+                        }))
+                        .small()
+                        .clicked()
+                    {
                         self.toggle_pin(peer);
                     }
                     if ui
-                        .button(self.l10n.text("common-copy-id"))
+                        .button(self.l10n.display("common-copy-id"))
                         .small()
                         .clicked()
                     {
@@ -461,7 +470,7 @@ impl Root {
                     }
                     if person.is_blocked() {
                         if ui
-                            .button(self.l10n.text("common-unblock"))
+                            .button(self.l10n.display("common-unblock"))
                             .small()
                             .outline()
                             .clicked()
@@ -470,7 +479,7 @@ impl Root {
                         }
                     } else if is_friend || is_outgoing {
                         if ui
-                            .button(self.l10n.text("common-block"))
+                            .button(self.l10n.display("common-block"))
                             .small()
                             .outline()
                             .clicked()
@@ -480,7 +489,7 @@ impl Root {
                     }
                     if !is_friend && !is_incoming && !is_outgoing {
                         if ui
-                            .button(self.l10n.text("common-add-contact"))
+                            .button(self.l10n.display("common-add-contact"))
                             .small()
                             .outline()
                             .clicked()
@@ -490,7 +499,7 @@ impl Root {
                     }
                     if is_outgoing {
                         if ui
-                            .button(self.l10n.text("common-cancel-request"))
+                            .button(self.l10n.display("common-cancel-request"))
                             .small()
                             .outline()
                             .clicked()
@@ -515,7 +524,7 @@ impl Root {
                         );
                     }
                     None => {
-                        ui.text(self.l10n.text("contacts-no-description"))
+                        ui.text(self.l10n.display("contacts-no-description"))
                             .text_sm()
                             .muted();
                     }
@@ -528,17 +537,17 @@ impl Root {
                     if self.profile_worlds_loading {
                         ui.row().gap(6).items_center().children(|ui| {
                             ui.spinner().size(14);
-                            ui.text(self.l10n.text("profile-worlds-loading"))
+                            ui.text(self.l10n.display("profile-worlds-loading"))
                                 .text_sm()
                                 .muted();
                         });
                     } else if self.profile_worlds_error.is_some() {
                         let red = ui.theme().danger;
-                        ui.text(self.l10n.text("profile-worlds-error"))
+                        ui.text(self.l10n.display("profile-worlds-error"))
                             .text_color(red)
                             .text_sm();
                     } else if self.profile_worlds.is_empty() {
-                        ui.text(self.l10n.text("profile-worlds-empty"))
+                        ui.text(self.l10n.display("profile-worlds-empty"))
                             .text_sm()
                             .muted();
                     } else {
@@ -572,11 +581,11 @@ impl Root {
                                 .map(|name| plain_text(name).to_string())
                                 .filter(|name| !name.trim().is_empty())
                                 .unwrap_or_else(|| self.l10n.text("contacts-unnamed-session"));
-                            list.item(self.l10n.text("contacts-session"))
+                            list.item(self.l10n.display("contacts-session"))
                                 .text(session_name);
-                            list.item(self.l10n.text("contacts-population"))
+                            list.item(self.l10n.display("contacts-population"))
                                 .children(|ui| {
-                                    ui.text(format!(
+                                    ui.text(format_args!(
                                         "{} / {}",
                                         session.active_users, session.max_users
                                     ))
@@ -585,12 +594,12 @@ impl Root {
                                 });
                         }
                         if let Some(app) = &presence.app_version {
-                            list.item(self.l10n.text("contacts-client"))
+                            list.item(self.l10n.display("contacts-client"))
                                 .text(app.as_str());
                         }
                         if presence.online && presence.session_type != SessionType::GraphicalClient
                         {
-                            list.item(self.l10n.text("contacts-mode"))
+                            list.item(self.l10n.display("contacts-mode"))
                                 .text(session_type_label(presence.session_type, &self.l10n));
                         }
                         if !presence.online
@@ -598,9 +607,9 @@ impl Root {
                         {
                             let ago = format::ago(last, &self.l10n);
                             let date = format::full_date(last, &self.l10n);
-                            list.item(self.l10n.text("contacts-last-seen"))
+                            list.item(self.l10n.display("contacts-last-seen"))
                                 .children(|ui| {
-                                    ui.text(self.l10n.text_with(
+                                    ui.text(self.l10n.display_with(
                                         "contacts-last-seen-value",
                                         &[("ago", ago.as_str()), ("date", date.as_str())],
                                     ))
@@ -626,14 +635,13 @@ impl Root {
                             let tag = item.as_str();
                             ui.row().gap(2).items_center().children(|ui| {
                                 ui.badge(tag);
-                                let remove_label = self.l10n.text("common-remove");
                                 if ui
-                                    .button(remove_label.clone())
+                                    .button(self.l10n.display("common-remove"))
                                     .ghost()
                                     .small()
                                     .icon(crate::ui::widgets::map_icon("x"))
                                     .icon_only()
-                                    .tooltip(remove_label)
+                                    .tooltip(self.l10n.display("common-remove"))
                                     .clicked()
                                 {
                                     self.remove_tag(peer, tag);
@@ -642,17 +650,16 @@ impl Root {
                         }
                     });
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
-                    let tag_label = self.l10n.text("placeholder-tag");
                     if ui
                         .text_input(&mut self.tag_input)
-                        .placeholder(tag_label.clone())
-                        .aria_label(tag_label)
+                        .placeholder(self.l10n.display("placeholder-tag"))
+                        .aria_label(self.l10n.display("placeholder-tag"))
                         .reject_multiline_paste()
                         .submitted()
                     {
                         self.add_tag();
                     }
-                    if ui.button(self.l10n.text("common-add")).clicked() {
+                    if ui.button(self.l10n.display("common-add")).clicked() {
                         self.add_tag();
                     }
                 });
@@ -665,28 +672,36 @@ impl Root {
                     section_label(ui, &self.l10n.text("contacts-private-note"));
                     ui.spacer();
                     if !note_editing {
-                        let label = if note.is_empty() {
-                            self.l10n.text("contacts-add-note")
+                        let label_key = if note.is_empty() {
+                            "contacts-add-note"
                         } else {
-                            self.l10n.text("contacts-edit-note")
+                            "contacts-edit-note"
                         };
-                        if ui.button(label).link().small().clicked() {
+                        if ui
+                            .button(self.l10n.display(label_key))
+                            .link()
+                            .small()
+                            .clicked()
+                        {
                             self.start_note_edit();
                         }
                     }
                 });
                 if note_editing {
-                    let note_label = self.l10n.text("placeholder-note");
                     ui.text_input(&mut self.note_input)
-                        .placeholder(note_label.clone())
-                        .aria_label(note_label)
+                        .placeholder(self.l10n.display("placeholder-note"))
+                        .aria_label(self.l10n.display("placeholder-note"))
                         .reject_multiline_paste();
                     ui.row().w_fill().justify_end().gap(8).children(|ui| {
-                        if ui.button(self.l10n.text("common-cancel")).small().clicked() {
+                        if ui
+                            .button(self.l10n.display("common-cancel"))
+                            .small()
+                            .clicked()
+                        {
                             self.cancel_note_edit();
                         }
                         if ui
-                            .button(self.l10n.text("contacts-save-note"))
+                            .button(self.l10n.display("contacts-save-note"))
                             .small()
                             .primary()
                             .clicked()
@@ -695,7 +710,7 @@ impl Root {
                         }
                     });
                 } else if note.is_empty() {
-                    ui.text(self.l10n.text("contacts-note-empty"))
+                    ui.text(self.l10n.display("contacts-note-empty"))
                         .text_sm()
                         .muted();
                 } else {
@@ -708,11 +723,11 @@ impl Root {
             ui.column().w_fill().gap(7).children(|ui| {
                 section_label(ui, &self.l10n.text("contacts-details"));
                 ui.description_list().children(|list| {
-                    list.item(self.l10n.text("contacts-username"))
+                    list.item(self.l10n.display("contacts-username"))
                         .text(username);
-                    list.item(self.l10n.text("contacts-user-id")).text(peer);
+                    list.item(self.l10n.display("contacts-user-id")).text(peer);
                     if let Some(registered) = person.registered_at {
-                        list.item(self.l10n.text("contacts-registered"))
+                        list.item(self.l10n.display("contacts-registered"))
                             .children(|ui| {
                                 ui.text(format::full_date(registered, &self.l10n))
                                     .w_fill()
@@ -720,7 +735,7 @@ impl Root {
                             });
                     }
                     if let Some(thread) = self.threads.iter().find(|t| t.peer_id.as_str() == peer) {
-                        list.item(self.l10n.text("contacts-last-message"))
+                        list.item(self.l10n.display("contacts-last-message"))
                             .children(|ui| {
                                 ui.text(format::list_time(thread.at, &self.l10n))
                                     .w_fill()
@@ -733,7 +748,7 @@ impl Root {
             if is_contact && (is_friend || is_outgoing) {
                 ui.separator();
                 if ui
-                    .button(self.l10n.text("common-remove-contact"))
+                    .button(self.l10n.display("common-remove-contact"))
                     .small()
                     .outline()
                     .clicked()

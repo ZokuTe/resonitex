@@ -1022,16 +1022,16 @@ impl Root {
                                             .gap(8)
                                             .children(|ui| {
                                                 crate::ui::loading::loading_logo(ui, 56.0);
-                                                ui.heading(self.l10n.text("mods-loading"));
-                                                ui.text(self.l10n.text("mods-loading-body"))
+                                                ui.heading(self.l10n.display("mods-loading"));
+                                                ui.text(self.l10n.display("mods-loading-body"))
                                                     .muted();
                                             });
                                     } else if self.mods_error.is_some() && self.mods_map.is_empty()
                                     {
-                                        ui.empty(self.l10n.text("mods-error-body")).children(
+                                        ui.empty(self.l10n.display("mods-error-body")).children(
                                             |ui| {
                                                 if ui
-                                                    .button(self.l10n.text("common-retry"))
+                                                    .button(self.l10n.display("common-retry"))
                                                     .clicked()
                                                 {
                                                     self.reload_mods(false);
@@ -1039,9 +1039,9 @@ impl Root {
                                             },
                                         );
                                     } else if filtered.is_empty() {
-                                        ui.empty(self.l10n.text("mods-empty"))
+                                        ui.empty(self.l10n.display("mods-empty"))
                                             .icon(cpui::IconName::Package)
-                                            .description(self.l10n.text("mods-empty-body"));
+                                            .description(self.l10n.display("mods-empty-body"));
                                     } else {
                                         ui.container(
                                             Style::column()
@@ -1086,14 +1086,7 @@ impl Root {
 
     fn render_mods_filter_bar(&mut self, ui: &mut Ui<'_>) {
         let categories = self.mods_categories();
-        let filters_label = self.l10n.text("mods-filters");
-        let categories_label = self.l10n.text("mods-categories");
         let all_label = self.l10n.text("mods-category-all");
-        let deprecated_label = self.l10n.text("mods-show-deprecated");
-        let filter_labels: Vec<String> = ModsFilter::ALL
-            .iter()
-            .map(|filter| self.l10n.text(filter.label_key()))
-            .collect();
         let mut category_options: Vec<(Option<String>, String)> =
             Vec::with_capacity(categories.len() + 1);
         category_options.push((None, all_label));
@@ -1112,20 +1105,23 @@ impl Root {
                 let filter_changed = ui
                     .segmented(&mut selected_filter)
                     .small()
-                    .aria_label(filters_label)
+                    .aria_label(self.l10n.display("mods-filters"))
                     .children(|group| {
-                        for (filter, label) in ModsFilter::ALL.iter().zip(filter_labels.iter()) {
-                            group.item(*filter, label.as_str());
+                        for filter in ModsFilter::ALL {
+                            group.item(filter, self.l10n.display(filter.label_key()));
                         }
                     });
                 let category_changed = ui
                     .select(&mut selected_category, &category_options)
                     .small()
                     .w(180)
-                    .aria_label(categories_label)
+                    .aria_label(self.l10n.display("mods-categories"))
                     .changed();
                 let deprecated_changed = ui
-                    .checkbox(&mut show_deprecated, deprecated_label)
+                    .checkbox(
+                        &mut show_deprecated,
+                        self.l10n.display("mods-show-deprecated"),
+                    )
                     .changed();
                 if filter_changed {
                     self.set_mods_filter(selected_filter);
@@ -1157,7 +1153,6 @@ impl Root {
                 ],
             )
         };
-        let title = self.l10n.text("mods-title");
         ui.column()
             .w_fill()
             .px(18)
@@ -1167,30 +1162,31 @@ impl Root {
             .children(|ui| {
                 ui.row().w_fill().items_center().gap(10).children(|ui| {
                     ui.column().w_fill().gap(1).children(|ui| {
-                        ui.text(title.clone()).text_size(20.0).font_semibold();
+                        ui.text(self.l10n.display("mods-title"))
+                            .text_size(20.0)
+                            .font_semibold();
                         ui.text(subtitle.clone())
                             .text_size(12.2)
                             .muted()
                             .tabular_nums(true);
                     });
-                    if icon_button(ui, "refresh", self.l10n.text("mods-refresh")) {
+                    if icon_button(ui, "refresh", self.l10n.display("mods-refresh")) {
                         self.reload_mods(true);
                     }
-                    if icon_button(ui, "search", self.l10n.text("mods-discover")) {
+                    if icon_button(ui, "search", self.l10n.display("mods-discover")) {
                         self.discover_mods();
                     }
-                    if icon_button(ui, "download", self.l10n.text("mods-update-all")) {
+                    if icon_button(ui, "download", self.l10n.display("mods-update-all")) {
                         self.update_all_mods();
                     }
-                    if icon_button(ui, "folder", self.l10n.text("mods-open-folder")) {
+                    if icon_button(ui, "folder", self.l10n.display("mods-open-folder")) {
                         self.open_mods_folder(Some("rml_mods"));
                     }
                 });
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    let search_label = self.l10n.text("mods-search-placeholder");
                     ui.text_input(&mut self.mods_query)
-                        .placeholder(search_label.clone())
-                        .aria_label(search_label)
+                        .placeholder(self.l10n.display("mods-search-placeholder"))
+                        .aria_label(self.l10n.display("mods-search-placeholder"))
                         .reject_multiline_paste()
                         .w_fill();
                 });
@@ -1229,14 +1225,14 @@ impl Root {
                 ui.alert(body.clone()).title(title.clone()).warning();
                 ui.row().w_fill().gap(6).flex_wrap().children(|ui| {
                     if ui
-                        .button(self.l10n.text("mods-path-detect"))
+                        .button(self.l10n.display("mods-path-detect"))
                         .small()
                         .clicked()
                     {
                         self.detect_mods_path();
                     }
                     if ui
-                        .button(self.l10n.text("mods-path-choose"))
+                        .button(self.l10n.display("mods-path-choose"))
                         .small()
                         .clicked()
                     {
@@ -1244,7 +1240,7 @@ impl Root {
                     }
                     if self.prefs.mods_path.is_some()
                         && ui
-                            .button(self.l10n.text("mods-path-use-detected"))
+                            .button(self.l10n.display("mods-path-use-detected"))
                             .small()
                             .clicked()
                     {
@@ -1307,7 +1303,7 @@ impl Root {
             .children(|ui| {
                 ui.text(text.clone()).text_sm().w_fill().tabular_nums(true);
                 if ui
-                    .button(self.l10n.text(action_key))
+                    .button(self.l10n.display(action_key))
                     .small()
                     .primary()
                     .clicked()
@@ -1349,7 +1345,7 @@ impl Root {
                     .truncate();
                 ui.progress(fraction).w(160);
                 if ui
-                    .button(self.l10n.text("mods-cancel"))
+                    .button(self.l10n.display("mods-cancel"))
                     .small()
                     .disabled(cancelling)
                     .clicked()
@@ -1365,7 +1361,7 @@ impl Root {
         let demo = self.demo;
         let installed = row.is_installed();
         let has_update = row.has_update;
-        let status = mod_status_label_row(row, &self.l10n);
+        let status_key = mod_status_label_row(row);
         let tags = row.tags_preview.clone();
         let t = ui.theme();
         let selected_bg = t.accent.alpha(0.10);
@@ -1403,13 +1399,13 @@ impl Root {
                                     .text_size(13.0)
                                     .truncate();
                                 if row.unrecognized {
-                                    ui.badge(status.clone()).danger();
+                                    ui.badge(self.l10n.display(status_key)).danger();
                                 } else if row.has_update {
-                                    ui.badge(status.clone()).warning();
+                                    ui.badge(self.l10n.display(status_key)).warning();
                                 } else if row.is_installed() {
-                                    ui.badge(status.clone()).success();
+                                    ui.badge(self.l10n.display(status_key)).success();
                                 } else {
-                                    ui.badge(status.clone());
+                                    ui.badge(self.l10n.display(status_key));
                                 }
                             });
                             ui.text(row.description_first_line.as_str())
@@ -1417,7 +1413,7 @@ impl Root {
                                 .muted()
                                 .truncate();
                             ui.row().gap(4).items_center().children(|ui| {
-                                ui.text(format!("@{}", row.first_author))
+                                ui.text(format_args!("@{}", row.first_author))
                                     .text_size(11.5)
                                     .muted();
                                 for tag in &tags {
@@ -1431,14 +1427,14 @@ impl Root {
                                 ModAction::Update => "mods-action-update",
                                 ModAction::Uninstall => "mods-action-uninstall",
                             };
-                            ui.button(self.l10n.text(label_key))
+                            ui.button(self.l10n.display(label_key))
                                 .small()
                                 .primary()
                                 .loading(true);
                         } else if !demo {
                             if !installed {
                                 if ui
-                                    .button(self.l10n.text("mods-install"))
+                                    .button(self.l10n.display("mods-install"))
                                     .small()
                                     .primary()
                                     .clicked()
@@ -1447,7 +1443,7 @@ impl Root {
                                 }
                             } else if has_update {
                                 if ui
-                                    .button(self.l10n.text("mods-update"))
+                                    .button(self.l10n.display("mods-update"))
                                     .small()
                                     .primary()
                                     .clicked()
@@ -1456,27 +1452,30 @@ impl Root {
                                 }
                             }
                             if installed {
-                                let uninstall_label = self.l10n.text("mods-uninstall");
                                 let trigger = ui
-                                    .button(uninstall_label.clone())
+                                    .button(self.l10n.display("mods-uninstall"))
                                     .small()
                                     .ghost()
                                     .response();
-                                let title = self.l10n.text("mods-uninstall-confirm-title");
                                 let version = row
                                     .installed
                                     .as_ref()
                                     .map(ToString::to_string)
                                     .unwrap_or_default();
-                                let body = self.l10n.text_with(
-                                    "mods-uninstall-confirm-body",
-                                    &[("name", row.name.as_str()), ("version", version.as_str())],
-                                );
                                 if ui
-                                    .popconfirm(&trigger, title)
-                                    .description(body)
-                                    .cancel(self.l10n.text("common-cancel"))
-                                    .confirm(uninstall_label)
+                                    .popconfirm(
+                                        &trigger,
+                                        self.l10n.display("mods-uninstall-confirm-title"),
+                                    )
+                                    .description(self.l10n.display_with(
+                                        "mods-uninstall-confirm-body",
+                                        &[
+                                            ("name", row.name.as_str()),
+                                            ("version", version.as_str()),
+                                        ],
+                                    ))
+                                    .cancel(self.l10n.display("common-cancel"))
+                                    .confirm(self.l10n.display("mods-uninstall"))
                                     .danger()
                                     .confirmed()
                                 {
@@ -1511,9 +1510,9 @@ impl Root {
         });
         ui.column().w_fill().h_fill().children(|ui| {
             ui.row().w_fill().p(8).gap(6).items_center().children(|ui| {
-                ui.text(self.l10n.text("mods-details")).font_medium();
+                ui.text(self.l10n.display("mods-details")).font_medium();
                 ui.spacer();
-                if icon_button(ui, "x", self.l10n.text("mods-detail-close")) {
+                if icon_button(ui, "x", self.l10n.display("mods-detail-close")) {
                     self.close_mod_detail();
                 }
             });
@@ -1538,10 +1537,13 @@ impl Root {
                             None => self.l10n.text("mods-not-installed"),
                         };
                         ui.row().w_fill().gap(6).children(|ui| {
-                            ui.text(format!("{} {version}", self.l10n.text("mods-version")))
-                                .text_sm()
-                                .muted()
-                                .tabular_nums(true);
+                            ui.text(format_args!(
+                                "{} {version}",
+                                self.l10n.display("mods-version")
+                            ))
+                            .text_sm()
+                            .muted()
+                            .tabular_nums(true);
                             ui.spacer();
                             ui.text(installed_text).text_sm().muted().tabular_nums(true);
                         });
@@ -1554,7 +1556,7 @@ impl Root {
                                     ModAction::Update => "mods-action-update",
                                     ModAction::Uninstall => "mods-action-uninstall",
                                 };
-                                ui.button(self.l10n.text(label_key))
+                                ui.button(self.l10n.display(label_key))
                                     .primary()
                                     .small()
                                     .loading(true);
@@ -1586,25 +1588,28 @@ impl Root {
                                 }
                             }
                             if installed.is_some() {
-                                let uninstall_label = self.l10n.text("mods-uninstall");
                                 let trigger = ui
-                                    .button(uninstall_label.clone())
+                                    .button(self.l10n.display("mods-uninstall"))
                                     .small()
                                     .danger()
                                     .disabled(busy.is_some())
                                     .response();
-                                let title = self.l10n.text("mods-uninstall-confirm-title");
                                 let version =
                                     installed.map(ToString::to_string).unwrap_or_default();
-                                let body = self.l10n.text_with(
-                                    "mods-uninstall-confirm-body",
-                                    &[("name", rmod.name.as_str()), ("version", version.as_str())],
-                                );
                                 if ui
-                                    .popconfirm(&trigger, title)
-                                    .description(body)
-                                    .cancel(self.l10n.text("common-cancel"))
-                                    .confirm(uninstall_label)
+                                    .popconfirm(
+                                        &trigger,
+                                        self.l10n.display("mods-uninstall-confirm-title"),
+                                    )
+                                    .description(self.l10n.display_with(
+                                        "mods-uninstall-confirm-body",
+                                        &[
+                                            ("name", rmod.name.as_str()),
+                                            ("version", version.as_str()),
+                                        ],
+                                    ))
+                                    .cancel(self.l10n.display("common-cancel"))
+                                    .confirm(self.l10n.display("mods-uninstall"))
                                     .danger()
                                     .confirmed()
                                 {
@@ -1629,7 +1634,7 @@ impl Root {
                     }
                     if let Some(url) = rmod.website.as_deref() {
                         if ui
-                            .button(self.l10n.text("mods-website"))
+                            .button(self.l10n.display("mods-website"))
                             .link()
                             .small()
                             .clicked()
@@ -1639,7 +1644,7 @@ impl Root {
                     }
                     if let Some(url) = rmod.source_location.as_deref() {
                         if ui
-                            .button(self.l10n.text("mods-source"))
+                            .button(self.l10n.display("mods-source"))
                             .link()
                             .small()
                             .clicked()
@@ -1685,13 +1690,13 @@ impl Root {
                         if !version.dependencies.is_empty() {
                             section_label(ui, &self.l10n.text("mods-dependencies"));
                             for (dep, req) in &version.dependencies {
-                                ui.text(format!("{dep} {req}")).text_sm().muted();
+                                ui.text(format_args!("{dep} {req}")).text_sm().muted();
                             }
                         }
                         if !version.conflicts.is_empty() {
                             section_label(ui, &self.l10n.text("mods-conflicts"));
                             for (dep, req) in &version.conflicts {
-                                ui.text(format!("{dep} {req}")).text_sm().muted();
+                                ui.text(format_args!("{dep} {req}")).text_sm().muted();
                             }
                         }
                         if let Some(changelog) = version
@@ -1704,7 +1709,7 @@ impl Root {
                         }
                         if let Some(url) = version.release_url.as_deref() {
                             if ui
-                                .button(self.l10n.text("mods-release"))
+                                .button(self.l10n.display("mods-release"))
                                 .link()
                                 .small()
                                 .clicked()
@@ -1719,15 +1724,15 @@ impl Root {
     }
 }
 
-fn mod_status_label_row(row: &crate::state::ModsRow, l10n: &crate::i18n::Localizer) -> String {
+fn mod_status_label_row(row: &crate::state::ModsRow) -> &'static str {
     if row.unrecognized {
-        l10n.text("mods-unrecognized-status")
+        "mods-unrecognized-status"
     } else if row.has_update {
-        l10n.text("mods-update-available")
+        "mods-update-available"
     } else if row.is_installed() {
-        l10n.text("mods-installed")
+        "mods-installed"
     } else {
-        l10n.text("mods-not-installed")
+        "mods-not-installed"
     }
 }
 

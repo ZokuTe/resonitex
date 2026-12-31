@@ -138,19 +138,19 @@ impl Root {
                             .gap(8)
                             .children(|ui| {
                                 crate::ui::loading::loading_logo(ui, 56.0);
-                                ui.heading(self.l10n.text("inventory-loading"));
-                                ui.text(self.l10n.text("inventory-loading-body")).muted();
+                                ui.heading(self.l10n.display("inventory-loading"));
+                                ui.text(self.l10n.display("inventory-loading-body")).muted();
                             });
                     } else if let Some(error) = error {
                         ui.empty(error).children(|ui| {
-                            if ui.button(self.l10n.text("common-retry")).clicked() {
+                            if ui.button(self.l10n.display("common-retry")).clicked() {
                                 self.refresh_inventory();
                             }
                         });
                     } else if order.is_empty() {
-                        ui.empty(self.l10n.text("inventory-empty"))
+                        ui.empty(self.l10n.display("inventory-empty"))
                             .icon(cpui::IconName::Folder)
-                            .description(self.l10n.text("inventory-empty-body"));
+                            .description(self.l10n.display("inventory-empty-body"));
                     } else {
                         match view {
                             InventoryView::Icons => {
@@ -169,8 +169,8 @@ impl Root {
                             self.render_record_panel(ui, record);
                         } else {
                             ui.column().p(16).gap(6).children(|ui| {
-                                ui.text(self.l10n.text("inventory-select")).font_medium();
-                                ui.text(self.l10n.text("inventory-select-body"))
+                                ui.text(self.l10n.display("inventory-select")).font_medium();
+                                ui.text(self.l10n.display("inventory-select-body"))
                                     .text_sm()
                                     .muted();
                             });
@@ -230,30 +230,29 @@ impl Root {
                             if icon_button(
                                 ui,
                                 "folder-plus",
-                                self.l10n.text("inventory-create-folder"),
+                                self.l10n.display("inventory-create-folder"),
                             ) {
                                 self.start_new_folder();
                             }
-                            if icon_button(ui, "upload", self.l10n.text("inventory-upload")) {
+                            if icon_button(ui, "upload", self.l10n.display("inventory-upload")) {
                                 self.pick_inventory_upload();
                             }
                         }
-                        if icon_button(ui, "home", self.l10n.text("inventory-all-items")) {
+                        if icon_button(ui, "home", self.l10n.display("inventory-all-items")) {
                             self.open_personal_inventory();
                         }
-                        let up_label = self.l10n.text("inventory-open-folder");
                         if ui
-                            .button(up_label.clone())
+                            .button(self.l10n.display("inventory-open-folder"))
                             .ghost()
                             .icon(crate::ui::widgets::map_icon("chevron-left"))
                             .icon_only()
                             .disabled(!can_up)
-                            .tooltip(up_label)
+                            .tooltip(self.l10n.display("inventory-open-folder"))
                             .clicked()
                         {
                             self.inventory_up();
                         }
-                        if icon_button(ui, "refresh", self.l10n.text("common-refresh")) {
+                        if icon_button(ui, "refresh", self.l10n.display("common-refresh")) {
                             self.refresh_inventory();
                         }
                     });
@@ -281,45 +280,41 @@ impl Root {
                         .gap(6)
                         .items_center()
                         .children(|ui| {
-                            let search_label = self.l10n.text("placeholder-inventory-search");
                             ui.text_input(&mut self.inventory_search)
-                                .placeholder(search_label.clone())
-                                .aria_label(search_label)
+                                .placeholder(self.l10n.display("placeholder-inventory-search"))
+                                .aria_label(self.l10n.display("placeholder-inventory-search"))
                                 .reject_multiline_paste()
                                 .w_fill();
-                            let icons_label = self.l10n.text("inventory-view-icons");
                             if ui
-                                .button(icons_label.clone())
+                                .button(self.l10n.display("inventory-view-icons"))
                                 .small()
                                 .icon(crate::ui::widgets::map_icon("grid"))
                                 .icon_only()
-                                .tooltip(icons_label)
+                                .tooltip(self.l10n.display("inventory-view-icons"))
                                 .when(view == InventoryView::Icons, |b| b.outline())
                                 .when(view != InventoryView::Icons, |b| b.ghost())
                                 .clicked()
                             {
                                 self.set_inventory_view(InventoryView::Icons);
                             }
-                            let details_label = self.l10n.text("inventory-view-details");
                             if ui
-                                .button(details_label.clone())
+                                .button(self.l10n.display("inventory-view-details"))
                                 .small()
                                 .icon(crate::ui::widgets::map_icon("list"))
                                 .icon_only()
-                                .tooltip(details_label)
+                                .tooltip(self.l10n.display("inventory-view-details"))
                                 .when(view == InventoryView::Details, |b| b.outline())
                                 .when(view != InventoryView::Details, |b| b.ghost())
                                 .clicked()
                             {
                                 self.set_inventory_view(InventoryView::Details);
                             }
-                            let panel_label = self.l10n.text("inventory-details-toggle");
                             if ui
-                                .button(panel_label.clone())
+                                .button(self.l10n.display("inventory-details-toggle"))
                                 .small()
                                 .icon(crate::ui::widgets::map_icon("panel"))
                                 .icon_only()
-                                .tooltip(panel_label)
+                                .tooltip(self.l10n.display("inventory-details-toggle"))
                                 .when(detail_open, |b| b.outline())
                                 .when(!detail_open, |b| b.ghost())
                                 .clicked()
@@ -383,9 +378,6 @@ impl Root {
                 .inventory_owner_name
                 .clone()
                 .unwrap_or_else(|| self.inventory_owner.clone());
-            let text = self
-                .l10n
-                .text_with("inventory-shared", &[("owner", owner.as_str())]);
             ui.row()
                 .w_fill()
                 .px(14)
@@ -394,9 +386,14 @@ impl Root {
                 .items_center()
                 .children(|ui| {
                     crate::ui::widgets::icon(ui, "users", 12.0, theme::c(theme::BLUE));
-                    ui.text(text).text_size(10.5).muted();
+                    ui.text(
+                        self.l10n
+                            .display_with("inventory-shared", &[("owner", owner.as_str())]),
+                    )
+                    .text_size(10.5)
+                    .muted();
                     ui.spacer();
-                    ui.text(self.l10n.text("inventory-read-only"))
+                    ui.text(self.l10n.display("inventory-read-only"))
                         .text_size(10.5)
                         .muted();
                 });
@@ -408,10 +405,6 @@ impl Root {
         let used = format::bytes(storage.used_bytes);
         let total = format::bytes(storage.ceiling());
         let fraction = storage.fraction();
-        let text = self.l10n.text_with(
-            "inventory-storage",
-            &[("used", used.as_str()), ("total", total.as_str())],
-        );
         let color = if fraction > 0.9 { t.danger } else { t.accent };
         ui.row()
             .w_fill()
@@ -420,7 +413,13 @@ impl Root {
             .gap(10)
             .items_center()
             .children(|ui| {
-                ui.text(text).text_size(11.0).muted().tabular_nums(true);
+                ui.text(self.l10n.display_with(
+                    "inventory-storage",
+                    &[("used", used.as_str()), ("total", total.as_str())],
+                ))
+                .text_size(11.0)
+                .muted()
+                .tabular_nums(true);
                 ui.progress(Some(fraction as f64)).w(200);
                 let _ = color;
             });
@@ -441,7 +440,6 @@ impl Root {
 
         let folders_label = self.l10n.text("inventory-folders");
         let items_label = self.l10n.text("inventory-items");
-        let empty_items_label = self.l10n.text("inventory-empty-items");
         ui.container(Style::column().fill().p(14)).children(|ui| {
             ui.list(rows)
                 .estimated_row_height(132)
@@ -481,7 +479,9 @@ impl Root {
                             });
                     }
                     GridRow::EmptyItems => {
-                        ui.text(empty_items_label.as_str()).text_sm().muted();
+                        ui.text(self.l10n.display("inventory-empty-items"))
+                            .text_sm()
+                            .muted();
                     }
                     GridRow::Folder(grid_row) => {
                         let start = grid_row * columns;
@@ -716,12 +716,11 @@ impl Root {
                 let mut selected_index = selected_index;
                 let clicked_record = std::cell::RefCell::new(None);
                 let double_record = std::cell::RefCell::new(None);
-                let empty_label = self.l10n.text("inventory-empty-items");
                 let response = ui
                     .table(&columns, order.len())
                     .h_fill()
                     .striped()
-                    .empty(empty_label)
+                    .empty(self.l10n.display("inventory-empty-items"))
                     .selected(&mut selected_index)
                     .sort(&mut sort)
                     .show(|row, index| {
@@ -798,7 +797,7 @@ impl Root {
             .and_then(|url| self.asset_image_dims(url));
         ui.column().w_fill().p(16).gap(12).children(|ui| {
             ui.row().w_fill().justify_end().children(|ui| {
-                if icon_button(ui, "x", self.l10n.text("common-cancel")) {
+                if icon_button(ui, "x", self.l10n.display("common-cancel")) {
                     self.inventory_selected = None;
                 }
             });
@@ -857,7 +856,7 @@ impl Root {
             ui.row().w_fill().gap(6).flex_wrap().children(|ui| {
                 if can_download
                     && ui
-                        .button(self.l10n.text("inventory-download"))
+                        .button(self.l10n.display("inventory-download"))
                         .primary()
                         .small()
                         .clicked()
@@ -865,7 +864,7 @@ impl Root {
                     self.download_inventory_record(&id);
                 }
                 if ui
-                    .button(self.l10n.text("inventory-copy-url"))
+                    .button(self.l10n.display("inventory-copy-url"))
                     .small()
                     .clicked()
                 {
@@ -876,7 +875,7 @@ impl Root {
             });
             if is_directory {
                 if ui
-                    .button(self.l10n.text("inventory-open-folder"))
+                    .button(self.l10n.display("inventory-open-folder"))
                     .small()
                     .clicked()
                 {
@@ -885,28 +884,30 @@ impl Root {
             }
             ui.separator();
             ui.description_list().children(|list| {
-                list.item(self.l10n.text("inventory-type")).text(kind);
-                list.item(self.l10n.text("inventory-size")).children(|ui| {
-                    ui.text(size.as_str()).w_fill().tabular_nums(true);
-                });
-                list.item(self.l10n.text("inventory-modified"))
+                list.item(self.l10n.display("inventory-type")).text(kind);
+                list.item(self.l10n.display("inventory-size"))
+                    .children(|ui| {
+                        ui.text(size.as_str()).w_fill().tabular_nums(true);
+                    });
+                list.item(self.l10n.display("inventory-modified"))
                     .children(|ui| {
                         ui.text(modified.as_str()).w_fill().tabular_nums(true);
                     });
-                list.item(self.l10n.text("inventory-created"))
+                list.item(self.l10n.display("inventory-created"))
                     .children(|ui| {
                         ui.text(created.as_str()).w_fill().tabular_nums(true);
                     });
-                list.item(self.l10n.text("inventory-owner")).text(owner);
-                list.item(self.l10n.text("inventory-record-id"))
+                list.item(self.l10n.display("inventory-owner")).text(owner);
+                list.item(self.l10n.display("inventory-record-id"))
                     .text(id.clone());
                 if !record.is_directory() {
                     if let Some(uri) = record.asset_uri.clone() {
-                        list.item(self.l10n.text("inventory-asset")).text(uri);
+                        list.item(self.l10n.display("inventory-asset")).text(uri);
                     }
                 }
                 if let Some(uri) = record.thumbnail_uri.clone().filter(|uri| !uri.is_empty()) {
-                    list.item(self.l10n.text("inventory-thumbnail")).text(uri);
+                    list.item(self.l10n.display("inventory-thumbnail"))
+                        .text(uri);
                 }
             });
             if let Some(description) = record.description.clone().filter(|d| !d.trim().is_empty()) {
@@ -925,7 +926,7 @@ impl Root {
                 ui.separator();
                 ui.row().w_fill().children(|ui| {
                     if ui
-                        .button(self.l10n.text("common-delete"))
+                        .button(self.l10n.display("common-delete"))
                         .small()
                         .outline()
                         .clicked()
