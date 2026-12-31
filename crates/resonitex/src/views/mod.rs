@@ -160,10 +160,19 @@ impl App for Root {
         }
 
         self.tick(ui);
-        if ui.action(crate::AppCommand::Refresh) {
+        // Our command palette and image preview are overlays rather than
+        // framework dialogs, so keep page-level commands from firing behind
+        // them.
+        let preview_open = self.image_preview.is_some();
+        let palette_open = self.palette_open;
+        let refresh_action = ui.action(crate::AppCommand::Refresh);
+        let back_action = ui.action(crate::AppCommand::Back);
+        let palette_action = ui.action(crate::AppCommand::CommandPalette);
+        let find_action = ui.action(crate::AppCommand::FindInChat);
+        if refresh_action && !preview_open && !palette_open {
             self.refresh_current_page();
         }
-        if ui.action(crate::AppCommand::Back) {
+        if back_action && !preview_open && !palette_open {
             match self.page {
                 Page::Inventory => self.inventory_up(),
                 Page::Chats | Page::Contacts => {
@@ -174,14 +183,14 @@ impl App for Root {
                 _ => {}
             }
         }
-        if ui.action(crate::AppCommand::CommandPalette) {
+        if palette_action && !preview_open {
             if self.palette_open {
                 self.close_palette();
             } else {
                 self.open_palette();
             }
         }
-        if ui.action(crate::AppCommand::FindInChat) {
+        if find_action && !preview_open && !palette_open {
             self.open_chat_search();
         }
         self.process_file_dialog(ui);
@@ -373,14 +382,19 @@ impl Root {
     fn process_file_dialog(&mut self, ui: &mut Ui<'_>) {
         const KEY: &str = "resonitex-file-dialog";
         if let Some(request) = self.file_dialog_request.take() {
+            let images_label = self.l10n.text("file-dialog-images");
+            let audio_label = self.l10n.text("file-dialog-audio");
             let dialog = match &request {
                 FileDialogRequest::Upload => FileDialog::open_file(),
                 FileDialogRequest::Download { name, .. } => {
                     FileDialog::save_file().file_name(name.clone())
                 }
                 FileDialogRequest::Media { .. } => FileDialog::open_file()
-                    .filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
-                    .filter("Audio", &["wav", "ogg", "mp3", "flac"]),
+                    .filter(
+                        images_label.as_str(),
+                        &["png", "jpg", "jpeg", "webp", "gif", "bmp"],
+                    )
+                    .filter(audio_label.as_str(), &["wav", "ogg", "mp3", "flac"]),
                 FileDialogRequest::GamePath { .. } => FileDialog::open_folder(),
                 FileDialogRequest::ImageSavePath => {
                     let dialog = FileDialog::open_folder();
@@ -392,7 +406,7 @@ impl Root {
                     }
                 }
                 FileDialogRequest::ModsPath => {
-                    FileDialog::open_folder().title("Select Resonite folder")
+                    FileDialog::open_folder().title(self.l10n.text("file-dialog-select-resonite"))
                 }
             };
             ui.show_file_dialog(KEY, dialog);
@@ -748,15 +762,26 @@ impl Root {
                     let content_row = ui.row().w_fill().h_fill().min_h(0).gap(6);
                     content_row.children(|ui| {
                         if split_list {
-                            let width = self
-                                .prefs
-                                .split_list_width
-                                .unwrap_or(304.0)
-                                .clamp(220.0, 460.0);
-                            ui.container(pane_style(&t).w(width)).children(|ui| {
-                                self.render_list(ui);
-                            });
-                            self.render_page_reveal(ui, page);
+                            let mut width = self.split_list_width;
+                            ui.resizable(&mut width)
+                                .min(220)
+                                .max(460)
+                                .first(|ui| {
+                                    ui.container(pane_style(&t).w_fill()).children(|ui| {
+                                        self.render_list(ui);
+                                    });
+                                })
+                                .second(|ui| {
+                                    self.render_page_reveal(ui, page);
+                                });
+                            if width != self.split_list_width {
+                                self.split_list_width = width;
+                                self.prefs.split_list_width = Some(width);
+                                // Persist once the divider drag ends.
+                                if !ui.input().down {
+                                    self.prefs.save();
+                                }
+                            }
                         } else {
                             self.render_page_reveal(ui, page);
                         }
@@ -1472,9 +1497,16 @@ impl Root {
                             });
                         });
                 }
-                if ui.dialog_dismissed(key) && !self.game_migration.running {
-                    self.dialog = Dialog::None;
-                    self.dialog_shown = None;
+                if ui.dialog_dismissed(key) {
+                    if self.game_migration.running {
+                        // The framework closes the dialog on Escape/scrim click,
+                        // but a running copy needs its progress dialog: re-open
+                        // it on the next frame instead of losing it.
+                        self.dialog_shown = None;
+                    } else {
+                        self.dialog = Dialog::None;
+                        self.dialog_shown = None;
+                    }
                 }
             }
             Dialog::UninstallMod { mod_id } => {

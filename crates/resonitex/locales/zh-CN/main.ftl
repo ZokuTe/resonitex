@@ -921,3 +921,9 @@ palette-group-favorites = 收藏
 palette-group-settings = 设置
 login-saved-title = 已保存的账号
 login-continue-as = 以 @{ $name } 继续
+
+# Localized system-facing text
+file-dialog-images = 图片
+file-dialog-audio = 音频
+file-dialog-select-resonite = 选择 Resonite 文件夹
+notifications-open-action = 打开

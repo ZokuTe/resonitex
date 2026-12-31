@@ -1090,6 +1090,9 @@ impl Root {
                                             ui.list(filtered.len())
                                                 .estimated_row_height(76)
                                                 .fill()
+                                                .row_key(|index| {
+                                                    snapshot.rows[filtered[index]].id.clone()
+                                                })
                                                 .show(|ui, index| {
                                                     let mod_index = filtered[index];
                                                     let row = &snapshot.rows[mod_index];

@@ -659,10 +659,14 @@ impl Root {
                             ui.row().w_fill().gap(10).items_center().children(|ui| {
                                 ui.column().w_fill().gap(1).children(|ui| {
                                     ui.text(label.clone()).text_sm();
-                                    ui.text(description).text_size(10.5).muted();
+                                    ui.text(description.clone()).text_size(10.5).muted();
                                 });
                                 let mut value = current;
-                                if ui.switch(&mut value, "").aria_label(label).changed()
+                                if ui
+                                    .switch(&mut value, "")
+                                    .aria_label(label)
+                                    .aria_description(description)
+                                    .changed()
                                     && value != current
                                 {
                                     let mut prefs = self.prefs.notifications.clone();

@@ -1016,6 +1016,10 @@ pub(crate) struct ImagePreview {
     pub(crate) pan: (f32, f32),
     pub(crate) dragging: bool,
     pub(crate) last_pointer: Option<(f32, f32)>,
+    /// Clear the underlying page's focus once when the viewer opens, so typed
+    /// keys cannot reach the hidden composer while its own buttons stay
+    /// keyboard-focusable.
+    pub(crate) clear_focus: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1546,6 +1550,7 @@ pub struct Root {
     pub(crate) l10n: Localizer,
     pub(crate) notifier: crate::notify::Notifier,
     pub(crate) sidebar_expanded: bool,
+    pub(crate) split_list_width: f32,
     pub(crate) online_status: OnlineStatus,
     pub(crate) settings_tab: SettingsTab,
     pub(crate) game: crate::game::GameInfo,
@@ -1953,6 +1958,7 @@ impl Root {
             l10n,
             notifier: crate::notify::Notifier::new(backend.tx.clone()),
             sidebar_expanded: prefs.sidebar_expanded.unwrap_or(true),
+            split_list_width: prefs.split_list_width.unwrap_or(304.0).clamp(220.0, 460.0),
             online_status: prefs
                 .online_status
                 .as_deref()
@@ -9415,12 +9421,14 @@ impl Root {
                 .get(peer_id)
                 .and_then(|person| person.icon_url.as_deref())
                 .and_then(resonite_api::models::asset_url);
+            let action_label = self.l10n.text("notifications-open-action");
             self.notifier.send_message(
                 summary,
                 body,
                 peer_id,
                 avatar,
                 notify_rust::Urgency::Normal,
+                action_label,
             );
         }
     }
@@ -10916,6 +10924,37 @@ mod cpui_harness_tests {
         harness.key(cpui::Key::Escape);
         harness.frame();
         assert!(!harness.app.palette_open);
+    }
+
+    #[test]
+    fn game_migration_dialog_reopens_after_escape_while_running() {
+        let (mut harness, _runtime) = demo_harness(
+            Setup::new().size(1160.0, 680.0),
+            Page::Settings,
+            Some(SettingsTab::Game),
+        );
+        harness.frame();
+        harness.app.dialog = Dialog::GameMigration;
+        harness.app.game_migration.running = true;
+        harness.app.game_migration.label = "Copying…".into();
+        harness.frame();
+        assert_eq!(harness.app.dialog_shown, Some("game-migration"));
+
+        // Escape closes the framework dialog; while the copy runs, the app
+        // keeps the state and re-opens it (within the same frame's extra pass
+        // or on the next frame).
+        let after_escape = harness.key(cpui::Key::Escape);
+        assert!(matches!(harness.app.dialog, Dialog::GameMigration));
+        assert_eq!(
+            harness.app.dialog_shown,
+            Some("game-migration"),
+            "dialog should reopen after Escape while running"
+        );
+        let _ = after_escape;
+        harness.frame();
+        assert_eq!(harness.app.dialog_shown, Some("game-migration"));
+        let start_label = harness.app.l10n.text("game-migration-start");
+        harness.get(Role::Button, &start_label);
     }
 
     #[test]

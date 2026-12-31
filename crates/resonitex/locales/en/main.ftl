@@ -959,3 +959,9 @@ palette-group-favorites = Favorites
 palette-group-settings = Settings
 login-saved-title = Saved accounts
 login-continue-as = Continue as @{ $name }
+
+# Localized system-facing text
+file-dialog-images = Images
+file-dialog-audio = Audio
+file-dialog-select-resonite = Select Resonite folder
+notifications-open-action = Open

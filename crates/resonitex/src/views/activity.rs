@@ -373,8 +373,25 @@ impl Root {
                     .children(|ui| {
                         ui.container(Style::column().fill().max_w(860).px(18).py(10))
                             .children(|ui| {
-                                ui.list(feed.len()).estimated_row_height(48).fill().show(
-                                    |ui, row| match &feed[row] {
+                                let key_feed = feed.clone();
+                                let key_indices = indices.clone();
+                                ui.list(feed.len())
+                                    .estimated_row_height(48)
+                                    .fill()
+                                    .row_key(move |row| match &key_feed[row] {
+                                        ActivityFeedRow::Day(at) => {
+                                            (0u8, 0usize, at.timestamp_millis())
+                                        }
+                                        ActivityFeedRow::Event(position) => (
+                                            1,
+                                            key_indices
+                                                .get(*position)
+                                                .copied()
+                                                .unwrap_or(usize::MAX),
+                                            0,
+                                        ),
+                                    })
+                                    .show(|ui, row| match &feed[row] {
                                         ActivityFeedRow::Day(at) => {
                                             let label = format::day_label(*at, &self.l10n);
                                             ui.container(Style::default().w_fill().pt(8).pb(4))
@@ -463,8 +480,7 @@ impl Root {
                                                 }
                                             }
                                         }
-                                    },
-                                );
+                                    });
                             });
                     });
             }
@@ -531,11 +547,18 @@ impl Root {
                 let card_width =
                     (inner - 12.0 * (columns.saturating_sub(1)) as f32) / columns as f32;
                 let row_height = card_width * crate::ui::widgets::CARD_MEDIA_ASPECT + 160.0;
+                let key_cards = cards.clone();
                 ui.container(Style::column().fill().px(18).py(14))
                     .children(|ui| {
                         ui.list(rows)
                             .estimated_row_height(row_height)
                             .fill()
+                            .row_key(move |row| {
+                                key_cards
+                                    .get(row * columns)
+                                    .map(|card| card.id.clone())
+                                    .unwrap_or_else(|| format!("row:{row}"))
+                            })
                             .show(|ui, row| {
                                 let start = row * columns;
                                 let end = (start + columns).min(count);

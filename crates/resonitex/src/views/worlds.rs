@@ -115,12 +115,29 @@ impl Root {
                         let card_width =
                             (inner - 12.0 * (columns.saturating_sub(1)) as f32) / columns as f32;
                         let row_height = card_width * PANORAMA_ASPECT + 104.0;
+                        let key_worlds = worlds.clone();
+                        let key_sessions = sessions.clone();
                         ui.container(Style::column().fill().px(18).py(14))
                             .children(|ui| {
                                 let list = ui
                                     .list(rows)
                                     .estimated_row_height(row_height)
                                     .fill()
+                                    .row_key(move |row| {
+                                        let start = row * columns;
+                                        if sessions_mode {
+                                            key_sessions
+                                                .get(start)
+                                                .and_then(|session| session.session_id.clone())
+                                                .map(|id| format!("s:{id}"))
+                                                .unwrap_or_else(|| format!("srow:{row}"))
+                                        } else {
+                                            key_worlds
+                                                .get(start)
+                                                .map(|record| format!("w:{}", record.id))
+                                                .unwrap_or_else(|| format!("wrow:{row}"))
+                                        }
+                                    })
                                     .show(|ui, row| {
                                         let start = row * columns;
                                         let end = (start + columns).min(count);

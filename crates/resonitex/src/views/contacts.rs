@@ -141,6 +141,11 @@ impl Root {
                     ui.list(len)
                         .estimated_row_height(64)
                         .fill()
+                        .row_key(|index| match &rows[index] {
+                            ContactListRow::Empty => "empty".to_string(),
+                            ContactListRow::Header(key) => format!("h:{key}"),
+                            ContactListRow::Person(person) => format!("p:{}", person.id),
+                        })
                         .show(|ui, index| match &rows[index] {
                             ContactListRow::Empty => {
                                 ui.column().p(8).children(|ui| {

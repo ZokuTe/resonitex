@@ -10,6 +10,9 @@ Notable changes for each release. Entries are written in English.
 - Multiple saved accounts: switch accounts from the account menu, add another account without revoking the current token, and resume saved accounts from the login screen.
 - Command palette (Ctrl+K): jump to pages, settings tabs, contacts, worlds, favorites and recently viewed worlds.
 - Worlds: favorite a world from its detail panel; new Favorites and Recently viewed categories stored per account.
+- CPUI audit fixes: virtualized lists use stable row keys, the conversation list divider is resizable with its width remembered, the composer uses the native unframed input with a card focus ring, overlays use the theme scrim and gate page shortcuts, the custom loading logo pauses while unfocused and passes pointer input through, and the migration dialog stays open when Escape is pressed while copying.
+- Desktop notifications no longer tie up the four-worker pool while waiting for a click, cap the queue, and use a localized action label; file-dialog titles and filters are localized too.
+- Release packages ship THIRD_PARTY.md, the Windows release hides its console window and the release profile aborts on panic.
 
 ## v1.0.0-beta.2 - 2026-12-24
 

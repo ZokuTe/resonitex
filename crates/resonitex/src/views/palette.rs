@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use cpui::{Color, Key, Place, Style, Ui};
+use cpui::{Key, Place, Style, Ui};
 use resonite_api::models::Record;
 
 use super::{PAGE_KEYS, page_index};
@@ -17,6 +17,7 @@ pub(crate) enum PaletteAction {
 }
 
 pub(crate) struct PaletteEntry {
+    key: String,
     pub(crate) title: String,
     subtitle: String,
     icon: &'static str,
@@ -58,6 +59,7 @@ impl Root {
             let title = l.text(PAGE_KEYS[page_index(page)]);
             if matches(&title, &group_pages) {
                 entries.push(PaletteEntry {
+                    key: format!("page:{}", page.icon()),
                     title,
                     subtitle: group_pages.clone(),
                     icon: page.icon(),
@@ -70,6 +72,7 @@ impl Root {
             let title = l.text(tab.title_key());
             if matches(&title, &group_settings) {
                 entries.push(PaletteEntry {
+                    key: format!("settings:{}", tab.code()),
                     title,
                     subtitle: group_settings.clone(),
                     icon: tab.icon(),
@@ -83,6 +86,7 @@ impl Root {
             let title = plain_text(&record.name);
             if matches(&title, &group_favorites) && seen_worlds.insert(record.id.clone()) {
                 entries.push(PaletteEntry {
+                    key: format!("world:{}", record.id),
                     title,
                     subtitle: group_favorites.clone(),
                     icon: "star",
@@ -102,6 +106,7 @@ impl Root {
             let title = plain_text(&record.name);
             if matches(&title, &recent_label) && seen_worlds.insert(record.id.clone()) {
                 entries.push(PaletteEntry {
+                    key: format!("world:{}", record.id),
                     title,
                     subtitle: recent_label.clone(),
                     icon: "clock",
@@ -131,6 +136,7 @@ impl Root {
             people.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
             for (title, subtitle, peer_id) in people.into_iter().take(20) {
                 entries.push(PaletteEntry {
+                    key: format!("contact:{peer_id}"),
                     title,
                     subtitle,
                     icon: "chat",
@@ -146,6 +152,7 @@ impl Root {
                 let title = plain_text(&record.name);
                 if matches(&title, &group_worlds) && seen_worlds.insert(record.id.clone()) {
                     entries.push(PaletteEntry {
+                        key: format!("world:{}", record.id),
                         title,
                         subtitle: group_worlds.clone(),
                         icon: "world",
@@ -205,8 +212,8 @@ impl Root {
         let panel_max_h = (window_h - panel_top - 24.0).max(160.0);
         let list_max = (window_h * 0.5).max(160.0);
         let list_h = ((entries.len().max(1) as f32) * PALETTE_ROW).min(list_max);
-        let scrim = Color::hex(0x000000).alpha(0.55);
         let t = ui.theme();
+        let scrim = t.scrim;
         let selected = self.palette_index;
 
         let mut changed = false;
@@ -268,6 +275,7 @@ impl Root {
                                     .estimated_row_height(PALETTE_ROW as u32)
                                     .w(cpui::Sizing::Grow(1.0))
                                     .h(list_h)
+                                    .row_key(|index| entries[index].key.clone())
                                     .show(|ui, index| {
                                         let entry = &entries[index];
                                         let active = index == selected;
@@ -292,7 +300,10 @@ impl Root {
                                                         t.muted_foreground
                                                     },
                                                 );
-                                                ui.text(entry.title.as_str()).text_sm().truncate();
+                                                ui.text(entry.title.as_str())
+                                                    .text_sm()
+                                                    .truncate()
+                                                    .layout_priority(3.0);
                                                 ui.spacer();
                                                 ui.text(entry.subtitle.as_str())
                                                     .text_size(10.5)

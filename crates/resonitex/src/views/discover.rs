@@ -61,10 +61,30 @@ impl Root {
                         let card_width =
                             (inner - 12.0 * (columns.saturating_sub(1)) as f32) / columns as f32;
                         let row_height = card_width * crate::ui::widgets::CARD_MEDIA_ASPECT + 104.0;
+                        let key_items = items.clone();
                         ui.container(Style::column().fill().px(18).py(14))
                             .children(|ui| {
-                                ui.list(rows).estimated_row_height(row_height).fill().show(
-                                    |ui, row| {
+                                ui.list(rows)
+                                    .estimated_row_height(row_height)
+                                    .fill()
+                                    .row_key(move |row| {
+                                        let start = row * columns;
+                                        key_items
+                                            .get(start)
+                                            .map(|item| {
+                                                item.item_id.clone().unwrap_or_else(|| {
+                                                    format!(
+                                                        "{}:{}",
+                                                        item.owner_id,
+                                                        item.record_id
+                                                            .clone()
+                                                            .unwrap_or_else(|| item.title.clone())
+                                                    )
+                                                })
+                                            })
+                                            .unwrap_or_else(|| format!("row:{row}"))
+                                    })
+                                    .show(|ui, row| {
                                         let start = row * columns;
                                         let end = (start + columns).min(items.len());
                                         ui.container(Style::default().w_fill().pb(12)).children(
@@ -86,8 +106,7 @@ impl Root {
                                                     });
                                             },
                                         );
-                                    },
-                                );
+                                    });
                             });
                     }
                 });

@@ -443,6 +443,27 @@ impl Root {
             ui.list(rows)
                 .estimated_row_height(132)
                 .fill()
+                .row_key(move |row| match grid_row(row, folders, files, columns) {
+                    GridRow::FolderHeader => "folder-header".to_string(),
+                    GridRow::ItemsHeader => "items-header".to_string(),
+                    GridRow::EmptyItems => "empty-items".to_string(),
+                    GridRow::Folder(folder_row) => {
+                        let start = folder_row * columns;
+                        folders
+                            .get(start)
+                            .and_then(|index| records.get(*index))
+                            .map(|record| format!("folder:{}", record.id))
+                            .unwrap_or_else(|| format!("folder-row:{folder_row}"))
+                    }
+                    GridRow::File(file_row) => {
+                        let start = file_row * columns;
+                        files
+                            .get(start)
+                            .and_then(|index| records.get(*index))
+                            .map(|record| format!("file:{}", record.id))
+                            .unwrap_or_else(|| format!("file-row:{file_row}"))
+                    }
+                })
                 .show(|ui, row| match grid_row(row, folders, files, columns) {
                     GridRow::FolderHeader => {
                         ui.container(Style::default().w_fill().pt(2).pb(8))
@@ -725,7 +746,7 @@ impl Root {
             .path
             .clone()
             .filter(|path| !path.is_empty())
-            .unwrap_or_else(|| "Inventory".into());
+            .unwrap_or_else(|| self.l10n.text("nav-inventory"));
         let size = record_size(record, &self.l10n);
         let modified = record
             .last_modification_time

@@ -49,11 +49,11 @@ jobs:
         run: |
           mkdir -p dist/package
           cp target/release/resonitex dist/package/
-          cp README.md LICENSE dist/package/
+          cp README.md LICENSE THIRD_PARTY.md dist/package/
           asset="dist/resonitex-${GITHUB_REF_NAME}"
           asset="${asset}-x86_64-linux.tar.gz"
           tar -czf "$asset" -C dist/package \
-            resonitex README.md LICENSE
+            resonitex README.md LICENSE THIRD_PARTY.md
 
       - name: Upload
         uses: actions/upload-artifact@v7.0.2
@@ -88,6 +88,7 @@ jobs:
           Copy-Item target/release/resonitex.exe dist/package/
           Copy-Item README.md dist/package/
           Copy-Item LICENSE dist/package/
+          Copy-Item THIRD_PARTY.md dist/package/
           $asset = "dist/resonitex-$env:GITHUB_REF_NAME"
           $asset = "$asset-x86_64-windows.zip"
           Compress-Archive -Path dist/package/* `

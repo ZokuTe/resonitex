@@ -28,7 +28,9 @@ fn wave_seconds(elapsed: Duration) -> f32 {
 /// the mark can never be clipped by its layout box. Loading screens keep
 /// repainting only while the mark is visible.
 pub fn loading_logo(ui: &mut Ui<'_>, size: f32) {
-    let animate = ui.theme().motion_enabled(MotionEffect::Feedback);
+    // Match CPUI's own loading animations: pause while another window has the
+    // keyboard so an occluded window does not keep scheduling frames.
+    let animate = ui.theme().motion_enabled(MotionEffect::Feedback) && ui.window_focused();
     if !animate {
         loading_logo_at(ui, size, 0.0);
         return;
@@ -44,14 +46,16 @@ pub(crate) fn loading_logo_at(ui: &mut Ui<'_>, size: f32, seconds: f32) {
     let canvas = size.max(1.0);
     let phase = (seconds / WAVE_PERIOD).fract() * TAU;
     with_logo_paths(canvas, |paths| {
-        ui.canvas(canvas, canvas).paint(move |painter| {
-            for index in 0..PETALS {
-                let offset = index as f32 / PETALS as f32 * TAU;
-                let wave = 0.5 + 0.5 * (phase - offset).cos();
-                let alpha = 0.18 + 0.82 * wave.powf(1.35);
-                painter.fill_path(&paths[index], FillRule::NonZero, color.alpha(alpha));
-            }
-        });
+        ui.canvas(canvas, canvas)
+            .pointer_events_none()
+            .paint(move |painter| {
+                for index in 0..PETALS {
+                    let offset = index as f32 / PETALS as f32 * TAU;
+                    let wave = 0.5 + 0.5 * (phase - offset).cos();
+                    let alpha = 0.18 + 0.82 * wave.powf(1.35);
+                    painter.fill_path(&paths[index], FillRule::NonZero, color.alpha(alpha));
+                }
+            });
     });
 }
 
@@ -391,6 +395,16 @@ mod tests {
     #[test]
     fn loading_logo_does_not_schedule_frames_when_motion_is_disabled() {
         let harness = cpui_test::Harness::with(cpui_test::Setup::new(), LogoApp);
+        let output = harness.output();
+        assert!(!output.repaint);
+        assert!(output.wake.is_none());
+    }
+
+    #[test]
+    fn loading_logo_pauses_while_the_window_is_unfocused() {
+        let mut harness = cpui_test::Harness::with(cpui_test::Setup::new().motion(true), LogoApp);
+        harness.ctx.set_window_focused(false);
+        harness.frame();
         let output = harness.output();
         assert!(!output.repaint);
         assert!(output.wake.is_none());

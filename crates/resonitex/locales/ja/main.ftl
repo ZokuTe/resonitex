@@ -921,3 +921,9 @@ palette-group-favorites = お気に入り
 palette-group-settings = 設定
 login-saved-title = 保存済みのアカウント
 login-continue-as = @{ $name } で続ける
+
+# Localized system-facing text
+file-dialog-images = 画像
+file-dialog-audio = 音声
+file-dialog-select-resonite = Resonite フォルダーを選択
+notifications-open-action = 開く

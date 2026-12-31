@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use chrono::Local;
-use cpui::{Bitmap, Color, CursorIcon, FontWeight, Key, Place, Style, Ui};
+use cpui::{Bitmap, CursorIcon, FontWeight, Key, Place, Style, Ui};
 
 use crate::format;
 use crate::state::{
@@ -81,6 +81,7 @@ impl Root {
                         ui.list(len)
                             .estimated_row_height(64)
                             .fill()
+                            .row_key(|index| thread_list[index].peer_id.clone())
                             .show(|ui, index| {
                                 let thread = thread_list[index].clone();
                                 let is_active = active.as_deref() == Some(thread.peer_id.as_str());
@@ -334,6 +335,7 @@ impl Root {
                             .estimated_row_height(72)
                             .fill()
                             .stick_to_end()
+                            .row_key(|index| thread.messages[index].id.clone())
                             .show(|ui, index| {
                                 let message = &thread.messages[index];
                                 let payload = thread.payload(index);
@@ -506,8 +508,10 @@ impl Root {
     fn chat_pane_width(&self, ui: &mut Ui<'_>) -> f32 {
         let (window_w, _) = ui.window_size();
         let sidebar = if self.sidebar_expanded { 220.0 } else { 52.0 };
-        // Shell margins, sidebar, gap, borders, and the 304px conversation list.
-        let estimated = (window_w - 14.0 - sidebar - 6.0 - 2.0 - 305.0).max(120.0);
+        // Shell margins, sidebar, gap, borders and the resizable conversation list
+        // with its 5px divider.
+        let estimated =
+            (window_w - 14.0 - sidebar - 6.0 - 2.0 - self.split_list_width - 5.0).max(120.0);
         ui.available_width().min(estimated)
     }
 
@@ -781,6 +785,7 @@ impl Root {
             pan: (0.0, 0.0),
             dragging: false,
             last_pointer: None,
+            clear_focus: true,
         });
     }
 
@@ -791,7 +796,10 @@ impl Root {
         if ui.take_key(Key::Escape) {
             return;
         }
-        ui.clear_focus();
+        if preview.clear_focus {
+            ui.clear_focus();
+            preview.clear_focus = false;
+        }
 
         self.ensure_asset_image(&preview.url, crate::media::AssetVariant::Preview);
         // Keep the already decoded card image visible until the high-resolution
@@ -882,7 +890,7 @@ impl Root {
         let not_image_label = self.l10n.text("image-not-image");
         let close_label = self.l10n.text("window-close");
         let unavailable = self.l10n.text("image-unavailable");
-        let scrim = Color::hex(0x000000).alpha(0.86);
+        let scrim = ui.theme().scrim.alpha(0.86);
         let mut close = false;
 
         ui.overlay(Place::Fill).children(|ui| {
@@ -1436,10 +1444,6 @@ impl Root {
             format!("{stage} · {percent}%")
         });
         let t = ui.theme();
-        let mut input_theme = t.clone();
-        input_theme.surface = t.surface;
-        input_theme.border = t.surface;
-        input_theme.border_strong = t.surface;
         ui.row()
             .w_fill()
             .justify_center()
@@ -1457,6 +1461,8 @@ impl Root {
                         .bg(t.surface)
                         .border(1, t.border),
                 )
+                .hover(move |s| s.border(1, t.border_strong))
+                .focus_within(move |s| s.ring(3, t.ring))
                 .children(|ui| {
                     if let Some(reply) = self.reply_target.clone() {
                         let cancel_label = self.l10n.text("composer-reply-cancel");
@@ -1513,16 +1519,15 @@ impl Root {
                     let composer_label = self.l10n.text("placeholder-composer");
                     let mut input_changed = false;
                     let mut input_submitted = false;
-                    ui.with_theme(input_theme, |ui| {
-                        let input = ui
-                            .text_input(&mut self.composer)
-                            .placeholder(composer_label.as_str())
-                            .aria_label(composer_label.as_str())
-                            .w_fill()
-                            .response();
-                        input_changed = input.changed();
-                        input_submitted = input.submitted();
-                    });
+                    let input = ui
+                        .text_input(&mut self.composer)
+                        .placeholder(composer_label.as_str())
+                        .aria_label(composer_label.as_str())
+                        .unframed()
+                        .w_fill()
+                        .response();
+                    input_changed = input.changed();
+                    input_submitted = input.submitted();
                     if input_changed {
                         self.sync_composer_draft();
                     }

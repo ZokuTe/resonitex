@@ -25,6 +25,7 @@ use notify_rust::{Notification, NotificationResponse, Timeout, Urgency};
 use crate::state::UiEvent;
 
 const MAX_IN_FLIGHT: usize = 4;
+const MAX_QUEUED: usize = 64;
 const NOTIFY_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const AVATAR_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_AVATAR_BYTES: u64 = 4 * 1024 * 1024;
@@ -48,6 +49,7 @@ struct Request {
     urgency: Urgency,
     peer_id: Option<String>,
     avatar_url: Option<String>,
+    action_label: String,
 }
 
 #[cfg(test)]
@@ -105,9 +107,10 @@ impl Notifier {
     /// Queue a notification. This never blocks the caller and silently drops
     /// the request if the workers are unavailable.
     pub fn send(&self, summary: impl Into<String>, body: impl Into<String>, urgency: Urgency) {
-        self.send_request(summary, body, urgency, None, None);
+        self.send_request(summary, body, urgency, None, None, None);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn send_message(
         &self,
         summary: impl Into<String>,
@@ -115,8 +118,16 @@ impl Notifier {
         peer_id: impl Into<String>,
         avatar_url: Option<String>,
         urgency: Urgency,
+        action_label: impl Into<String>,
     ) {
-        self.send_request(summary, body, urgency, Some(peer_id.into()), avatar_url);
+        self.send_request(
+            summary,
+            body,
+            urgency,
+            Some(peer_id.into()),
+            avatar_url,
+            Some(action_label.into()),
+        );
     }
 
     fn send_request(
@@ -126,6 +137,7 @@ impl Notifier {
         urgency: Urgency,
         peer_id: Option<String>,
         avatar_url: Option<String>,
+        action_label: Option<String>,
     ) {
         let summary = summary.into();
         let body = body.into();
@@ -138,8 +150,12 @@ impl Notifier {
             urgency,
             peer_id,
             avatar_url,
+            action_label: action_label.unwrap_or_else(|| "Open".into()),
         };
         let mut guard = lock(&self.pool.state);
+        if guard.queue.len() >= MAX_QUEUED {
+            guard.queue.pop_front();
+        }
         guard.queue.push_back(request);
         let mut spawn_failed = false;
         while !spawn_failed
@@ -237,7 +253,7 @@ fn show_one(
     if let Some(peer_id) = &request.peer_id {
         notification
             .id(stable_id(peer_id))
-            .action("default", "Open");
+            .action("default", request.action_label.as_str());
     }
     let missed_avatar = match request.avatar_url.as_deref() {
         Some(url) => match avatars.cached_path(url) {
@@ -264,17 +280,27 @@ fn show_one(
         return;
     };
     let events = events.clone();
-    let _ = handle.wait_for_response(move |response: &NotificationResponse| {
-        let clicked = matches!(
-            response,
-            NotificationResponse::Default | NotificationResponse::Action(_)
-        );
-        if clicked {
-            let _ = events.send_blocking(UiEvent::NotificationClicked {
-                peer_id: peer_id.clone(),
+    // Wait for the click on a detached thread. Blocking a pool worker here
+    // would stall every newer notification while old ones stay in the tray.
+    let waiter = thread::Builder::new()
+        .name("resonitex-notification-wait".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let _ = handle.wait_for_response(move |response: &NotificationResponse| {
+                let clicked = matches!(
+                    response,
+                    NotificationResponse::Default | NotificationResponse::Action(_)
+                );
+                if clicked {
+                    let _ = events.send_blocking(UiEvent::NotificationClicked {
+                        peer_id: peer_id.clone(),
+                    });
+                }
             });
-        }
-    });
+        });
+    if let Err(error) = waiter {
+        tracing::warn!(%error, "could not start notification click waiter");
+    }
 }
 
 fn run_show<T>(show_lock: &Mutex<()>, show: impl FnOnce() -> T) -> T {
