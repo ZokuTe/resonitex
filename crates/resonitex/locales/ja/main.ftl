@@ -934,3 +934,13 @@ image-zoom-out = 縮小
 image-preview-stage = 画像プレビュー
 image-preview-keys = + / − でズーム · 0 でリセット · Esc で閉じる
 chats-drop-hint = ここにファイルをドロップして添付
+
+# Native CPUI 0.5 polish: palette key chips and disabled action reasons
+palette-key-choose = 選択
+palette-key-open = 開く
+palette-key-close = 閉じる
+worlds-join-unavailable = このワールドには開ける resrec リンクがありません。
+discover-copy-unavailable = このアイテムにはコピーできるレコード URI がありません。
+discover-open-unavailable = このアイテムには開けるページがありません。
+inventory-delete-confirm-reason = 削除するには確認フレーズを入力してください。
+game-migration-running-reason = 実行中のコピーが完了するまでお待ちください。

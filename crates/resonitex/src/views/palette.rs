@@ -204,8 +204,13 @@ impl Root {
 
         let title = self.l10n.text("palette-title");
         let placeholder = self.l10n.text("palette-placeholder");
+        // Retained as the screen-reader summary of the key chips below.
         let hint = self.l10n.text("palette-hint");
+        let key_choose = self.l10n.text("palette-key-choose");
+        let key_open = self.l10n.text("palette-key-open");
+        let key_close = self.l10n.text("palette-key-close");
         let empty = self.l10n.text("palette-empty");
+        let palette_shortcut = ui.key_for(crate::AppCommand::CommandPalette);
         let (window_w, window_h) = ui.window_size();
         let panel_w = (window_w - 48.0).clamp(320.0, 620.0);
         let panel_top = (window_h * 0.12).max(32.0).min(window_h * 0.3);
@@ -256,6 +261,9 @@ impl Root {
                                     changed = response.changed();
                                     submitted = response.submitted();
                                     input_response = Some(response);
+                                    if let Some(shortcut) = palette_shortcut {
+                                        ui.kbd(shortcut).tooltip(title.as_str());
+                                    }
                                 });
                             if let Some(response) = &input_response
                                 && self.palette_focus
@@ -273,6 +281,8 @@ impl Root {
                                 let list = ui
                                     .list(entries.len())
                                     .estimated_row_height(PALETTE_ROW as u32)
+                                    .scrollbar(cpui::Scrollbar::Auto)
+                                    .scrollbar_gutter()
                                     .w(cpui::Sizing::Grow(1.0))
                                     .h(list_h)
                                     .row_key(|index| entries[index].key.clone())
@@ -280,6 +290,9 @@ impl Root {
                                         let entry = &entries[index];
                                         let active = index == selected;
                                         let t = ui.theme();
+                                        let selected_bg = t.muted;
+                                        let hover_bg = t.muted;
+                                        let pressed_bg = t.secondary;
                                         let (_, row) = ui
                                             .row()
                                             .w_fill()
@@ -287,8 +300,11 @@ impl Root {
                                             .px(12)
                                             .gap(8)
                                             .items_center()
-                                            .when(active, move |s| s.bg(t.muted))
-                                            .hover(move |s| s.bg(t.muted))
+                                            .when(active, move |s| s.bg(selected_bg))
+                                            .when(!active, move |s| {
+                                                s.hover(move |s| s.bg(hover_bg))
+                                                    .active(move |s| s.bg(pressed_bg))
+                                            })
                                             .children_with_response(|ui| {
                                                 icon(
                                                     ui,
@@ -321,7 +337,29 @@ impl Root {
                             ui.separator();
                             ui.container(Style::default().w_fill().px(12).py(7))
                                 .children(|ui| {
-                                    ui.text(hint.as_str()).text_size(10.5).muted();
+                                    ui.row().w_fill().gap(12).items_center().children(|ui| {
+                                        ui.row().gap(4).items_center().children(|ui| {
+                                            ui.kbd("↑");
+                                            ui.kbd("↓");
+                                            ui.text(key_choose.as_str()).text_size(10.5).muted();
+                                        });
+                                        ui.row().gap(4).items_center().children(|ui| {
+                                            ui.kbd("Enter");
+                                            ui.text(key_open.as_str()).text_size(10.5).muted();
+                                        });
+                                        ui.row().gap(4).items_center().children(|ui| {
+                                            ui.kbd("Esc");
+                                            ui.text(key_close.as_str()).text_size(10.5).muted();
+                                        });
+                                        // Visually hidden summary for screen readers; the key
+                                        // chips above carry the visible hint.
+                                        ui.container(
+                                            Style::default().absolute().top(0).left(0).opacity(0.0),
+                                        )
+                                        .children(|ui| {
+                                            ui.text(hint.as_str()).text_size(10.5);
+                                        });
+                                    });
                                 });
                         });
                     panel_rect = Some(panel.rect());

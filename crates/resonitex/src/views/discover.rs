@@ -66,6 +66,7 @@ impl Root {
                             .children(|ui| {
                                 ui.list(rows)
                                     .estimated_row_height(row_height)
+                                    .scrollbar(cpui::Scrollbar::Auto)
                                     .fill()
                                     .row_key(move |row| {
                                         let start = row * columns;
@@ -133,24 +134,31 @@ impl Root {
             .iter()
             .map(|category| category_label(&self.l10n, *category))
             .collect();
-        ui.scroll().fill().children(|ui| {
-            ui.column().w_fill().p(8).gap(2).children(|ui| {
-                ui.sidebar_label(sources_label);
-                for (index, source) in DiscoverSource::ALL.into_iter().enumerate() {
-                    ui.sidebar_item(&mut selected_source, source, source_labels[index].as_str())
+        ui.scroll()
+            .fill()
+            .scrollbar(cpui::Scrollbar::Auto)
+            .children(|ui| {
+                ui.column().w_fill().p(8).gap(2).children(|ui| {
+                    ui.sidebar_label(sources_label);
+                    for (index, source) in DiscoverSource::ALL.into_iter().enumerate() {
+                        ui.sidebar_item(
+                            &mut selected_source,
+                            source,
+                            source_labels[index].as_str(),
+                        )
                         .icon(crate::ui::widgets::map_icon(source_icon(source)));
-                }
-                ui.sidebar_label(categories_label);
-                for (index, category) in DiscoverCategory::ALL.into_iter().enumerate() {
-                    ui.sidebar_item(
-                        &mut selected_category,
-                        category,
-                        category_labels[index].as_str(),
-                    )
-                    .icon(crate::ui::widgets::map_icon(category_icon(category)));
-                }
+                    }
+                    ui.sidebar_label(categories_label);
+                    for (index, category) in DiscoverCategory::ALL.into_iter().enumerate() {
+                        ui.sidebar_item(
+                            &mut selected_category,
+                            category,
+                            category_labels[index].as_str(),
+                        )
+                        .icon(crate::ui::widgets::map_icon(category_icon(category)));
+                    }
+                });
             });
-        });
         if selected_source != self.discover_source {
             self.set_discover_source(selected_source);
         }
@@ -178,7 +186,10 @@ impl Root {
             ui.row().w_fill().items_center().gap(8).children(|ui| {
                 ui.column().w_fill().gap(1).children(|ui| {
                     ui.text(title.clone()).text_size(20.0).font_semibold();
-                    ui.text(subtitle.clone()).text_sm().muted();
+                    ui.text(subtitle.clone())
+                        .text_sm()
+                        .muted()
+                        .tabular_nums(true);
                 });
                 if self.discover_loading {
                     ui.spinner().size(18);
@@ -277,6 +288,10 @@ impl Root {
             .thumbnail
             .as_ref()
             .and_then(|url| self.asset_image(url, crate::media::AssetVariant::Contain));
+        let has_record_uri = item.record_uri().is_some();
+        let has_page = item.item_id.is_some();
+        let copy_unavailable = self.l10n.text("discover-copy-unavailable");
+        let open_unavailable = self.l10n.text("discover-open-unavailable");
         ui.column().w_fill().h_fill().children(|ui| {
             ui.row().w_fill().p(8).items_center().children(|ui| {
                 ui.text(self.l10n.text("discover-details")).font_medium();
@@ -285,73 +300,90 @@ impl Root {
                     self.close_discover();
                 }
             });
-            ui.scroll().fill().children(|ui| {
-                ui.column().w_fill().p(14).gap(10).children(|ui| {
-                    if let Some(image) = &image {
-                        card_media(ui, Some(image), |_| {});
-                    }
-                    rtf_label(
-                        ui,
-                        &item.title,
-                        RtfOptions::new(20.0, 26.0, theme::TEXT).weight(FontWeight::SEMIBOLD),
-                    );
-                    ui.text(format!("@{}", item.owner_name)).text_sm().muted();
-                    ui.row().gap(4).flex_wrap().children(|ui| {
-                        ui.badge(item_source_label(&self.l10n, item));
-                        ui.badge(category_label(&self.l10n, item.category()));
-                    });
-                    if !item.description.trim().is_empty() {
-                        section_label(ui, &self.l10n.text("discover-description"));
+            ui.scroll()
+                .fill()
+                .scrollbar(cpui::Scrollbar::Auto)
+                .children(|ui| {
+                    ui.column().w_fill().p(14).gap(10).children(|ui| {
+                        if let Some(image) = &image {
+                            card_media(ui, Some(image), |_| {});
+                        }
                         rtf_label(
                             ui,
-                            &item.description,
-                            RtfOptions::new(theme::FS_SMALL, 18.0, theme::TEXT_DIM)
-                                .emphasis()
-                                .selectable(true),
+                            &item.title,
+                            RtfOptions::new(20.0, 26.0, theme::TEXT).weight(FontWeight::SEMIBOLD),
                         );
-                    }
-                    if let Some(path) = &item.path {
-                        section_label(ui, &self.l10n.text("discover-path"));
-                        ui.text(path.clone()).text_sm();
-                    }
-                    if let Some(uri) = item.record_uri() {
-                        section_label(ui, &self.l10n.text("discover-record"));
-                        ui.text(uri).text_sm();
-                    }
-                    if item.updated.is_some() {
-                        section_label(ui, &self.l10n.text("discover-updated"));
-                        ui.text(item.updated.clone().unwrap_or_default()).text_sm();
-                    }
-                    if !item.tags.is_empty() {
-                        section_label(ui, &self.l10n.text("discover-tags"));
+                        ui.text(format!("@{}", item.owner_name)).text_sm().muted();
                         ui.row().gap(4).flex_wrap().children(|ui| {
-                            for tag in item.tags.iter().take(12) {
-                                ui.badge(tag.clone());
+                            ui.badge(item_source_label(&self.l10n, item));
+                            ui.badge(category_label(&self.l10n, item.category()));
+                        });
+                        if !item.description.trim().is_empty() {
+                            section_label(ui, &self.l10n.text("discover-description"));
+                            rtf_label(
+                                ui,
+                                &item.description,
+                                RtfOptions::new(theme::FS_SMALL, 18.0, theme::TEXT_DIM)
+                                    .emphasis()
+                                    .selectable(true),
+                            );
+                        }
+                        if let Some(path) = &item.path {
+                            section_label(ui, &self.l10n.text("discover-path"));
+                            ui.text(path.clone()).text_sm();
+                        }
+                        if let Some(uri) = item.record_uri() {
+                            section_label(ui, &self.l10n.text("discover-record"));
+                            ui.text(uri).text_sm();
+                        }
+                        if item.updated.is_some() {
+                            section_label(ui, &self.l10n.text("discover-updated"));
+                            ui.text(item.updated.clone().unwrap_or_default()).text_sm();
+                        }
+                        if !item.tags.is_empty() {
+                            section_label(ui, &self.l10n.text("discover-tags"));
+                            ui.row().gap(4).flex_wrap().children(|ui| {
+                                for tag in item.tags.iter().take(12) {
+                                    ui.badge(tag.clone());
+                                }
+                            });
+                        }
+                        section_label(ui, &self.l10n.text("discover-record"));
+                        ui.row().w_fill().gap(6).flex_wrap().children(|ui| {
+                            let copy_record = ui
+                                .button(self.l10n.text("discover-copy-record"))
+                                .small()
+                                .primary()
+                                .disabled(!has_record_uri);
+                            let copy_record = if has_record_uri {
+                                copy_record
+                            } else {
+                                copy_record
+                                    .focusable_when_disabled(true)
+                                    .tooltip(copy_unavailable.clone())
+                                    .aria_description(copy_unavailable)
+                            };
+                            if copy_record.clicked() {
+                                self.copy_discover_record();
+                            }
+                            let open_page = ui
+                                .button(self.l10n.text("discover-open-page"))
+                                .small()
+                                .disabled(!has_page);
+                            let open_page = if has_page {
+                                open_page
+                            } else {
+                                open_page
+                                    .focusable_when_disabled(true)
+                                    .tooltip(open_unavailable.clone())
+                                    .aria_description(open_unavailable)
+                            };
+                            if open_page.clicked() {
+                                self.open_discover_page();
                             }
                         });
-                    }
-                    section_label(ui, &self.l10n.text("discover-record"));
-                    ui.row().w_fill().gap(6).flex_wrap().children(|ui| {
-                        if ui
-                            .button(self.l10n.text("discover-copy-record"))
-                            .small()
-                            .primary()
-                            .disabled(item.record_uri().is_none())
-                            .clicked()
-                        {
-                            self.copy_discover_record();
-                        }
-                        if ui
-                            .button(self.l10n.text("discover-open-page"))
-                            .small()
-                            .disabled(item.item_id.is_none())
-                            .clicked()
-                        {
-                            self.open_discover_page();
-                        }
                     });
                 });
-            });
         });
     }
 }

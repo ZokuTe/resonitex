@@ -934,3 +934,13 @@ image-zoom-out = 缩小
 image-preview-stage = 图片预览
 image-preview-keys = + 和 − 缩放 · 0 重置 · Esc 关闭
 chats-drop-hint = 将文件拖放到此处以添加附件
+
+# Native CPUI 0.5 polish: palette key chips and disabled action reasons
+palette-key-choose = 选择
+palette-key-open = 打开
+palette-key-close = 关闭
+worlds-join-unavailable = 该世界没有可打开的 resrec 链接。
+discover-copy-unavailable = 该项目没有可复制的记录 URI。
+discover-open-unavailable = 该项目没有可打开的页面。
+inventory-delete-confirm-reason = 输入确认短语后才能删除。
+game-migration-running-reason = 请等待当前复制完成。

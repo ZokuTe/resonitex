@@ -171,8 +171,11 @@ pub fn card_shell(ui: &mut Ui<'_>, selected: bool, content: impl FnOnce(&mut Ui<
         .bg(bg)
         .border(1, border)
         .p(CARD_INSET)
-        .hover(move |s| s.bg(hover_bg))
-        .active(move |s| s.bg(active_bg))
+        .when(selected, move |s| s.bg(bg))
+        .when(!selected, move |s| {
+            s.hover(move |s| s.bg(hover_bg))
+                .active(move |s| s.bg(active_bg))
+        })
         .children_with_response(content);
     response
 }

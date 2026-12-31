@@ -577,10 +577,16 @@ impl Root {
                 }
                 ui.text("·").text_size(11.0).text_color(muted);
                 crate::ui::widgets::icon(ui, "users", 12.0, muted);
-                ui.text(friends_text).text_size(11.0).text_color(muted);
+                ui.text(friends_text)
+                    .text_size(11.0)
+                    .text_color(muted)
+                    .tabular_nums(true);
                 ui.spacer();
                 if let Some((fraction, details)) = storage {
-                    ui.text(details).text_size(11.0).text_color(muted);
+                    ui.text(details)
+                        .text_size(11.0)
+                        .text_color(muted)
+                        .tabular_nums(true);
                     if fraction >= 0.9 {
                         ui.progress(Some(fraction as f64))
                             .w(72)
@@ -907,6 +913,7 @@ impl Root {
         let t = ui.theme();
         let active_bg = t.muted;
         let hover_bg = t.muted;
+        let pressed_bg = t.secondary;
         let icon_color = if active { t.accent } else { t.muted_foreground };
         let text_color = if active {
             t.foreground
@@ -923,7 +930,10 @@ impl Root {
                 .items_center()
                 .rounded(6.0)
                 .when(active, |c| c.bg(active_bg))
-                .when(!active, |c| c.hover(move |s| s.bg(hover_bg)))
+                .when(!active, move |c| {
+                    c.hover(move |s| s.bg(hover_bg))
+                        .active(move |s| s.bg(pressed_bg))
+                })
         } else {
             ui.row()
                 .w_fill()
@@ -934,7 +944,10 @@ impl Root {
                 .items_center()
                 .rounded(8.0)
                 .when(active, |c| c.bg(active_bg))
-                .when(!active, |c| c.hover(move |s| s.bg(hover_bg)))
+                .when(!active, move |c| {
+                    c.hover(move |s| s.bg(hover_bg))
+                        .active(move |s| s.bg(pressed_bg))
+                })
         };
         let (_, response) = row.children_with_response(|ui| {
             if show_text && active {
@@ -1419,16 +1432,24 @@ impl Root {
                                     .delete_confirm
                                     .trim()
                                     .eq_ignore_ascii_case(crate::inventory::DELETE_CONFIRMATION);
+                            let delete_reason = self.l10n.text("inventory-delete-confirm-reason");
                             ui.row().w_fill().justify_end().gap(8).children(|ui| {
                                 if ui.button(self.l10n.text("common-cancel")).clicked() {
                                     self.dialog = Dialog::None;
                                 }
-                                if ui
+                                let delete = ui
                                     .button(self.l10n.text("common-delete"))
                                     .danger()
-                                    .disabled(!can_delete)
-                                    .clicked()
-                                {
+                                    .disabled(!can_delete);
+                                let delete = if can_delete {
+                                    delete
+                                } else {
+                                    delete
+                                        .focusable_when_disabled(true)
+                                        .tooltip(delete_reason.clone())
+                                        .aria_description(delete_reason)
+                                };
+                                if delete.clicked() {
                                     self.delete_inventory_record(id.clone());
                                 }
                             });
@@ -1481,20 +1502,35 @@ impl Root {
                                 let danger = ui.theme().danger;
                                 ui.text(error).text_color(danger).text_sm();
                             }
+                            let running_reason = self.l10n.text("game-migration-running-reason");
                             ui.row().w_fill().justify_end().gap(8).children(|ui| {
-                                if ui
+                                let cancel = ui
                                     .button(self.l10n.text("common-cancel"))
-                                    .disabled(self.game_migration.running)
-                                    .clicked()
-                                {
+                                    .disabled(self.game_migration.running);
+                                let cancel = if self.game_migration.running {
+                                    cancel
+                                        .focusable_when_disabled(true)
+                                        .tooltip(running_reason.clone())
+                                        .aria_description(running_reason.clone())
+                                } else {
+                                    cancel
+                                };
+                                if cancel.clicked() {
                                     self.dialog = Dialog::None;
                                 }
-                                if ui
+                                let start = ui
                                     .button(self.l10n.text("game-migration-start"))
                                     .primary()
-                                    .disabled(self.game_migration.running)
-                                    .clicked()
-                                {
+                                    .disabled(self.game_migration.running);
+                                let start = if self.game_migration.running {
+                                    start
+                                        .focusable_when_disabled(true)
+                                        .tooltip(running_reason.clone())
+                                        .aria_description(running_reason)
+                                } else {
+                                    start
+                                };
+                                if start.clicked() {
                                     self.confirm_game_migration();
                                 }
                             });
@@ -1514,5 +1550,83 @@ impl Root {
             }
             Dialog::None => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod polish_tests {
+    use super::*;
+    use cpui_test::{Harness, Role, Setup};
+    use resonite_api::models::Record;
+
+    fn demo_harness(setup: Setup, page: Page) -> (Harness<Root>, tokio::runtime::Runtime) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let (raw_tx, raw_rx) = async_channel::unbounded::<UiEvent>();
+        let (net_tx, _net_rx) = tokio::sync::mpsc::unbounded_channel();
+        let net = crate::net::Net::spawn(&handle, "U-test".into(), net_tx).expect("net");
+        let mods = crate::mods::ModsHandle::new(handle.clone(), raw_tx.clone(), true);
+        let backend = crate::state::Backend {
+            runtime: handle,
+            net,
+            mods,
+            tx: raw_tx,
+            rx: Some(raw_rx),
+            prefs: crate::prefs::Prefs::for_demo(),
+            demo: true,
+            wake: Arc::new(std::sync::Mutex::new(None)),
+            session_cache: crate::state::test_session_cache(),
+        };
+        let mut root = Root::demo(backend);
+        root.l10n = Localizer::new(Language::En);
+        root.start();
+        root.page = page;
+        (Harness::with(setup, root), runtime)
+    }
+
+    #[test]
+    fn palette_footer_shows_key_chips_and_action_words() {
+        let (mut harness, _runtime) = demo_harness(Setup::new().size(1160.0, 680.0), Page::Chats);
+        harness.frame();
+        harness.app.palette_open = true;
+        harness.app.palette_focus = true;
+        harness.frame();
+        for key in ["↑", "↓", "Enter", "Esc"] {
+            let chip = harness.get(Role::Label, key);
+            assert!(chip.rect().h > 8.0, "key chip {key} should be visible");
+        }
+        for key in [
+            "palette-key-choose",
+            "palette-key-open",
+            "palette-key-close",
+        ] {
+            let label = harness.app.l10n.text(key);
+            let element = harness.get(Role::Label, &label);
+            assert!(element.rect().h > 8.0, "{key} should be visible");
+        }
+    }
+
+    #[test]
+    fn worlds_join_disabled_button_carries_reason() {
+        let (mut harness, _runtime) = demo_harness(Setup::new().size(1280.0, 720.0), Page::Worlds);
+        let world = Record {
+            id: "W-no-link".into(),
+            name: "No Link World".into(),
+            ..Default::default()
+        };
+        harness.app.worlds = Arc::new(vec![world.clone()]);
+        harness.app.selected_world = Some(Arc::new(world));
+        harness.app.world_preview_open = true;
+        harness.app.worlds_loading = false;
+        harness.app.sessions_loading = false;
+        harness.frame();
+        let join_label = harness.app.l10n.text("worlds-join");
+        let reason = harness.app.l10n.text("worlds-join-unavailable");
+        let button = harness.get(Role::Button, &join_label);
+        assert_eq!(button.node.description(), Some(reason.as_str()));
     }
 }
