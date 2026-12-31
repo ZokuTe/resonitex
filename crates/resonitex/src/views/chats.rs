@@ -785,7 +785,7 @@ impl Root {
                             self.copy_to_clipboard(copy_text.clone());
                         }
                         if menu_reply {
-                            self.start_reply_to(message, payload, peer, outgoing);
+                            self.start_reply_to(message, payload);
                         }
 
                         // The rail shares the bubble's row so its bottom edge
@@ -820,7 +820,7 @@ impl Root {
                                         .aria_label(self.l10n.display("message-copy"));
                                 }
                                 if icon_button(ui, "quote", self.l10n.display("message-reply")) {
-                                    self.start_reply_to(message, payload, peer, outgoing);
+                                    self.start_reply_to(message, payload);
                                 }
                             }
                         });
@@ -1581,13 +1581,7 @@ impl Root {
         });
     }
 
-    fn start_reply_to(
-        &mut self,
-        message: &StoredMessage,
-        payload: &MessagePayload,
-        peer: &str,
-        outgoing: bool,
-    ) {
+    fn start_reply_to(&mut self, message: &StoredMessage, payload: &MessagePayload) {
         let text = message_copy_text(message, payload, &self.l10n);
         let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut snippet: String = single.chars().take(90).collect();
@@ -1597,22 +1591,8 @@ impl Root {
         if snippet.is_empty() {
             snippet = self.l10n.text("message-unsupported");
         }
-        let author = if outgoing {
-            self.me
-                .as_ref()
-                .map(|user| plain_text(user.display_name()))
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or_else(|| self.l10n.text("message-reply-you"))
-        } else {
-            self.people
-                .get(peer)
-                .map(|person| plain_text(&person.display_name))
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or_default()
-        };
         self.reply_target = Some(ReplyTarget {
             message_id: message.id.clone(),
-            author,
             snippet,
         });
     }
@@ -1676,15 +1656,8 @@ impl Root {
                         .children(|ui| {
                             crate::ui::widgets::icon(ui, "quote", 12.0, t.accent);
                             ui.column().w_fill().min_w(0).gap(1).children(|ui| {
-                                ui.text(self.l10n.display_with(
-                                    "composer-reply-to",
-                                    &[("name", reply.author.as_str())],
-                                ))
-                                .text_size(11.0)
-                                .text_color(t.accent)
-                                .truncate();
                                 ui.text(reply.snippet.clone())
-                                    .text_size(11.0)
+                                    .text_size(11.5)
                                     .muted()
                                     .truncate();
                             });

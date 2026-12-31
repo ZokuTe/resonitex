@@ -944,8 +944,15 @@ fn parse_invite_payload(body: &str) -> Option<InvitePayload> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReplyTarget {
     pub message_id: String,
-    pub author: String,
     pub snippet: String,
+}
+
+/// Formats a reply's quoted line in Resonite rich text. Direct chats need no
+/// sender name, so the quote is just an accent bar and an italic, muted
+/// snippet. Named template colours render the same in Resonite and here.
+pub(crate) fn reply_quote_body(snippet: &str, text: &str) -> String {
+    let snippet = snippet.replace('<', "<noparse><</noparse>");
+    format!("<color=hero.red>▎</color> <i><color=neutrals.midlight>{snippet}</color></i>\n{text}")
 }
 
 #[derive(Debug, Clone)]
@@ -5386,7 +5393,7 @@ impl Root {
             return;
         }
         let body = match &self.reply_target {
-            Some(reply) => format!("> {}: {}\n{text}", reply.author, reply.snippet),
+            Some(reply) => reply_quote_body(&reply.snippet, &text),
             None => text,
         };
         if self.send_to(&peer, &body) {
@@ -13539,6 +13546,15 @@ mod feature_state_tests {
         assert!(!root.composer_drafts.contains_key("U-peer"));
         let stored = root.store.as_ref().unwrap().drafts();
         assert!(!stored.contains_key("U-peer"));
+    }
+
+    #[test]
+    fn reply_quote_body_uses_rich_text_without_sender_name() {
+        let body = crate::state::reply_quote_body("a <b> snippet", "hello");
+        assert!(body.starts_with("<color=hero.red>"));
+        assert!(body.contains("<color=neutrals.midlight>"));
+        assert!(!body.contains('#'));
+        assert_eq!(crate::ui::rtf::plain_text(&body), "▎ a <b> snippet\nhello");
     }
 
     #[test]

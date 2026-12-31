@@ -38,8 +38,10 @@ Everything below is user-facing behaviour. Implementation notes live in
   closes the search bar.
 - Right-click a message for **Copy message** and **Reply**; hovering also shows
   copy and reply icon buttons beside the bubble. Replying adds a quote bar above
-  the composer, and the sent message is prefixed with `> name: snippet`. Sending
-  or switching conversations clears the pending reply.
+  the composer, and the sent message is prefixed with a Resonite rich-text quote
+  line (an accent bar and italic muted snippet, using named template colours and
+  no sender name since chats are one-to-one). Sending or switching conversations
+  clears the pending reply.
 - Unsent composer text is saved per contact in the account database, so drafts
   survive restarts and account switches; reopening a conversation restores its
   draft and a successful send clears it.
