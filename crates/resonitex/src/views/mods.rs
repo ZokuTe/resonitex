@@ -7,7 +7,7 @@ use semver::Version;
 use crate::i18n::Language;
 use crate::mods::{HARMONY_MOD_ID, ModAction, ModsEvent, PrereqState, RML_MOD_ID};
 use crate::state::{
-    Dialog, ModProgressView, ModSearchEntry, ModsDetailCache, ModsDetailPrepared, ModsFilter,
+    ModProgressView, ModSearchEntry, ModsDetailCache, ModsDetailPrepared, ModsFilter,
     ModsPathCache, ModsSnapshot, ModsViewCache, Page, Root,
 };
 
@@ -198,13 +198,6 @@ impl Root {
                     .is_some_and(|progress| progress.mod_id == mod_id)
                 {
                     self.mods_progress = None;
-                }
-                if self
-                    .mods_uninstall_target
-                    .as_ref()
-                    .is_some_and(|target| target.id == mod_id)
-                {
-                    self.mods_uninstall_target = None;
                 }
                 let success = result.is_ok();
                 match &result {
@@ -452,47 +445,22 @@ impl Root {
         }
     }
 
-    fn begin_uninstall_mod_dialog(&mut self, mod_id: String, target: Option<Arc<Mod>>) {
-        self.mods_uninstall_target =
-            target.or_else(|| self.mods_map.get(&mod_id).cloned().map(Arc::new));
-        self.dialog = Dialog::UninstallMod { mod_id };
-    }
-
-    #[allow(dead_code)]
-    fn request_uninstall_mod(&mut self, mod_id: String) {
+    pub(crate) fn uninstall_mod(&mut self, mod_id: &str) {
         if self.demo {
             self.notify_info(self.l10n.text("mods-demo-readonly"));
             return;
         }
-        if self.mods_operations.contains_key(&mod_id) {
+        if self.mods_operations.contains_key(mod_id) {
             self.notify_info(self.l10n.text("mods-busy"));
             return;
         }
-        self.begin_uninstall_mod_dialog(mod_id, None);
-    }
-
-    pub(crate) fn uninstall_mod(&mut self, mod_id: &str) {
-        self.confirm_uninstall_mod(mod_id.to_string());
-    }
-
-    fn confirm_uninstall_mod(&mut self, mod_id: String) {
-        self.dialog = Dialog::None;
-        let captured = self
-            .mods_uninstall_target
-            .take()
-            .filter(|target| target.id == mod_id);
-        let rmod = captured.or_else(|| self.mods_map.get(&mod_id).cloned().map(Arc::new));
-        let Some(rmod) = rmod else {
+        let Some(rmod) = self.mods_map.get(mod_id).cloned().map(Arc::new) else {
             return;
         };
         let Some(base) = self.mods_effective_path().filter(|path| path.is_dir()) else {
             self.notify_error(self.l10n.text("mods-path-missing"));
             return;
         };
-        if self.mods_operations.contains_key(&rmod.id) {
-            self.notify_info(self.l10n.text("mods-busy"));
-            return;
-        }
         self.mods_operations
             .insert(rmod.id.clone(), ModAction::Uninstall);
         self.mods_progress = None;
@@ -1010,9 +978,6 @@ impl Root {
     }
 
     pub(crate) fn render_mods(&mut self, ui: &mut Ui<'_>) {
-        if !matches!(self.dialog, Dialog::UninstallMod { .. }) {
-            self.mods_uninstall_target = None;
-        }
         let t = ui.theme();
         let (snapshot, filtered) = self.mods_view();
         let selected_index = self
@@ -1090,6 +1055,8 @@ impl Root {
                                             ui.list(filtered.len())
                                                 .estimated_row_height(76)
                                                 .fill()
+                                                .scrollbar(cpui::Scrollbar::Auto)
+                                                .scrollbar_gutter()
                                                 .row_key(|index| {
                                                     snapshot.rows[filtered[index]].id.clone()
                                                 })
@@ -1201,7 +1168,10 @@ impl Root {
                 ui.row().w_fill().items_center().gap(10).children(|ui| {
                     ui.column().w_fill().gap(1).children(|ui| {
                         ui.text(title.clone()).text_size(20.0).font_semibold();
-                        ui.text(subtitle.clone()).text_size(12.2).muted();
+                        ui.text(subtitle.clone())
+                            .text_size(12.2)
+                            .muted()
+                            .tabular_nums(true);
                     });
                     if icon_button(ui, "refresh", self.l10n.text("mods-refresh")) {
                         self.reload_mods(true);
@@ -1335,7 +1305,7 @@ impl Root {
                     .border(1, warn.alpha(0.3)),
             )
             .children(|ui| {
-                ui.text(text.clone()).text_sm().w_fill();
+                ui.text(text.clone()).text_sm().w_fill().tabular_nums(true);
                 if ui
                     .button(self.l10n.text(action_key))
                     .small()
@@ -1399,7 +1369,18 @@ impl Root {
         let tags = row.tags_preview.clone();
         let t = ui.theme();
         let selected_bg = t.accent.alpha(0.10);
-        let hover_bg = t.muted;
+        let selected_hover_bg = t.accent.alpha(0.16);
+        let selected_active_bg = t.accent.alpha(0.22);
+        let hover_bg = if is_selected {
+            selected_hover_bg
+        } else {
+            t.muted
+        };
+        let active_bg = if is_selected {
+            selected_active_bg
+        } else {
+            t.secondary
+        };
         let response = ui
             .container(Style::default().w_fill().pb(6))
             .children(|ui| {
@@ -1413,6 +1394,7 @@ impl Root {
                     .rounded(8.0)
                     .when(is_selected, move |c| c.bg(selected_bg))
                     .hover(move |s| s.bg(hover_bg))
+                    .active(move |s| s.bg(active_bg))
                     .children_with_response(|ui| {
                         ui.column().w_fill().gap(2).children(|ui| {
                             ui.row().gap(6).items_center().children(|ui| {
@@ -1474,13 +1456,31 @@ impl Root {
                                 }
                             }
                             if installed {
-                                if ui
-                                    .button(self.l10n.text("mods-uninstall"))
+                                let uninstall_label = self.l10n.text("mods-uninstall");
+                                let trigger = ui
+                                    .button(uninstall_label.clone())
                                     .small()
                                     .ghost()
-                                    .clicked()
+                                    .response();
+                                let title = self.l10n.text("mods-uninstall-confirm-title");
+                                let version = row
+                                    .installed
+                                    .as_ref()
+                                    .map(ToString::to_string)
+                                    .unwrap_or_default();
+                                let body = self.l10n.text_with(
+                                    "mods-uninstall-confirm-body",
+                                    &[("name", row.name.as_str()), ("version", version.as_str())],
+                                );
+                                if ui
+                                    .popconfirm(&trigger, title)
+                                    .description(body)
+                                    .cancel(self.l10n.text("common-cancel"))
+                                    .confirm(uninstall_label)
+                                    .danger()
+                                    .confirmed()
                                 {
-                                    self.begin_uninstall_mod_dialog(id.clone(), None);
+                                    self.uninstall_mod(&id);
                                 }
                             }
                         }
@@ -1540,9 +1540,10 @@ impl Root {
                         ui.row().w_fill().gap(6).children(|ui| {
                             ui.text(format!("{} {version}", self.l10n.text("mods-version")))
                                 .text_sm()
-                                .muted();
+                                .muted()
+                                .tabular_nums(true);
                             ui.spacer();
-                            ui.text(installed_text).text_sm().muted();
+                            ui.text(installed_text).text_sm().muted().tabular_nums(true);
                         });
                     }
                     if !demo {
@@ -1584,18 +1585,31 @@ impl Root {
                                     );
                                 }
                             }
-                            if installed.is_some()
-                                && ui
-                                    .button(self.l10n.text("mods-uninstall"))
+                            if installed.is_some() {
+                                let uninstall_label = self.l10n.text("mods-uninstall");
+                                let trigger = ui
+                                    .button(uninstall_label.clone())
                                     .small()
                                     .danger()
                                     .disabled(busy.is_some())
-                                    .clicked()
-                            {
-                                self.begin_uninstall_mod_dialog(
-                                    rmod.id.clone(),
-                                    Some(rmod.clone()),
+                                    .response();
+                                let title = self.l10n.text("mods-uninstall-confirm-title");
+                                let version =
+                                    installed.map(ToString::to_string).unwrap_or_default();
+                                let body = self.l10n.text_with(
+                                    "mods-uninstall-confirm-body",
+                                    &[("name", rmod.name.as_str()), ("version", version.as_str())],
                                 );
+                                if ui
+                                    .popconfirm(&trigger, title)
+                                    .description(body)
+                                    .cancel(self.l10n.text("common-cancel"))
+                                    .confirm(uninstall_label)
+                                    .danger()
+                                    .confirmed()
+                                {
+                                    self.uninstall_mod(&rmod.id);
+                                }
                             }
                         });
                     }
@@ -2489,25 +2503,18 @@ mod tests {
     }
 
     #[test]
-    fn uninstall_dialog_survives_clearing_the_mod_map() {
+    fn uninstall_starts_operation_when_mod_exists() {
         let (mut root, _runtime) = demo_root();
         root.demo = false;
-        let dir = temp_mods_dir("uninstall-dialog");
+        let dir = temp_mods_dir("uninstall");
         root.prefs.mods_path = Some(dir.display().to_string());
         let rmod = batch_mod("dialog-mod");
         let id = rmod.id.clone();
         let mut map = ModIndex::new();
-        map.insert(id.clone(), rmod.clone());
+        map.insert(id.clone(), rmod);
         root.mods_map = map;
         root.mods_revision = root.mods_revision.wrapping_add(1);
-        root.begin_uninstall_mod_dialog(id.clone(), Some(Arc::new(rmod)));
-        assert!(matches!(root.dialog, Dialog::UninstallMod { .. }));
-        root.clear_mods_caches();
-        assert!(root.mods_map.is_empty());
-        assert!(root.mods_uninstall_target.is_some());
         root.uninstall_mod(&id);
-        assert!(matches!(root.dialog, Dialog::None));
-        assert!(root.mods_uninstall_target.is_none());
         assert_eq!(
             root.mods_operations.get(&id).copied(),
             Some(ModAction::Uninstall)

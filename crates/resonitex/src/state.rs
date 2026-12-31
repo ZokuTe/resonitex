@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
 use chrono::{DateTime, Utc};
-use cpui::{Bitmap, Color, Ui, Waker};
+use cpui::{Bitmap, Color, Sort, Ui, Waker};
 use resonite_api::Error as ApiError;
 use resonite_api::models::{
     Contact, ContactStatus, Message, MessageType, OnlineStatus, Record, RecordKind, Session,
@@ -982,7 +982,6 @@ pub enum Dialog {
     NewFolder,
     DeleteRecord { id: String },
     GameMigration,
-    UninstallMod { mod_id: String },
 }
 
 /// Whether the original image behind a chat item has been resolved yet.
@@ -1293,6 +1292,7 @@ pub struct InventoryLocation {
 
 pub(crate) struct InventoryListView {
     pub(crate) search: String,
+    pub(crate) sort: Option<Sort>,
     pub(crate) revision: u64,
     pub(crate) order: Arc<Vec<usize>>,
     pub(crate) folders: Arc<Vec<usize>>,
@@ -1611,6 +1611,7 @@ pub struct Root {
     pub(crate) inventory_storage: Option<StorageQuota>,
     pub(crate) inventory_upload: Option<UploadView>,
     pub(crate) inventory_search: String,
+    pub(crate) inventory_sort: Option<Sort>,
     pub(crate) single_instance: Option<cpui_desktop::SingleInstance>,
     pub(crate) applied_theme_key: Option<(Option<String>, Option<String>, Option<String>)>,
     pub(crate) theme_options: Vec<(String, String)>,
@@ -1668,7 +1669,6 @@ pub struct Root {
     pub(crate) mods: ModsHandle,
     pub(crate) mods_map: resonite_mod::ModIndex,
     pub(crate) mods_prereq: ModsPrereqSummary,
-    pub(crate) mods_uninstall_target: Option<Arc<resonite_mod::Mod>>,
     pub(crate) mods_loaded: bool,
     pub(crate) mods_loading: bool,
     pub(crate) mods_error: Option<String>,
@@ -2059,6 +2059,7 @@ impl Root {
             inventory_storage: None,
             inventory_upload: None,
             inventory_search: String::new(),
+            inventory_sort: None,
             single_instance: None,
             applied_theme_key: None,
             theme_options,
@@ -2175,7 +2176,6 @@ impl Root {
             mods: backend.mods.clone(),
             mods_map: resonite_mod::ModIndex::new(),
             mods_prereq: ModsPrereqSummary::default(),
-            mods_uninstall_target: None,
             mods_loaded: false,
             mods_loading: false,
             mods_error: None,
@@ -4215,6 +4215,7 @@ impl Root {
         self.inventory_storage = None;
         self.inventory_upload = None;
         self.inventory_search = String::new();
+        self.inventory_sort = None;
         self.inventory_view = self
             .prefs
             .inventory_view
@@ -4268,7 +4269,6 @@ impl Root {
         self.mods.invalidate_pending();
         self.mods_map = resonite_mod::ModIndex::new();
         self.mods_prereq = ModsPrereqSummary::default();
-        self.mods_uninstall_target = None;
         self.mods_view_cache = None;
         self.mods_detail_cache = None;
         self.mods_path_cache = None;
@@ -6495,9 +6495,11 @@ impl Root {
         &mut self,
     ) -> (Arc<Vec<usize>>, Arc<Vec<usize>>, Arc<Vec<usize>>) {
         let revision = self.inventory_revision;
+        let sort = self.inventory_sort;
         if let Some(view) = &self.inventory_list_view
             && view.revision == revision
             && view.search == self.inventory_search
+            && view.sort == sort
         {
             return (view.order.clone(), view.folders.clone(), view.files.clone());
         }
@@ -6516,9 +6518,40 @@ impl Root {
             })
             .map(|(index, _)| index)
             .collect();
-        order.sort_by_cached_key(|&index| {
-            let record = &records[index];
-            (!record.is_directory(), record.name.to_lowercase())
+        let l10n = &self.l10n;
+        order.sort_by(|&a, &b| {
+            let left = &records[a];
+            let right = &records[b];
+            // Folders stay grouped ahead of files whichever column sorts them.
+            let group_order = (!left.is_directory()).cmp(&(!right.is_directory()));
+            let mut order = match sort {
+                Some(sort) => {
+                    let ordering = match sort.column {
+                        0 => left.name.to_lowercase().cmp(&right.name.to_lowercase()),
+                        1 => crate::views::inventory::record_type_label(l10n, left.kind())
+                            .to_lowercase()
+                            .cmp(
+                                &crate::views::inventory::record_type_label(l10n, right.kind())
+                                    .to_lowercase(),
+                            ),
+                        2 => left
+                            .last_modification_time
+                            .cmp(&right.last_modification_time),
+                        3 => left.size_bytes().cmp(&right.size_bytes()),
+                        _ => std::cmp::Ordering::Equal,
+                    };
+                    sort.order(ordering)
+                }
+                None => left.name.to_lowercase().cmp(&right.name.to_lowercase()),
+            };
+            if order == std::cmp::Ordering::Equal {
+                order = left
+                    .name
+                    .to_lowercase()
+                    .cmp(&right.name.to_lowercase())
+                    .then_with(|| left.id.cmp(&right.id));
+            }
+            group_order.then(order)
         });
         let folders: Vec<usize> = order
             .iter()
@@ -6541,6 +6574,7 @@ impl Root {
         let files = Arc::new(files);
         self.inventory_list_view = Some(InventoryListView {
             search: self.inventory_search.clone(),
+            sort,
             revision,
             order: order.clone(),
             folders: folders.clone(),
@@ -7528,17 +7562,6 @@ impl Root {
         self.mods.stop_watching();
         self.mods.invalidate_pending();
         self.refresh_mods_prereq_summary();
-        let uninstall_open = matches!(
-            &self.dialog,
-            Dialog::UninstallMod { mod_id }
-                if self
-                    .mods_uninstall_target
-                    .as_ref()
-                    .is_some_and(|target| target.id == *mod_id)
-        );
-        if !uninstall_open {
-            self.mods_uninstall_target = None;
-        }
         self.mods_map = resonite_mod::ModIndex::new();
         self.mods_view_cache = None;
         self.mods_detail_cache = None;
@@ -12002,6 +12025,225 @@ mod cpui_harness_tests {
         let open = harness.app.l10n.text("settings-image-open-folder");
         harness.get(Role::Button, &open);
     }
+
+    #[test]
+    fn inventory_details_table_sorts_by_clickable_headers() {
+        fn inventory_record(id: &str, name: &str, kind: &str, size: u64, modified: &str) -> Record {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "ownerId": "U-Demo",
+                "name": name,
+                "recordType": kind,
+                "lastModificationTime": modified,
+                "tags": [format!("resonitex_file_size:{size}")],
+            }))
+            .expect("record")
+        }
+
+        let (mut harness, _runtime) =
+            demo_harness(Setup::new().size(1280.0, 720.0), Page::Inventory, None);
+        harness.app.inventory_selected = None;
+        harness.app.inventory_view = InventoryView::Details;
+        harness.app.inventory_search.clear();
+        harness.app.inventory_sort = None;
+        harness.app.inventory_list_view = None;
+        harness.app.inventory_revision = harness.app.inventory_revision.wrapping_add(1);
+        harness.app.inventory_records = Arc::new(vec![
+            inventory_record(
+                "R-folder-b",
+                "Folder B",
+                "directory",
+                0,
+                "2026-01-02T00:00:00Z",
+            ),
+            inventory_record(
+                "R-folder-a",
+                "Folder A",
+                "directory",
+                0,
+                "2026-01-01T00:00:00Z",
+            ),
+            inventory_record("R-file-b", "Beta", "object", 200, "2026-01-03T00:00:00Z"),
+            inventory_record("R-file-a", "Alpha", "object", 100, "2026-01-01T00:00:00Z"),
+        ]);
+        harness.frame();
+
+        let name_label = harness.app.l10n.text("inventory-name");
+        let type_label = harness.app.l10n.text("inventory-type");
+        let modified_label = harness.app.l10n.text("inventory-modified");
+        let size_label = harness.app.l10n.text("inventory-size");
+        let headers = harness.all(Role::ColumnHeader);
+        for label in [&name_label, &type_label, &modified_label, &size_label] {
+            assert!(
+                headers
+                    .iter()
+                    .any(|header| header.name() == Some(label.as_str())),
+                "sortable column {label} must expose an accessible header name"
+            );
+        }
+
+        let ids = |root: &mut Root| -> Vec<String> {
+            let (order, _, _) = root.inventory_list_view();
+            order
+                .iter()
+                .map(|&index| root.inventory_records[index].id.clone())
+                .collect()
+        };
+        assert_eq!(
+            ids(&mut harness.app),
+            ["R-folder-a", "R-folder-b", "R-file-a", "R-file-b"],
+            "default order keeps folders grouped first and names ascending"
+        );
+
+        harness.click(Role::ColumnHeader, &size_label);
+        assert_eq!(
+            harness.app.inventory_sort,
+            Some(cpui::Sort::ascending(3)),
+            "first header click sorts ascending"
+        );
+        assert_eq!(
+            harness
+                .get(Role::ColumnHeader, &size_label)
+                .node
+                .sort_direction(),
+            Some(cpui::accesskit::SortDirection::Ascending)
+        );
+        assert_eq!(
+            ids(&mut harness.app),
+            ["R-folder-a", "R-folder-b", "R-file-a", "R-file-b"],
+            "folders stay ahead of files while files sort by size ascending"
+        );
+
+        harness.click(Role::ColumnHeader, &size_label);
+        assert_eq!(harness.app.inventory_sort, Some(cpui::Sort::descending(3)));
+        assert_eq!(
+            ids(&mut harness.app),
+            ["R-folder-a", "R-folder-b", "R-file-b", "R-file-a"],
+            "descending size sorts files largest first inside folder grouping"
+        );
+
+        harness.click(Role::ColumnHeader, &size_label);
+        assert_eq!(harness.app.inventory_sort, None);
+        assert_eq!(
+            ids(&mut harness.app),
+            ["R-folder-a", "R-folder-b", "R-file-a", "R-file-b"],
+            "third header click returns to the default order"
+        );
+
+        harness.click(Role::ColumnHeader, &modified_label);
+        assert_eq!(harness.app.inventory_sort, Some(cpui::Sort::ascending(2)));
+        assert_eq!(
+            ids(&mut harness.app),
+            ["R-folder-a", "R-folder-b", "R-file-a", "R-file-b"],
+            "modified ascending orders files oldest first"
+        );
+    }
+
+    #[test]
+    fn mods_uninstall_uses_popconfirm_and_only_acts_when_confirmed() {
+        let (mut harness, _runtime) =
+            demo_harness(Setup::new().size(1280.0, 760.0), Page::Mods, None);
+        let version = semver::Version::new(1, 2, 3);
+        let mut versions = std::collections::BTreeMap::new();
+        versions.insert(
+            version.clone(),
+            resonite_mod::ModVersion {
+                semver: version.clone(),
+                ..Default::default()
+            },
+        );
+        let rmod = resonite_mod::Mod {
+            id: "test-mod".into(),
+            name: "Test Mod".into(),
+            versions,
+            installed_version: Some(version),
+            ..Default::default()
+        };
+        let id = rmod.id.clone();
+        let mut map = resonite_mod::ModIndex::new();
+        map.insert(id.clone(), rmod);
+        harness.app.demo = false;
+        harness.app.mods_map = map;
+        harness.app.mods_loaded = true;
+        harness.app.mods_loading = false;
+        harness.app.mods_error = None;
+        harness.app.mods_selected = None;
+        harness.app.mods_view_cache = None;
+        harness.app.mods_detail_cache = None;
+        harness.app.mods_path_cache = None;
+        harness.app.mods_revision = harness.app.mods_revision.wrapping_add(1);
+        let missing = std::env::temp_dir().join(format!(
+            "resonitex-popconfirm-missing-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        harness.app.prefs.mods_path = Some(missing.display().to_string());
+        let uninstall = harness.app.l10n.text("mods-uninstall");
+        let cancel = harness.app.l10n.text("common-cancel");
+        let title = harness.app.l10n.text("mods-uninstall-confirm-title");
+        let missing_error = harness.app.l10n.text("mods-path-missing");
+        harness.frame();
+
+        harness.click(Role::Button, &uninstall);
+        harness.advance(std::time::Duration::from_millis(300));
+        harness.get(Role::AlertDialog, &title);
+        assert!(harness.app.mods_operations.is_empty());
+        assert!(
+            harness.app.banner.is_none(),
+            "opening the confirmation must not start the uninstall"
+        );
+
+        harness.click(Role::Button, &cancel);
+        harness.advance(std::time::Duration::from_millis(400));
+        assert!(harness.find(Role::AlertDialog, &title).is_none());
+        assert!(harness.app.mods_operations.is_empty());
+        assert!(harness.app.banner.is_none());
+
+        harness.click(Role::Button, &uninstall);
+        harness.advance(std::time::Duration::from_millis(300));
+        let dialog = harness.get(Role::AlertDialog, &title);
+        let area = dialog.rect();
+        let confirm = harness
+            .all(Role::Button)
+            .into_iter()
+            .filter(|button| button.name() == Some(uninstall.as_str()))
+            .find(|button| {
+                let rect = button.rect();
+                rect.x >= area.x
+                    && rect.y >= area.y
+                    && rect.x + rect.w <= area.x + area.w + 1.0
+                    && rect.y + rect.h <= area.y + area.h + 1.0
+            })
+            .expect("popconfirm confirm button");
+        harness.click_at(confirm.center());
+        assert!(harness.find(Role::AlertDialog, &title).is_none());
+        assert_eq!(
+            harness
+                .app
+                .banner
+                .as_ref()
+                .map(|banner| banner.text.as_str()),
+            Some(missing_error.as_str()),
+            "confirming must reach uninstall_mod"
+        );
+    }
+
+    #[test]
+    fn contact_avatar_hover_card_names_person_and_status() {
+        let (mut harness, _runtime) =
+            demo_harness(Setup::new().size(1280.0, 800.0), Page::Contacts, None);
+        harness.app.page_contact = None;
+        harness.frame();
+        assert!(harness.find(Role::Label, "@aster").is_none());
+        let avatar = harness
+            .all(Role::Image)
+            .into_iter()
+            .find(|image| image.name() == Some("Aster"))
+            .expect("contact avatar is exposed as an image with the display name");
+        harness.move_to(avatar.center());
+        harness.advance(std::time::Duration::from_millis(600));
+        harness.get(Role::Label, "@aster");
+    }
 }
 
 #[cfg(test)]
@@ -15563,6 +15805,7 @@ mod lifecycle_tests {
         root.inventory_records = Arc::new(vec![record("R-inv", None)]);
         root.inventory_list_view = Some(InventoryListView {
             search: "q".into(),
+            sort: None,
             revision: 1,
             order: Arc::new(vec![0]),
             folders: Arc::new(Vec::new()),
