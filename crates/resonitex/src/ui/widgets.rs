@@ -319,6 +319,17 @@ pub fn icon_button(ui: &mut Ui, name: &str, label: impl Display) -> bool {
         .clicked()
 }
 
+/// A small borderless icon button matching `ui.copy_button(...).small()`.
+pub fn icon_button_small(ui: &mut Ui, name: &str, label: impl Display) -> bool {
+    ui.button(&label)
+        .ghost()
+        .small()
+        .icon(map_icon(name))
+        .icon_only()
+        .tooltip(&label)
+        .clicked()
+}
+
 /// A small circular colour swatch as an `IconSource`, cached per colour so the
 /// segmented controls can show accent dots without allocating every frame.
 pub fn dot_bitmap(color: Color) -> Bitmap {

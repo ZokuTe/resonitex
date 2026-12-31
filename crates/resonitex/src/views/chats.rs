@@ -14,7 +14,8 @@ use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
 use crate::ui::widgets::{icon_button, pane_style};
 
 /// Square action area reserved beside every message for its hover action.
-const MESSAGE_ACTION_RAIL: f32 = 28.0;
+/// How many small icon buttons fit side by side in the hover action rail.
+const MESSAGE_ACTION_SLOTS: f32 = 2.0;
 /// Gap between the message bubble column and its action rail.
 const MESSAGE_ROW_GAP: f32 = 9.0;
 
@@ -643,7 +644,9 @@ impl Root {
                 }
                 let card_bg = t.surface;
                 let card_border = if highlighted { t.accent } else { t.border };
-                let action_reserve = MESSAGE_ACTION_RAIL + MESSAGE_ROW_GAP;
+                let action_button = t.control_height_sm;
+                let action_rail = action_button * MESSAGE_ACTION_SLOTS;
+                let action_reserve = action_rail + MESSAGE_ROW_GAP;
                 let max_col = if outgoing {
                     (pane - 8.0 - action_reserve).clamp(160.0, 560.0)
                 } else {
@@ -789,41 +792,42 @@ impl Root {
                         }
 
                         // The rail shares the bubble's row so its bottom edge
-                        // lines up with the message card's bottom edge.
-                        let show_actions = pointer_over_message(ui.pointer(), bubble_box.rect());
-                        ui.container(
-                            Style::row()
-                                .w(MESSAGE_ACTION_RAIL)
-                                .h(MESSAGE_ACTION_RAIL)
-                                .items_center()
-                                .justify_center(),
-                        )
-                        .children(|ui| {
-                            if show_actions {
-                                if matches!(message.kind(), MessageKind::Object) {
-                                    if let MessagePayload::Object(Some(object)) = payload {
-                                        if ui
-                                            .button(self.l10n.display("inventory-download"))
-                                            .ghost()
-                                            .small()
-                                            .icon(crate::ui::widgets::map_icon("download"))
-                                            .icon_only()
-                                            .tooltip(self.l10n.display("inventory-download"))
-                                            .clicked()
-                                        {
-                                            self.download_object_to_downloads(object);
+                        // lines up with the message card's bottom edge. Hovering
+                        // anywhere in that row (bubble plus action rail) keeps
+                        // the buttons visible while the pointer moves onto them.
+                        let show_actions =
+                            pointer_over_message(ui.pointer(), bubble_box.rect(), action_reserve);
+                        ui.container(Style::row().w(action_rail).h(action_button).items_center())
+                            .children(|ui| {
+                                if show_actions {
+                                    if matches!(message.kind(), MessageKind::Object) {
+                                        if let MessagePayload::Object(Some(object)) = payload {
+                                            if ui
+                                                .button(self.l10n.display("inventory-download"))
+                                                .ghost()
+                                                .small()
+                                                .icon(crate::ui::widgets::map_icon("download"))
+                                                .icon_only()
+                                                .tooltip(self.l10n.display("inventory-download"))
+                                                .clicked()
+                                            {
+                                                self.download_object_to_downloads(object);
+                                            }
                                         }
+                                    } else if !copy_text.is_empty() {
+                                        ui.copy_button(copy_text.clone())
+                                            .small()
+                                            .aria_label(self.l10n.display("message-copy"));
                                     }
-                                } else if !copy_text.is_empty() {
-                                    ui.copy_button(copy_text.clone())
-                                        .small()
-                                        .aria_label(self.l10n.display("message-copy"));
+                                    if crate::ui::widgets::icon_button_small(
+                                        ui,
+                                        "quote",
+                                        self.l10n.display("message-reply"),
+                                    ) {
+                                        self.start_reply_to(message, payload);
+                                    }
                                 }
-                                if icon_button(ui, "quote", self.l10n.display("message-reply")) {
-                                    self.start_reply_to(message, payload);
-                                }
-                            }
-                        });
+                            });
                     });
                     if show_delivery {
                         let read = message.delivery == Delivery::Sent && message.read_at.is_some();
@@ -1896,14 +1900,18 @@ fn unique_png_path(dir: &Path, title: &str) -> PathBuf {
     unreachable!("numbered image path space exhausted")
 }
 
-fn pointer_over_message(pointer: Option<(f32, f32)>, rect: cpui::Rect) -> bool {
+fn pointer_over_message(
+    pointer: Option<(f32, f32)>,
+    rect: cpui::Rect,
+    action_reserve: f32,
+) -> bool {
     let Some((x, y)) = pointer else {
         return false;
     };
     rect.w > 0.0
         && rect.h > 0.0
         && x >= rect.x
-        && x <= rect.x + rect.w + MESSAGE_ROW_GAP + MESSAGE_ACTION_RAIL
+        && x <= rect.x + rect.w + action_reserve
         && y >= rect.y
         && y <= rect.y + rect.h
 }
