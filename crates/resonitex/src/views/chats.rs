@@ -2,11 +2,11 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use chrono::Local;
-use cpui::{Bitmap, CursorIcon, FontWeight, Key, Place, Style, Ui};
+use cpui::{Bitmap, CursorIcon, FontWeight, Key, Place, Response, Scrollbar, Sizing, Style, Ui};
 
 use crate::format;
 use crate::state::{
-    ImagePreview, MessagePayload, OriginalImageState, ReplyTarget, Root, parse_record,
+    ImagePreview, MessagePayload, OriginalImageState, ReplyTarget, Root, UiEvent, parse_record,
 };
 use crate::store::{Delivery, MessageKind, StoredMessage};
 use crate::theme;
@@ -26,6 +26,8 @@ const IMAGE_PREVIEW_MARGIN: f32 = 24.0;
 const IMAGE_PREVIEW_TOP: f32 = 56.0;
 /// Wheel distance that doubles or halves the zoom (matches CPUI's own wheel pinch).
 const IMAGE_PREVIEW_WHEEL_ZOOM: f32 = 200.0;
+/// Factor of one keyboard or toolbar zoom step.
+const IMAGE_PREVIEW_STEP_ZOOM: f32 = 1.25;
 
 impl Root {
     pub(crate) fn render_thread_list(&mut self, ui: &mut Ui<'_>) {
@@ -81,13 +83,25 @@ impl Root {
                         ui.list(len)
                             .estimated_row_height(64)
                             .fill()
+                            .scrollbar(Scrollbar::Auto)
+                            .scrollbar_gutter()
                             .row_key(|index| thread_list[index].peer_id.clone())
                             .show(|ui, index| {
                                 let thread = thread_list[index].clone();
                                 let is_active = active.as_deref() == Some(thread.peer_id.as_str());
                                 let t = ui.theme();
                                 let selected_bg = t.accent.alpha(0.13);
-                                let hover_bg = t.muted;
+                                // Keep the selected tint visible under hover and press.
+                                let hover_bg = if is_active {
+                                    t.accent.alpha(0.2)
+                                } else {
+                                    t.muted
+                                };
+                                let pressed_bg = if is_active {
+                                    t.accent.alpha(0.26)
+                                } else {
+                                    t.secondary
+                                };
                                 let (_, row) = ui
                                     .row()
                                     .w_fill()
@@ -98,15 +112,30 @@ impl Root {
                                     .rounded(10.0)
                                     .when(is_active, move |c| c.bg(selected_bg))
                                     .hover(move |s| s.bg(hover_bg))
+                                    .active(move |s| s.bg(pressed_bg))
                                     .children_with_response(|ui| {
                                         self.ensure_person_avatar_by_id(&thread.peer_id);
                                         if let Some(person) = self.people.get(&thread.peer_id) {
-                                            crate::ui::widgets::avatar_cache(
+                                            let avatar = crate::ui::widgets::avatar_cache(
                                                 ui,
                                                 &self.avatars,
                                                 person,
                                                 36.0,
                                                 true,
+                                            );
+                                            let display_name = plain_text(&person.display_name);
+                                            let username = person.username.clone();
+                                            let status =
+                                                plain_text(&person.status_line(&self.l10n));
+                                            let presence =
+                                                theme::presence_color(person.presence.as_ref());
+                                            avatar_hover_card(
+                                                ui,
+                                                &avatar,
+                                                &display_name,
+                                                &username,
+                                                &status,
+                                                presence,
                                             );
                                         }
                                         ui.column().w_fill().gap(2).children(|ui| {
@@ -127,7 +156,10 @@ impl Root {
                                                     let time = format::list_time_at(
                                                         thread.at, &now, &self.l10n,
                                                     );
-                                                    ui.text(time).text_size(10.5).muted();
+                                                    ui.text(time)
+                                                        .text_size(10.5)
+                                                        .muted()
+                                                        .tabular_nums(true);
                                                 },
                                             );
                                             ui.row().w_fill().gap(6).items_center().children(
@@ -190,6 +222,7 @@ impl Root {
             self.clear_profile_worlds();
         }
         self.ensure_person_avatar_by_id(&peer);
+        self.handle_dropped_media(ui, &peer);
         let t = ui.theme();
         ui.row().fill().gap(6).children(|ui| {
             ui.container(pane_style(&t).w_fill().min_w(0))
@@ -213,6 +246,66 @@ impl Root {
                     });
                 });
             }
+        });
+        if ui.files_hovering() && self.image_preview.is_none() {
+            self.render_drop_overlay(ui);
+        }
+    }
+
+    fn handle_dropped_media(&mut self, ui: &mut Ui<'_>, peer: &str) {
+        if self.image_preview.is_some() {
+            return;
+        }
+        let dropped = ui.dropped_files();
+        if dropped.is_empty() {
+            return;
+        }
+        // The upload pipeline carries one attachment at a time, so take the
+        // first dropped file that matches the attachment picker's rules.
+        let Some(path) = dropped
+            .iter()
+            .find(|path| is_supported_media_path(path))
+            .cloned()
+        else {
+            return;
+        };
+        self.on_ui_event(UiEvent::MediaPicked {
+            peer_id: peer.to_string(),
+            path,
+        });
+    }
+
+    fn render_drop_overlay(&self, ui: &mut Ui<'_>) {
+        let hint = self.l10n.text("chats-drop-hint");
+        let t = ui.theme();
+        ui.overlay(Place::Fill).children(|ui| {
+            ui.container(
+                Style::row()
+                    .fill()
+                    .justify_center()
+                    .items_center()
+                    .bg(t.accent.alpha(0.06)),
+            )
+            .children(|ui| {
+                ui.container(
+                    Style::row()
+                        .p(14)
+                        .px(20)
+                        .gap(8)
+                        .items_center()
+                        .rounded(12.0)
+                        .bg(t.surface)
+                        .border(1, t.accent)
+                        .border_dashed(),
+                )
+                .children(|ui| {
+                    crate::ui::widgets::icon(ui, "paperclip", 16.0, t.accent);
+                    ui.text(hint)
+                        .text_size(theme::FS_SMALL)
+                        .font_medium()
+                        .text_color(t.foreground);
+                });
+            });
         });
     }
 
@@ -242,7 +335,17 @@ impl Root {
             .items_center()
             .children(|ui| {
                 if let Some(person) = self.people.get(peer) {
-                    crate::ui::widgets::avatar_cache(ui, &self.avatars, person, 36.0, true);
+                    let avatar =
+                        crate::ui::widgets::avatar_cache(ui, &self.avatars, person, 36.0, true);
+                    let username = person.username.clone();
+                    avatar_hover_card(
+                        ui,
+                        &avatar,
+                        &display_name,
+                        &username,
+                        &status,
+                        presence_color,
+                    );
                 }
                 ui.column().w_fill().min_w(0).gap(1).children(|ui| {
                     ui.row().w_fill().gap(6).items_center().children(|ui| {
@@ -335,6 +438,8 @@ impl Root {
                             .estimated_row_height(72)
                             .fill()
                             .stick_to_end()
+                            .scrollbar(Scrollbar::Auto)
+                            .scrollbar_gutter()
                             .row_key(|index| thread.messages[index].id.clone())
                             .show(|ui, index| {
                                 let message = &thread.messages[index];
@@ -448,7 +553,10 @@ impl Root {
             .items_center()
             .children(|ui| {
                 if !count_label.is_empty() {
-                    ui.text(count_label.clone()).text_size(11.0).muted();
+                    ui.text(count_label.clone())
+                        .text_size(11.0)
+                        .muted()
+                        .tabular_nums(true);
                 }
                 ui.spacer();
                 if ui
@@ -575,7 +683,8 @@ impl Root {
                                 }
                                 ui.text(format::clock(message.sent_at))
                                     .text_size(10.5)
-                                    .muted();
+                                    .muted()
+                                    .tabular_nums(true);
                             });
                     }
                     ui.row().gap(MESSAGE_ROW_GAP).items_end().children(|ui| {
@@ -783,8 +892,6 @@ impl Root {
             original_request: None,
             zoom: 1.0,
             pan: (0.0, 0.0),
-            dragging: false,
-            last_pointer: None,
             clear_focus: true,
         });
     }
@@ -796,7 +903,8 @@ impl Root {
         if ui.take_key(Key::Escape) {
             return;
         }
-        if preview.clear_focus {
+        let focus_stage = preview.clear_focus;
+        if focus_stage {
             ui.clear_focus();
             preview.clear_focus = false;
         }
@@ -817,71 +925,27 @@ impl Root {
         let area_h = (window_h - IMAGE_PREVIEW_TOP - IMAGE_PREVIEW_MARGIN).max(1.0);
         let center = (window_w / 2.0, IMAGE_PREVIEW_TOP + area_h / 2.0);
         let pointer = ui.pointer();
-        let mut display_size: Option<(f32, f32)> = None;
-
-        if let Some((image_width, image_height)) = dims {
+        let base = dims.map(|(image_width, image_height)| {
             let image_width = image_width.max(1) as f32;
             let image_height = image_height.max(1) as f32;
             let fit = (area_w / image_width).min(area_h / image_height).min(1.0);
-            let base = (image_width * fit, image_height * fit);
-
-            // Plain wheel zooms around the pointer; the overlay blocks the page's
-            // own scroll area, so this is the only consumer of the wheel here.
-            let scroll = ui.input().scroll;
-            if scroll != 0.0 {
-                let factor = (-scroll / IMAGE_PREVIEW_WHEEL_ZOOM).exp();
-                let next =
-                    (preview.zoom * factor).clamp(IMAGE_PREVIEW_MIN_ZOOM, IMAGE_PREVIEW_MAX_ZOOM);
-                let ratio = next / preview.zoom;
-                if (ratio - 1.0).abs() > f32::EPSILON {
-                    let anchor = pointer.unwrap_or(center);
-                    preview.pan.0 = preview.pan.0 * ratio + (anchor.0 - center.0) * (1.0 - ratio);
-                    preview.pan.1 = preview.pan.1 * ratio + (anchor.1 - center.1) * (1.0 - ratio);
-                    preview.zoom = next;
-                }
-            }
-
-            // Left-button drag pans the zoomed image.
-            if preview.dragging {
-                if ui.input().down {
-                    if let (Some(current), Some(last)) = (pointer, preview.last_pointer) {
-                        preview.pan.0 += current.0 - last.0;
-                        preview.pan.1 += current.1 - last.1;
-                    }
-                    preview.last_pointer = pointer;
-                } else {
-                    preview.dragging = false;
-                    preview.last_pointer = None;
-                }
-            } else if ui.input().pressed && pointer.is_some_and(|(_, y)| y >= IMAGE_PREVIEW_TOP) {
-                preview.dragging = true;
-                preview.last_pointer = pointer;
-            }
-
-            let width = base.0 * preview.zoom;
-            let height = base.1 * preview.zoom;
-            let max_pan_x = ((width - area_w) / 2.0).max(0.0);
-            let max_pan_y = ((height - area_h) / 2.0).max(0.0);
-            preview.pan.0 = preview.pan.0.clamp(-max_pan_x, max_pan_x);
-            preview.pan.1 = preview.pan.1.clamp(-max_pan_y, max_pan_y);
-            display_size = Some((width, height));
-        }
-
-        let image_left = center.0 + preview.pan.0 - display_size.map_or(0.0, |size| size.0 / 2.0);
-        let image_top = center.1 + preview.pan.1 - display_size.map_or(0.0, |size| size.1 / 2.0);
-        let pointer_inside_image = pointer.is_some_and(|(x, y)| {
-            display_size.is_some_and(|(width, height)| {
-                x >= image_left
-                    && x <= image_left + width
-                    && y >= image_top
-                    && y <= image_top + height
-            })
+            (image_width * fit, image_height * fit)
         });
+        let typed = ui.input().text.clone();
+        let scroll = ui.input().scroll;
+        let input_down = ui.input().down;
+        let input_pressed = ui.input().pressed;
         let shown_title = if preview.title.trim().is_empty() {
             self.l10n.text("message-item")
         } else {
             preview.title.clone()
         };
+        let stage_label = if shown_title.trim().is_empty() {
+            self.l10n.text("image-preview-stage")
+        } else {
+            shown_title.clone()
+        };
+        let stage_keys = self.l10n.text("image-preview-keys");
         let copy_label = self.l10n.text("image-copy");
         let save_label = self.l10n.text("image-save");
         let original_label = self.l10n.text("image-original");
@@ -890,43 +954,143 @@ impl Root {
         let not_image_label = self.l10n.text("image-not-image");
         let close_label = self.l10n.text("window-close");
         let unavailable = self.l10n.text("image-unavailable");
+        let zoom_in_label = self.l10n.text("image-zoom-in");
+        let zoom_out_label = self.l10n.text("image-zoom-out");
         let scrim = ui.theme().scrim.alpha(0.86);
         let mut close = false;
+        let mut pointer_inside_image = false;
+        let mut dragging_now = false;
+        let mut background_clicked = false;
 
         ui.overlay(Place::Fill).children(|ui| {
             let (_, stage) = ui
                 .container(Style::column().fill().bg(scrim).overflow_hidden())
-                .children_with_response(|ui| match (&bitmap, display_size) {
-                    (Some(image), Some((width, height))) => {
-                        ui.container(
-                            Style::default()
-                                .absolute()
-                                .left(image_left)
-                                .top(image_top)
-                                .w(width)
-                                .h(height),
-                        )
-                        .children(|ui| {
-                            ui.image(image).size(width, height).alt(shown_title.clone());
+                .children_with_response(|ui| {
+                    // A focusable full-stage surface takes pinch zoom and keys, and
+                    // gives assistive technology a named region for the viewer.
+                    let area = ui
+                        .custom_area(0, Sizing::FILL, Sizing::FILL)
+                        .keys(&[Key::Escape])
+                        .aria_role(cpui::accesskit::Role::Group)
+                        .aria_label(stage_label.as_str())
+                        .aria_description(stage_keys.as_str())
+                        .response();
+                    if focus_stage {
+                        ui.focus(&area);
+                    }
+                    let pinch = ui.pinch_on(&area);
+                    let mut display_size: Option<(f32, f32)> = None;
+                    if let Some((base_w, base_h)) = base {
+                        // Plain wheel zooms around the pointer; the overlay blocks the page's
+                        // own scroll area, so this is the only consumer of the wheel here.
+                        if scroll != 0.0 {
+                            let factor = (-scroll / IMAGE_PREVIEW_WHEEL_ZOOM).exp();
+                            let anchor = pointer.unwrap_or(center);
+                            apply_preview_zoom(&mut preview, factor, anchor, center);
+                        }
+                        if let Some(pinch) = pinch {
+                            let rect = area.rect();
+                            let anchor = (rect.x + pinch.center.0, rect.y + pinch.center.1);
+                            apply_preview_zoom(&mut preview, pinch.factor, anchor, center);
+                        }
+                        for ch in typed.chars() {
+                            match ch {
+                                '+' | '=' => apply_preview_zoom(
+                                    &mut preview,
+                                    IMAGE_PREVIEW_STEP_ZOOM,
+                                    center,
+                                    center,
+                                ),
+                                '-' | '_' => apply_preview_zoom(
+                                    &mut preview,
+                                    1.0 / IMAGE_PREVIEW_STEP_ZOOM,
+                                    center,
+                                    center,
+                                ),
+                                '0' => reset_preview_zoom(&mut preview),
+                                _ => {}
+                            }
+                        }
+
+                        // Left-button drag pans the zoomed image; the transient drag state
+                        // lives in CPUI locals and drops with the viewer.
+                        let drag =
+                            ui.local_mut("preview-drag", PreviewDragState::default, |drag| {
+                                if drag.dragging {
+                                    if input_down {
+                                        if let (Some(current), Some(last)) =
+                                            (pointer, drag.last_pointer)
+                                        {
+                                            preview.pan.0 += current.0 - last.0;
+                                            preview.pan.1 += current.1 - last.1;
+                                        }
+                                        drag.last_pointer = pointer;
+                                    } else {
+                                        drag.dragging = false;
+                                        drag.last_pointer = None;
+                                    }
+                                } else if input_pressed
+                                    && pointer.is_some_and(|(_, y)| y >= IMAGE_PREVIEW_TOP)
+                                {
+                                    drag.dragging = true;
+                                    drag.last_pointer = pointer;
+                                }
+                                *drag
+                            });
+                        dragging_now = drag.dragging;
+
+                        let width = base_w * preview.zoom;
+                        let height = base_h * preview.zoom;
+                        let max_pan_x = ((width - area_w) / 2.0).max(0.0);
+                        let max_pan_y = ((height - area_h) / 2.0).max(0.0);
+                        preview.pan.0 = preview.pan.0.clamp(-max_pan_x, max_pan_x);
+                        preview.pan.1 = preview.pan.1.clamp(-max_pan_y, max_pan_y);
+                        display_size = Some((width, height));
+
+                        let image_left = center.0 + preview.pan.0 - width / 2.0;
+                        let image_top = center.1 + preview.pan.1 - height / 2.0;
+                        pointer_inside_image = pointer.is_some_and(|(x, y)| {
+                            x >= image_left
+                                && x <= image_left + width
+                                && y >= image_top
+                                && y <= image_top + height
                         });
                     }
-                    (None, _) if failed => {
-                        ui.container(Style::row().fill().justify_center().items_center())
+                    background_clicked = area.clicked();
+                    match (&bitmap, display_size) {
+                        (Some(image), Some((width, height))) => {
+                            let image_left = center.0 + preview.pan.0 - width / 2.0;
+                            let image_top = center.1 + preview.pan.1 - height / 2.0;
+                            ui.container(
+                                Style::default()
+                                    .absolute()
+                                    .left(image_left)
+                                    .top(image_top)
+                                    .w(width)
+                                    .h(height),
+                            )
                             .children(|ui| {
-                                let color = ui.theme().foreground;
-                                ui.text(unavailable.clone()).text_color(color).text_sm();
+                                ui.image(image).size(width, height).alt(shown_title.clone());
                             });
-                    }
-                    _ => {
-                        ui.container(Style::row().fill().justify_center().items_center())
-                            .children(|ui| {
-                                ui.spinner().size(24);
-                            });
+                        }
+                        (None, _) if failed => {
+                            ui.container(Style::row().fill().justify_center().items_center())
+                                .children(|ui| {
+                                    let color = ui.theme().foreground;
+                                    ui.text(unavailable.clone()).text_color(color).text_sm();
+                                });
+                        }
+                        _ => {
+                            ui.container(Style::row().fill().justify_center().items_center())
+                                .children(|ui| {
+                                    ui.spinner().size(24);
+                                });
+                        }
                     }
                 });
             ui.grab(&stage);
             if stage.hovered() {
-                ui.set_cursor(if preview.dragging {
+                ui.set_cursor(if dragging_now {
                     CursorIcon::Grabbing
                 } else if pointer_inside_image {
                     CursorIcon::Grab
@@ -934,7 +1098,8 @@ impl Root {
                     CursorIcon::Default
                 });
             }
-            if stage.clicked() && pointer.is_some() && !pointer_inside_image {
+            if (stage.clicked() || background_clicked) && pointer.is_some() && !pointer_inside_image
+            {
                 close = true;
             }
             let t = ui.theme();
@@ -961,6 +1126,7 @@ impl Root {
                     ui.text(status).text_size(12.5).font_medium();
                 });
             }
+            let mut zoom_changed = false;
             let (_, _) = ui
                 .container(
                     Style::row()
@@ -983,7 +1149,39 @@ impl Root {
                         .truncate();
                     ui.text(format!("{}%", (preview.zoom * 100.0).round() as i32))
                         .text_size(11.0)
-                        .muted();
+                        .muted()
+                        .tabular_nums(true);
+                    if ui
+                        .button(zoom_out_label.clone())
+                        .ghost()
+                        .small()
+                        .icon(crate::ui::widgets::map_icon("minus"))
+                        .icon_only()
+                        .tooltip(zoom_out_label.clone())
+                        .repeat_on_hold()
+                        .clicked()
+                    {
+                        apply_preview_zoom(
+                            &mut preview,
+                            1.0 / IMAGE_PREVIEW_STEP_ZOOM,
+                            center,
+                            center,
+                        );
+                        zoom_changed = true;
+                    }
+                    if ui
+                        .button(zoom_in_label.clone())
+                        .ghost()
+                        .small()
+                        .icon(crate::ui::widgets::map_icon("plus"))
+                        .icon_only()
+                        .tooltip(zoom_in_label.clone())
+                        .repeat_on_hold()
+                        .clicked()
+                    {
+                        apply_preview_zoom(&mut preview, IMAGE_PREVIEW_STEP_ZOOM, center, center);
+                        zoom_changed = true;
+                    }
                     let original_disabled = matches!(
                         preview.original_state,
                         OriginalImageState::Loading | OriginalImageState::Ready
@@ -1044,6 +1242,15 @@ impl Root {
                         close = true;
                     }
                 });
+            if zoom_changed {
+                if let Some((base_w, base_h)) = base {
+                    let max_pan_x = ((base_w * preview.zoom - area_w) / 2.0).max(0.0);
+                    let max_pan_y = ((base_h * preview.zoom - area_h) / 2.0).max(0.0);
+                    preview.pan.0 = preview.pan.0.clamp(-max_pan_x, max_pan_x);
+                    preview.pan.1 = preview.pan.1.clamp(-max_pan_y, max_pan_y);
+                }
+                ui.request_repaint();
+            }
         });
 
         if !close {
@@ -1242,7 +1449,7 @@ impl Root {
                     None if loading => self.l10n.text("message-audio-loading"),
                     None => self.l10n.text("message-voice"),
                 };
-                ui.text(detail).text_size(10.5).muted();
+                ui.text(detail).text_size(10.5).muted().tabular_nums(true);
             });
             if let Some(error) = error {
                 let red = ui.theme().danger;
@@ -1330,6 +1537,8 @@ impl Root {
                             .h(display_h)
                             .bg(ui.theme().muted),
                     )
+                    .hover(move |s| s.opacity(0.92))
+                    .active(move |s| s.opacity(0.82))
                     .children_with_response(|ui| {
                         ui.image(&image)
                             .size(display_w, display_h)
@@ -1373,7 +1582,11 @@ impl Root {
                     );
                 }
                 ui.row().w_fill().items_center().gap(6).children(|ui| {
-                    ui.text(meta).text_size(10.5).muted().truncate();
+                    ui.text(meta)
+                        .text_size(10.5)
+                        .muted()
+                        .truncate()
+                        .tabular_nums(true);
                     ui.spacer();
                     if let Some(url) = url {
                         let copy_label = self.l10n.text("common-copy-id");
@@ -1512,7 +1725,10 @@ impl Root {
                             .items_center()
                             .gap(6)
                             .children(|ui| {
-                                ui.text(progress).text_size(10.5).text_color(t.accent);
+                                ui.text(progress)
+                                    .text_size(10.5)
+                                    .text_color(t.accent)
+                                    .tabular_nums(true);
                                 ui.spacer();
                             });
                     }
@@ -1531,6 +1747,12 @@ impl Root {
                     if input_changed {
                         self.sync_composer_draft();
                     }
+                    if input.pasted()
+                        && let Some(image) = ui.clipboard_image()
+                        && let Some(peer) = self.selected_peer.clone()
+                    {
+                        self.attach_clipboard_image(peer, image);
+                    }
                     if input_submitted && can_send {
                         self.send_current();
                     }
@@ -1543,7 +1765,11 @@ impl Root {
                             if let Some(time) = recording {
                                 let red = ui.theme().danger;
                                 ui.container(Style::default().w(7).h(7).rounded(999.0).bg(red));
-                                ui.text(time).text_color(red).font_medium().text_size(11.0);
+                                ui.text(time)
+                                    .text_color(red)
+                                    .font_medium()
+                                    .text_size(11.0)
+                                    .tabular_nums(true);
                                 if ui
                                     .button(self.l10n.text("common-cancel"))
                                     .small()
@@ -1603,6 +1829,79 @@ impl Root {
                 });
             });
     }
+}
+
+fn avatar_hover_card(
+    ui: &mut Ui<'_>,
+    trigger: &Response,
+    display_name: &str,
+    username: &str,
+    status: &str,
+    status_color: cpui::Color,
+) {
+    let name = display_name.trim();
+    let username = username.trim().trim_start_matches('@');
+    let status = status.trim();
+    if name.is_empty() && username.is_empty() && status.is_empty() {
+        return;
+    }
+    ui.hover_card(trigger).children(|ui| {
+        ui.column().gap(3).max_w(240.0).children(|ui| {
+            let title = if name.is_empty() { username } else { name };
+            if !title.is_empty() {
+                ui.text(title).font_semibold().truncate();
+            }
+            if !username.is_empty() {
+                ui.text(format!("@{username}")).text_sm().muted().truncate();
+            }
+            if !status.is_empty() {
+                ui.row().gap(5).items_center().children(|ui| {
+                    ui.container(Style::default().w(6).h(6).rounded(999.0).bg(status_color));
+                    ui.text(status).text_sm().muted().truncate();
+                });
+            }
+        });
+    });
+}
+
+fn is_supported_media_path(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase);
+    matches!(
+        ext.as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "wav" | "ogg" | "mp3" | "flac")
+    )
+}
+
+fn apply_preview_zoom(
+    preview: &mut ImagePreview,
+    factor: f32,
+    anchor: (f32, f32),
+    center: (f32, f32),
+) {
+    if !(factor.is_finite() && factor > 0.0) {
+        return;
+    }
+    let next = (preview.zoom * factor).clamp(IMAGE_PREVIEW_MIN_ZOOM, IMAGE_PREVIEW_MAX_ZOOM);
+    let ratio = next / preview.zoom;
+    if (ratio - 1.0).abs() > f32::EPSILON {
+        preview.pan.0 = preview.pan.0 * ratio + (anchor.0 - center.0) * (1.0 - ratio);
+        preview.pan.1 = preview.pan.1 * ratio + (anchor.1 - center.1) * (1.0 - ratio);
+        preview.zoom = next;
+    }
+}
+
+fn reset_preview_zoom(preview: &mut ImagePreview) {
+    preview.zoom = 1.0;
+    preview.pan = (0.0, 0.0);
+}
+
+#[derive(Clone, Copy, Default)]
+struct PreviewDragState {
+    dragging: bool,
+    last_pointer: Option<(f32, f32)>,
 }
 
 fn sanitize_image_stem(title: &str) -> String {
@@ -1721,7 +2020,7 @@ fn day_divider(ui: &mut Ui<'_>, label: &str) {
         .items_center()
         .children(|ui| {
             ui.container(Style::default().w_fill().min_w(16).h(1).bg(t.border));
-            ui.text(label).text_size(10.5).muted();
+            ui.text(label).text_size(10.5).muted().tabular_nums(true);
             ui.container(Style::default().w_fill().min_w(16).h(1).bg(t.border));
         });
 }

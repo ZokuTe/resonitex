@@ -927,3 +927,10 @@ file-dialog-images = 画像
 file-dialog-audio = 音声
 file-dialog-select-resonite = Resonite フォルダーを選択
 notifications-open-action = 開く
+
+# Chat native CPUI 0.5 image preview and attachment drops
+image-zoom-in = 拡大
+image-zoom-out = 縮小
+image-preview-stage = 画像プレビュー
+image-preview-keys = + / − でズーム · 0 でリセット · Esc で閉じる
+chats-drop-hint = ここにファイルをドロップして添付
