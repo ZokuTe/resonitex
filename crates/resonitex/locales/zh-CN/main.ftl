@@ -944,3 +944,5 @@ discover-copy-unavailable = 该项目没有可复制的记录 URI。
 discover-open-unavailable = 该项目没有可打开的页面。
 inventory-delete-confirm-reason = 输入确认短语后才能删除。
 game-migration-running-reason = 请等待当前复制完成。
+
+split-list-resize = 调整列表宽度

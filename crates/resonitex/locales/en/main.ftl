@@ -982,3 +982,5 @@ discover-copy-unavailable = This item has no record URI to copy.
 discover-open-unavailable = This item has no page to open.
 inventory-delete-confirm-reason = Type the confirmation phrase to delete.
 game-migration-running-reason = Wait for the running copy to finish.
+
+split-list-resize = Resize conversation list

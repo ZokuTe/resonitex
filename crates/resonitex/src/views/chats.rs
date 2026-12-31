@@ -609,9 +609,9 @@ impl Root {
         let (window_w, _) = ui.window_size();
         let sidebar = if self.sidebar_expanded { 220.0 } else { 52.0 };
         // Shell margins, sidebar, gap, borders and the resizable conversation list
-        // with its 5px divider.
+        // with its 6px divider strip.
         let estimated =
-            (window_w - 14.0 - sidebar - 6.0 - 2.0 - self.split_list_width - 5.0).max(120.0);
+            (window_w - 14.0 - sidebar - 6.0 - 2.0 - self.split_list_width - 6.0).max(120.0);
         ui.available_width().min(estimated)
     }
 

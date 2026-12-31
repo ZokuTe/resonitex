@@ -10940,6 +10940,36 @@ mod cpui_harness_tests {
     }
 
     #[test]
+    fn split_list_divider_drags_and_resizes_with_the_keyboard() {
+        let (mut harness, _runtime) =
+            demo_harness(Setup::new().size(1160.0, 680.0), Page::Chats, None);
+        harness.frame();
+        let label = harness.app.l10n.text("split-list-resize");
+        let divider = harness.get(Role::Splitter, &label);
+        assert!(divider.rect().h > 100.0, "divider spans the pane height");
+        let start = divider.center();
+        let initial = harness.app.split_list_width;
+        harness.move_to(start);
+        harness.press_at(start);
+        harness.move_to((start.0 + 40.0, start.1));
+        harness.release_at((start.0 + 40.0, start.1));
+        harness.frame();
+        let after_drag = harness.app.split_list_width;
+        assert!(
+            after_drag >= initial + 30.0 && after_drag <= 460.0,
+            "drag should widen the list (initial {initial}, after {after_drag})"
+        );
+        let divider = harness.get(Role::Splitter, &label);
+        harness.click_at(divider.center());
+        harness.key(cpui::Key::Left);
+        let after_key = harness.app.split_list_width;
+        assert!(
+            after_key < after_drag,
+            "keyboard left should narrow the list (before {after_drag}, after {after_key})"
+        );
+    }
+
+    #[test]
     fn command_palette_renders_and_escape_closes_it() {
         let (mut harness, _runtime) =
             demo_harness(Setup::new().size(1160.0, 680.0), Page::Chats, None);

@@ -769,29 +769,109 @@ impl Root {
                     }
 
                     let split_list = matches!(page, Page::Chats | Page::Contacts);
-                    let content_row = ui.row().w_fill().h_fill().min_h(0).gap(6);
+                    let content_row = ui
+                        .row()
+                        .w_fill()
+                        .h_fill()
+                        .min_h(0)
+                        .when(!split_list, |r| r.gap(6));
                     content_row.children(|ui| {
                         if split_list {
-                            let mut width = self.split_list_width;
-                            ui.resizable(&mut width)
-                                .min(220)
-                                .max(460)
-                                .first(|ui| {
-                                    ui.container(pane_style(&t).w_fill()).children(|ui| {
-                                        self.render_list(ui);
-                                    });
-                                })
-                                .second(|ui| {
-                                    self.render_page_reveal(ui, page);
-                                });
-                            if width != self.split_list_width {
-                                self.split_list_width = width;
-                                self.prefs.split_list_width = Some(width);
-                                // Persist once the divider drag ends.
-                                if !ui.input().down {
-                                    self.prefs.save();
+                            let width = self.split_list_width;
+                            ui.container(pane_style(&t).w(width)).children(|ui| {
+                                self.render_list(ui);
+                            });
+                            // A borderless divider that only shows on hover/press/focus,
+                            // matching the sidebar toggle strip used when the app draws
+                            // its own title bar (4px wide, 2px radius, accent tint).
+                            let resize_label = self.l10n.text("split-list-resize");
+                            let mut divider_response = None;
+                            ui.column().w(6).h_fill().children(|ui| {
+                                divider_response = Some(
+                                    ui.canvas(6.0, cpui::Sizing::Percent(1.0))
+                                        .focusable()
+                                        .keys(&[
+                                            cpui::Key::Left,
+                                            cpui::Key::Right,
+                                            cpui::Key::Home,
+                                            cpui::Key::End,
+                                        ])
+                                        .rounded(3)
+                                        .aria_role(cpui::accesskit::Role::Splitter)
+                                        .aria_label(resize_label.as_str())
+                                        .aria_value(format_args!("{}", width.round()))
+                                        .aria_range(width as f64, 220.0, 460.0)
+                                        .paint(|p| {
+                                            let response = p.response();
+                                            let alpha = if response.pressed() {
+                                                0.75
+                                            } else if response.hovered() || response.focused() {
+                                                0.5
+                                            } else {
+                                                0.0
+                                            };
+                                            if alpha > 0.0 {
+                                                let (w, h) = p.size();
+                                                p.rounded(
+                                                    cpui::Rect::new((w - 4.0) * 0.5, 0.0, 4.0, h),
+                                                    2.0,
+                                                    p.theme().accent.alpha(alpha),
+                                                );
+                                            }
+                                        }),
+                                );
+                            });
+                            let divider = divider_response.expect("divider canvas");
+                            if divider.hovered() || divider.pressed() {
+                                ui.set_cursor(CursorIcon::ResizeHorizontal);
+                            }
+                            ui.grab(&divider);
+                            let mut new_width = width;
+                            if divider.focused() {
+                                let step = 12.0;
+                                if ui.key_pressed_on(&divider, cpui::Key::Left) {
+                                    new_width -= step;
+                                }
+                                if ui.key_pressed_on(&divider, cpui::Key::Right) {
+                                    new_width += step;
+                                }
+                                if ui.key_pressed_on(&divider, cpui::Key::Home) {
+                                    new_width = 220.0;
+                                }
+                                if ui.key_pressed_on(&divider, cpui::Key::End) {
+                                    new_width = 460.0;
                                 }
                             }
+                            if divider.pressed()
+                                && let Some((x, _)) = ui.pointer()
+                            {
+                                let list_left = divider.rect().x - width;
+                                new_width = x - list_left - 3.0;
+                            }
+                            new_width = new_width.clamp(220.0, 460.0).round();
+                            let was_dragging = ui.local("split-list-dragging", || false);
+                            let dragging = divider.pressed();
+                            if was_dragging != dragging {
+                                ui.local_mut(
+                                    "split-list-dragging",
+                                    || false,
+                                    |state| {
+                                        *state = dragging;
+                                    },
+                                );
+                            }
+                            let mut persist = was_dragging && !dragging;
+                            if new_width != self.split_list_width {
+                                self.split_list_width = new_width;
+                                self.prefs.split_list_width = Some(new_width);
+                                if !dragging {
+                                    persist = true;
+                                }
+                            }
+                            if persist {
+                                self.prefs.save();
+                            }
+                            self.render_page_reveal(ui, page);
                         } else {
                             self.render_page_reveal(ui, page);
                         }

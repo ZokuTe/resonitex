@@ -29,7 +29,9 @@ Everything below is user-facing behaviour. Implementation notes live in
   cached message body across conversations; a conversation matched by message
   content shows the matching snippet as its preview.
 - The divider between the conversation/contact list and the main pane can be
-  dragged (220–460 px) and remembers its width.
+  dragged (220–460 px) and remembers its width. It stays invisible until hovered,
+  pressed or keyboard-focused, then shows an accent strip matching the sidebar
+  toggle handle; keyboard focus also allows Left/Right and Home/End resizing.
 - Ctrl+F (Command+F on macOS) searches the open conversation. Matching bubbles
   get an accent outline, the counter and previous/next buttons cycle matches,
   Enter jumps to the next match and Shift+Enter to the previous one, and Escape

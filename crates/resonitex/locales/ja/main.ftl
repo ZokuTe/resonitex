@@ -944,3 +944,5 @@ discover-copy-unavailable = このアイテムにはコピーできるレコー�
 discover-open-unavailable = このアイテムには開けるページがありません。
 inventory-delete-confirm-reason = 削除するには確認フレーズを入力してください。
 game-migration-running-reason = 実行中のコピーが完了するまでお待ちください。
+
+split-list-resize = リストの幅を調整
