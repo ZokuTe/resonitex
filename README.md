@@ -10,6 +10,19 @@ inventory, and Resonite mod management in one window.
 
 *Screenshot from `--demo`; conversations and contact data are fictional. The discovery page includes a few public sample items.*
 
+## Features
+
+- **Chats** — Real-time conversations, image, file and voice attachments, session invites, delivery states.
+- **Contacts** — Friends and requests, live presence, private notes, tags and pinning.
+- **Inventory** — Browse, upload, download and manage your Resonite inventory and shared folders.
+- **Worlds** — Discovery, live sessions, and draggable 360° panoramas.
+- **Discover** — Public item search across UniPocket and ResDex.
+- **Mods** — Install, update and verify Resonite mods from the official manifest.
+- **Activity** — Presence and contact log, plus the community events calendar.
+- **Status** — Live platform stats, service uptime and Steam updates.
+- **Desktop-native** — Notifications, tray, system keyring, CPU-rendered UI.
+- **Personal** — Curated colour themes, three languages, local-first storage, no telemetry.
+
 ## Run
 
 Requirements: Rust 1.92+, a Wayland compositor or X11 desktop, fontconfig, ALSA
