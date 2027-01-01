@@ -4,7 +4,7 @@ Notable changes for each release. Entries are written in English.
 
 ## Unreleased
 
-- Chats: the reply quote bar now uses the blue template colour (`hero.cyan`) instead of red.
+- Chats: the reply quote bar now uses the blue template colour (`mid.cyan`) instead of red.
 
 ## v1.0.0-beta.3 - 2026-12-31
 
