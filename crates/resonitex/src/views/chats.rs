@@ -13,7 +13,8 @@ use crate::theme;
 use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
 use crate::ui::widgets::{icon_button, pane_style};
 
-/// Square action area reserved beside every message for its hover action.
+/// Corner radius shared by text bubbles and every rich message card.
+const MESSAGE_CARD_RADIUS: f32 = 12.0;
 /// How many small icon buttons fit side by side in the hover action rail.
 const MESSAGE_ACTION_SLOTS: f32 = 2.0;
 /// Gap between the message bubble column and its action rail.
@@ -697,7 +698,7 @@ impl Root {
                                             Style::column()
                                                 .p(9)
                                                 .px(12)
-                                                .rounded(14.0)
+                                                .rounded(MESSAGE_CARD_RADIUS)
                                                 .bg(bg)
                                                 .border(1, card_border),
                                         )
@@ -1289,16 +1290,22 @@ impl Root {
         max_w: f32,
     ) {
         let MessagePayload::Invite(Some(invite)) = payload else {
-            ui.container(Style::column().p(10).rounded(12.0).bg(bg).border(1, border))
-                .children(|ui| {
-                    rtf_label(
-                        ui,
-                        body,
-                        RtfOptions::new(13.2, 19.5, theme::TEXT)
-                            .message()
-                            .selectable(true),
-                    );
-                });
+            ui.container(
+                Style::column()
+                    .p(10)
+                    .rounded(MESSAGE_CARD_RADIUS)
+                    .bg(bg)
+                    .border(1, border),
+            )
+            .children(|ui| {
+                rtf_label(
+                    ui,
+                    body,
+                    RtfOptions::new(13.2, 19.5, theme::TEXT)
+                        .message()
+                        .selectable(true),
+                );
+            });
             return;
         };
         let name = match invite.name.as_deref() {
@@ -1313,7 +1320,7 @@ impl Root {
                 .max_w(max_w.min(326.0))
                 .p(12)
                 .gap(8)
-                .rounded(12.0)
+                .rounded(MESSAGE_CARD_RADIUS)
                 .bg(bg)
                 .border(1, border),
         )
@@ -1394,7 +1401,7 @@ impl Root {
                 .gap(10)
                 .p(8)
                 .items_center()
-                .rounded(12.0)
+                .rounded(MESSAGE_CARD_RADIUS)
                 .bg(bg)
                 .border(1, border),
         )
@@ -1509,7 +1516,7 @@ impl Root {
         ui.container(
             Style::column()
                 .w(display_w)
-                .rounded(12.0)
+                .rounded(MESSAGE_CARD_RADIUS)
                 .bg(bg)
                 .border(1, border)
                 .max_h(1024.0)
@@ -2003,7 +2010,7 @@ fn meta_bubble(
             .gap(8)
             .p(10)
             .items_center()
-            .rounded(12.0)
+            .rounded(MESSAGE_CARD_RADIUS)
             .bg(bg)
             .border(1, border),
     )
