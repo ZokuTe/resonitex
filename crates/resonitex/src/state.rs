@@ -2464,6 +2464,9 @@ impl Root {
                 self.update.checked = true;
                 match result {
                     Ok(available) => {
+                        if let Some(update) = available.as_ref() {
+                            self.notify_update_available(update);
+                        }
                         self.update.available = available;
                         self.update.error = None;
                     }
@@ -8879,6 +8882,29 @@ impl Root {
         });
     }
 
+    /// Announce a newly found release as a desktop notification. The startup
+    /// check usually finishes while the window is focused, so update notices
+    /// intentionally ignore the "only when unfocused" policy; the master
+    /// desktop-notifications switch still applies.
+    fn notify_update_available(&self, update: &crate::update::UpdateInfo) {
+        if self.demo || !self.prefs.notifications.enabled {
+            return;
+        }
+        let summary = self.l10n.text("notifications-update-title");
+        let body = self.l10n.text_with(
+            "notifications-update-body",
+            &[("version", update.version.as_str())],
+        );
+        #[cfg(test)]
+        {
+            self.background.record_notification(summary, body, None);
+        }
+        #[cfg(not(test))]
+        {
+            self.notifier.send_normal(summary, body);
+        }
+    }
+
     pub(crate) fn set_auto_check_updates(&mut self, enabled: bool) {
         self.prefs.check_updates_on_startup = Some(enabled);
         self.prefs.save();
@@ -13555,6 +13581,40 @@ mod feature_state_tests {
         assert!(body.contains("<color=neutrals.midlight>"));
         assert!(!body.contains('#'));
         assert_eq!(crate::ui::rtf::plain_text(&body), "▎ a <b> snippet\nhello");
+    }
+
+    #[test]
+    fn update_found_notifies_even_when_window_is_focused() {
+        let (mut root, _runtime) = demo_root();
+        root.demo = false;
+        root.window_active = true;
+        root.prefs.notifications.enabled = true;
+        root.prefs.notifications.only_when_unfocused = true;
+        root.handle_ui_event(UiEvent::UpdateCheck(Ok(Some(crate::update::UpdateInfo {
+            version: "v9.9.9".into(),
+            url: "https://example.invalid/release".into(),
+        }))));
+        assert_eq!(
+            root.update
+                .available
+                .as_ref()
+                .map(|update| update.version.as_str()),
+            Some("v9.9.9")
+        );
+        {
+            let notifications = root.background.notifications.lock().unwrap();
+            assert_eq!(notifications.len(), 1);
+            assert!(notifications[0].body.contains("v9.9.9"));
+        }
+
+        root.prefs.notifications.enabled = false;
+        root.handle_ui_event(UiEvent::UpdateCheck(Ok(Some(crate::update::UpdateInfo {
+            version: "v9.9.9".into(),
+            url: "https://example.invalid/release".into(),
+        }))));
+        root.prefs.notifications.enabled = true;
+        root.handle_ui_event(UiEvent::UpdateCheck(Ok(None)));
+        assert_eq!(root.background.notifications.lock().unwrap().len(), 1);
     }
 
     #[test]

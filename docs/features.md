@@ -398,7 +398,9 @@ main navigation sidebar can be collapsed or expanded, stays out of the way at
 - **Data** keeps the database path, cached-message count and clear-history
   action.
 - **About** shows the version and credits, checks the public GitHub Releases
-  feed, and links to a newer release. Startup checks can be disabled.
+  feed, and links to a newer release. Startup checks can be disabled. Whenever a
+  check finds a newer release, a desktop notification is shown immediately,
+  including the startup check while the window is focused.
 
 ## Local-first
 

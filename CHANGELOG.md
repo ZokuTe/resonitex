@@ -5,6 +5,7 @@ Notable changes for each release. Entries are written in English.
 ## Unreleased
 
 - Chats: the reply quote bar now uses the blue template colour (`mid.cyan`) instead of red.
+- Updates: finding a newer GitHub release now immediately shows a desktop notification, including from the startup check while the window is focused.
 
 ## v1.0.0-beta.3 - 2026-12-31
 
