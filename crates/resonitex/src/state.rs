@@ -952,7 +952,7 @@ pub(crate) struct ReplyTarget {
 /// snippet. Named template colours render the same in Resonite and here.
 pub(crate) fn reply_quote_body(snippet: &str, text: &str) -> String {
     let snippet = snippet.replace('<', "<noparse><</noparse>");
-    format!("<color=hero.red>▎</color> <i><color=neutrals.midlight>{snippet}</color></i>\n{text}")
+    format!("<color=hero.cyan>▎</color> <i><color=neutrals.midlight>{snippet}</color></i>\n{text}")
 }
 
 #[derive(Debug, Clone)]
@@ -13551,7 +13551,7 @@ mod feature_state_tests {
     #[test]
     fn reply_quote_body_uses_rich_text_without_sender_name() {
         let body = crate::state::reply_quote_body("a <b> snippet", "hello");
-        assert!(body.starts_with("<color=hero.red>"));
+        assert!(body.starts_with("<color=hero.cyan>"));
         assert!(body.contains("<color=neutrals.midlight>"));
         assert!(!body.contains('#'));
         assert_eq!(crate::ui::rtf::plain_text(&body), "▎ a <b> snippet\nhello");

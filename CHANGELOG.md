@@ -2,6 +2,10 @@
 
 Notable changes for each release. Entries are written in English.
 
+## Unreleased
+
+- Chats: the reply quote bar now uses the blue template colour (`hero.cyan`) instead of red.
+
 ## v1.0.0-beta.3 - 2026-12-31
 
 - The custom loading logo now paints through CPUI's animated custom area (`App::paint`) so only the logo rectangle repaints each frame instead of the whole window, and it keeps animating while the window is visible but unfocused (motion still stops when the window is minimized, hidden or backgrounded, or when motion is disabled).
