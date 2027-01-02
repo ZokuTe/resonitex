@@ -1,51 +1,107 @@
 ---
 version: alpha
-name: Resonitex
-description: A quiet, CPU-rendered desktop companion for Resonite — a dark-first, Flexoki-based, one-accent, hairline-ruled design system built on CPUI 0.5 with a rail + list + content + details pane architecture.
+name: Quiet Desktop Design System
+description: A portable, dark-first desktop design language derived from Resonitex — Flexoki-style tonal neutrals, hairline-bordered panes on a frame, one readability-adjusted accent, calm typography and motion, complete component recipes, page archetypes and CPUI 0.5 implementation guidance for building your own app.
 ---
 
-# Resonitex Design System
+# Quiet Desktop Design System
 
-This document is the complete, normative design specification for **Resonitex** (version 1.0.0-beta.3), a native Rust desktop companion for [Resonite](https://resonite.com) rendered entirely on the CPU by the **CPUI 0.5** immediate-mode UI framework. It is written so that an agent that has never seen Resonitex or CPUI can reconstruct every screen, component, color, type size, spacing rule, motion curve and piece of copy from this file alone.
+*A portable design language and CPUI 0.5 implementation contract, extracted from and proven by the Resonitex desktop app.*
 
-- **Reference screenshot** (demo mode, default Flexoki dark palette, purple accent): `@chat.png` (`docs/chat.png`).
-- **Source of truth**: `crates/resonitex/src/theme.rs` (palettes, accents, CPUI theme construction), `crates/resonitex/src/views/*` (pages), `crates/resonitex/src/ui/*` (widgets, rich text, logo animation), `crates/resonitex/src/prefs.rs` (appearance defaults), `crates/resonitex/locales/en/main.ftl` (copy).
-- **Platform contract**: CPUI 0.5 (`cpui`, `cpui-desktop`, `cpui-render`, `cpui-icons`, `cpui-notify`). The design tokens below are the normative values; the prose explains how to apply them. Where CPUI's own default widgets are used unchanged, this document describes their rendered appearance explicitly so no CPUI source is needed.
-- **Scope**: every page (Login, Messages/Chats, Contacts, Worlds, Discover, Inventory, Mods, Activity, Server status, Settings, Command palette), every dialog/overlay, desktop integration (tray, notifications), the full token system (27 built-in palettes, 6 accent hues, light/dark), rich-text rendering policy, the icon map, copy rules and accessibility behavior.
+This document has **two layers**, and both are part of the deliverable:
 
-**How to use this file**: read `## Overview` and `## Do's and Don'ts` first, then the token sections (`Colors`, `Typography`, `Layout`, `Elevation & Depth`, `Shapes`, `Motion & Micro-interaction`). The `Components` section gives the atoms, `## Page Specifications` gives every screen, and the appendices give the full theme catalogue, copy inventory, icon map and a replication checklist. All pixel values are **logical pixels** at a text scale of 1 (CPUI scales text and control heights with the system text size; spacing and radii do not scale).
+1. **The design language (portable, normative unless marked as a default).** Brand personality, colour and typography systems, layout and page archetypes, elevation, shapes, motion, voice, components, accessibility, and the rules for extending all of it. Anything in the top-level standard sections (Overview through Do's and Don'ts), the *Using This System in a New Project* guide, and *Page Archetypes & Recipes* applies to **any new application** adopting this look and feel.
+2. **The reference implementation (Resonitex).** A complete Rust + CPUI 0.5 desktop application that embodies the language: chats, contacts, worlds, discovery, inventory, mods, activity, status, settings. Chapters clearly marked **Reference Implementation** / **Reference Pattern** / **Appendix — Reference** contain its exact measurements, live copy, icon map and page specs. Use them as a worked example and a source of precise defaults — not as a page list your app has to copy.
+
+### How to use this file
+
+| If you are… | Read first | Then |
+|---|---|---|
+| **Starting a new app with this design** | *Using This System in a New Project* | *Page Archetypes & Recipes* → *Layout* → *Components* → *Voice & Content Strategy* |
+| Choosing palette, accents, light/dark, fonts | *Colors*, *Typography*, *Theme Catalogue* | *Using This System* §Bootstrap / §Theme |
+| Designing a page or feature | *Page Archetypes & Recipes*, *Layout* | *Components*, *Voice & Content Strategy*, *Do's and Don'ts* |
+| Building in **CPUI 0.5** (Rust) | *CPUI 0.5 Foundation* → *CPUI 0.5 Widget Reference* | *Components* (exact anatomy/state specs) |
+| Building with **HTML/CSS, Web, or another toolkit** | *Using This System* → *Platform Mapping* | token export via `npx @google/design.md export --format css-vars DESIGN.md` |
+| Writing copy or localizing | *Voice & Content Strategy* | *Appendix — Reference Copy Inventory* for live examples |
+| Reviewing / QA-ing a screen | *Do's and Don'ts* + *Design Review Checklist* | *Accessibility & Interaction Contract*, *Appendix C* lint notes |
+| Porting or auditing Resonitex itself | *Reference Implementation — Resonitex Pages* | *CPUI* chapters, *Theme Catalogue*, *Iconography*, *Desktop Integration* |
+
+- **Token references** in prose look like `{colors.dark.surface}`, `{typography.body}`, `{rounded.xl}`, `{spacing.md}`, `{components.button-primary}`; they refer to the YAML token blocks in the standard sections. Where a value is stated in px it is a **logical pixel** at text scale 1 (CPUI scales fonts and control heights with the system text size; spacing and radii do not scale).
+- **Reference screenshot** of the Resonitex implementation (Flexoki dark, purple accent, demo data): `@chat.png` (`docs/chat.png`, captured on an earlier build — see the note in the iconography chapter). Your app should share the *system*, not necessarily the content.
+- **Reference source**: the Resonitex repository (theme, components, copy and pages are listed in *Appendix A — Source Map*). You do not need the repository to use this document; all normative tokens and every component/page recipe needed to build a new app are written out here.
+- **Status of rules**: this document distinguishes **invariants** (accessibility, contrast floors, token discipline, complete states) from **strong defaults** (Flexoki palette, flat panes, one accent, 6px gaps, 10/12px radii) and **adaptable choices** (which pages you need, density, accent hue, font substitution, extra domain components). See the end of `## Overview` and `## Do's and Don'ts`.
 
 ---
 
 ## Overview
 
-Resonitex is "a quiet desktop companion for Resonite": contacts, private notes, text messages, voice clips, desktop notifications, personal inventory, world discovery and Resonite mod management in one window. The visual language follows that sentence literally — **quiet, private, dense-but-calm, utilitarian, and deliberately plain**. It should feel like a well-made tool you leave open all day, not a consumer app competing for attention.
+**Quiet Desktop** is a design language for focused desktop software: the feeling of a well-made tool you keep open all day. It is **calm, legible, dense-without-crowding, keyboard-complete, and deliberately plain**. The interface gives maximum space and attention to the user's content and work; chrome recedes into soft neutral surfaces, hairline borders, one meaningful accent, and honest states. It looks native and durable rather than trendy: no decorative gradients, no glass blur, no illustration noise, no emoji in the working UI, and no loud marketing typography.
+
+The reference implementation, **Resonitex**, is a companion app for the social VR platform Resonite. Its pages (messages, contacts, worlds, discovery, inventory, mods, activity, server status, settings) are one domain expression of the language; the visual system, components and layout recipes are intentionally domain-neutral so you can build a reading app, a note-taking tool, a local music library, a developer utility, an admin console, a mail client, a game launcher, or any other utility that wants the same temperament.
 
 ### Brand & personality
 
-- **Quiet and understated.** A dark-first workspace of soft charcoal surfaces, low-chroma neutrals (Flexoki) and a **single accent hue** used sparingly for selection, badges, focus, links and the primary action. No gradients, no decorative backgrounds, no illustration, no emoji, no drop shadows on content. Depth is expressed by tonal layers and 1px hairline borders.
-- **Personal and local-first.** Copy repeatedly reassures that notes, tags, drafts, history and settings stay on this device (`Notes stay on this device.`, `kept on this device`, `local-first storage, no telemetry`). Surfaces are matte and opaque; only the outermost window backdrop and the background card layer can be made translucent by the user (0–100% sliders), never the text or controls.
-- **Native desktop tool.** Three-to-four-pane desktop layout: a narrow icon rail that can expand, a list pane, a main pane, and an optional right-hand details/profile pane. A slim custom title bar (40px) with a panel-toggle on the left and window controls on the right, and a 26px status bar at the bottom that always reports connection, presence, account, online friends, storage and version. Native system tray, freedesktop notifications, system file dialogs, keyboard-first navigation (F5 refresh, Alt+Left back, Ctrl/⌘+K command palette, Ctrl/⌘+F find in chat), and full keyboard focus rings.
-- **Bilingual/CJK-aware typography.** The UI font is **Sarasa UI SC** (Source Han Sans with an Iosevka-derived Latin) so Latin usernames and CJK display names share one baseline; the mono font is **Sarasa Mono SC**. Three interface languages — English, 简体中文, 日本語 — switch instantly, including dates, relative times, plurals and validation errors.
-- **Content is user content.** Resonite names, messages, world titles, bios and tags can contain rich text. Resonitex deliberately renders it with a fixed visual policy (never letting user content repaint the app): message bodies honor inline emphasis/colour/size-clamps/mark; names and chrome strip tags; bios allow emphasis only (see `## Rich Text Rendering Policy`).
-- **One accent at a time.** Six accent hues (Yellow, Green, Red, Purple, Cyan, Orange) are derived from the active palette and auto-adjusted to at least 4.5:1 contrast against the window/frame/card backgrounds. Default: Flexoki palette + Purple accent, dark appearance following the system theme (default first-run is system → dark on most desktops; the reference screenshot is dark). 27 built-in palettes (Flexoki, Rosé Pine family, Tokyo Night family, Catppuccin family, Nord, Iceberg, Vague, One Dark Pro family, Monokai Pro family) plus user JSON themes in `$XDG_CONFIG_HOME/resonitex/themes/*.json` or `<config>/<name>.theme.json`.
+- **Quiet and understated.** Soft charcoal surfaces over a darker frame (dark mode) or warm paper-and-ink neutrals (light mode), low-chroma greys based on Flexoki, and **one accent hue at a time** used sparingly for selection, focus, links and the primary action. Hierarchy comes from tonal steps and 1px hairlines, not shadows, gradients or colour noise.
+- **Personal and local-first in tone.** Copy is direct and reassuring; local data and privacy are stated plainly when relevant ("kept on this device", "stored locally"). Surfaces are matte and opaque; if translucency is offered (optional window/panel sliders in the reference app), only window chrome and background cards may become translucent — never text, controls or foreground cards.
+- **Native desktop tool.** Applications are windows first: title bar, optional navigation rail, one or more panes, a slim optional status bar, native file dialogs, system tray/notifications where the platform has them, and keyboard-first access to everything important. Multi-pane layouts (rail + list + content + optional inspector) replace web-style pages and hamburger menus.
+- **Bilingual/CJK-aware typography.** The reference uses **Sarasa UI SC** (Source Han Sans + Iosevka-derived Latin) so Latin usernames and CJK names share one baseline; mono is Sarasa Mono SC. The type system is built around compact, legible 11–24px sizes with generous line height, three weights, tabular numerals and strict truncation rules. Other apps may substitute any screen-optimised family that satisfies *Typography*'s selection rules.
+- **Content is user content.** When an app displays user-generated text that can carry formatting (rich text, markup, names with tags), render it under a deliberate policy instead of letting user content repaint the chrome: names and chrome strip formatting; user prose allows emphasis; message bodies allow colour/size within hard clamps (see *Reference Pattern — Rich Text Rendering Policy* for a reusable implementation).
+- **One accent at a time, auto-legible.** The default palette is Flexoki (ink/paper neutrals + eight chromatic families). Six accent hues are available (Yellow, Green, Red, Purple, Cyan, Orange); the chosen hue is adjusted to at least 4.5:1 contrast against the window, frame and card backgrounds. The reference ships 27 palettes (Flexoki, Rosé Pine, Tokyo Night, Catppuccin, Nord, Iceberg, Vague, One Dark Pro, Monokai Pro families) plus custom JSON themes; your app may start with one palette and add more.
 
-### Design principles (apply to any new screen)
+### Visual signature (what makes it recognisable)
 
-1. **Panels are cards on a frame.** The window frame is a dark tinted backdrop (Flexoki dark: `#121211`; light: `#ece9de`). Content sits in rounded 10px cards ("panes") with 1px borders, 6px outer margins and 6px gaps. The title bar and status bar sit directly on the frame backdrop, not inside cards.
-2. **One accent, many neutrals.** Chrome, lists and cards are neutral (background/surface/muted/border/foreground). Accent marks only: active nav icon + 3px indicator bar, selected-row tint, focus rings, links, primary buttons, unread badges (actually warning/yellow badge — see Components), the sidebar resize handle, and key highlights. Destructive actions use danger red, warnings use yellow/orange, success/presence uses green, informational links/selection uses accent.
-3. **Hairlines, not shadows.** Every card, input, pane, popup and menu has a 1px border in the palette's `border` colour (stronger `border_strong` on hover where relevant). CPUI popups/dialogs/toasts use the theme shadow token (black 65% dark / 12% light) only as a soft popup lift, never on cards. No gradients anywhere.
-4. **Quiet hierarchy.** Titles are semibold (600) at 18–24px; body is 13.4px; metadata is 11–12.2px muted; section labels are uppercase 11.5px semibold. Muted text is guaranteed ≥4.5:1 contrast on background/frame/surface by the theme builder. Nothing is larger than 24px except the 24px login title and large stat numbers.
-5. **Density with air.** Rows are 62–64px in the thread list, ~56–64px in cards/details, 32px for CPUI controls, 34px for nav rows (36px collapsed), while outer page padding is 16–30px and cards pad 12–14px. 4/6/8/10/12/14/16 spacing rhythm.
-6. **Everything is reachable.** Icon-only buttons always carry a translated accessible name equal to their tooltip; text inputs have aria labels/field labels; disabled buttons that matter stay focusable with a tooltip and aria description explaining why; dialogs trap focus and close on Escape/scrim; the command palette and splitter are keyboard operable; tables expose native roles; hover-only actions also appear on focus/keyboard (the splitter reveals on focus).
-7. **Motion is functional and brief.** Theme motion = 0.14 s (ease-out) for CPUI feedback; page reveal, 0.18 s sidebar expansion, a short fade-in for loaded thumbnails and a 1.25 s wave around the six-petal logomark while loading. Nothing else loops or animates decoratively. Setting CPUI `theme.motion = 0` disables all of it. The window pauses loading animation when unfocused.
-8. **Every state has a sentence.** Empty, loading, and error states always pair a short title with a one-sentence explanation (and usually a recovery hint), never a bare spinner or blank pane. Errors begin "Could not …" and say what to try next.
+These are the defaults you should see in any app using the system:
+
+1. **Pane-on-frame spatial model.** A flat frame-coloured backdrop (`{colors.dark.frame}` #121211 dark / `{colors.light.frame}` #ece9de light) with **6px outer margins and 6px gaps**; content lives in rounded **10px "panes"** with a 1px border; the title bar (40px) and status bar (26px) sit directly on the frame, not inside cards. Secondary cards inside panes use the raised `surface` level.
+2. **Tonal ladder + hairlines.** Depth is a ladder (frame → background/pane → surface card → muted hover → secondary pressed → selected) separated by 1px borders; shadows appear only on floating layers (menus, popovers, dialogs, toasts, hover cards, tooltips) and remain soft.
+3. **One accent, neutral-first chrome.** Neutral text/icons everywhere; the accent marks only active navigation, focus rings, links, selection, primary buttons and key highlights. Destructive = danger red; warning = orange; success/presence = green.
+4. **Compact, calm typography.** Page titles 21–24px semibold, pane titles 18px semibold, body 13.4px, metadata 11–12.2px muted, micro 10.5px, 11.5px uppercase section labels; regular/medium/semibold only; tabular numerals for times/counts; single-line ellipsis truncation.
+5. **Dense controls with air.** Controls 28/32/36px tall; 34px navigation rows (36px when collapsed to icons); list rows 60–76px; cards padded 12–14px; outer page padding 14–30px; a 2/4/6/8/10/12/14/16/20/24/30/40 spacing rhythm.
+6. **Soft-rectilinear shapes.** Radii 4px (small controls/tags), 6px (buttons/inputs/menus), 8px (inner media tiles/small cards), 10px (panes, dialogs, popovers, toasts), 12px (media cards, message bubbles and rich cards — the maximum); full pill only for badges, tags, avatars and dots.
+7. **State completeness.** Every control has hover/pressed/focus/disabled/selected/loading semantics; every screen has empty, loading and error states with a short title and a human sentence; disabled actions explain why when the user can try them.
+8. **Quiet motion.** 140ms ease-out for interaction feedback and popup fades; 233ms for reveals (dialogs, slides, page fade); 180ms sidebar width; nothing loops except loading indicators; reduced motion snaps everything; unfocused/minimized windows pause animations.
+9. **Keyboard-complete, accessible by construction.** Visible 3px accent focus rings, labelled icon-only buttons, tooltip = accessible name, modal focus traps, Splitter/Table/Dialog roles, live-region toasts, contrast floors enforced in the theme builder.
+10. **A dense, useful status bar.** A 26px strip at the bottom carries connection/identity/status/storage/version — always one glance away, never in a floating badge or modal.
+
+### Design principles
+
+Each principle states the **default**, its **rationale**, and **how to adapt** it. They are guidelines that define the look; invariants are called out explicitly.
+
+1. **Content first, chrome quiet.** *Default:* neutral surfaces, muted metadata, one accent, no visual decoration competing with content. *Why:* long-session tools should not fatigue the eyes or hijack attention. *Adapt:* consumer or marketing surfaces may add imagery or a larger hero title, but keep the neutral core and one-accent rule inside the workspace; reserve colour for meaning, not decoration.
+2. **Panes on a frame.** *Default:* page content lives in 10px-radius panes with 1px borders on a 6px-margin frame; multi-pane pages are side-by-side panes with 6px gaps; no enclosing card around the title bar/page area. *Why:* the calm frame gives the eye clear edges and makes resizable/layered panes feel physical. *Adapt:* apps with a single content area may use one full pane; apps with only a sidebar and content can use the navigation-rail archetype or a 188px sidebar pane; keep the frame/pane border language.
+3. **Tonal layering, hairline edges, restrained depth.** *Default:* no gradients and no shadows on content; hierarchy from background → surface → muted → secondary; 1px `border` (stronger on hover); floating layers may use the theme shadow token. *Why:* keeps dense surfaces legible and lets the palette change (including light themes) without redesigning elevation. *Adapt:* a specific product may use slight shadows for its own branded cards, but keep the tonal ladder and hairline borders as the primary depth cues.
+4. **One accent, neutral-first.** *Default:* chrome is neutral; one accent hue owned by the palette marks the active nav icon + 3px indicator, focus ring, primary button, selected tint, links and active match; warning/success/danger carry their own semantic meaning. *Why:* a single accent makes "where can I act / what is selected" instant and lets the accent be re-themed per user. *Adapt:* data visualisations and user-chosen labels may need a broader categorical palette; derive those from the active palette's hues so the theme still harmonises. Never introduce a second *brand* accent competing with the first.
+5. **Readable by construction.** *Default:* body/label text uses `foreground` and `muted_foreground`, with `muted_foreground`, `danger` and the accent blended toward white/black until ≥4.5:1 against background, frame and surface; accent-filled controls choose black or white text by contrast. *Why:* themes are user-switchable and must stay legible without hand-checking every screen. *Adapt:* if you add semantic colours (info, purple, pink), apply the same contrast floor; check with the DESIGN.md linter or a WCAG tool.
+6. **Compact hierarchy, three weights.** *Default:* 24px max title in-app, semibold 600 for titles, medium 500 for names/emphasis, regular 400 for body; 11.5px uppercase section labels; tabular numerals; truncation with ellipsis. *Why:* dense tools need a small, predictable type ladder; CJK names and Latin usernames must align. *Adapt:* marketing/onboarding pages in the same product may use a hero size above 24px, but the working UI keeps this ladder; choose a font that satisfies the selection rules (screen-optimised, CJK+Latin compatible, weights 400/500/600/700).
+7. **Density with air.** *Default:* 32px controls, 34–36px nav rows, 62–76px list rows, 12–14px card padding, 6px pane gaps, page padding 16–30px; optional compact density (rows ~12.5% shorter, spacing ×0.75) for data-heavy utilities. *Why:* lets a user see meaningful amounts of content without crowding targets; desktop users expect information density but not cramped text. *Adapt:* touch-first or low-density apps can grow controls to 40px and rows to 48–56px while preserving the spacing scale and hairlines.
+8. **Native controls, visible state, complete feedback.** *Default:* use platform/native widget primitives styled by tokens (CPUI in Rust); every control has normal/hover/pressed/focus/disabled/selected/loading; feedback is immediate (hover 140ms, toast 4s, button loading spinner); actions that fail say so and how to retry. *Why:* predictability and accessibility come free from consistent primitives; silent failures destroy trust. *Adapt:* custom domains (timeline, waveform, canvas, table) are fine, but recreate the state contract and keyboard/ARIA roles.
+9. **Quiet motion, never decoration.** *Default:* 140ms feedback/popup fades, 233ms reveals, 180ms sidebar width, loading logo 1.25s wave only while loading; ease-out; no scroll-jacking, parallax or looping decoration; `motion = 0` disables everything and pauses when unfocused. *Why:* motion should explain change, not perform. *Adapt:* expressive marketing/onboarding illustrations can animate; the working UI stays restrained.
+10. **Complete states and plain-language copy.** *Default:* every page has loading (spinner/logo + title + sentence), empty (`ui.empty` title + one-sentence body, often a hint), error ("Could not …" + what to try), disabled-with-reason and success confirmation; copy is sentence case, verb-led on buttons, calm, specific, no exclamation marks or emoji; dates/times use 24h clock and localized patterns; numbers use locale separators and binary units. *Why:* complete states and clear words reduce support load and anxiety and keep the UI feeling finished. *Adapt:* your domain's tone can be warmer or terser, but keep the sentence-level patterns in *Voice & Content Strategy*.
+
+### Fixed, strong-default and free: the flexibility model
+
+| Layer | Examples | Guidance |
+|---|---|---|
+| **Invariants (do not break)** | Text contrast ≥4.5:1 on its surface; visible focus ring on keyboard focus; every icon-only control has an accessible label + tooltip; no colour-only status; every data surface has loading/empty/error; dialogs trap/restore focus; no raw hard-coded colours bypassing theme tokens; respect reduced motion (`motion=0`); destructive actions confirm; line-art icons from one consistent set; sentence case (localized in your own languages) | These make the system accessible, themeable and coherent; changing them makes it a different system, not this one. |
+| **Strong defaults (keep unless you have a reason)** | Flexoki palette + Purple default accent; dark-first with light theme; rail + list + detail pane layouts; 6px frame/pane gaps; 10px pane radius / 12px card radius; 1px hairlines; 140/233/180ms motion; 32px controls; Sarasa UI SC / Sarasa Mono SC; the 26px status bar; single primary button per screen | They are what makes the app instantly recognisable; deviate deliberately and document it. |
+| **Adaptable (make it yours)** | Which pages exist and how many; window default/min sizes; accent hue choice; palette (Flexoki, Rosé Pine, Tokyo Night, Catppuccin, Nord, custom); font family within the selection rules; extra domain components (waveform, timeline, code editor, calendar, map…); optional persistence of layout/theme; icon set (as long as grid/stroke/monochrome rules hold); whether to include status bar/tray/notifications; density mode; optional illustrations in empty states (keep them quiet) | The system is designed to bend here. Use the extension guide and component template so additions look native. |
+
+### What kind of apps fit this system?
+
+A natural fit: developer tools and utilities; local-first note/knowledge/mail/chat apps; media and file managers; game launchers and mod managers; monitoring/status dashboards; admin consoles; bookmark/reading/RSS clients; launchers; settings-heavy desktop companions. It can be adapted (with deliberate changes) to consumer/social apps (warmer accent, illustration, optional softer radius), content/reading apps (larger reading column/line-height while keeping chrome tokens), creative tools (canvas/darkroom surfaces and richer data colours), or cross-platform web apps (map tokens to CSS variables; see Platform Mapping). It is *less* suited to playful, brightly illustrated, gamified or heavy-marketing apps without adjusting the personality levers in *Using This System* §Tuning the personality.
+
+### Document conventions
+
+- Token references use curly-brace paths into the YAML blocks (`{colors.dark.accent}`, `{typography.body-sm}`, `{rounded.md}`, `{spacing.xs}`, `{motion.state-change}`, `{components.button-primary}`).
+- Hex values in prose assume the default **Flexoki** palette and the active accent; other palettes override them. Section-level px values are logical px at text scale 1.
+- **Reference** chapters (Resonitex) quote real code paths, measurements and live strings. Universal chapters describe defaults and recipes; when they conflict with a reference measurement, treat the universal rule as the contract and the measurement as one valid implementation.
 
 ---
 
+
 ## Colors
 
-Resonitex colours come from a **semantic palette system**. The default edition is **Flexoki** (by Steph Ango, MIT) — a warm, low-chroma ink-and-paper palette: paper `#fffcf0`, ink `#100f0f`, and eight chromatic families. Each palette defines 14 semantic roles for dark and 14 for light: `background`, `surface`, `muted`, `border`, `border_strong`, `foreground`, `muted_foreground`, and seven hues `red`, `orange`, `yellow`, `green`, `cyan`, `blue`, `purple`. The theme builder derives everything else:
+This design system uses a **semantic palette system**: every colour in the UI is a *role*, not a raw value. A palette defines 14 roles for a dark appearance and 14 for a light appearance: `background`, `surface`, `muted`, `border`, `border_strong`, `foreground`, `muted_foreground`, and seven chromatic families (for the default **Flexoki** palette: `red`, `orange`, `yellow`, `green`, `cyan`, `blue`, `purple`). The default palette is **Flexoki** (by Steph Ango, MIT) — a warm, low-chroma ink-and-paper set: paper `#fffcf0`, ink `#100f0f`, and eight chromatic families. The theme builder derives every other colour from those roles, guaranteeing legibility when palettes change. New projects may keep Flexoki or supply their own palette using the recipe in *Deriving a palette for your own brand* below.
 
 - **Frame**: dark = `mix(background, black, 0.35)`; light = `mix(background, foreground, 0.08)`.
 - **Accent**: the chosen accent hue (one of six) pushed toward white/black in 1/32 steps until it reaches ≥4.5:1 contrast against all of `[background, frame, surface]`. In dark themes it lightens, in light themes it darkens. The default accent is **Purple**.
@@ -55,6 +111,65 @@ Resonitex colours come from a **semantic palette system**. The default edition i
 - **Success** = palette green, **Warning** = palette orange, with foreground black/white by luminance. **Focus ring** = accent (full alpha). **Selection** = accent at 24% alpha (dark) / 22% (light). **Shadow** = black at 65% (dark) / 12% (light). **Scrim** = black at 68% (dark) / 32% (light) behind modal dialogs/palettes.
 - **Tooltip**: dark = `mix(surface, foreground, 0.12)` with `foreground` text; light = `foreground` with `background` text.
 - **Functional colours** (not from CPUI fields): presence (offline = faint foreground; online = green; away = yellow; busy = red; looking to socialize = blue); folders (own = yellow-tinted; other/shared links = blue-tinted; public shared corner mark = cyan); rich text named colours (see RTF policy).
+
+### How colour is used (role map)
+
+Use a role for its job; never pick a hex by eye from a neighbouring role's place. The table below is the contract between tokens and components.
+
+| Role (CPUI field / token path) | Visual job | Typical places | Notes |
+|---|---|---|---|
+| `frame` (`colors.dark.frame` / `light.frame`) | Outermost window backdrop | behind panes, title bar, status bar | Computed: dark = bg mixed 35% black; light = bg mixed 8% foreground |
+| `background` | Page/pane fill ("background cards") | panes, rail card, scroll areas | The base surface for content |
+| `surface` | Raised card / control fill | inputs, select fields, dialogs, menus, toasts, cards, settings cards, popovers | One step above background |
+| `muted` | Subtle fill / hover / neutral selection / segment track | hovered rows/cards, active nav row, selected segment track, kbd caps, skeleton base | Also used at alpha < 1 for quiet tints |
+| `secondary` | Pressed fill for neutral elements; neutral button fill | pressed rows/buttons, secondary buttons | Often equal to `muted` in Flexoki |
+| `border` | Default 1px hairline | panes, cards, inputs, separators, table frame, dividers | Use `border_strong` on hover for bordered inputs and outline buttons |
+| `border_strong` | Stronger border / outline edge | outline buttons, off switch tracks, input hover, splitter focus glyphs | Still a hairline |
+| `foreground` | Primary text and icons | titles, body, labels, primary icons | Contrast checked by palette text floor |
+| `muted_foreground` | Secondary text, metadata, inactive icons, placeholders | subtitles, captions, timestamps, section labels, helper text | Adjusted at theme build to ≥4.5:1 on background/frame/surface |
+| `accent` (+ `accent_hover`, `accent_active`, `accent_foreground`) | The single interactive brand hue | primary buttons, active nav icon/indicator, focus ring, links, selected conversation tint, active find-match outline | Auto-adjusted to 4.5:1; hover/active derived; text on accent is black or white by contrast |
+| `danger` (+ hover/active/foreground) | Destructive actions and errors | danger buttons, error text, failed delivery, invalid fields, danger alerts/toasts | Readability-adjusted red |
+| `success` / `warning` (+ foregrounds) | Success and warning semantics | presence-online dot, success badges, warning/unread badges, warning alerts, prerequisite strips | Hues come from palette green/orange; foreground black/white by luminance |
+| `ring` | Focus ring | all keyboard focus rings (3px) | Set equal to accent (full alpha) in this system |
+| `shadow` / `scrim` | Floating lift / modal dim | popups, menus, dialogs, toasts / modal backdrops | Shadow black 65% dark / 12% light; scrim black 68% / 32% |
+| `tooltip` / `tooltip_foreground` | Tooltip surface/text | tooltips, slider value bubbles | Dark: surface mixed 12% toward foreground; light: foreground/background flipped |
+| `selection` | Text selection background | selected text in inputs/selectable text | Accent at 24% dark / 22% light |
+
+**Tone tints** are derived, not stored: any tone's background is its solid colour at 14% alpha (Warning 16%) over the surface behind it, and its text is the solid colour mixed toward `foreground` until it reaches ≥4.5:1 against that tint. The opaque-equivalent values in the token block (`colors.tone.*`) are provided for designers and non-CPUI implementations that cannot composite alpha.
+
+**Semantic vs decorative.** Semantics come first: red means danger/failure, orange warning, green success/online, blue informational/presence-sociable, accent means interactive/selected. Do not use a semantic hue purely because it looks nice in a neighbouring component. The system's **chromatic restraint** (one accent) matters more than colour variety; the other palette hues exist for avatars, tags, data visualisation, rich text and domain signals derived from the same palette.
+
+### Deriving a palette for your own brand
+
+The theme builder works with any 14-role palette; you do **not** need Flexoki. Use this recipe (it is exactly what the reference theme code implements, `theme::build_theme`):
+
+1. **Pick two anchors per appearance**: `background` (workspace) and `foreground` (primary text). For a calm dark tool, background is a soft near-black (never pure `#000`, e.g. Flexoki `#1c1b1a`) and foreground an off-white (e.g. `#cecdc3`); for light, a paper/off-white background (e.g. `#fffcf0`) and an ink foreground (e.g. `#100f0f`). Ensure their contrast is high (≥12:1 for body comfort).
+2. **Derive the neutral ladder by mixing the anchors** (use sRGB mixing to stay in the palette's mood): `surface = mix(bg, fg, 0.05)`, `muted = mix(bg, fg, 0.10)`, `border = mix(bg, fg, 0.14)`, `border_strong = mix(bg, fg, 0.25)`, `muted_foreground = mix(fg, bg, 0.35)`. The reference palettes hand-tune these per theme instead of using the formula, but the ratios are a good starting point. In a dark theme `muted` should be lighter than `surface`; in light mode it should be darker.
+3. **Choose 5–7 chromatic hues** (at least `red`, `orange`, `yellow`, `green`, `cyan`, `blue`, `purple` if you want the full accent/presence/avatar system). Pick a mid-saturation "400-ish" tone on dark backgrounds and a darker "600-ish" tone on light backgrounds; avoid neon saturation on large surfaces. Flexoki lists exact values you can reuse or remap.
+4. **Let the theme builder adjust readability.** Do not pre-lighten everything yourself: the builder takes `foreground`, `muted_foreground`, `danger`, accent hue and applies `readable_on` (mix toward white in dark mode / black in light mode in 1/32 steps until contrast ≥4.5:1 against background, frame and surface). If you implement outside CPUI, replicate that loop or use an equivalent WCAG check; thresholds are: body text ≥4.5:1, large text ≥3:1, focus ring ≥3:1 against adjacent colours.
+5. **Compute the derived tokens**: frame, accent hover/active, accent foreground, danger hover/active/foreground, success/warning foregrounds, ring, selection, shadow, scrim, tooltip. Formulas are listed above and in the theme catalogue chapter. Verify a few representative pairs (body text on background, muted text on surface/background, accent on background, text on accent/danger, black/white on primary hover) with a contrast checker.
+6. **Decide light and dark variants**. Light mode is **not** an inverted dark theme: surfaces lighten by small tonal steps (paper background → off-white surface → slightly darker muted), borders get a subtle warm grey, shadows become very soft (12% black), scrim drops to 32%, and tooltip flips to dark-on-light. You may use one palette for both modes (Rosé Pine Moon, Tokyo Night Storm, Catppuccin Mocha, etc. do) if the brand wants a fixed appearance.
+7. **Register the palette** (CPUI): either add a `Palette` const and `BuiltinTheme` in `theme.rs` (if you own the code) or drop a JSON file in the config themes folder (see *Theme Catalogue & Custom Themes* for schema, locations, size limit and error behaviour). If you are not using CPUI, store the 28 role values in your theme file or CSS custom properties.
+
+**Palette design guardrails**: keep backgrounds low-chroma and quiet (a tool should be comfortable for hours); reserve saturation for accents and small semantic marks; avoid pure black (`#000`) for dark backgrounds and pure white for light backgrounds unless the brand explicitly demands it; keep the neutral ladder steps distinguishable at 1px borders (border should not disappear against muted/surface; the reference uses 8–15% mixes); ensure accent and danger differ in hue and luminance enough to read even for colour-blind users (their labels/icons carry the meaning too).
+
+### Extending colours for your domain
+
+The core roles cover chrome, surfaces and semantics. New apps often need a few domain colours. Add them *as derived tokens*, never as ad-hoc hex values inside views:
+
+- **Domain status sets** (e.g., build passed/failed/running/queued, sync state, order status): start from the five tone roles (neutral, accent, success, warning, danger) and, if you need more categories, derive a tinted background with 14% alpha + readable text from one of the palette hues, using the same `Tone::colors` rule as CPUI badges/alerts. Store your domain mapping in one theme/status module so it works in every palette and appearance.
+- **Categorical/data-visualisation palette**: use the seven palette hues (`red`, `orange`, `yellow`, `green`, `cyan`, `blue`, `purple`) directly or mixed slightly toward background for fills; always pair colour with a label, pattern or shape. For charts on surfaces, take `foreground`/`muted_foreground` for axes/grid lines and avoid using accent for more than one "current/selected" series.
+- **Soft tinted containers** (like folder cards, selected cards, inbox categories): mix `background` or `surface` toward a hue by 7–20% for fills, and use a stronger mix (30–45%) for borders; make foreground text either the hue itself (if contrast passes) or a mix of foreground toward the hue (light mode reference uses 35%). The reference folder cards are a template: yellow = "mine", blue = "shared/other", cyan corner mark = public.
+- **Presence/identity colours**: presence uses green/yellow/red/blue/faint; avatar fallbacks hash an id into the palette hues mixed 35% (dark) / 22% (light) toward background, with foreground initials. Keep identity colours low-saturation so they never compete with semantic alerts.
+- **Translucent overlays**: alerts/badges use alpha tints (14–16%) rather than opaque coloured fills; scrims use black alpha (68% dark / 32% light); selection text background uses accent alpha (24%/22%). If your target stack lacks alpha compositing, precompute the opaque equivalent against the common parent surface and document the assumption (the token block gives opaque equivalents for the dark/light default surfaces).
+
+### Form, contrast and switching rules
+
+- Use the tokens from the active theme at render time (`ui.theme()` in CPUI, CSS custom properties on the web). Never hard-code a hex in a view: it will break on theme/accent/appearance switches and usually misses the ≥4.5:1 adjustment.
+- Switch `light` / `dark` groups together with the appearance; never mix tokens from both groups in the same rendered screen.
+- Theme switching is immediate (no reload). If you animate it, cross-fade colours over ~2× motion (0.28s) rather than snapping; the reference does this via CPUI's theme blend.
+- Text on accent/danger/success/warning must come from the corresponding `*-foreground` token; do not assume white works (the default dark Flexoki accent uses black text).
+- Opacity is reserved for: the two optional background layers (window backdrop and background cards), disabled state (0.5), subtle dividers/tints, skeleton pulse, and the reference image-preview scrim multiplier. Don't use opacity to fake a new grey for text — use `muted_foreground`.
 
 ### Default Flexoki palette (reference values)
 
@@ -234,15 +349,41 @@ colors:
 **Rules**: never hard-code a hex colour in a new view; use `ui.theme()` semantic fields, `theme::c(token)` for legacy Flexoki tokens, or `theme::panel_bg(theme)` for background cards. Use `t.background` for the outer backdrop/frame behind panes, `t.surface` for cards/settings cards/inputs, `t.muted` for hover fills and selected-neutral rows, `t.secondary` for pressed fills, `t.border`/`t.border_strong` for 1px hairlines, `t.foreground`/`t.muted_foreground` for text, `t.accent` for the single accent, `t.danger` for destructive/errors, `t.warning` for warning badges, `t.success` for success.
 
 ---
-
 ## Typography
 
-Two font families are loaded via CPUI `FontSpec::Name` and resolved through fontconfig (the system must have them; if missing, fontconfig substitutes a fallback):
+The type system is small, humanist-neutral and screen-first: one UI sans for everything (Latin + CJK in the same family so mixed names share one baseline), one mono companion, three working weights, and a compact ladder running from 10.5px micro to 24px page titles. Calm hierarchy — not scale contrast — does the work.
+
+### Font families and selection rules for new projects
+
+The reference loads two families through CPUI `FontSpec::Name` (fontconfig resolves them; fall back automatically if missing):
 
 - **Sarasa UI SC** — all UI text. A Source Han Sans (CJK) + Iosevka-derived Latin superfamily, chosen so Latin usernames and CJK display names share the same baseline and x-height.
-- **Sarasa Mono SC** — monospaced text (system font spec `mono_font`; monospace is used for identifiers/code-like values where a view requests it).
+- **Sarasa Mono SC** — mono; used for identifiers, hashes, code-like values, SHA-256 strings, command previews (system font spec `mono_font`; sizes typically 9.5–12.2px).
 
-Weight usage is restrained: **Regular (400)** for body/labels, **Medium (500)** for selected names, row titles and emphasized small labels (`.font_medium()`), **Semibold (600)** for page titles, card/stat numbers, section headers and window-level headings. There is no bold 700+ or light 300. Numbers that align in columns (counts, timestamps, storage) use **tabular numerals** (`.tabular_nums(true)`). Long names, previews and messages are truncated with an ellipsis (U+2026); wrap is disabled for single-line rows. Section labels are rendered in **UPPERCASE** via the `section_label` helper (uppercasing the localized string, not CSS).
+When starting a new project you may substitute fonts, but keep these properties: (1) a **screen-optimised sans** with true 400/500/600 weights (and 700 only if you need bold body in rich content); (2) **Latin and CJK harmonised** — either one pan-CJK family like Sarasa, or a matched pair (e.g. Inter + Noto Sans CJK SC / Source Han Sans SC, IBM Plex Sans + IBM Plex Sans SC, Geist + Noto Sans SC); (3) similar x-height/cap-height in the mono pair (JetBrains Mono, Geist Mono, IBM Plex Mono, Iosevka, Sarasa Mono); (4) adequate hinting/contrast at 11–13px on both light and dark backgrounds; (5) open licensing compatible with your project. Avoid display/exotic/rounded faces for working UI, ultra-light weights, or mixing two different grotesques. If you ship to systems without your font installed, bundle it or declare a graceful fallback stack ending in the platform UI font.
+
+### Weight, casing and numerals
+
+Weight usage is restrained: **Regular (400)** for body, labels and controls; **Medium (500)** for selected names, row titles, active nav labels, emphasised small labels; **Semibold (600)** for page titles, card/stat numbers, section headers and window-level headings. Avoid bold 700 in working chrome (CPUI's statistic value and some rich-text bold spans are the only heavier uses; rich text `<b>` should map to semibold/bold of your family). **Numerals** in tables, timestamps, counts, storage and prices use tabular numerals (`.tabular_nums(true)` in CPUI; `font-variant-numeric: tabular-nums` on the web) so columns do not jitter. **Section labels** are UPPERCASE 11.5px semibold muted — implemented by uppercasing the localized string (`section_label`), not by CSS text-transform, so languages without case remain readable. **Truncation**: single-line rows truncate with an ellipsis (U+2026) and never wrap; multi-line cards clamp to 2–3 lines; paths use middle truncation. Body prose wraps normally, with long words allowed to break when narrow.
+
+### Hierarchy recipes
+
+- **Page header (large)**: 21px semibold title + 11–12.2px muted subtitle/describer, gap 1–4px, in the top padding of the page pane (usually px 16–18, pt 12–14). Optional right-side toolbar buttons aligned centre; on narrow widths allow wrap. Use 24px only for an auth/welcome heading or a modal-less hero; 23px for settings-style page titles.
+- **Pane/list header**: 18px semibold title (e.g. "Messages", "Address book") + 11px muted one-line context; optional trailing icon button. Sits above search/filters in a list pane.
+- **Section header**: 13–15px semibold for card or detail sections; section labels inside a card use the uppercase 11.5px pattern with 11px muted descriptive sentence below when the setting needs explanation.
+- **List row (two-line)**: line 1 = name/content 13.4px medium (or 13px) foreground + right-aligned 10.5px muted tabular time; line 2 = preview 11.8px muted (slightly brighter if unread) + optional trailing badge. Row titles truncate; previews clamp or truncate at 1 line.
+- **Detail inspector**: title 20–22px semibold (rich text allowed if domain supports it) + 11px muted subtitle/handle; sections labelled with `section_label` (11.5px uppercase semibold muted); metadata rows 11–13px label muted + 13px value foreground; actions as Small buttons in a wrap row.
+- **Metadata / caption**: 10.5–11px muted, tabular for numbers/times, never below 10px, rarely more than one line.
+- **Input labels**: 11px muted above a 32px input (or 13px medium in `ui.field`); placeholder same size as input text in `muted_foreground`; helper/error 11px below.
+- **Buttons**: Small 11px, Medium 13px, Large 14px (regular weight; medium weight optional for a stronger CTA). Dialog titles ~15–16px semibold.
+- **Reading content** (if your app has long-form reading): you may step body up to 14–16px with line-height 1.55–1.65 and a max measure ~60–72 characters, centred; keep chrome and metadata on the same muted tokens. This is an adaptation, not a reason to enlarge all UI text.
+- **Line height** defaults: CPUI line-box ≈ max(size × 1.5, set line-height); explicit values in the ladder table/YAML; message bubbles use 19.5px at 13.2px; prose 1.5–1.6.
+
+### Type in practice (CPUI and other stacks)
+
+CPUI defaults set by the theme: `font_size = 13.0` (body), `font_size_sm ≈ 11.0`, `font_size_heading ≈ 17.0`, `font_size_title ≈ 22.0` (computed by `Theme::with_font_size(13.0)`; widget text sizes can be overridden by the explicit 10.5–24px values in the YAML). All text scales with the system text size through CPUI's `text_scale`; control/row heights grow with it while radii and spacing stay fixed. On the web/other stacks: use `rem`-based tokens or a text-scale multiplier on font-size and control heights only; test at 80%, 100%, 125% and 150%; never let text clip inside fixed-height rows — grow row heights with the text scale. Minimum body size on desktop is 11px (metadata), inputs/body ≥13px, touch layouts ≥14px. Keep line-height ≥1.3 for CJK, ≥1.35 for dense Latin UI.
+
+The reference text roles (dark theme defaults) are tabulated below. They are defaults you can map onto your own token names, not ten unrelated sizes: notice the four-step title ladder (24/21/18/15), three body sizes (13.4/12.2/11), micro (10.5), and label (11.5).
 
 | Role | Size px | Weight | Line height | Colour | Used for |
 |---|---|---|---|---|---|
@@ -359,10 +500,43 @@ typography:
 ```
 
 ---
-
 ## Layout
 
-Resonitex uses a **fixed desktop window with flexible panes** — not a responsive web grid. The window opens at **1160 × 680** logical px, centered, with a **minimum of 860 × 540**. Default app id `com.resonitex.Resonitex`; single instance enforced via `cpui_desktop::SingleInstance`. The window is transparent only on non-Windows platforms or when the user sets either transparency slider below 100%; otherwise it is opaque. Decorations are drawn by the app by default (`WindowFrame::Custom`); system decorations are optional and, on Linux tiling compositors that hide decorations, automatic.
+Layout is the strongest carrier of this design language: **a frame, panes on it, and content arranged in one-to-four vertical columns** (navigation, list, main, inspector). The default is a desktop window with flexible panes, not a web page flow. Sizes in this chapter are logical px for desktop; the same tokens scale to larger monitors, touch, or web shells by following the rules in *Compact & responsive strategy*.
+
+The reference implementation uses a **1160 × 680** default window (min **860 × 540**), centered, with a custom-drawn title bar and system decorations optional. Those are defaults, not a quota: choose your own window default and minimum from the sizing guidance below, but keep the frame math (6px outer margins, 6px pane gaps, 40px title bar, 26px status bar, 10px pane radius). The window is opaque by default; if you offer translucency (optional in the reference), only the outer frame backdrop and the background card layer may fade — text, controls and foreground cards always stay opaque. On Linux tiling compositors that hide decorations, automatic mode switches to system decorations.
+
+### Layout archetypes at a glance
+
+New apps generally need three to six of these page shells. Each is specified in detail in *Page Archetypes & Recipes*; the table below is your map from app need to layout.
+
+| Archetype | Shell | Best for | Typical widths |
+|---|---|---|---|
+| **A. Single pane** | rail + one full pane | Dashboards, status pages, a focused tool with one job | Pane fills; inner content max 860–1140 centered |
+| **B. List + detail (2-pane)** | rail + list pane + main/content pane | Mail/messages without inspector, notes list + editor, contacts, file browser | List 260–360 (default 304), resizable 220–460; detail fills (often inner max 720–820) |
+| **C. List + content + inspector (3-pane)** | rail + list + main + optional 300–390px inspector | Chat, mail with reading pane + contact profile, file/detail views | List 304; main fills; inspector 300 (chat/inventory) 380 (worlds) 390 (mods) |
+| **D. Navigation sidebar + content** | rail + 168–188px category/settings sidebar + content | Settings, category browsers, filter trees | Sidebar 168–188; content inner max 880, centered |
+| **E. Grid + inspector** | rail + optional filter sidebar (168) + card grid pane + optional inspector (300–390) | Discovery, catalogs, media libraries, stores | Grid card min 180–220, gap 12; inspector fixed |
+| **F. Feed / timeline** | rail + single centered column (max 860) with header/tabs | Activity logs, notifications, changelog, social feed | Content max 860, centered |
+| **G. Auth / onboarding** | optional 360px brand feature pane + centered form pane (max 460) | Sign-in, setup wizard, account creation | Two panes, gap 6; single pane below 860 inner width |
+| **H. Full-window overlay** | scrim over the app + floating panel/panel stack | Command palette, image/media viewer, quick pick | Palette 320–620 wide; viewer fills with 24px margin/56px toolbar |
+| **I. Modal dialogs** | scrim + centered panel (512) or alert (420) | Forms, destructive confirms, short flows | See Dialogs in Components |
+
+**Every shell** uses the same frame/pane construction: 6px margins/gaps; panes are 10px-radius cards with 1px borders; the 40px title bar and 26px status bar sit on the frame. The navigation rail is optional (desktop apps with one page don't need it); if present it is a 52px↔184px collapsible card with account block at top, nav items, Settings at the bottom.
+
+### Choosing window sizes for your app
+
+- **Default size**: pick a size where your primary view shows its first full screen of content without scrolling. The reference's 1160×680 fits a 304px list + main content comfortably; a three-pane app with 304+300 inspectors wants ~1200–1300px wide. Round to a screen-friendly size (1160×680, 1280×800, 1024×700) and center the window on first launch.
+- **Minimum size**: compute it from your longest fixed-width panes + the 6px margins/gaps + a usable main pane (≥360px). The reference minimum 860×540 keeps the 184 rail + 304 list + usable content while collapsing the inspector; compact rules hide the inspector before squeezing it. Never allow shrinking into unusable overflow; below your compact breakpoints switch to alternate layouts.
+- **Resizable panes**: list panes and some inspectors can be resizable (6px invisible handle that reveals a 4px accent strip on hover/focus/drag; keyboard Left/Right ±12px, Home/End to bounds; persistent width stored in prefs). Give bounds (e.g. 220–460) and remember the user's width.
+- **High-DPI & zoom**: lay out in logical px; let the toolkit handle pixel scaling. Text scale (system font size) grows type and control/row heights, never radii/spacing; test 125% and 150% text scale.
+- **Multiple windows?** Not required by the language. If you add them, reuse the same frame/pane styling and don't mix themes; a single-instance lock (bring existing window to front) is friendlier for desktop tools.
+
+### Density modes and spacing rhythm
+
+Two densities are supported by the token system: **Comfortable** (default, used throughout this document) and **Compact** (for data-dense tables/utilities; CPUI `Theme::compact()` = controls/rows about 12.5% shorter, spacing ×0.75; e.g. controls 28, rows 24, spacing 6). Pick one per app (or per persisted user setting), never mix densities in one screen. Touch-first adaptations may go the other way: controls 40px, rows 48–56px, icons +2px, generous 16–24px gaps, keeping the palette, hairlines, type ladder and shapes.
+
+The spacing rhythm used by the reference (explicit layout values; CPUI's internal spacing token is 7px) is: **2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 30, 40**. Rules of thumb: 6px between panes and between related controls; 8px between form controls/icon+label in toolbars; 10px inside list rows; 12px card padding and grid gaps; 14–16px pane header padding and section padding; 20–24px between major settings blocks; 30px settings content side padding; 40px bottom padding; 8px inner pane-padding for the rail.
 
 ### Window skeleton (top to bottom)
 
@@ -386,21 +560,21 @@ Every content surface is a **pane**: a rounded card sitting directly on the fram
 - **Surface card** (`surface_card_style(t, padding, gap)`): column, width fill, radius 10px, `t.surface`, 1px border, padding typically 12–14px, gap 8–10px — used inside Settings and detail sections.
 - There is **no enclosing card around the title bar + page area**; panes sit on the frame.
 
-### Per-page layout grid
+### Reference page layout grid (Resonitex)
 
-| Page | Left pane | Center/main | Right pane | Notes |
+| Page | Left pane | Centre / main | Right pane | Notes |
 |---|---|---|---|---|
 | Shell / Rail | 52 ↔ 184px rail card | page content | — | rail items 34px (expanded) / 36px (collapsed), icons 16/18px |
-| Login | optional feature pane 360px | form pane, inner column max 460px centered, px 30 | — | top padding clamps between 16px and 160px based on window height; collapses to single pane below 860px width |
-| Messages (Chats) | conversation list pane, default **304px**, resizable **220–460px**; 6px resize divider | chat pane (header + optional search bar + messages + composer) | profile pane **300px** when open and window ≥720px available | split pages have no extra gap; divider sits in a 6px column |
-| Contacts | contact list pane, same splitter (default 304px) | contact detail pane, content max width 720px (list's inner max 720 at 305) | detail lives in same main pane? See Contacts page: list + main + optional panel; metrics in page spec | |
-| Worlds | category sidebar pane **168px**? (uses 168 width rail for category list) | card grid + world details | details pane **380px**? | vertical split: filters 168, content rest |
-| Discover | filter/sources sidebar **168px** (left) | main: search + card grid | detail pane **360px** | cards in virtualized list, row height ~132px |
-| Inventory | main: toolbar + folder strip + grid/table | right details pane **300px** | | card max width ~396px details? see page spec |
-| Mods | filter pane **?** + list column max 1000px | details pane **390px** | | row height 76px |
-| Activity | page column max 860px centered | — | — | feed rows ~48px, event cards |
-| Server status | page column max 1140px centered | — | — | stat grid + service cards |
-| Settings | nav pane **188px** (title + 6 sidebar items) | content pane, inner column max **880px**, px 30, pt 24, pb 40, gap 16 | — | page title 23px + description 12.5px |
+| Login | optional feature pane 360px | form pane, inner column max 460px centered, px 30 | — | top padding clamps 16–160px by window height; feature pane hidden below 860px width |
+| Messages (Chats) | conversation list pane, default **304px**, resizable **220–460px**; 6px divider | chat pane (header + optional find bar + messages + composer), messages column max 820px | profile pane **300px** when open and available width ≥720px | split page: 6px divider doubles as the gap |
+| Contacts | contact list pane, same splitter (default 304px) | detail pane with inner panel max **720px** centered | — | contact panel also reused as the 300px chat inspector |
+| Worlds | category sidebar pane **168px** | card grid (min card 212, gap 12) | detail pane **380px** | below 1080px with a detail open: detail pane takes the full width |
+| Discover | filter/sources sidebar **168px** | header + card grid (min card 220, gap 12) | detail pane **360px** | below 1080px with a selection: detail only |
+| Inventory | main pane: header + storage bar + grid/table | — | details pane **300px** | below 1000px with a selection: detail only |
+| Mods | main pane: header + warnings + list (inner column max 1000 centered) | — | details pane **390px** | below 1000px with a selection: detail only |
+| Activity | single centered column max **860px** | — | — | feed rows ~48px; event cards min 300 |
+| Server status | single centered column max **1140px** | — | — | stat cards wrap; two-column services/news below 900px stacks |
+| Settings | nav sidebar pane **188px** | content inner max **880px**, px 30, pt 24, pb 40, gap 16 | — | page title 23px + description 12.5px |
 
 ### Spacing scale (empirical, logical px)
 
@@ -473,11 +647,34 @@ spacing:
 - Detail panes are fixed-width (chat 300px; contacts 260px profile card? see page; worlds 380px; inventory 300px; mods 390px) and the remaining width goes to the grid/list; grids use auto-fill columns with min card widths (Worlds/Discover around 168–200px; virtualized rows estimate 132px).
 - Dialogs and command palette size against the window: palette width = clamp(window_w − 48, 320, 620), top = clamp(12% of height, 32px, 30% of height), list max height = max(50% of height, 160px), panel max height = max(window_h − top − 24, 160px). `ui.set_toast_insets(left 12, right 12, top 12, bottom 32)`.
 
+### Compact & responsive strategy for your app
+
+The reference rules above are concrete applications of one strategy. Reuse the strategy for your own window sizes and breakpoints:
+
+1. **Collapse in priority order: inspector → sidebar panes → detail becomes the page.** The optional right inspector hides first (Chats inspector needs ≥720px available; Inventory/Mods switch to a full-width detail below 1000; Worlds/Discover below 1080), then auxiliary sidebars, then the list/detail pair collapses into "list OR detail" navigation. The main content/work surface is the last thing squeezed.
+2. **Use content-width breakpoints measured inside the page pane**, not hardcoded window widths, so title-bar/rail state doesn't change behavior unpredictably. Typical thresholds: 720px (show third column), 860px (auth feature pane / minimum layout), 900px (dashboard two-column → stacked), 1000px (inspector pages → single), 1080px (grid+filter pages → single), 1280px+ (wider cards/columns fill).
+3. **Prefer wrapping toolbars over overflowing.** Title rows, filter rows and card action rows use `flex_wrap` and gap 6–8 so buttons wrap to a second line at narrow widths; secondary controls can become icon-only at narrow widths if they keep tooltips/labels.
+4. **Grids auto-size from a minimum card width**: `inner = available − 2×padding`; `columns = floor((inner + gap) / (min_card + gap))` (at least 1); `card_width = (inner − gap×(columns−1)) / columns`; set the virtual-list row height estimate = `card_width × aspect + text_block_height` (reference: 16:9 + 104px for world/discover cards, + 160px for event cards). Reference minimum card widths: inventory 180, worlds 212, discover 220, events 300; gaps always 12; horizontal padding 14–18.
+5. **Text/controls scale independently of layout**: system text scale grows fonts/heights but not gaps/radii; at large text scales, allow toolbars to wrap and lists to grow row heights (never clip text).
+6. **Touch/web shells**: switch to 40px controls, 44px touch targets, larger hit areas on icon buttons, hover states reserved for hover-capable pointers, avoid hover-only content (or reveal on focus/tap), and consider a bottom sheet instead of a hover card on touch.
+7. **Preserve scroll ownership**: each pane scrolls its own content (virtualized lists for rows/cards; scroll areas for detail/inspector/settings content); the page itself never scrolls horizontally; toolbars/headers stay pinned inside their pane. Long detail content scrolls under a fixed pane header and above a fixed action bar if you add one.
+8. **Never let a compact view lose navigation**: when a page collapses to the selected detail, the detail must have a visible close/back action (× icon button or breadcrumb) returning to the list, and state (search, filters, scroll) should survive the round trip.
+
+### Layout extension rules (adding your own structures)
+
+- Keep the **3-level surface vocabulary**: frame (backdrop) → background/pane (content) → surface (raised cards/controls). If you add a layered element, place it on one of these levels (or a tinted variant of them) rather than inventing a new grey.
+- **Gaps between top-level panes are always 6px**, with a 6px outer margin; inside panes use the spacing rhythm. Inner cards use 10px radius and 1px border; nested tiles inside cards (media frames) use 8px radius with 4px inset (see *Shapes*).
+- **Toolbars live inside panes** at the top: a title row (title + subtitle + actions) and, if needed, a search/filter row beneath it. A 1px separator divides header from scrollable body where the header is pinned. Toolbars wrap; they never overlay content except floating pills explicitly designed as overlays.
+- **A third column is optional and closes.** Inspectors are fixed-width panes (300px reference; 360–390 for richer forms). On narrow pages they disappear (or become full-page detail) rather than squishing the main content below its minimum.
+- **Overlays are controlled centrally**: one overlay/dialog manager handles scrim, Escape, focus trap, focus restore and z-order (dialogs/popovers/menus/toasts below custom full-window overlays such as command palette/media preview; toasts render above page content). Never stack two modals; prefer replacing the dialog or using a sheet.
+- **Status bar is optional but powerful**: keep it to one 26px line of 11px muted text with dot/en-dot separators, tabular numbers, and at most one tiny progress bar (72px). It must not become a second toolbar.
+- **Don't add permanent side borders/shadows between panes**; the frame gap is the separator. Don't wrap the whole content area in another card.
+
 ---
 
 ## Elevation & Depth
 
-Resonitex is **flat by construction**: no gradients, no decorative shadows, no blur/glass effects. Depth is communicated by three mechanisms only:
+This design system is **flat by construction**: no decorative gradients, no drop shadows on content, no blur/glass effects. Depth is communicated by three mechanisms — a tonal surface ladder, hairline borders, and overlays/scrims — which stay legible in every palette and both appearance modes. (The reference implementation, Resonitex, is the source of the concrete values below; reuse them or map your palette's equivalents.)
 
 1. **Tonal layering** (dark theme shown; light is the palette equivalent):
    - L0 — **Window frame**: `#121211` (darkened background). Title bar and status bar sit directly here.
@@ -492,13 +689,16 @@ Resonitex is **flat by construction**: no gradients, no decorative shadows, no b
 
 **Z-order (bottom → top)**: window frame → panes and their interactive children → page-level scrollbars → splitter handles → hover cards/tooltips → dropdown/context menus and popovers → toasts (framework-managed, inset 12/12/12/32) → dialogs/popconfirm → command palette and image-preview overlays (custom `ui.overlay(Place::Fill)` with scrim) → drag-and-drop overlay (accent 6% tint + dashed accent card) when files hover over an open conversation.
 
-**Translucency rules**: only two user-controlled layers may become translucent: the **outermost window backdrop** (`window_opacity`, 0–100% where 0% is fully opaque) and the **background card layer** (`panel_opacity`, applies to the rail and panes; 0% fully opaque). Text, controls, foreground cards (surface), dialogs and popups stay opaque so contrast never collapses. While backgrounded/minimized, the app paints a flat frame-coloured rectangle only (no panes, spinners or animations).
+**Applying it in a new project.** Define the ladder once and stick to it: frame → background → surface → muted/secondary → accent-tinted selected card. If you add raised components, they live on `surface` (or a tint) with a hairline — not on a new shadow value. Hover states move a neutral fill to `muted`; pressed to `secondary`; selected cards shift `surface` 7% toward accent and take an accent border (or an accent tint at 10–13% for list rows). Only floating layers (menus, popovers, dialogs, toasts, tooltips, hover cards) get the theme shadow; the shadow is soft and low-contrast, never a glow. If you need depth on a dark theme without borders, a +5–10% tonal step is usually enough.
+
+**Z-order contract** (keep this order; adapt names to your toolkit): window frame → panes and their interactive children → page scrollbars → splitter handles → hover cards/tooltips → dropdown/context menus and popovers → toasts (inset 12/12/12/32) → modal dialogs/alert dialogs/popconfirms → full-window overlays (command palette, media viewer) → drag-and-drop overlay. Only one modal layer at a time; a full-window overlay disables page-level shortcuts underneath it; toasts stay above page content without blocking clicks outside their cards.
+
+**Translucency rules**: only two user-controlled layers may become translucent — the **outermost window backdrop** (`window_opacity`, 0–100% where 0% is opaque) and the **background card layer** (`panel_opacity`, applies to the rail and panes). Text, controls, foreground cards (`surface`), dialogs and popups always stay opaque so contrast never collapses. While backgrounded/minimized, render only a flat frame-coloured rectangle (no panes, spinners or animations). If your app has no translucency feature, simply treat both as 100%.
 
 ---
-
 ## Shapes
 
-The shape language is **soft-rectilinear**: small radii on controls, medium on cards/panes, and full pills only for badges, tags, avatars and dots. Corners are never sharp on interactive surfaces; the largest corner in the app is **12px**, shared by media/rich cards, overlays and every message bubble/card (no 14px bubble language remains).
+The shape language is **soft-rectilinear**: small radii on controls, medium on cards/panes, and full pills only for badges, tags, avatars and dots. Interactive controls avoid sharp corners; the largest standard corner is **12px**, shared by media/rich cards, overlays and every message bubble/card in the reference (no 14px bubble language). Fills, dividers and full-bleed media can run to the edges at 0px.
 
 | Token | px | Where |
 |---|---|---|
@@ -513,7 +713,7 @@ The shape language is **soft-rectilinear**: small radii on controls, medium on c
 | 2xl | 12px | media card shells (`card_shell`), inventory file cards, event/community cards, **all message bubbles and rich message cards** (`MESSAGE_CARD_RADIUS = 12.0`: text bubbles, invite card + fallback, voice, object, meta), composer card, command palette panel, drop-hint card |
 | full | 9999px | badges/pills, presence dots, avatars, switch tracks/thumbs, folder shared-mark dots, circular buttons |
 
-CPUI theme values set by Resonitex: `radius_sm = 4.0`, `radius = 6.0`, `radius_lg = 10.0` (the framework derives radius_sm/radius_lg from `with_radius(6.0)` then Resonitex overrides to the same 4/10). Hand-written view code calls `.rounded(10.0)` for panes/cards, `.rounded(12.0)` for media shells, overlays, composer and **every chat message surface** (shared `MESSAGE_CARD_RADIUS` const in `views/chats.rs`; text bubbles were unified from 14px to 12px with the rich cards), `.rounded(8.0)` for collapsed nav rows, media inner frames and small cards, `.rounded(6.0)` for expanded nav rows and rows, `.rounded(4.0)`/`.rounded(2.0)` for indicators, and `.rounded(999.0)` for circles/pills.
+CPUI theme values set by the reference: `radius_sm = 4.0`, `radius = 6.0`, `radius_lg = 10.0` (the framework derives radius_sm/radius_lg from `with_radius(6.0)` then Resonitex overrides to the same 4/10). Hand-written view code calls `.rounded(10.0)` for panes/cards, `.rounded(12.0)` for media shells, overlays, composer and **every chat message surface** (shared `MESSAGE_CARD_RADIUS` const in `views/chats.rs`; text bubbles were unified from 14px to 12px with the rich cards), `.rounded(8.0)` for collapsed nav rows, media inner frames and small cards, `.rounded(6.0)` for expanded nav rows and rows, `.rounded(4.0)`/`.rounded(2.0)` for indicators, and `.rounded(999.0)` for circles/pills.
 
 ```yaml
 rounded:
@@ -527,8 +727,15 @@ rounded:
   full: 9999px
 ```
 
----
+### Shape rules and concentric geometry
 
+- **Concentric corners**: when a rounded container has padding, the child's radius should be the outer radius minus the padding (or smaller). Reference examples: 12px media shell with 4px padding → 8px inner media frame. A 10px pane containing an inset card at 4px would use 6–8px. This keeps the visual corner thickness constant. If you need a pill inside a rounded box, use `full` (9999px) for the pill rather than shrinking the parent.
+- **Mapping to CSS/other stacks**: `xl` = 10px, `2xl` = 12px, `md` = 6px, `sm` = 4px, `lg` = 8px; buttons/inputs use 6px, cards/panes 10px, media cards 12px, chips/tags/avatars/badges full. CPUI's `rounded()` accepts exact numbers; CSS `border-radius` maps 1:1.
+- **Scaling the shape language**: if your product's personality needs a softer tone, scale the whole radius family proportionally (CPUI's `Theme::with_radius(r)` derives `radius_sm = round(r×2/3)`, `radius_lg = round(r×5/3)`; e.g., radius 8 → 5/8/13) rather than mixing arbitrary per-component radii. Keep pills at 9999px and media/rich cards at the top of the scale.
+- **Border thickness**: 1 logical px everywhere (CPUI snaps hairlines to at least one physical pixel); 2px only for the 2px progress fill minimum width, radio/toggle indicators, and the active nav indicator (3×15px bar). Dashed borders are reserved for drop targets (accent dashed card over a 6% accent wash); dotted/dashed borders are not used for ordinary cards.
+- **Circle family**: avatars, presence dots (6–16px), folder shared marks (10px), switch knobs (16px), radio dots and badge pills use the radius that yields exact circles where appropriate (9999px or size/2). Icons/buttons are square with the control radius (6px), not circles, except status dots and small close affordances where circular is conventional (toast close 18px circle, badge close, avatar overflow bubble).
+
+---
 ## Motion & Micro-interaction
 
 Motion is **quick, functional, and mostly invisible**. CPUI's theme `motion` is set to **0.14 seconds** (140 ms), ease-out, with all four CPUI motion effects enabled: `Scroll` (wheel smoothing, smooth scrolling, scroll snap), `Reorder`, `Popup` (popups, menus, dialogs, toasts fade/slide in and out), and `Feedback` (hover, focus, press, selection changes). Setting `theme.motion = 0` disables all motion at the framework level (used by tests / reduced-motion setups). The app sets `.pause_loading_when_unfocused(true)` so loading animations stop when the window is unfocused or minimized.
@@ -584,11 +791,71 @@ motion:
     timingFunction: linear
 ```
 
----
+### Applying motion to new interactions (decision guide)
 
+Use this table when you add a new interaction; match the job to a motion token, not to taste:
+
+| If the interaction is… | Motion | Duration / curve | Notes |
+|---|---|---|---|
+| Hover, press, focus, selection, toggle, checkbox, switch, slider thumb | **state-change** / feedback | 140ms ease-out (`motion.state-change`) | Animate colour/alpha/small transforms, never layout size. Focus ring fades with the same timing. |
+| Popup, menu, popover, tooltip, hover card, toast enter/exit | **popup** | 140ms ease-out for fade/slide; toast/dialog reveals use 233ms | Fade (+ ≤5% scale or 8px slide for dialogs/popovers). No bouncy overshoot. |
+| Page switch, tab/section reveal, dialog/drawer/sheet/toast reveal, collapsible | **page-reveal** / reveal | 233ms ease-out (`REVEAL = 5/3 × 140ms`) | Page changes fade opacity 0.55→1.0 in place (no slide); dialogs rise 8px while fading; drawers/sheets slide from their edge. Content stays visible during the first frame (no white flash). |
+| Sidebar/rail collapse or resize | **sidebar-expand** | 180ms ease-out | Animate width; fade labels in late (threshold ~55% expansion, opacity from 45%→90% of expansion). Keep content clipped. |
+| Loading indicator | spinner (1 turn/s) / logo wave 1.25s / skeleton pulse 2s | theme-gated; pause when unfocused; static when motion = 0 | Never block interaction; never loop decorative motion on idle content. |
+| Progress bar determinate / indeterminate | 140ms easing for value; 1.5s sweep for unknown length | | A known fraction eases; unknown uses the 40%-wide sweep. |
+| Image/media appears after load | **card-media-fade** | 140ms ease-out opacity 0→1 | Keep the frame/skeleton until loaded; don't pop layout. |
+| Drag/move/reorder | follow the pointer 1:1; release settles quickly (≤233ms) | | Provide keyboard alternatives; don't animate layout during drag. |
+| Command palette open/close | popup fade 140ms + focus in input | | Scrim fades with it; list scrolls selection into view; Escape closes immediately. |
+
+**Rules of thumb**: (1) Animate **opacity/colour/transform** where possible; width/height animation is reserved for the rail, collapsible sections, progress and window splitter (and must clip children). (2) Small/local changes are faster than structural ones; distance-proportional duration is fine for tweens but don't exceed ~250ms for UI. (3) No looping motion except loading; no scroll-linked animation; no entrance animation for every list row; no springs/bounces in the working UI. (4) Honour `motion = 0` / reduced-motion by snapping state with no fade/transition (functional state changes remain). (5) Pause loading/animations when the window is unfocused or minimized, and skip animations when rendering static background snapshots. (6) If you add a motion token, name it by purpose (state-change, surface-enter/exit, reveal) and document duration + easing + what it animates.
+
+### Motion & reduced-motion baseline
+
+Setting the theme motion to 0 (or respecting `prefers-reduced-motion` on the web) must disable every transition, page reveal fade, skeleton pulse, spinner rotation (keep a static spinner/placeholder), progress sweep (keep a mid-position bar) and logo wave (keep the static logo), while layout and state logic stay unchanged. Never rely on animation alone to convey state; always pair it with a text/icon/colour change. Avoid parallax, auto-playing video, flashing, and anything exceeding three flashes per second.
+
+---
 ## Voice & Content Strategy
 
-Interface copy is part of the design system. Resonitex speaks in a **calm, precise, low-key, second-person** voice — a considerate desktop tool, never a marketing page. All strings live in `crates/resonitex/locales/<locale>/main.ftl` (Project Fluent); English is the source and fallback, with complete 简体中文 (`zh-CN`) and 日本語 (`ja`) translations. Changing language in Settings → Appearance applies immediately to chrome, dates, relative times, plurals, validation/network errors and re-localizes stored activity entries; the CPUI framework locale is set in step (`ui.set_locale(Locale::for_language(...))`) so framework-supplied strings (cut/copy/paste, dialog defaults, copy-button "Copied", calendar months, pagination labels) match.
+Interface copy is part of the design system: inconsistent tense, capitalization, or terminology degrades cohesion as visibly as inconsistent spacing. The Quiet Desktop voice is **calm, precise, low-key, second-person** — a considerate desktop tool, never a marketing page. Copy should make a dense tool feel predictable and kind: actions name outcomes, states always have a sentence, errors say what to do next, and local-first privacy is stated plainly when relevant.
+
+The reference app keeps all strings in Fluent files (`crates/resonitex/locales/<locale>/main.ftl`) with English as source/fallback and complete 简体中文 (`zh-CN`) and 日本語 (`ja`) translations; switching language applies immediately to chrome, dates, relative times, plurals, validation/network errors, and re-localizes stored activity entries. The CPUI framework locale is set in step so framework-supplied strings (cut/copy/paste, dialog defaults, "Copied", calendar months, pagination) match. For your own project, any message-catalog system with named keys, interpolation variables, plural support and locale fallback works — see *Localization rules* below for the requirements the language imposes on your stack.
+
+### Voice attributes and tuning for your product
+
+- **Three core attributes:** **calm** (no urgency unless real, no exclamation marks, no emoji, no slang), **plain-spoken** (short sentences, concrete nouns/verbs, no marketing hype), **reassuring** (privacy/local-data facts stated calmly; errors and limits explained without blame). "Please" and "sorry" are unnecessary; clarity does the politeness.
+- **Second person, direct address:** "your inventory", "you are up to date", "Check your connection and try again." **Actions are imperative verb phrases naming the outcome:** "Save profile", "Copy session link", "Create folder", "Send test notification", "Clear history".
+- **Personality spectrum** (tune within the language rather than abandoning it): *warmer / friendlier* → allow contractions and a light human touch in empty states and success messages ("You're all caught up."), keep buttons and errors crisp; *more technical / developer-focused* → favour precise nouns, include identifiers/values in errors, keep helper text terse; *more formal / enterprise* → avoid contractions, use full sentences in descriptions, keep sentence case and the same state structure; *playful consumer* → add brand voice in headlines/illustrations, but keep controls, errors and destructive dialogs plain. In all cases: no ambiguity in buttons, no blame, no "oops"/"whoops", no fake urgency ("Hurry!"), no hidden consequences.
+- **Honesty about limits and state:** errors name what failed and the next step ("Could not reach Resonite. Check your connection and try again."), disabled actions explain why when the user could otherwise try them ("Type the confirmation phrase to delete.", "Wait for the running copy to finish."), unsupported content says so plainly ("Unsupported message"), destructive actions state scope and irreversibility ("This folder and everything inside it will be deleted.", "This cannot be undone."), and privacy/local facts are stated in one calm sentence ("Notes stay on this device.").
+- **No filler and no vagueness:** labels like "OK"/"Submit"/"Confirm" lose to verbs that name the outcome; a button and the dialog title it opens should not repeat the same phrase awkwardly (title states the subject, button states the action). One term per concept everywhere (see §Building your glossary).
+
+### Microcopy formulas (reusable)
+
+Use these templates as starting points for any app; fill slots with your domain nouns and keep the punctuation/casing conventions.
+
+| UI slot | Formula | Examples (reference / generic) | Avoid |
+|---|---|---|---|
+| **Page / dialog title** | Noun phrase, sentence case (dialog = the action/subject) | "Messages", "New folder", "Remove contact" | "Welcome to the…", trailing punctuation, ALL CAPS |
+| **Section label** | 1–3 word uppercase noun spoken through `section_label` (localized, then uppercased) | "COLOR THEME", "TAGS", "PRIVATE NOTE", "DETAILS" | Full sentences, decorative eyebrows, repeated hierarchy |
+| **Button label** | Verb + object, sentence case, ≤3 words when possible; matches the resulting action | "Create folder", "Copy link", "Sign in", "Send test notification" | "OK", "Submit", "Yes/No", long explanations |
+| **Destructive button** | Specific verb (not "Yes"): "Delete", "Remove contact", "Uninstall", "Clear history"; confirm equals the action; Cancel is an outline/quiet sibling | "Remove" / "Clear history" / "Uninstall" | "Delete it!", "Confirm", red primary for non-destructive |
+| **Placeholder** | Short instruction or example, no trailing period, not a substitute for a label | "Search conversations and messages", "Auto or lnl-nat://…", "Add a tag" | "Enter text here", "Type something…" without meaning |
+| **Helper text** | One sentence explaining the effect, scope or storage; muted 11px under label/control | "Changes apply immediately.", "Leave empty to keep the current data path." | Repeating the label; multi-paragraph essays |
+| **Empty state** | Title = short state ("No X yet" / "No X found" / "Select an X"); body = one sentence saying what belongs here and/or how to start; optional primary/secondary action; optional 40px icon tile | "This folder is empty" / "Upload a file, create a folder, or select something else."; "No worlds found" / "Try another category, clear the search, or refresh the list." | Blank pane, lorem ipsum, giant illustration with no guidance, blaming user |
+| **Loading state** | Title "Loading X" (or "Checking…"/"Signing in…") + short body "Fetching/Preparing/Querying …"; spinner/logomark/skeleton; keep old content visible while refreshing | "Loading inventory" / "Fetching records from Resonite."; "Signing in…" | Bare spinner with no context on full-page waits; indefinite progress without message |
+| **Error message** | "Could not <action>." + cause (humanized, include status/help) + next step ("Try again." / "Check your connection."). Inline under fields for validation; toast/alert for transient/global. | "Could not reach Resonite. Check your connection and try again."; "Could not save your profile."; "Incorrect username or password." | Raw stack traces/HTTP codes as the only text, "Error!", blaming user, no recovery |
+| **Success / toast** | Short past-tense sentence + period; object-specific detail. 4s toast, optional action | "Note saved.", "Item deleted.", "Record link copied.", "Switched to @mori" | "Success!", long paragraphs, modal for every success |
+| **Permission / disabled reason** | One sentence describing what is needed; expose via tooltip + aria-description on focusable-disabled button | "Type the confirmation phrase to delete.", "Wait for the running copy to finish." | Silent disabled button with no explanation |
+| **Confirmation** | Title states the object/action; body states scope + irreversibility; buttons = Cancel + specific verb; destructive focus starts on Cancel | "Remove contact" / "Remove {name} from your Resonite contacts?" / "Remove" | Vague "Are you sure?"; default focus on destructive action |
+| **Tooltip / accessible label** | Action verb phrase or noun, no period; identical to the control's accessible name for icon-only buttons | "Pin", "Unpin", "Previous match", "Close search", "Show password" | "Click here"; hiding label only in tooltip without aria |
+| **Tabs / segments / filters** | Short noun or noun phrase, sentence case, no punctuation; active state visible | "Feed"/"Events"; "All mods"/"Installed"/"Updates"; "System"/"Light"/"Dark" | Verb phrases for navigation views; underscores |
+| **Status / badge** | Short noun/adjective, uppercase only for designated tokens; pair colour with text | "Installed", "Update available", "Unread", "DEMO", "SESSION INVITE" | Sentences, emoji, colour-only badges |
+| **Relative time** | "just now", "N minutes ago" with locale plurals; absolute time in tooltip/detail | "3 minutes ago", "Yesterday", "22:34" | "3m ago" in prose (compact only in dense tables if locale allows); raw timestamps everywhere |
+| **Notification** | Title = event/subject (short); body = one sentence with the actionable context; clicking opens the item | "New message" / "…"; "Update available" / "Resonitex {version} is available." | Notifications without identity/context; repeating every keystroke |
+| **Onboarding / intro** | One short paragraph of value + 2–4 feature bullets with icons; no hype | "Chat with friends, keep notes, browse your inventory…" | Long tours, modal carousels, blocking first-run marketing |
+
+### Building your glossary
+
+Every app should have a short glossary of its own domain nouns, written down once and used by designers, engineers and translators: **term → definition → allowed variants → do-not-use synonyms**. The reference's table below shows the shape. Rules: pick one word per concept (e.g., "Messages" not "Chats" in the UI even if the code calls it chats); distinguish product nouns from generic platform nouns ("Resonitex" vs "Resonite"); decide capitalisation for product names; list old terms and forbidden synonyms so migration copy and translators stay consistent; review the glossary alongside the string catalog. Add a short context note for each string in your catalog when the meaning is not obvious to a translator (the Fluent files use section comments and self-explanatory keys).
 
 ### Tone of voice
 
@@ -607,7 +874,7 @@ Interface copy is part of the design system. Resonitex speaks in a **calm, preci
 - **Separators**: the middle dot ` · ` with surrounding spaces joins metadata fragments: "Session invite · {name}", "Item · {name}", "{online} online · {contacts} contacts · {requests} requests", "Updated {time}", "Downloading {filename} · {downloaded} / {total}", "↑↓ choose · Enter open · Esc close". The status bar composes the same "·" separators in code. Keyboard hints use words "Enter", "Esc", "choose", "open", "close"; arrow glyphs ↑ ↓ (not icons) and the minus sign − in "+ and − zoom · 0 resets · Esc closes".
 - **Numbers, dates, units** (see also below): dates use locale-specific month names; files use binary units with a space ("1.50 MiB"); counts are bare integers; percentages use % with a space only in prose where required ("0% is fully opaque."); versions appear as "v{version}" in mods, bare "{version}" in update messages; usernames carry "@" with no space ("@mori", "Continue as @{name}").
 
-### Terminology (canonical names)
+### Reference terminology (Resonitex example)
 
 | Use | Never / avoid | Notes |
 |---|---|---|
@@ -668,12 +935,92 @@ Interface copy is part of the design system. Resonitex speaks in a **calm, preci
 - Never concatenate translated fragments; use Fluent variables (`{ $name }`, `{ $count }`) and full-sentence keys as done in `main.ftl`. English strings use `{ $name }` with spaces inside braces; Unicode curly quotes wrap interpolated user values.
 
 ---
-
 ## Components
 
-Resonitex builds on **CPUI 0.5 native widgets** wherever possible (`ui.button`, `ui.text_input`, `ui.select`, `ui.segmented`, `ui.sidebar_item`, `ui.list`, `ui.breadcrumb`, `ui.description_list`, `ui.empty`, `ui.separator`, `ui.skeleton`, `ui.dialog`, `ui.alert_dialog`, `ui.popconfirm`, `ui.dropdown_menu`, `ui.context_menu`, `ui.toast`, `ui.tooltip`, `ui.hover_card`, `ui.progress`, `ui.slider`, `ui.switch`), styled by the theme tokens in `Colors`, `Typography`, `Shapes` and `Motion`. Resonitex's theme overrides CPUI's defaults as follows: `font_size = 13.0` (so `font_size_sm = 11`, `font_size_heading = 17`, `font_size_title = 22`), `radius_sm = 4`, `radius = 6`, `radius_lg = 10`, `control_height_sm = 28`, `control_height = 32`, `control_height_lg = 36`, `row_height = 32`, `spacing = 7`, `motion = 0.14`, all `motion_effects` on, `disabled_opacity = 0.5`. Component specs below describe the rendered result with those overrides; where a spec says "CPUI default" it is already adjusted to these values.
+Components are where the system becomes buildable. This chapter defines a **component contract** (what every interactive element must look like and how it must behave), the **selection rules** (which component to use for a job), the **composition recipes** (how atoms combine into page parts), and then the **detailed default anatomy/tokens** for every atom and domain component used by the reference app.
+
+The reference implementation builds on **CPUI 0.5 native widgets** wherever possible (`ui.button`, `ui.text_input`, `ui.select`, `ui.segmented`, `ui.sidebar_item`, `ui.list`, `ui.breadcrumb`, `ui.description_list`, `ui.empty`, `ui.separator`, `ui.skeleton`, `ui.dialog`, `ui.alert_dialog`, `ui.popconfirm`, `ui.dropdown_menu`, `ui.context_menu`, `ui.toast`, `ui.tooltip`, `ui.hover_card`, `ui.progress`, `ui.slider`, `ui.switch`), styled by the tokens in `Colors`, `Typography`, `Shapes` and `Motion`. Its theme overrides CPUI's defaults: `font_size = 13.0` (so `font_size_sm = 11`, `font_size_heading = 17`, `font_size_title = 22`), `radius_sm = 4`, `radius = 6`, `radius_lg = 10`, `control_height_sm = 28`, `control_height = 32`, `control_height_lg = 36`, `row_height = 32`, `spacing = 7`, `motion = 0.14`, all `motion_effects` on, `disabled_opacity = 0.5`. The specs below describe rendered results with those overrides (a "CPUI default" note means already adjusted). **If you are on CPUI, reuse these overrides and the widget catalogue chapter; on another toolkit, use the anatomy/states here as the contract and map each atom to your closest native control** (keep native focus/keyboard behaviour, then layer the token styles).
+
+### Component contract (applies to every atom, new or existing)
+
+1. **Anatomy**: a component = surface/frame (background + 1px border or none) → content (text/icon/media) → affordance (hit target, focus ring, hover/pressed state) → feedback (tooltip, error, loading, selection). Border 1px, radius from Shapes, height from the size scale unless it is a data row/card.
+2. **Token-only styling**: every colour/size/radius/gap comes from theme tokens (`{colors.*}`, `{typography.*}`, `{rounded.*}`, `{spacing.*}`, `{motion.*}`). A new component must still make sense in all 27 themes/any custom palette and in light/dark. No hex literals in component code; if you truly need a derived tint, compute it from palette roles with the documented mix/contrast helpers.
+3. **State matrix**: every interactive component defines Normal, Hover, Pressed (active), Focus-visible, Disabled, and (where relevant) Selected/Checked/Indeterminate, Loading, Invalid/Error, Read-only, Empty, and **Disabled-with-reason**. States are never conveyed by colour alone; focus ring is always present for keyboard focus; disabled dims to 0.5 and removes pointer/keyboard activation.
+4. **Size scale**: Small 28px / Medium 32px / Large 36px control height (Compact theme ×0.875); horizontal padding 10/14/18px for buttons (inputs 10px, selects 12px, menus 8px row inset); fonts 11/13/14px; icons size = font+2px (13/15/16px) unless explicitly sized (status dots 6px, avatar 28–62px, placeholder icons 22–30px). Touch variants use 40px controls and 44px targets.
+5. **Labelling & accessibility**: visible text or accessible name (icon-only buttons carry a tooltip equal to their accessible name — never silently unlabeled); inputs have labels/aria-labels, placeholder is supplementary; invalid fields use Field error + danger border/ring; controls expose roles/states/values (button, checkbox, switch, radio/segmented, tab, slider, combobox/listbox/option, menu/menuitem, dialog, tooltip, progress, table/row/header/splitter, image alt, status live region).
+6. **Keyboard**: Tab reaches every interactive control (except deliberately `tab_stop(false)` window controls and pointer-only list rows/cards); Space/Enter activate buttons/toggles/rows; arrows move within composites (menus, tabs, segmented, radio, sliders, tables, trees); Home/End jump; Escape closes/cancels the topmost overlay; Tab/Shift-Tab move out of composites; typing works in editable controls; shortcuts are shown/tooltipped where defined.
+7. **Copy**: labels/placeholders/tooltips/states follow *Voice & Content Strategy* (sentence case, verb-led buttons, complete state sentences, no exclamation, "·" separators, ellipsis glyph for in-progress).
+8. **Composition over fork**: build pages from the existing atoms and patterns; add a new component only when a genuinely new interaction/domain object appears, and follow the *Extending components* recipe at the end of this introduction. Never duplicate a base atom with different metrics "just for this page".
+
+### Choosing the right component
+
+| Need | Use | Not this | Why |
+|---|---|---|---|
+| Trigger an action | Button: **Primary** for the single main outcome; **Secondary** for neutral actions; **Outline** on surfaces / lower emphasis; **Ghost** for toolbars/icon-only/inline; **Danger** for destructive; **Link** for inline text actions | Styled text rows, fake buttons, two primaries fighting | Predictable affordance; one accent per screen |
+| Navigate between pages | Rail nav item / sidebar item / breadcrumb link | Button (unless the action opens a dialog) | Navigation vs action semantics & roles |
+| Choose one of 2–5 adjacent options (view/filter/mode) | Segmented control | Select dropdown, tabs | Visible options, one click, compact 28px |
+| Switch between content panels | Tabs / sidebar list | Buttons toggling visibility without semantics | Standard TabList/Tab roles and arrow keys |
+| Choose from many options | Select (short known list) / Combobox (filterable, multi-select with chips) | Radio group for >5; raw text input | Searchable, keyboard-friendly, consistent panel |
+| Binary setting | Switch (rows in settings, on/off) or Checkbox (forms/lists/multi-select) | Segmented Yes/No | Switch = immediate effect; Checkbox = form submit or multi-choice |
+| Choose one of 2–4 options in a form | Radio group | Select | Few options benefit from visibility |
+| Pick from a continuous/numeric range | Slider (0–100% etc.) with value readout | Text input for percentages | Direct manipulation; keep text input for precise values if needed |
+| Confirm a destructive or blocking action | AlertDialog (short, cannot dismiss by scrim) or Dialog (needs input/context) or Popconfirm (inline, lightweight near trigger) | Toast (non-blocking!) or browser confirm | Must block and be explicit; danger focus on Cancel |
+| Show transient success/failure | Toast (success/info/danger, bottom-right, 4s, optional action) | Modal dialog, inline banner for every event | Non-blocking feedback |
+| Show a persistent contextual message inside a form/page | Alert (inline tone-tinted banner with icon, optional title + close) | Toast | Belongs in layout flow; readable across time |
+| No data / no selection / no results | Empty state (`ui.empty`: 40px tile icon optional, title 17px, one-sentence description, optional actions) | Blank panel, small hint text only | Guides next step and keeps layout intentional |
+| Content loading (full pane) | Spinner/logo + title + description (large pane) or skeleton in place of media/cards; keep existing data visible while refreshing | Blank flicker, full-screen spinner over known layout | Preserves layout/context, reduces perceived wait |
+| Small inline progress | Progress bar (6px, determinate or indeterminate sweep), spinner (16–18px) | Blocking modal | Inline, calm |
+| List of text items | Virtual list rows (64px two-line rows for avatars+titles+previews; 32px rows for dense uniform lists) | Card grid for text-only data | Density and scanability |
+| Comparable structured records | Table (sortable headers, aligned columns, row selection, striped/hover, resize) | Card grid when ≥3 comparable columns | Scanning/sorting across fields |
+| Visual/browsable objects | Card grid (media 16:9 frame, title, meta, optional badges; min card 180–220px; gap 12) | Table for images/thumbnails | Visual-first browsing |
+| Contextual secondary info / actions | Dropdown menu (button trigger), Context menu (right-click), Hover card (identity preview), Tooltip (short hint), Popover (rich content anchored) | Permanent sidebar for everything; modal | Lightweight progressive disclosure |
+| Switch views of a large page | Settings-style sidebar list + content pane; or rail + list + main | Top tabs if >5 areas | Scales without crowding the header |
+| Quick jump anywhere | Command palette overlay (Mod+K): search input + grouped results + key hints | Search bar per page only | Keyboard-first navigation |
+| Edit free text | TextInput (single-line, unframed inside a composer card where appropriate), Textarea (multi-line, rows/max_rows), Field wrapper for label/help/error | Bare input with placeholder only | Accessible labelling & validation |
+
+### Composition recipes
+
+These are the reusable "how to arrange atoms" recipes behind every page. Use them for your own screens; reference screens show them in filled form.
+
+- **Page header (large)**: pane top padding px 16–18, pt 12–14, pb 8–10; row/column: title 20–21px semibold (max 24 for auth) + optional subtitle 11–12.2px muted; right side: 32px ghost icon buttons (Refresh, Add, more) or Small text buttons, wrap with gap 8. Search/filter row below if needed. Related list-pane header uses 18px semibold title + 11px muted context, and its primary action is a 32px ghost icon button on the right.
+- **Toolbar / filter bar**: row wrap gap 6–8, items centre, inside the header block or pinned under the title: search input (fills, min-width 180–240, max ~396 when beside other controls), Small segmented filter(s), Small select (often 180–240px wide), checkbox/switch toggles, ghost Small Refresh. Every control passes keyboard and has a label; filters apply immediately (or via explicit Search for server-side search) with counts/empty states reflecting the filter.
+- **Two-line list row** (people/conversations/threads): min-height 60–64px, px 8–10, gap 10, radius 10; leading 36px avatar/icon with optional 10.8px presence dot (2px ring); middle column gap 2: line 1 title 13.4px medium truncate + optional pin icon / inline meta; line 2 preview 11.8px muted single-line truncate (slightly brighter when unread); trailing meta column/time 10.5px muted tabular + warning badge unread count/min(99) or status pill. Hover = muted fill; selected = accent 13% tint (hover 20%, pressed 26%); no dividers. Rows are focusable if the app is list-driven, otherwise pair with a hover card for identity.
+- **Dense uniform row** (mods/activity/logs/settings rows): min-height 32–76px depending on content, px 8–10, gap 8–10, radius 8; leading 12–22px icon/avatar or 6px status dot; title 11–13px medium + optional inline badge; description/meta 10.5–12px muted (clamped/truncated); trailing actions are Small buttons (Install/Update/Uninstall, Open folder) or overflow menu; hover muted, selected accent 10% tint, pressed secondary.
+- **Inspector/detail panel**: fixed width 300–390px pane, scroll inside; top row px 8–16 with label "Details" 13px medium + spacer + ghost icon close × (tooltip "Close"/"Cancel"); body column padding 14–16 gap 10–12; title 20–22px semibold; meta line 11–12px muted; Small action row (primary first, secondary/outline next, wrapping gap 6–8); sections separated by 1px rules with uppercase 11.5px labels; metadata via `ui.description_list()` (label muted medium 13px, value foreground 13px; or compact custom rows 11px muted label / 13px value when dense); long descriptions 11–12.2px muted (emphasis-only rich text if user prose), tags wrap of Neutral badges (first 10–24 shown), destructive action at the bottom separated.
+- **Settings section**: `surface` card radius 10, padding 14, gap 10–12; each group headed by uppercase 11.5px semibold label + optional 11px muted description; rows are label 12.2px + description 10.5px muted on the left and the control at the right (switch, segmented, select 240px, small button); 1px separators between rows; full-width row hit target where the control is a switch; max content column 880px centered; settings navigation is a 188px pane of `sidebar_item`s with 15px icons and 13px labels, selected = muted fill + foreground.
+- **Form / auth column**: pane or center column max 400–460px, px 30; heading (24px semibold) + subtitle 12.5px muted; fields stacked gap 14 (label 13px medium; input 32px; helper/error 11px); primary submit full-width or bottom-right; secondary/link actions below; optional saved-items block (uppercase label + full-width outline rows); errors inline under fields or as danger Alert above submit; busy state disables all controls with opacity 0.5 and spinner label.
+- **Card grid**: container padding 14–18; virtualized rows; inner = available − 2×padding; columns = max(1, floor((inner+12)/(min_card+12))); gap 12; card = `surface` fill, 1px border, radius 12, padding 4, hover muted, pressed secondary, selected = surface mixed 7% accent + accent border; media 16:9 inner frame radius 8 border bg-background (image fade-in, skeleton while loading, 22–30px muted icon placeholder or red alert icon on failure); body px 6 pt 7 pb 6 gap 3: title 13px semibold truncate or clamp 2, owner/creator 10.5px muted, meta row 10.5px muted tabular + optional badges; no per-card shadows, no icon plate.
+- **Data table**: frame padding 1, 1px border, radius 6; header 11px bold muted, row height 28–32 default, cells px 12 gap 12; sortable headers show 12px arrow (asc/desc/active vs hover), click cycles asc→desc→none; resizable handles 7px with accent glow, keyboard 16px steps; zebra rows via 50% muted or hover muted; selected row accent 14% tint; empty message centered muted using 3-row height; scrollbars auto with 14px gutter; folder groups may sort before files while keeping the chosen column order.
+- **Tabs + content (feed/profile/etc.)**: segmented control Small (28px, 11px, muted track, sliding selected surface card 4px radius, 0.233s) for 2–5 peer views; filter segmented below/next to it; content scrolls independently; keep selected tab/filter persisted per page/account where useful; changing locale/time re-renders derived labels.
+- **Status / dashboard grid**: max width 1140 centered px 18 py 14 gap 14; optional overall status card (p 16, radius 10, surface, border): 44px tinted circle icon + label 18px semibold in status colour + meta 11px muted tabular; row of stat cards (wrap gap 10; each Grow min 120, p 12, gap 8, radius 10, surface, border, label 11px muted, value 25.5px bold); sections in a two-column 3:2 grid gap 14 when ≥900px wide, stacking below; each section is a monotone column with uppercase label 11.5px + surface card (10px radius) containing rows (min-height 28–34, px 10, gap 8) with status dot 6px + name 12.2px + flexible bars (6–12px tall, radius 1–3, 1px gaps) or values 11px muted tabular; empty messages like "No incidents recorded."; long lists capped and sectioned.
+- **Modal flows**: dialog/alert per *Dialogs*; body copy states scope; form fields autofocus first input; validation inline; footer right-aligned gap 8 with Cancel + one primary/danger; long-running jobs keep the dialog open with a progress bar + current stage label and disabled controls + tooltip reason; pressing Escape while running must not lose job visibility (reopen or keep progress visible).
+- **Empty / loading / error panel**: centered in the available pane (fill); empty uses 40px muted icon tile (22px icon), 17px medium title, 11px muted description, optional action row; large loading uses 56px animated logo/mark + 17px bold title + 13px muted sentence; error uses `ui.empty(error)` + Retry Secondary button (32px); keep pane header/toolbar visible so the user can change filters or refresh.
+- **Command palette / quick switcher**: full-window scrim (theme scrim) + panel width clamp(window−48, 320, 620), top clamp(12% height, 32px, 30% height), radius 12, surface, border, shadow; input row px 12 py 10 gap 8 with 15px search icon + input + key shortcut chip; separator; virtualized result list rows 42px, px 12, gap 8, icon 14px, title 13px truncate, subtitle 10.5px muted right-aligned, selected muted fill + accent icon; empty "No matching results"; footer key hints with kbd chips ↑ ↓ Enter Esc; groups order Pages, Settings, Favorites, Recent, Contacts (with query), Worlds; Enter runs, Esc closes, Up/Down wraps, click selects; result counts sensible caps.
+- **Drop overlay**: full content-area overlay with accent 6% tint; centered card padding 14/20, gap 8, radius 12, surface fill, 1px dashed accent border, 16px paperclip accent icon + 12.2px medium "Drop files here to attach"; first supported file accepted; ignored when an overlay is already open.
+- **Inline upload/progress strip**: row px 14 py 6 gap 10 inside the pane header area: stage label 10.5px accent tabular + linear progress bar (fill remaining; determinate or indeterminate) + optional Small Cancel; stages are named ("Reading file…", "Preparing record…", "Uploading asset N / M", "Saving record…"); failure toast + restore list; success toast + select new item.
+
+### Extending components (and a spec template)
+
+When a new domain object needs UI beyond the atoms, create a **domain component** instead of ad-hoc one-off layouts. Write it down with this template (you can add it to your own design doc and add a matching `components:` entry if it has canonical tokens):
+
+```text
+Component: <name> (plus state variants <name>-hover/-selected/-disabled if useful)
+Purpose: <one sentence: what user job it serves>
+When to use / not use: <conditions and nearest alternative>
+Anatomy: <surface/frame, content slots, trailing/leading affordances, spacing/radius/size>
+States: <normal, hover, pressed, focus, selected, disabled, loading, empty, error — describe changes>
+Tokens: <which color/typography/rounded/spacing/motion tokens each slot uses; no raw hex>
+Behaviour: <click/keyboard/drag/hover/double-click semantics, transitions, persistence>
+Accessibility: <role, name source, description, state props, keyboard keys, focus behaviour>
+Responsive: <compact width behaviour, truncation/wrap, minimum sizes>
+Copy: <label/placeholder/tooltip/empty/error strings or keys>
+Examples: <where it appears; reference to screenshot/code>
+```
+
+Rules for new components: (1) start from the closest atom/recipe and adjust through tokens, not by copying code with changed literals; (2) keep the 32px/28px/36px size family and 1px/4-6-8-10-12px radius family; (3) expose a single accessible role and keyboard model; (4) design its empty/loading/error/disabled states at the same time as the happy path; (5) add translations up front; (6) if it is a list-like or card-like object, reuse the row/card recipes and preserve the 6/12px rhythm; (7) add a snapshot or interaction test if your project has tests.
 
 ### State vocabulary (applies to every interactive control)
+
 
 | State | Treatment |
 |---|---|
@@ -1449,43 +1796,613 @@ components:
     rounded: "{rounded.sm}"
     size: 8px
 ```
-
 ## Do's and Don'ts
+
+The previous chapters give defaults and recipes. This chapter sorts them into something you can hold in your head: **hard invariants**, **strong defaults**, and **common pitfalls**. When in doubt, favour legibility, calm and completeness over novelty; when your product genuinely needs something different, change it deliberately (document the deviation next to your tokens or in your fork of this file) rather than drifting one screen at a time.
+
+### Invariants (treat as requirements)
+
+- **Contrast and readability.** Body/label text must reach ≥4.5:1 against its actual background; large text ≥3:1; focus indicators ≥3:1 against adjacent colours. Use the theme's readability-adjusted tokens (`foreground`, `muted_foreground`, `accent`, `danger`, tone foregrounds) rather than raw palette guesses. Don't put white text on a light accent or rely on colour alone to convey state (always pair status colour with a label, icon, or count).
+- **Keyboard and focus.** Every action must be reachable and operable from the keyboard (unless it is a deliberately pointer-only canvas/list interaction with a documented reason and alternative); keyboard focus must be visible as a 3px accent ring with the control's radius; dialogs/modals must trap focus and restore it on close; Escape closes/cancels the topmost overlay; icon-only controls must have an accessible name and matching tooltip.
+- **State completeness.** Every list/grid/detail surface defines loading, empty and error states with human copy; every async action has a busy/loading state and a success/failure notification; disabled buttons that block a plausible action expose the reason on focus (tooltip + aria-description); destructive actions confirm (dialog, alert dialog, or popconfirm) and put initial focus on Cancel when the action is dangerous.
+- **Token discipline.** Use theme/semantic tokens; never hard-code colours in views, never use raw palette greys for text, never mix light-group and dark-group tokens in one tree. If a value genuinely needs to be new, add it as a derived token (tint, tone, domain status) so it follows every theme/accent/appearance.
+- **Theme and text-scale correctness.** Test every screen in dark + light (and at least one alternative palette if you ship themes) and at 125% text scale; content must not clip when text grows; radii/spacing stay fixed while type and control/row heights grow.
+- **Reduced motion.** `motion = 0` / prefers-reduced-motion disables transitions, reveals, loading waves and sweeps; functional state changes still happen instantly. No essential information only in motion.
+- **Layout skeleton.** Keep the 6px frame margins/pane gaps, 40px title bar / 26px status bar proportions (or the 26px status bar optional), 10px pane radius + 1px border, and the 12px maximum standard corner. Keep scroll ownership per pane; never allow horizontal page scroll; never nest a pane inside a pane with another pane border.
+- **One primary action per context.** Use exactly one accent-filled primary button per screen/card/dialog region; everything else is Secondary/Outline/Ghost/Link. Destructive = Danger variant, never accent.
+- **Copy integrity.** Localize everything in the catalog (same key set across locales; no concatenated translated fragments; plural/date/number formats through locale helpers); sentence case; complete sentences for state copy with terminal punctuation; no exclamation marks, emoji, placeholder lorem ipsum, or raw error dumps in UI.
+- **Native behaviour preserved.** Do not re-implement text editing, selection, file pickers, window move/resize, or accessibility roles badly; style the native control with tokens instead. When you must build a custom control (splitter, palette, canvas), give it the role, keyboard keys, focus ring and labels specified in this document.
+
+### Strong defaults (keep unless your product has a specific reason)
+
+- **Flexoki neutral + single accent.** Start from the default palette and one accent hue; Neutral-first chrome; accent is scarce (active nav, focus, link, primary, selection). If you add a second brand colour, treat it as a domain/data colour, not a second interactive accent.
+- **Flat panes, hairlines, no decorative shadow/gradient.** Depth = frame → background → surface → muted/secondary → accent-tinted selected; shadows only on floating layers; no glass blur, decorative gradients, big soft card shadows or drop-shadowed text in the workspace. (An illustrative onboarding/marketing surface may be richer, but the app's working screens stay quiet.)
+- **Type ladder.** Titles 18–24px semibold, body 13.4px regular, small 12.2px, caption 11px, micro 10.5px, section labels 11.5px uppercase; three weights (400/500/600); no light/thin weights, no display serif/sci-fi faces; tabular numerals for data; ellipsis truncation for single-line rows.
+- **Density.** 32px controls, 28px small, 36px large; 34/36px nav rows; 62–76px list rows; 12–14px card padding; 16–30px page padding; 6/8/10/12/14/16 rhythm; don't invent a new spacing value for every gap.
+- **Shapes.** 4px small controls/tags, 6px buttons/inputs/menus, 8px inner media tiles, 10px panes/dialogs/popovers/toasts, 12px cards/message surfaces, full pills only; concentric inner radii (outer − padding); no mixed large-radius styles.
+- **Motion.** 140ms ease-out feedback/popup, 233ms reveals, 180ms sidebar; functional only; no parallax/loops/entrance choreography in working screens; interface should feel instant.
+- **Voice.** Calm, precise, second-person, sentence case, verb-led actions, "Could not …" errors with next step, paired title+body empty/loading states, "·" meta separators, 24h clock, binary units with a space.
+- **Chrome.** Custom 40px title bar (panel toggle, page title 12.5px medium muted, window controls), 52↔184 rail with account block at top and Settings at the bottom, 26px status bar with dot/labels/username/friends/storage/version (optional if your app has no global status), 10px pane cards.
+- **Component conventions.** Buttons never use 700 weight; inputs are 32px with an accent+ring focus; menus radius 6 padding 4 min 192; dialogs 512 / alert dialogs 420 / popconfirm 260; toasts 360px bottom-right 4s; empty states use the 40px tile + title + sentence pattern; icon buttons 28/32px squares with tooltips.
+
+### Adaptable choices (make the system yours)
+
+- **Palette and appearance**: keep Flexoki or ship your own 14-role palette (possibly one mode only); choose any of the accent hues (or add one following the 4.5:1 derivation); system/light/dark following the desktop is the default.
+- **Typography**: substitute fonts that meet the selection rules (screen-optimised, Latin+CJK harmony, 400/500/600/700). For long-form reading surfaces, larger body sizes/line-height are fine.
+- **Composition**: which archetypes you use, how many columns, whether the rail exists, window sizes/minimums, which panes are resizable, whether a status bar/command palette/tray/notifications exist, which shortcuts you define.
+- **Density and touch**: Compact mode for data-dense tools; 40px/44px touch adaptations for tablet/touch; larger window paddings on big displays.
+- **Domain components and colours**: add them with the recipe/template; derive hues/tones from the active palette; keep semantics and roles explicit.
+- **Brand voice**: tune warmth/technicality/formality while keeping the microcopy formulas and state completeness.
 
 ### Do
 
-- **Do use the active palette's semantic tokens everywhere.** Read colours from `ui.theme()` (`background`, `surface`, `muted`, `border`, `border_strong`, `foreground`, `muted_foreground`, `accent`, `accent_hover`, `accent_active`, `accent_foreground`, `danger`, `success`, `warning`, `tooltip`, `scrim`, `selection`) or `theme::c(...)` / `theme::panel_bg(&t)`; never hard-code a hex value or assume Flexoki's exact numbers — all 27 themes and custom JSON themes must work.
-- **Do keep one accent.** The accent marks the active nav icon, focus, links, primary button, selected conversation tint, active match outline and the splitter/toggle handles — nowhere else. Unread counts use the warning badge; presence uses its own status colours.
-- **Do keep the frame/panes/cards hierarchy.** Title bar and status bar on the frame; panes as 10px-radius bordered cards with 6px frame margins and 6px gaps; settings/detail blocks as 10px-radius `surface` cards; inputs and popups on `surface` with 1px `border`.
-- **Do use 1px hairlines, 4/6/8/10/12/14/16 spacing and 32px controls.** Hit targets are at least 28px (small) / 32px (medium); icon-only buttons are 28 or 32px squares and always carry a tooltip + accessible label.
-- **Do honour the type scale.** Page titles 21–24px semibold; pane/list titles 18px semibold; section headers 15px semibold; body 13.4px; small labels 12.2px; captions/meta 11px; micro 10.5px; uppercase section labels 11.5px semibold; tabular numerals for counts/times; truncate single-line rows with an ellipsis. Never introduce a size outside the documented ladder without a page-specific reason.
-- **Do use CPUI's native widgets and their built-in behaviour** (buttons, fields, selects, comboboxes, segmented controls, switches, sliders, virtualized `ui.list`, breadcrumb, description list, empty, skeleton, dialog, alert dialog, popconfirm, dropdown/context menus, toast, tooltip, hover card, progress). Prefer composing them over hand-rolling custom canvases; when a custom canvas is needed (splitter, logo), give it an aria role/label/value/range and keyboard handling.
-- **Do give every screen complete states**: a loading state (spinner/logomark + title + body), an empty state (`ui.empty` title + one-sentence body, often with a hint), an error state ("Could not …" + recovery), and a visible focus/keyboard path for every action. Show disabled reasons as focusable tooltips + aria-description.
-- **Do follow the layout constants**: window 1160×680 min 860×540; title bar 40px; status bar 26px; rail 52↔184px; list pane default 304px clamped 220–460px; chat column max 820px; detail panes 300px (chat/inventory), 380px (worlds), 390px (mods), 260px (contact panel); settings nav 188px, content max 880px; page content widths 860px (activity) / 1140px (status).
-- **Do format numbers, dates, times and sizes through the documented helpers** (24h clock, locale date patterns, relative time with Fluent plurals, binary units "1.50 MiB", "·" separators) and keep all copy in the Fluent files with the same key set in en / zh-CN / ja.
-- **Do respect motion restraint**: 0.14s feedback/popup transitions, 0.18s sidebar expansion, 0.233s reveal for pages/dialogs (REVEAL 5/3 × 0.14), 1.25s loading logomark wave only while loading. With `theme.motion = 0` everything must still work statically; backgrounded/minimized frames render a flat static frame.
-- **Do write calm, sentence-case copy**: active verb buttons naming the outcome, "Sign in" (not "Log in"), "Could not …" errors with a next step, paired title+body empty/loading states, no exclamation marks, no emoji, no filler, curly quotes only around user-supplied values, "·" between metadata fragments.
-- **Do preserve opacity rules**: only the window frame (`window_opacity`) and background card layer (`panel_opacity`) may be translucent; text, controls, inputs, dialogs, menus, popups and media remain opaque. Default both to 100% opaque.
-- **Do keep accessibility**: translated accessible names for icon-only buttons; aria-label on every input (or a `ui.field` label); role Splitter with value/range; Dialog/AlertDialog modal semantics and focus restore; live-region toasts (assertive for danger); keyboard activation on Space/Enter; Escape closes topmost overlays; focus rings visible on keyboard focus only.
+- **Do start every screen from an archetype** (list-detail, three-pane, settings, grid+inspector, dashboard, feed, auth, overlay) and adapt its measurements, rather than inventing a new structure per page.
+- **Do use native widgets styled with tokens** (buttons, fields, selects, comboboxes, segmented controls, switches, sliders, virtualized lists, breadcrumbs, description lists, dialogs, popconfirms, menus, toasts, tooltips, hover cards, progress, tables). Compose; don't fork.
+- **Do make the main action obvious**: one primary button per region; the rest Secondary/Outline/Ghost/Link; destructive always Danger and always confirmed.
+- **Do give every item a hover + selected + focus state** where interactive: muted hover, neutral muted or accent-tint (10–13%) selected, 3px accent focus ring; rows/cards are pointer-friendly with ≥28px targets and wrap gracefully.
+- **Do show identity and state clearly**: avatars with presence dots + text labels, badges with counts (min 99) or status words, badges paired with tooltips, disabled-with-reason patterns.
+- **Do keep status and feedback near the action**: inline field errors under fields, danger Alerts for form-level errors, toasts for transient results/errors, Retry in context, progress strips in the page header of the domain being processed.
+- **Do design the state set up front** (loading, empty, filtered-empty, error, offline/demo, read-only, permission-denied, busy, success, destructive confirmation) and wire each to real copy before building the happy path.
+- **Do prefer inline expansion/overlays to page jumps** for small tasks: dialogs for short forms, popovers/popconfirms for inline confirm/selection, hover cards for previews, command palette for navigation.
+- **Do honour the local-first tone**: state plainly when data stays local; don't send analytics/telemetry silently; if the app is a client for a service, make offline/read-only/demo states visible and honest.
+- **Do use the reference chapter as a lookup**: when unsure about a metric, state, or copy pattern, find the analogous Resonitex screen and copy the approach (not necessarily the content).
 
 ### Don't
 
-- **Don't add gradients, drop shadows on cards, glass/blur, decorative illustrations, background textures or drop-shadowed text.** (Only CPUI popups/dialogs/menus/toasts/tooltips use the theme shadow token; cards remain flat with 1px borders.)
-- **Don't introduce a second accent hue or use accent for destructive actions.** Destructive = `danger`; warning = `warning`; success/presence = `success`.
-- **Don't use solid saturated fills for chips, tabs or selected rows.** Selected chips use quiet accent tints or neutral `muted`; only primary/danger buttons and the unchecked/checked controls use solid fills.
-- **Don't use pure white text on light backgrounds or flat grey text without the theme's readability adjustment.** Always use `muted_foreground` / `foreground` / tone foregrounds; `muted_foreground` is guaranteed ≥4.5:1 on background, frame and surface.
-- **Don't hard-code pixel sizes for controls that CPUI sizes from the theme** (use `Size::Small/Medium/Large`, `control_height*`, `row_height`, `radius*`, `spacing`), and never scale radii or spacing with the system text scale.
-- **Don't use borderless cards or shadows to separate panes** — panes on the frame are separated by the 6px gap and 1px border; toolbar/header rows inside panes are separated by `ui.separator()`.
-- **Don't put the accent on every icon or label.** Inactive nav icons and labels are `muted_foreground`; only the active item's icon turns accent, plus a 3×15px accent bar at the left (expanded rail).
-- **Don't use more than two font weights in a screen region** (regular for body, medium for emphasis/names, semibold for titles). Never use bold 700+ except CPUI's own statistic values/alert titles as documented.
-- **Don't animate for decoration**; nothing loops except the loading logomark/spinner/skeleton; no parallax, hover scale, bounce, or slide-in pages. Page changes fade in place (opacity 0.55→1.0).
-- **Don't abbreviate or rename canonical terms**: Messages, Contacts, Worlds, Sessions, Inventory, Mods, Activity, Events, Server status, Settings, Sign in/out, Resonitex vs Resonite, resrec/ressession links, RML/Harmony, UniPocket/ResDex, Flexoki, CPUI. Don't use "OK/Submit" as action labels; don't write "Log in".
-- **Don't render raw user rich text where the policy says Plain** (names, previews, headers, statuses, lists); and don't let user colours/sizes escape the Message clamp (80–140% / 10–22px) or the Emphasis sanitizer (no colours/marks/sizes). Never let content repaint the app chrome.
-- **Don't mix the light and dark token groups in one component tree.** One appearance is active per window; pick tokens by mode from the active theme, not a fixed group.
-- **Don't remove tooltips/aria labels from icon-only controls** (CPUI debug-asserts icon-only buttons have tooltips), and don't hide critical actions behind hover-only affordances without a keyboard/context-menu path (chat actions also appear in right-click menu; splitter reveals on focus).
-- **Don't use user pronouns or marketing language in system copy**, and don't leave a blank pane/spinner without a sentence.
+- **Don't add a second primary/accent or use accent for decoration/backgrounds/headings.** Accent marks interactivity/selection; semantic colours mark semantics; everything else stays neutral.
+- **Don't use raw colour literals in views, pure black/white for large surfaces, or saturated coloured cards as decoration.** Derive tints from palette roles; keep backgrounds quiet.
+- **Don't add gradients, glass/blur, neon glows, large shadows, textured backgrounds, or drop-shadowed text in the working UI.** Floating layers get the theme shadow only.
+- **Don't make every corner rounded-differently or pill-shaped.** Use the radius scale; 9999px is for badges/tags/avatars/dots, not buttons/cards; inner radius = outer − padding.
+- **Don't cram type sizes or weights.** No 700+ body/buttons, no light/thin weights, no sizes below 10.5px, no arbitrary 15.7px; use the ladder; don't wrap single-line rows or truncate multi-line paragraphs without a reason.
+- **Don't disable without a reason, fail silently, or show a bare spinner on a full page.** Every wait >~300ms needs a labelled loading state; empty panes need a title+sentence; failed actions need an error + next step.
+- **Don't use modals for transient feedback, and don't use toasts for things that require action.** Use toast for "done/failed, FYI", Alert for persistent inline context, Dialog/AlertDialog/Popconfirm for decisions; never open two modals at once.
+- **Don't hide core actions behind hover alone or remove keyboard focus rings.** Hover affordances need right-click/keyboard equivalents or a persistent button; never set `outline: none`/remove the focus ring without replacing it.
+- **Don't animate for decoration, hijack scrolling, bounce, loop idle elements, or block on long animations.** Follow motion tokens; reduced motion must snap.
+- **Don't rename domain terms casually or write marketing/hype copy in the app** ("Supercharge!", "Oops!", "Please wait…" vague states). Pick one term per concept; errors say what failed; empty states guide.
+- **Don't let user-generated content restyle the app chrome.** Strip formatting in names/chrome; sanitize emphasis/colour/size in user prose and messages per the Rich Text policy; never inject raw markup/HTML.
+- **Don't break the layout skeleton for a single page.** No enclosing cards around the title bar, no second pane border, no full-page horizontal scrolling, no mixed 6/12px gaps, no arbitrary visual density; if the page needs a different structure, define it as a new archetype variant and update this document.
+
+### Common mistakes checklist
+
+1. A second accent colour creeping in via links, focus, or badges (check all interactive states use the same `accent` token).
+2. Muted text that fails contrast because it bypasses `muted_foreground`/uses palette grey directly; icon-only buttons without tooltips.
+3. Pages with empty/error states missing, or spinners with no label, or Retry not wired.
+4. Selected state indistinguishable from hover (use accent tint/border, not just darker grey).
+5. Dialog buttons: two primaries, destructive action focused by default, Escape destroys data without confirmation, running progress closes on Escape.
+6. Copy: mixed sentence/title case; "OK/Submit"; exclamation marks; "No data" with no guidance; unlocalized dates or concatenated translated strings.
+7. Layout: rail/list/inspector not collapsing before the main content squishes; toolbar not wrapping at 125% text scale; content clipped at the bottom instead of scrolling inside panes; separate scrollbars on every nested container.
+8. Forgetting the reference-specific bits when cloning Resonitex: the unified 12px chat bubble radius, the 27-theme catalogue if you keep theming, the file-dialog filter labels, tray labels and notification copy are all localized too.
+9. Light mode checked only once: hover/secondary/selected tints, disabled opacity, focus ring and borders all need verification; contrast floors are computed against background/frame/surface.
+10. Icon/asset drift: mixing icon sets/stroke weights, coloured icons where monochrome is required, missing empty-state icon tiles, wrong icon sizes (should be 12–18 inline, 22 tiles, 28–36 placeholders).
+
+### How to record deviations
+
+If your app must depart from a strong default, write it down in your project's own `DESIGN.md` (a short "Local deviations" section near the end works): what changed, why (brand/product constraint), scope (one screen vs global), and what stayed the same. Update the tokens/components entries if the change is global; if it is one screen, note the exception inline in code comments and mention it in the PR. The goal is that a new contributor or agent can still predict the system from the document.
 
 ---
+
+
+## Using This System in a New Project
+
+This is the practical adoption guide. It assumes you have this document and a new or existing app to build with it. Following steps 1–9 in order produces a project that looks native to the system and still feels like your product. None of it requires the Resonitex codebase; the CPUI snippets are shortcuts if you happen to use CPUI 0.5 (Rust), and the **Platform Mapping** section covers web/other toolkits.
+
+### 1. Decide the fit and tune the personality
+
+Before picking colours, write one sentence for your app in the same shape as the system's: *"A quiet desktop tool for <audience> to <job>, with <feeling>."* Then set the few levers that shift personality while keeping the system recognisable:
+
+| Lever | Default ("quiet utility") | Warmer / consumer | Technical / developer | Reading / content |
+|---|---|---|---|---|
+| Palette | Flexoki dark/light | Flexoki or Rosé Pine / Nord | Tokyo Night / One Dark Pro / Catppuccin | Flexoki / Rosé Pine Dawn light |
+| Accent | Purple | Cyan / Orange / Green | Green / Cyan / Red | Purple / Cyan |
+| Radius scale | 4/6/10/12 | optionally softer (+2px across scale) | keep or slightly tighter | keep |
+| Fonts | Sarasa UI SC (or Inter + Noto Sans CJK) | friendly humanist sans + mono | UI sans + prominent mono | readable sans (or serif for reading pane only) |
+| Density | comfortable | comfortable / airy (40px controls on touch) | compact optional (Theme::compact) | comfortable; larger reading text |
+| Status bar | yes (global status) | optional | yes (build/branch/status) | optional |
+| Illustrations | none; icon-tile empty states | light spot illustrations allowed in empty/onboarding | none | book/cover art in content cards |
+| Motion | default tokens | default + slightly longer page fades (≤300ms) | default, snappier | default |
+
+Write your choices into your project's own "local deviations" note. Everything not listed here stays at the system defaults.
+
+### 2. Bootstrap
+
+**If you are using CPUI 0.5 (Rust, the reference stack):**
+
+1. Add dependencies: `cpui = "0.5"` (features `jpeg`, `webp`, `i18n` as needed), `cpui-desktop = "0.5"` for single-instance/tray, `cpui-test = "0.5"` in dev. Set `[profile.dev.package."*"] opt-level = 2` so debug builds animate smoothly.
+2. Construct the window with `Options::new("YourApp")`: `.size(w, h)`, `.min_size(min_w, min_h)`, `.centered()`, `.app_id("com.yourco.yourapp")`, `.font(FontSpec::Name(ui_font))`, `.mono_font(FontSpec::Name(mono_font))`, `.themes(light, dark)` (two `cpui::Theme` values built from your palette/accent like `theme::build_theme`), `.appearance(Appearance::System)`, `.decorations(!system_decorations)`, `.pause_loading_when_unfocused(true)`, and a `Keymap` for your app commands.
+3. Port the `theme` module from the reference: 14-role `Palette` (dark/light), the palette you chose, an `Accent` enum for the six hues, `build_theme()` doing the readability adjustments and setting `font_size`, radii, control heights, `row_height`, `spacing`, `motion`; then set `ui.set_themes(light, dark)` and `ui.set_appearance(...)` whenever the user changes theme/accent/appearance. Copy the helpers from *Theme Catalogue & Custom Themes* (or keep the whole `theme.rs` and trim palettes).
+4. Implement the shared helpers from *Components*: `pane_style`, `pane_frame_style`, `surface_card_style`, `section_label`, `icon_button`, `card_shell`, `card_media_state`, `avatar_cache`/presence dot, `splitter` canvas, dialog manager, toast bridge, loading logo (optional; any 56px loading mark works).
+5. Build the shell (step 4 below) and your first page from an archetype (step 5). Add `cpui-test` harness tests as you go for keyboard/accessible names.
+
+
+**Minimal CPUI theme + shell scaffold (self-contained).** The reference `theme.rs` is not required: this is the essence you can paste into your project and extend.
+
+```rust
+use cpui::{Appearance, BaseColor, Color, Theme};
+
+#[derive(Clone, Copy)]
+struct Palette {
+    background: u32, surface: u32, muted: u32, border: u32, border_strong: u32,
+    foreground: u32, muted_foreground: u32,
+    red: u32, orange: u32, yellow: u32, green: u32, cyan: u32, blue: u32, purple: u32,
+}
+// Values from the Colors table (hex, no #). Only background + foreground are strictly needed.
+const FLEXOKI_DARK: Palette = Palette {
+    background: 0x1c1b1a, surface: 0x282726, muted: 0x343331, border: 0x343331,
+    border_strong: 0x403e3c, foreground: 0xcecdc3, muted_foreground: 0x878580,
+    red: 0xd14d41, orange: 0xda702c, yellow: 0xd0a215, green: 0x879a39,
+    cyan: 0x3aa99f, blue: 0x4385be, purple: 0x8b7ec8,
+};
+const FLEXOKI_LIGHT: Palette = Palette {
+    background: 0xfffcf0, surface: 0xf2f0e5, muted: 0xe6e4d9, border: 0xdad8ce,
+    border_strong: 0xb7b5ac, foreground: 0x100f0f, muted_foreground: 0x6f6e69,
+    red: 0xaf3029, orange: 0xbc5215, yellow: 0xad8301, green: 0x66800b,
+    cyan: 0x24837b, blue: 0x205ea6, purple: 0x5e409d,
+};
+
+fn mix_hex(a: u32, b: u32, t: f32) -> u32 {
+    let m = |s: u32| (((a >> s) & 255) as f32 + (((b >> s) & 255) as f32 - ((a >> s) & 255) as f32) * t).round() as u32;
+    (m(16) << 16) | (m(8) << 8) | m(0)
+}
+fn luminance(h: u32) -> f32 {
+    let ch = |s: u32| { let v = ((h >> s) & 255) as f32 / 255.0; if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } };
+    0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0)
+}
+fn contrast(a: u32, b: u32) -> f32 { let (la, lb) = (luminance(a), luminance(b)); (la.max(lb) + 0.05) / (la.min(lb) + 0.05) }
+// Push fg toward white (dark bg) / black (light bg) until >= 4.5:1 against every reference surface.
+fn readable_on(fg: u32, bg: u32, refs: &[u32]) -> u32 {
+    let worst = |c: u32| refs.iter().fold(f32::INFINITY, |w, r| w.min(contrast(c, *r)));
+    if worst(fg) >= 4.5 { return fg; }
+    let target = if luminance(bg) < 0.5 { 0xffffff } else { 0x000000 };
+    for step in 1..=32 { let c = mix_hex(fg, target, step as f32 / 32.0); if worst(c) >= 4.5 { return c; } }
+    fg
+}
+fn frame_hex(p: &Palette, dark: bool) -> u32 {
+    if dark { mix_hex(p.background, 0, 0.35) } else { mix_hex(p.background, p.foreground, 0.08) }
+}
+
+// Build a CPUI Theme from a palette + one accent hue (values match the reference theme).
+fn build_theme(p: &Palette, accent_hex: u32, dark: bool) -> Theme {
+    let frame = frame_hex(p, dark);
+    let refs = [p.background, frame, p.surface];
+    let accent = Color::hex(readable_on(accent_hex, p.background, &refs));
+    let base = if dark { Theme::dark() } else { Theme::light() };
+    let mut t = base.with_base_color(BaseColor::Zinc).with_accent(accent)
+        .with_font_size(13.0).with_radius(6.0);
+    t.background = Color::hex(p.background);
+    t.surface = Color::hex(p.surface);
+    t.muted = Color::hex(p.muted);
+    t.foreground = Color::hex(p.foreground);
+    t.muted_foreground = Color::hex(readable_on(p.muted_foreground, p.background, &refs));
+    t.border = Color::hex(p.border);
+    t.border_strong = Color::hex(p.border_strong);
+    t.accent = accent;
+    t.secondary = Color::hex(p.muted);
+    t.secondary_foreground = Color::hex(p.foreground);
+    let danger = readable_on(p.red, p.background, &refs);
+    t.danger = Color::hex(danger);
+    t.danger_hover = Color::hex(mix_hex(danger, if dark { 0xffffff } else { 0 }, 0.16));
+    t.danger_active = Color::hex(mix_hex(danger, 0, 0.16));
+    t.danger_foreground = Color::hex(if luminance(danger) > 0.45 { 0 } else { 0xffffff });
+    t.success = Color::hex(p.green);
+    t.success_foreground = Color::hex(if luminance(p.green) > 0.45 { 0 } else { 0xffffff });
+    t.warning = Color::hex(p.orange);
+    t.warning_foreground = Color::hex(if luminance(p.orange) > 0.45 { 0 } else { 0xffffff });
+    t.ring = accent;
+    t.shadow = Color::hex(0).alpha(if dark { 0.65 } else { 0.12 });
+    t.scrim = Color::hex(0).alpha(if dark { 0.68 } else { 0.32 });
+    t.tooltip = Color::hex(if dark { mix_hex(p.surface, p.foreground, 0.12) } else { p.foreground });
+    t.tooltip_foreground = Color::hex(if dark { p.foreground } else { p.background });
+    t.selection = accent.alpha(if dark { 0.24 } else { 0.22 });
+    t.radius_sm = 4.0; t.radius = 6.0; t.radius_lg = 10.0;
+    t.control_height_sm = 28.0; t.control_height = 32.0; t.control_height_lg = 36.0;
+    t.row_height = 32.0; t.spacing = 7.0; t.motion = 0.14;
+    t
+}
+pub fn cpui_themes(accent: u32) -> (Theme, Theme) {
+    (build_theme(&FLEXOKI_LIGHT, accent, false), build_theme(&FLEXOKI_DARK, accent, true))
+}
+```
+
+**Shell skeleton** (verified CPUI 0.5 style chains; put in your `App::ui`):
+
+```rust
+let t = ui.theme();
+ui.container(cpui::Style::column().fill().bg(t.background)).children(|ui| {
+    // main row above an optional 26px status bar
+    ui.row().w_fill().h(cpui::Sizing::Grow(1.0)).min_h(0).px(6).pt(6).gap(6).children(|ui| {
+        // rail card (52..184px): rounded 10, bg t.background, 1px t.border
+        ui.container(cpui::Style::column().w(184.0).h_fill().rounded(10.0).bg(t.background).border(1, t.border).overflow_hidden())
+            .children(|ui| { /* account block, nav items, spacer, settings */ });
+        // main column: 40px title bar + panes row
+        ui.column().w_fill().h_fill().min_w(0).children(|ui| {
+            ui.row().w_fill().h(40.0).px(8.0).gap(4.0).items_center().children(|ui| { /* toggle + title + spacer + window controls */ });
+            ui.row().w_fill().h_fill().min_h(0).gap(6.0).children(|ui| {
+                // pane: rounded 10, bg t.background, 1px border, h_fill, overflow_hidden, column
+                ui.container(cpui::Style::column().w_fill().h_fill().rounded(10.0).bg(t.background).border(1, t.border).overflow_hidden())
+                    .children(|ui| { /* page header + scrollable content */ });
+            });
+        });
+    });
+    // 26px status bar row: px 14, gap 7, 11px muted text
+    ui.row().w_fill().h(26.0).px(14.0).gap(7.0).items_center().children(|ui| { /* dot + labels + @user + spacer + version */ });
+});
+```
+Set the window options with `Options::new("YourApp")...themes(light, dark).appearance(Appearance::System)`, and call `ui.set_themes(light, dark)` / `ui.set_appearance(...)` when the user changes theme. For the full list of CPUI widgets and behaviours, see the *CPUI 0.5 Widget Reference*.
+
+**If you are not using CPUI:**
+
+1. Export the tokens: `npx @google/design.md export --format css-vars DESIGN.md > tokens.css` (or `css-tailwind`, `json-tailwind`, `dtcg`). Pick the dark/light groups as CSS custom properties or theme objects and wire system appearance (`prefers-color-scheme`) plus a manual switch.
+2. Map the primitives in the Platform Mapping section below (pane = container with background/border/radius; button = native button with variant classes; etc.). Use a utility layer of your choice, but keep token names as aliases so themes/accent switching stays one class/data-attribute swap.
+3. Keep native semantics: real `<button>`, `<input>`, `<select>`/`role="combobox"`, `<dialog>` or an accessible modal implementation, `:focus-visible` rings, `prefers-reduced-motion`. Do not replace with divs unless you replicate roles and keyboard handling.
+4. Render at logical px for desktop; for web, make the shell responsive using the archetype compact rules and allow the app to fill the browser width instead of a fixed window.
+
+### 3. Choose tokens and theme
+
+- **Start with the defaults** in this document: Flexoki palette (dark + light), Purple accent, `font_size = 13`, radii 4/6/10/12, controls 28/32/36, row 32, spacing 7, motion 0.14. They are tuned to work together.
+- **Pick an accent hue** for brand fit: Yellow/Orange/Green/Cyan/Purple/Red. Test it in both dark and light. Don't invent a seventh hue without checking contrast and adjusting the hover/active formulas; if you do, add it to your Accent enum/palette and document it.
+- **Keep or swap the palette** per *Colors §Deriving a palette for your own brand*. If you keep only one for a while, make sure your components still reference the semantic roles so adding a second is a token drop, not a rewrite.
+- **Fonts**: either bundle Sarasa UI SC/Mono SC (excellent bilingual coverage) or substitute per *Typography §Font families*. Put the family in the theme, not in individual views.
+- **Density**: start comfortable; add a persisted Compact toggle only if your users are data-heavy (tables, logs). Map it to CPUI `Theme::compact()` or your own scale (controls ×0.875, spacing ×0.75, keep fonts).
+- **Verify tokens**: every pair listed below should pass 4.5:1 (3:1 for large icons/focus): foreground/background, foreground/surface, muted_foreground/background, muted_foreground/surface, accent/background, accent_foreground/accent, danger_foreground/danger, tooltip_foreground/tooltip, tone text on tone tint. Use the linter or a small contrast script; fix in the palette/derivation, not per screen.
+
+### 4. Build the shell
+
+1. **Frame**: full-window background = `frame`; when drawing your own frame add a 1px `border` outline. Put content in a row with 6px left/right/top padding, gap 6px, and no bottom padding above the status bar.
+2. **Title bar** (if custom/frameless, or keep the OS title bar): 40px high, px 8, gap 4, left: optional sidebar-toggle ghost icon button (32px) + page title 12.5px medium muted truncate + spacer + window controls (minimize/maximize/restore/close ghost icon buttons 32×32, 15px icons, tooltips, not in Tab order). Unfocused window dims the bar to 0.72. Make the empty area drag the window (and double-click maximize, right-click window menu if your toolkit supports it).
+3. **Rail** (optional; use it if you have 3–9 top-level areas): a pane card 52px collapsed ↔ 184px expanded (180ms), radius 10, 1px border, inner padding 8/6, gap 2. Top: account/workspace block (avatar 28px + name/status, opens menu). Then nav items (34px expanded/36px collapsed, 16/18px icon + 11px label; active = muted fill + 3px×15px accent bar + accent icon + medium foreground label; optional warning badge at end). Bottom: spacer, 1px separator, Settings item. Keep 5–9 items; put secondary destinations in Settings or overflow. Expand by default if labels matter to first-time users (the reference defaults expanded; its settings copy says collapsed — choose intentionally).
+4. **Panels**: every page renders one or more panes: `background` fill, 1px `border`, radius 10, overflow hidden, height fill. Multi-pane pages use a row with 6px gaps. Never wrap the title bar/page area in another card.
+5. **Status bar** (optional but recommended if you have global status): 26px, px 14, gap 7, 11px muted text, 6px status dot, "·" separators, `@username`/identity foreground, tiny 72px progress if relevant, version on the right. No buttons unless they are quiet links.
+6. **Global overlays & toasts**: set toast insets 12/12/12/32, width 360, 4s duration, bottom-right; dialog manager with scrim; command palette optional (Mod+K) if your app has ≥8 destinations or searchable content.
+7. **Window behavior**: load saved prefs for theme/accent/appearance, rail expanded, split widths, selected tab; set single-instance if appropriate; handle close-to-tray/quit if you ship a tray.
+
+### 5. Map your app to archetypes and pages
+
+List your destinations as a small sitemap (pages and nested views). Keep navigation depth ≤2: rail page → optional list/secondary sidebar → detail/inspector. For each screen assign one archetype from *Page Archetypes & Recipes*:
+
+| Your app has… | Archetype | Starting recipe |
+|---|---|---|
+| A single purpose screen, dashboard, or status page | A. Single pane | page header + scrollable card sections / stat row |
+| A list of items that open into a larger view | B. List + detail (2-pane) | 304px list pane + 6px splitter + main pane (inner max 720–820) |
+| A list + open item + contextual info/actions (profile, metadata, properties) | C. List + content + inspector | 304px list + main + optional 300–390px inspector that hides <720px |
+| Many peers/filters/categories plus content | D. Navigation sidebar + content | 168–188px sidebar pane (sidebar items/labels) + content pane (max 880–1000) |
+| Browsable visual objects with filters and a detail view | E. Grid + inspector | 168px filter pane + card grid + 360px detail pane (compact: detail only <1080) |
+| Lots of structured records needing sorting/comparison | F. Data table | one pane with toolbar + header + striped/sortable table (see Table in Components) |
+| Chronological updates, logs, notifications | G. Feed / timeline | max 860 column, tabs/filters, day headers, 42–48px rows |
+| First-run sign-in / setup | H. Auth / onboarding form | optional 360px feature pane + max-460 form column |
+| A viewer for an image/document/map/canvas | I. Media viewer | full-window overlay or single pane with toolbar (56px) + centered stage + close |
+| Quick jump/search/command | J. Command palette | full-window overlay + 320–620px panel, 42px rows |
+| Short decision or form flow | K. Dialog / sheet | modal 512 / alert 420 / popconfirm 260 |
+
+For each page define: **route/state** (what is selected, what tabs/filters exist, what persists), **pane structure**, **header + toolbar contents**, **list/table/card item anatomy**, **detail/inspector sections**, **states** (loading/empty/filtered-empty/error/read-only/demo), **actions** (primary, secondary, destructive, overflow), **keyboard** (global shortcuts + page ones), and **dialogs**. A one-page feature spec per screen (half a page of markdown) is enough; the recipes below supply the pixel decisions.
+
+### 6. Build each page from the recipes
+
+1. **Start with the archetype skeleton** (panes, widths, splits, compact behavior) using the Layout tokens; give panes temporary headers/placeholders so the structure can be reviewed before content.
+2. **Header first**: title + subtitle + actions; reuse the Plan: page header, toolbar/filter bar, and state patterns from Components/Composition recipes. Decide search/filter behavior (client vs server, debounce/submit, persisted filters).
+3. **Main content**: choose the item recipe (two-line row, dense row, card grid, table, feed row, form). Use virtualized lists for >50 rows/cards (row height estimates from the recipe; keyed rows; stick-to-bottom for chat). Build the row/card once as a helper/component; don't inline style each screen differently.
+4. **Inspector/detail**: use the inspector recipe; build sections with uppercase labels and description lists; put destructive actions at the bottom behind confirmation; add a ×/Close action and handle compact detail mode.
+5. **States**: implement loading (skeleton in media, spinner/logo + title + body for whole panes, keep old data while refreshing with an inline pill/spinner), empty (title + sentence + optional action), error (message + Retry; toast for transient), disabled-with-reason, read-only/demo if relevant. Write the copy using the formulas before polishing.
+6. **Interactions**: selection (click selects; double-click activates or Enter), context menu, hover card on avatars/identity, keyboard navigation for lists/tables/forms, drag/drop only if needed with a visible drop overlay.
+7. **Dialogs**: one per flow; autofocus first input; Enter submits single-input dialogs; Escape cancels; destructive confirm with action-named button and danger styling; long-running work stays in the dialog with progress + disabled controls + reasons.
+8. **Global feedback**: toast success/failure via one helper (4s, bottom-right; danger assertive); errors from background events also land as toasts; never duplicate the same failure as both toast and modal.
+9. **Accessibility pass**: labels/tooltips/roles/focus order; test keyboard-only through the page; ensure focus restore after dialogs; names for icon-only buttons; empty/loading text exposed.
+
+### 7. Write copy and localize
+
+- Use the microcopy formulas (*Voice & Content Strategy*) for every new string; add strings to your catalog as you build, with keys following `<area>-<role>` (`chats-empty`, `mods-action-install` style) and section comments for translators.
+- Build your glossary before writing UI strings; pick one term per concept and stick to it across buttons, titles, empty states, notifications and docs.
+- Format dates/times/numbers through locale helpers, not string concatenation: 24h clock default, localized date patterns (e.g. "6 May" / "2026年5月6日"), relative time with plural categories, binary units with a space, "·" for metadata separators. Keep an explicit format guide for each locale you ship.
+- Localization readiness: every string interpolates via named variables (`{name}`, `{count}`), never string concatenation; plural/gender selects via your Fluent (or ICU) features; user-supplied values wrapped in localized quotation marks where needed; no hardcoded widths that break with 30–40% longer translations (toolbars wrap, buttons grow, ellipsis only for single-line rows); no concatenated fragments ("Delete" + " " + name) — use whole-sentence messages; add pseudo-localization or at least test the longest locale on every screen.
+- Error strings: map technical errors to human messages at the boundary (`invalidcredentials → "Incorrect username or password."`, network → "Could not reach …"), log the raw error, and keep user-facing messages in the catalog.
+
+### 8. Accessibility and keyboard baseline
+
+- **Names & roles**: every interactive control exposes a role, a name (visible label, or aria-label/tooltip for icon-only), and state (disabled/selected/checked/expanded). Inputs have programmatic labels; errors are linked/described; images have alt text or are marked decorative; decorative icons are ignored by AT. Use native elements/roles where possible.
+- **Focus**: one visible focus style (3px accent ring, shape of the control); never remove without replacement; keyboard focus order follows visual order (rail → list → main → inspector → status; inside panes top-to-bottom); modals trap focus and restore it; roving tab index (arrows) inside composites (segmented, tabs, menus, radio, tables, sliders); Splitter is focusable with arrow/Home/End keys.
+- **Keyboard map conventions**: define a small set of global shortcuts and document them in menus/tooltips: Refresh (F5/Mod+R), Back (Alt+Left / mouse Back), Command palette (Mod+K), Find (Mod+F, when a content area supports it), Escape closes/cancels topmost overlay; Enter submits single-line forms/activates selected item; Space toggles focused checkbox/switch/button; arrows move within lists/menus/tabs/segmented/radio/sliders; Home/End jump to first/last. Keep shortcuts discoverable (tooltips/palette footer/menu shortcut labels) and avoid conflicts with OS conventions.
+- **Pointer & touch**: hit targets ≥28px (desktop small) / 32px default, ≥44px touch; hover affordances have focus/context-menu equivalents; double-click always has a single-click + Enter/button alternative; drag/drop has a button/dialog alternative; no drag-only resizing (keyboard splitter).
+- **Colour & status**: pair colour with text/icon/shape; all state colours meet contrast; focus ring ≥3:1 against adjacent surfaces; test colour-blind simulation (protan/deutan) for status pills, charts, tags.
+- **Motion**: honour reduced motion/theme motion = 0; no essential info only in animation; pause loading when unfocused/minimized; no auto-playing looping media.
+- **Testing**: run a keyboard-only pass (unplug mouse): complete every core task; run a screen-reader sanity check (VoiceOver/NVDA/Orca) for names/roles/dialog announcements; run at 125–200% text scale and narrow window; check contrast with the linter/WCAG tool.
+
+### 9. Test, review, ship
+
+Run this matrix before calling the UI done:
+
+| Area | Checks |
+|---|---|
+| Theming | Flexoki dark + light screenshots of every page; one alternate palette if shipped; all accents render legibly; theme switch updates live; invalid custom theme falls back with toast |
+| Layout | min window size, default size, wide size; compact breakpoints at each archetype threshold; 125%/150% text scale; long strings/CJK; horizontal scrollbar never appears; panes scroll internally; toolbars wrap |
+| States | every page: initial loading, loaded, empty (and filtered empty), error with Retry, refreshing with stale data, disabled-with-reason, read-only/demo if applicable; every async action: busy + success + failure |
+| Interaction | keyboard-only path for every action; focus ring visible; dialogs trap/restore focus; Escape cancels; context menu/hover actions reachable; splitter/resizers keyboard-operable; copy/paste/drag-drop alternatives |
+| Copy | every string in catalog; punctuation/casing rules; no truncation of buttons; no raw errors; plurals; dates/times/units localized; empty/error states actionable |
+| Motion | reduced motion snaps; no idle loops except loading; loading pauses unfocused; no jank/layout thrash |
+| Tokens | no raw hex in views; component tokens match; DESIGN.md lints with 0 errors (and inspect warnings); token export matches design |
+| Assets | icon set consistent (24 grid, 2px stroke, monochrome); placeholders correct (neutral vs error); avatars fallback tint; logos crisp at all sizes |
+
+### Worked example — applying the system to a different app: "Lumen"
+
+*"Lumen — a quiet desktop reading & notes app."* A local-first app where people keep a library of articles/books (EPUB/PDF/markdown), read them, highlight passages, and keep linked notes. It is not Resonitex; it uses the same design language to show how to map the system.
+
+**Personality choices**: Quiet utility default, slightly warmer: Flexoki palette (dark default), **Cyan accent** (calmer reading mood; purple is the reference default and also fine), Sarasa UI SC / Mono SC (bilingual library), comfortable density, optional status bar ("Library · 142 items · Sync local · v0.1"), rail with 5 pages. No new radius/type scale; reading view adapts body text (see below).
+
+**Page map**:
+
+| Page | Archetype | Layout | Key components & notes |
+|---|---|---|---|
+| **Library** | E. Grid + inspector | filter sidebar 168px (All / Reading / Unread / Finished / Collections; section labels + sidebar items) + grid pane + inspector 320px | Book/article cards: custom **LibraryCard** = media card shell (radius 12, p 4, hover/selected rules) with a **2:3 cover frame** (adaptation: same inner-frame recipe, aspect 2:3 instead of 16:9; radius 8, bg background, border; skeleton while cover loads; neutral book icon placeholder 22px; progress ribbon 2px accent at bottom of cover + "62%" caption 10.5px muted). Title 13px semibold clamp 2, author 10.5px muted, meta row 10.5px muted ("12 highlights · 3h read"). Grid min card 160–180, gap 12, estimate card_width×1.5+96. Inspector: cover, title 20px semibold, author, "Continue reading" primary Small button, progress bar, metadata description list, collection/status select, tags, "Remove from library" danger outline at bottom with AlertDialog. Empty library: `ui.empty("Your library is empty")` / "Add a book or drop a file here to start reading." + "Add book" primary; loading: logo/spinner + "Loading library" / "Reading your local library…"; error: "Could not open the library." + Retry. |
+| **Reader** | C (single pane + notes inspector) or J overlay | toolbar 48–56px inside pane + reading stage centered max ~68ch + optional notes inspector 320px | Custom **ReadPane** uses the inspector/header/detail recipes: top toolbar row px 14, gap 8, items centre — back icon button, document title 15px semibold truncate, spacer, font-size A−/A+ ghost icon buttons (or segmented 90/100/115%), "Add note" primary Small, notes toggle, close. Reading body: **reading typography adaptation** — 16px/1.6 (light) or 15px/1.6 (dark) foreground, max measure 66–72ch, 32–40px side padding, paragraph gap 1em; highlights use accent at 18% alpha with rounded 2px underline/border; selection toolbar (Highlight, Add note, Copy) as a floating tooltip-style panel; no page gradients. Notes inspector: section labels "NOTES" + note cards (surface, radius 8, p 10, 12.5px text, quote line 11px muted with 2px accent bar); empty state "No notes yet" + "Select text and choose Add note."; loading chapter = skeleton lines + spinner in toolbar. Reading view keys: Left/Right page or chapter, Esc closes overlay, Cmd/Ctrl+B? leave to OS; use tooltips. |
+| **Highlights** | B. List + detail OR F feed? | list pane 304px (search + filter segmented All/Books/Articles) + detail pane max 720 centered | Rows are two-line list rows: quote snippet 13px medium clamp 2, source 11px muted + location/page 10.5px muted tabular, accent dot 6px if linked to a note; selected accent 13%; detail shows full quote (selectable), note editor (TextInput/textarea + Save note Small primary), source link (Link small), date metadata, "Remove highlight" danger outline + AlertDialog. Empty: "No highlights yet" / "Select text while reading to save a highlight." |
+| **Search** (optional overlay) | J. Command palette | scrim + panel as recipe | Find books/highlights/notes/pages; groups Books, Highlights, Notes, Pages; same keyboard model (Up/Down/Enter/Esc), 42px rows. |
+| **Settings** | D. Sidebar nav + content | nav pane 188px (Account/Library/Appearance/Shortcuts/About) + content pane inner max 880 | Custom SettingRow = label 12.2px + description 10.5px muted + trailing switch/segmented/select/button dragged from Settings recipe; cards radius 10; e.g., Appearance: theme palette select, accent swatches (six buttons with 10px dots), font size segmented (Small/Medium/Large → base 13/14/15), line-height toggle; Shortcuts: two-column description list; no notifications/tray required. |
+
+**Token reuse vs new tokens**: everything above reuses the base tokens (pane, surface, border, muted, accent, danger, radii, spacing, type ladder, motion). New domain tokens are derived: a cover progress accent (uses accent), highlight tint (accent at 18% alpha), note quote bar (accent), reading text colour (foreground). New components get entries in the project's own design notes: **LibraryCard** (anatomy: card shell + 2:3 cover frame + progress ribbon + title/author/meta; states normal/hover/selected/loading/no-cover/error-cover; tokens reused; a11y: button/listitem role with label "Title by Author, 62% read"), **ReadPane** (toolbar + reading column + notes inspector; reading typography tokens documented as reading-body 16px/1.6, measure 66–72ch; states loading/empty/error), **HighlightRow** (two-line list row + accent dot), **SettingRow**. Modals: Add book (file picker; no dialog needed if native), Remove with AlertDialog ("Remove from library" / "Remove {title} from your library? Your highlights and notes stay on this device." / "Remove"). Copy examples: empty library / empty notes / errors ("Could not open {filename}. The file may be missing or damaged." + "Try again" / "Choose another file"), toasts ("Added to library.", "Note saved.", "Highlight removed."), tooltips ("Decrease text size", "Increase text size", "Toggle notes"). Keyboard map: Mod+K palette, Mod+F find, Alt+Left back from reader/highlight detail, arrows in lists/palette, Escape closes reader/palette/dialogs. Window 1100×700 min 860×560; compact rules: Library inspector hides <760 available; highlight detail becomes full width <900; Settings is single column with back below 760.
+
+This is what "using the system" means: no new visual language — reuse tokens, recipes, layouts, state patterns, copy formulas and component template; add only domain components and the few type/layout choices your content genuinely needs.
+
+### Mapping to non-CPUI stacks (CSS / Web / other toolkits)
+
+The design language does not require CPUI. Export tokens and map the primitives:
+
+- **Token export**: `npx @google/design.md export --format css-vars DESIGN.md` (or `--format css-tailwind` / `json-tailwind` / `dtcg`) produces custom properties/theme config from the YAML blocks. The dark group is the default; switch to the light group via `prefers-color-scheme: light` or a `[data-theme="light"]` class. Add your accent overrides as `--color-accent`, `--color-accent-hover`, `--color-accent-active`, `--color-accent-foreground`, `--color-ring`, `--color-selection` computed by the same readable_on rules. Example shape (dark):
+
+```css
+:root, [data-theme="dark"] {
+  --color-frame: #121211;
+  --color-background: #1c1b1a;
+  --color-surface: #282726;
+  --color-muted: #343331;
+  --color-border: #343331;
+  --color-border-strong: #403e3c;
+  --color-foreground: #cecdc3;
+  --color-muted-foreground: #92908c;
+  --color-accent: #9286cb;
+  --color-accent-hover: #a399d3;
+  --color-accent-active: #7b71ab;
+  --color-accent-foreground: #000000;
+  --color-danger: #da6e65;
+  --color-danger-foreground: #ffffff;
+  --color-success: #879a39;
+  --color-warning: #da702c;
+  --color-ring: #9286cb;
+  --color-selection: rgba(146,134,203,.24);
+  --radius-sm: 4px; --radius-md: 6px; --radius-lg: 8px; --radius-xl: 10px; --radius-2xl: 12px;
+  --font-ui: "Sarasa UI SC", system-ui, sans-serif;
+  --font-mono: "Sarasa Mono SC", ui-monospace, monospace;
+  --text-body: 13.4px; --text-sm: 12.2px; --text-caption: 11px; --text-micro: 10.5px;
+  --text-title: 18px; --text-page: 21px; --text-xl: 24px;
+  --control-h: 32px; --control-sm: 28px; --control-lg: 36px; --row-h: 32px;
+  --space-1: 2px; --space-2: 4px; --space-3: 6px; --space-4: 8px; --space-5: 10px; --space-6: 12px; --space-7: 14px; --space-8: 16px; --space-10: 20px; --space-12: 24px; --space-16: 30px; --space-20: 40px;
+  --motion-fast: 140ms; --motion-reveal: 233ms; --ease: cubic-bezier(0.33, 1, 0.68, 1); /* ease-out */
+}
+```
+  (Replace with the light group values for light mode; the emitted token names may differ — keep an alias layer so components refer to semantic names, not raw vars.)
+
+- **Primitive mapping table**:
+
+| CPUI/design concept | CSS / Web implementation | Notes |
+|---|---|---|
+| `container(Style).row()/column()` | `display:flex; flex-direction:row/column; gap: var(--space-3)` | Use `gap` not margins for rhythm; wrap toolbars with `flex-wrap:wrap` |
+| `pane_style` | `.pane { background: var(--color-background); border:1px solid var(--color-border); border-radius: var(--radius-xl); overflow:hidden; min-height:0; }` | In a flex/grid shell with 6px gaps; `min-height:0` is required for inner scrolling |
+| `surface_card_style` | `.card { background: var(--color-surface); border:1px solid var(--color-border); border-radius: var(--radius-xl); padding:14px; }` | Use 10px radius for cards; 12px for media cards |
+| Button variants | Native `<button>` + classes `.btn` (Secondary default), `.btn-primary`, `.btn-outline`, `.btn-ghost`, `.btn-danger`, `.btn-link`, sizes `.btn-sm/.btn-lg/.btn-icon` | CSS: height 32 (28/36), padding 0 14 (10/18), radius 6, font 13, transitions on background/border 140ms; focus-visible outline/ring 3px accent; disabled opacity .5; icon-only square + aria-label/title. |
+| TextInput/Textarea/Field | `<input>`/`<textarea>` + `.field` wrapper; label `<label for>`; error text `aria-describedby` + `aria-invalid` | 32px height, px 10, radius 6, surface bg, 1px border, hover border-strong, focus accent + 3px box-shadow ring 0 0 0 3px color-mix(accent 30%, transparent); placeholder muted. |
+| Select/Combobox | Native `<select>` styled, or ARIA combobox (`role="combobox"`, `aria-expanded`, listbox/option roles) with the panel recipe | If native select, style trigger; popup list appearance depends on OS — acceptable, but keep labels/tooltips. Custom needs full keyboard: type, Up/Down, Enter, Escape, Home/End. |
+| Segmented | `role="radiogroup"` buttons or radio inputs styled as 28px muted track with selected surface card; arrow keys move | Selected card shadow `0 1px 4px rgba(0,0,0,.12)`, radius 4; 6px radius container, padding 3. |
+| Switch | `<button role="switch" aria-checked>` or checkbox styled: 36×20 track, 16px thumb, accent on | Keep label clickable; focus ring on track; disabled opacity .5. |
+| Checkbox/Radio | Native inputs with accent-color / custom SVG check in 15px 4px-rounded box | Native semantics preferred; indeterminate via JS property. |
+| Slider | `<input type="range">` styled (6px muted track, accent fill, 16px thumb, 20px hit area) or ARIA slider | Keyboard arrows/Home/End natively; show value readout/aria-valuetext. |
+| Tabs/TabList | `role="tablist"` + buttons `role="tab" aria-selected`, panels `role="tabpanel"`; arrows/Home/End | Visual per Components; 2–5 peer views use segmented look instead. |
+| List/Table | `<ul>`/`<table>` or ARIA grid/listbox for virtualized; virtualize with your framework when >50 rows | If virtualizing, keep `role="row"` etc. and keyboard focus; sortable header buttons with `aria-sort`. |
+| Dialog/AlertDialog | `<dialog>` or `role="dialog"`/`"alertdialog"` `aria-modal="true"` labelled by title; focus trap + restore; Escape closes; scrim click per type | 512/420/dialog panel recipe (surface, radius 10, padding 20, shadow 0 16px 40px rgba(0,0,0,.28), animation 233ms). |
+| Menu/ContextMenu/Dropdown | `role="menu"`/`menuitem` (or native popover API + roles), roving focus, arrows/Enter/Escape/type-ahead optional | Panel: surface, 1px border, radius 6, padding 4, min-width 192, shadow 16/4; rows 32px px 8 radius 4; hover/focus muted. |
+| Tooltip | `aria-describedby`/custom tooltip on hover + focus, 100ms delay, Escape dismiss | Never the only label for icon buttons — pair with `aria-label`. |
+| Toast | `role="status"` (or `alert` for danger) live region, fixed bottom-right 12/12/12/32, 360px panel | 4s auto-dismiss (pause on hover/focus), close button labelled, max 3 visible; queue/dedupe sensible. |
+| HoverCard | Non-modal popover opened 500ms hover/focus, closes 300ms leave/Escape | Focusable trigger shows it on focus; ensure it doesn't trap focus. |
+| Icons | Lucide/Feather/Tabler (24 grid, 2px stroke, round caps/joins) or CPUI icons exported as SVG | Keep one set; 12–18px inline, 22px tile, 28–36px placeholders; currentColor; never multicolor unless you add a brand-asset exception. |
+| Focus ring | `outline: 3px solid var(--color-ring); outline-offset: 2px` or box-shadow ring; use `:focus-visible` | Inset ring when clipped by scroll containers; never remove without replacement. |
+| Motion | CSS transitions 140ms ease-out for colors/transforms; 233ms reveal keyframes for opacity/page/dialog; `@media (prefers-reduced-motion: reduce)` → none | Animate opacity/transform; layout animation only for rail/collapsible with overflow hidden. |
+| Scrollbars | Thin 6px thumb (10px hover), radius 3, foreground at 30–50%, overlay or stable gutter | `scrollbar-width/color` / `:-webkit-scrollbar` styling; always keep scrolling functional. |
+
+- **Skeleton in CSS**: `background: var(--color-muted); border-radius: 6px; animation: pulse 2s ease-in-out infinite` with opacity 0.5–1.0 — disable under reduced motion.
+- **Font loading**: ship WOFF2 subsets or rely on system fallback stack; `font-variant-numeric: tabular-nums`; `-webkit-font-smoothing` optional; keep sizes in rem derived from 16px root only if you need browser zoom to scale controls consistently (set control heights in em/rem if you want full zoom scaling; test).
+- **Caveats**: web focus behaviour, text selection and form controls differ from native desktop; don't imitate desktop window chrome in a web page unless it's a PWA/kiosk; keep the archetype responsive rules instead of a fixed window. Browser scrollbars/inputs may not match the exact pixels — keep tokens, states, layout and copy exact; adjust micro-details to your renderer.
+
+### Extending the design system
+
+- **Add a colour role / domain palette**: follow *Colors §Extending colours* — derive from palette roles, define light/dark (or single mode), document contrast pairs, add as tokens; avoid one-off hex in components. Keep the one-accent rule.
+- **Add a theme**: copy the JSON schema in *Theme Catalogue & Custom Themes* or add a `BuiltinTheme` entry if you own the code; verify both appearances (or intentionally single-mode); make sure folder/presence/tone derivation still works (they derive from palette roles).
+- **Add an accent hue**: extend the Accent set (hue in palette + code/label); run readable_on against background/frame/surface; derive hover/active with the same mix ratios; add a localized label; test all themes.
+- **Add typography roles**: extend the ladder sparingly (e.g., a display size or reading size), keep weights 400/500/600, line-height rules, and map to a token so components don't hardcode sizes. Don't create per-page sizes.
+- **Add an icon**: keep 24×24 grid, 2px stroke, round caps/joins, monochrome, ≤40 shapes; add it to your icon map with a semantic name; size via the icon-size rule; record an accessible label at the call site if it is the only content of a button.
+- **Add a component**: use the template in *Components §Extending components*; start from an existing atom/recipe; keep the size/radius/state/accessibility contracts; add tests/snapshots if available; document tokens.
+- **Add a layout/archetype variant**: if it is reusable (e.g., a map+list archetype), document its widths, compact rules and states in your copy of this file; keep the pane-on-frame model and compact priority order unless there's a product reason.
+- **Add motion**: name by purpose, give duration + easing + what animates + reduced-motion behaviour; prefer the established 140/233/180ms family; never add decorative loops to working UI.
+- **Change bridge/design decisions**: if your toolkit needs a slightly different control (e.g., native select instead of custom combobox), record it in your local deviations with a note that states/roles/copy still follow the system. Accessibility semantics may differ; visual tokens remain.
+- **Versioning**: keep this file in your repo (e.g., `docs/DESIGN.md`), add a short changelog section; update tokens and prose together; run `npx @google/design.md lint docs/DESIGN.md` (0 errors) and re-export tokens on every change. Treat the token blocks as the single source for values and component names.
+
+### Design Review Checklist (use on every screen/PR)
+
+**Layout & hierarchy**
+- [ ] Page uses an archetype (or documented variant) with the right pane structure and widths; 6px frame margins/gaps; 10px pane radii + 1px borders; no extra enclosing cards; title/status bars on the frame.
+- [ ] One visual focus per region; page title 21–24 / pane title 18 / section 13–15 / body 13.4 / meta 11–12; not too many sizes/weights.
+- [ ] Density matches comfortable/compact mode; spacing from the scale; nothing cramped or floating unexpectedly.
+
+**Colour & tokens**
+- [ ] All colours from tokens (no raw hex); light and dark both verified; one accent; neutral chrome; danger/warning/success only semantic.
+- [ ] Text contrast ≥4.5:1 (large ≥3:1); focus ring visible; status never colour-only.
+- [ ] Hover/pressed/selected/disabled/focus states present and distinct; disabled opacity .5; disabled-with-reason where relevant.
+
+**Components**
+- [ ] Buttons follow hierarchy (one primary, rest quiet); destructive are Danger + confirmed; labels are verb-led and sentence case.
+- [ ] Inputs/fields have labels, placeholders, helper/error; selects/comboboxes keyboard-operable; icon-only buttons have tooltip+aria-label equal to each other.
+- [ ] Menus/dialogs/popovers/toasts match panel recipes; focus trapped/restored; Escape closes topmost; no stacked modals; toasts non-blocking, 4s, dismissible.
+- [ ] Lists/cards use the right recipe (row heights, padding, avatar size, presence dot, badges, secondary line); cards use media frame aspect + placeholder/loading/error states.
+- [ ] Empty/loading/error states implemented with icon tile/logo, title and sentence, recovery action where possible; no bare spinners/blank panes; loading keeps context and pauses when unfocused.
+
+**Interaction & accessibility**
+- [ ] Keyboard-only pass works for every flow; tab order logical; visible focus; shortcuts documented/hinted; split/resize keyboard-operable; context menu/hover actions have keyboard alternatives.
+- [ ] Screen-reader names/roles/states correct; live regions for toasts; dialog titles/descriptions; images alt; decorative icons hidden.
+- [ ] Copy follows Voice (tone, sentence case, punctuation, terminology, states, dates/numbers, localization), no truncation of buttons, no raw errors; plurals/dates localized.
+- [ ] Motion uses tokens; reduced motion snaps; no loops/decoration; animations don't block.
+
+**Robustness**
+- [ ] Tested at min/default/large window widths, compact breakpoints, 125–150% text scale, long/CJK strings; no clipping or page-level horizontal scroll.
+- [ ] All themes (or at least dark+light) and active accent checked; custom theme fallback toast works if supported.
+- [ ] Demo/offline/read-only/empty-account states behave; errors are recoverable; destructive actions safe.
+
+
+
+## Page Archetypes & Recipes
+
+An **archetype** is a reusable page structure proven by the reference app and meant to be filled with your domain. Pick the archetype that matches the user's job, apply the layout formula with the tokens, drop in the components/recipes from *Components*, and write the states/copy. None of the archetypes require Resonitex's features; the "reference" lines point to a filled-in example in the reference chapter.
+
+**Shared constants used below**: frame margins/gaps 6px; pane radius 10px + 1px border; title bar 40px (optional custom); status bar 26px (optional); title sizes 20–21px (up to 24 for auth); pane/list header 18px semibold; body 13.4px; metadata 11–12.2px; controls 28/32/36px; list rows 60–64px (two-line) / 32–76px (dense); grid gap 12px; cards radius 12px; detail/inspector inner max widths 720–820px; settings content max 880px; feed max 860px; dashboards max 1140px; compact rules per archetype.
+
+### Cross-cutting page conventions
+
+- **Header block** (inside the top of every page pane): padding px 14–18, pt 12–14, pb 8–10; title + optional subtitle; actions right-aligned and wrap below the title when narrow. Search/filter rows live under the title row in the same header block; a 1px separator divides header from content (or from tabs). List-pane headers are smaller: 18px semibold title, 11px muted context, trailing 32px ghost icon button, then search input row px 16 pb 10.
+- **Selection & routing state**: selected item (by id), active tab/filter, search query, scroll position, and open inspector state are page-level state; persist what users expect to survive restart (last page, view mode, split widths, tab, filters; not transient search unless the app wants it). URL/hash-based routing is not required in desktop apps; if you add it, keep the same state model. Selecting an item in a list updates the detail/inspector; Back (Alt+Left/mouse Back) or a close × returns from detail/inspector where the archetype says so; Escape dismisses overlays, never navigates pages.
+- **Scroll ownership**: list/grid panes virtualize and scroll their own rows; detail/inspector/settings panes scroll their body under pinned pane headers; header/toolbars stay pinned; the page never scrolls horizontally. Keep scrollbars overlay/auto (6px thumb, 10px hovered, 14px gutter where a virtualized list requests it) and hide them when idle.
+- **Loading patterns**: initial full-pane loading uses a 56px animated logo/mark + 17px bold title + 13px muted sentence; refreshing with content keeps the content and shows a small spinner (18px) in the header or an inline loading pill at the top of the content; list/grid items show skeletons in media frames / text lines rather than blanking the pane; buttons show spinner + in-progress label; never show more than one spinner for the same wait.
+- **Empty states**: `ui.empty` centered in the remaining pane height: optional 40px muted icon tile (22px icon), 17px medium title, 11px muted one-sentence description, optional action row (primary + secondary) 21px below. Distinguish "no data yet" (guide how to add), "filtered no results" (suggest changing filters/search, keep the toolbar visible), "nothing selected" (short instruction), "permission/read-only" (state why + what is allowed).
+- **Error states**: inline recoverable errors use `ui.empty(error_text)` + a Secondary Retry button; field errors inline under fields + danger border; transient/global errors use danger toasts; persistent page-level problems (offline, read-only) can use an inline warning banner/Alert at the top of the pane. Always log the raw error and show a human sentence with a next step.
+- **Keyboard conventions per archetype**: Tab walks header controls → list/grid/table → content/inspector; list rows/card grids are pointer-driven unless your app is keyboard-centric, in which case make rows focusable with arrow-key roving and Enter activation; tables get Up/Down/PageUp/PageDown/Home/End/Enter; split/resizable panes gain focus via Tab and respond to arrows/Home/End; Escape closes overlays; Enter submits single-line dialog forms; Space toggles focused checkboxes/switches; Mod+K palette optional; F5/Mod+R refresh; Alt+Left back.
+- **Compact collapse priority**: hide inspector (below ~720–900 available) → hide auxiliary filter sidebar / collapse list-detail into either-or (~1000–1080) → minimum window must keep rail + one main pane usable (≥360px content). Every compact detail view provides a close/back control and preserves search/filter/scroll state on return.
+
+---
+
+### A. Single pane (dashboard, status, focused tool)
+
+**When to use**: the app has one main job or a page whose content is a dashboard/status overview with no master-detail list; or a "home" page summarizing widgets. **Layout**: rail (optional) + one pane filling the content row; inside, a centered content column with max width chosen by density (860 for a focused form/feed-like page, 1000–1140 for multi-column dashboards; horizontal padding 14–18). **Anatomy**: (1) header block: title 20–21px semibold + subtitle 11–12.2px muted, right-side actions: refresh spinner/icon button or primary Small button; (2) scrollable body gap 14: optional overall status/summary card (surface, radius 10, padding 16, 44px tinted circle icon + 18px semibold status label in status colour + 11px muted meta); (3) row of stat cards (wrap, gap 10; each grow min 120, padding 12, gap 8, radius 10, surface, border; label 11px muted; value ~25.5px bold tabular; optional unit/trend 11px); (4) content sections: single column or two-column (3:2) split when width ≥900, stacking below; each section = uppercase 11.5px label + surface card (radius 10, padding 10, gap 8) with rows/list; (5) footer caption/timestamp 11px muted if useful. **States**: loading = 56px logo + title + sentence centered; refreshing = small spinner next to title, keep content; error with no data = `ui.empty(error)` + Retry; empty = `ui.empty` with title + sentence + optional primary action; section-level empty lines ("No incidents recorded.") at 11px muted. **Compact**: columns stack below 900; stat cards wrap; header actions may icon-only with tooltips. **Reference**: Server status page (overall card, 5 stat cards, 3:2 services/incidents/news grid), Activity feed (single 860 column with tabs). **Pitfalls**: filling a dashboard with cards that have no data purpose; more than 4–6 stats without hierarchy; nesting cards inside cards; hiding refresh in a menu.
+
+### B. List + detail (two-pane)
+
+**When to use**: a collection of items (messages, notes, contacts, files, search results) where selecting one shows its content/large view; no persistent right inspector, or the detail is itself the inspector. **Layout**: split page (the two panes sit in the content row with a 6px splitter column, no extra gap): list pane width default 304px (260–360 typical; resizable 220–460 via invisible 6px handle that reveals a 4px accent strip on hover/focus/drag, Left/Right ±12, Home/End bounds, persisted); detail pane fills remainder with inner content max 720–820px centered when it is prose/form/detail; or detail fills edge-to-edge when it is a list/table/media. **List pane anatomy**: header (title 18px semibold + 11px muted context + optional 32px ghost icon action right) → search input row (px 16 pb 10; placeholder like "Search X"; live filter or explicit submit; optional segmented filter row below) → virtualized list (px 8 pb 8; rows 60–64px two-line or 36–48px dense; sidebar items for category navigation if no separate filter sidebar) → empty state text in the list (px 8–16, 11px muted) or icon empty state; list loading shows skeletons/rows or spinner; error replaces list with compact error + Retry. **Detail pane anatomy**: pane header row min-height 56–64px (back/close × icon button only in compact mode; title 15px semibold + optional subtitle 11px muted with status dot; right-aligned ghost icon actions: pin, more, inspector toggle), then scrollable body: content title/rich heading 20–22px semibold if not in the header, meta/handle line, primary action row (Small/Medium buttons, wrap gap 6–8), sections separated by 1px rules with uppercase 11.5px labels (About/Description, metadata description list, tags as wrapping Neutral badges, related lists, notes), destructive action at the bottom with confirmation. **Selection behavior**: click selects (keyboard arrows if rows focusable); double-click/Enter activates an external action if the row has one; selection persists per page visit; switching items clears transient editors; Back (Alt+Left) clears selection; compact mode switches to detail-only full-width pane (hide list) with a visible back/close → list, preserving search/filter/scroll. **States**: no selection = `ui.empty("Select an item")` + "Its details will appear here."; empty list = "No X yet" + how to add; filtered-empty = "No X match" + adjust filters; loading; error with Retry; detail loading (spinner in header or skeleton blocks; keep the selected summary visible); detail error inline. **Reference**: Contacts (list + detail max 720), Messages (with optional inspector C), Inventory/Mods (compact switches to detail-only), Discover/Worlds (with filter sidebar variant E). **Pitfalls**: list pane fixed too wide/narrow; detail resets scroll/selection on every refresh; compact detail without back; long text unconstrained across the full detail width.
+
+### C. List + content + inspector (three-pane)
+
+**When to use**: item content needs a persistent companion panel (contact/profile, properties, metadata, linked notes, activity) while browsing a list. **Layout**: split page: list pane (default 304, resizable 220–460, 6px splitter) → main content pane (fills; inner content column max 820 centered like a document/thread/composer) → optional inspector pane 300–360px (fixed; chat/profile 300, library/details 320, mods/worlds 380–390) with 6px gap; inspector visible only when toggled/selected and available width ≥720px. **Main content anatomy**: pinned header (min-height 64, px 16, avatar 36px + name 15px semibold + status/meta row 11px muted with 6px dot; right ghost icon buttons: pin, details toggle, more) → optional secondary bar (find, tabs, banner) → scrollable content list/thread (centered max 820; items per domain recipe) → pinned composer/footer if the feature has input (card surface radius 12, padding 10, max-width 820, focus-within accent ring; unframed input + toolbar row of ghost icon buttons + primary icon send; reply/progress strips above input). **Inspector anatomy**: pane with top row (label "Details" 13px medium + close × ghost icon button), scrollable body padding 14–16 gap 10–12: avatar/cover, title 20–22px semibold, subtitle/handle 11–12px muted, small action row (primary Small, outline Secondary), sections with uppercase labels and `ui.description_list()`, tags wrap, notes editor, destructive outline button at bottom. **Behavior**: inspector toggles per page; selecting another list item updates main + inspector; inspector state/edits reset cleanly on peer change; no inspector toggle in compact mode (inspector hidden); double-pane collapse on narrow (see compact). **States**: main empty when no selection (full-pane `ui.empty` with title + guidance); inspector loading shows spinner row; inspector errors show inline danger text with Retry; inspector empty shows muted "No data" sentence. **Keyboard**: Mod+F find in main if content supports search; Escape closes find bar/overlays; list→main→inspector Tab order; splitter keys; Back clears selection. **Reference**: Messages/Chats (list 304 + chat main max 820 + profile inspector 300), Contacts detail reused as inspector. **Pitfalls**: inspector squeezing main below usable width; main column too wide for reading; hover-only actions; losing unsent input when switching items (persist drafts per item, like the reference composer drafts).
+
+### D. Navigation sidebar + content (settings, categories)
+
+**When to use**: a section with many peer categories or settings groups; or long form/settings pages; or an explorer tree where selection changes the content pane rather than opening a detail. **Layout**: page row has two panes: navigation sidebar 188px (settings; 168px for category/filter lists) + content pane fills; gap 6; content inner column max 880px centered, px 30, pt 24, pb 40, gap 16 (for settings); category lists use virtualized/list content with px 14–18 padding and their own header. **Sidebar anatomy**: pane, padding 14 gap 3: optional title 18px semibold px 8 pb 8; section labels (11px bold muted px 8 pt 8 pb 4) + `ui.sidebar_item` rows (min-height 32, gap 8, px 8, radius 4; 15px icon + 13px label truncate; selected = muted fill + foreground icon/text, hover 50% muted, focus 3px accent ring; Space/Enter select); optional footer/account area. For category lists in explorer pages, use the same sidebar items inside a 168px pane with scroll; selected category title appears as the content page title. **Content pane anatomy**: settings-style: header block with page title 23px semibold + 12.5px muted description; then groups: each group = uppercase 11.5px label + optional 11px muted description + surface card (radius 10, padding 14, gap 10–12) containing rows separated by 1px lines; a row = left column label 12.2px foreground + description 10.5px muted (gap 1) and right control (switch 36×20 or Small segmented or 240px select or Small button), row horizontal gap 10, clickable rows where the control is a switch via full-width hit; multiline input groups (label 11px muted + 32px input + placeholder) stack; destructive group at bottom with danger outline button; card sections separated by 12px gap. Scrolling: content pane scroll fill; rail/sidebar fixed; content stays centered max-width. **States**: settings values save immediately with a toast for notable changes or inline "Changes apply immediately."; loading (settings generally don't load; category pages do with page loading patterns); error inline alert; empty categories show empty state in content; read-only/disabled controls dim 0.5 with reason tooltip. **Compact**: below ~760–800 available width, the sidebar collapses to a top row of tabs/select or a back-navigable list; keep selected state and deep-link persistence; settings content side padding drops from 30 to 16–20. **Reference**: Settings (6 tabs, 188 nav, 880 content), Worlds category sidebar (168), Discover filter sidebar (168). **Pitfalls**: settings rows with the control far from its label; no grouping/labels (wall of switches); destructive buttons at the top; sidebar items without icons in Settings-like lists (icons aid scan).
+
+### E. Grid + inspector (with optional filter sidebar)
+
+**When to use**: browsing visual objects (covers, thumbnails, media, products, records) with search, categories/filters, and a detail view for the selected object. **Layout**: 3 panes at wide widths: optional filter sidebar 168px (pane, scroll; section labels + sidebar items; or a filter bar in the header for a small filter set) + grid pane fills + inspector 300–390px (only when an item is selected; or always with "Select an item" placeholder). At <1080 available (if filter sidebar) or when detail would leave <~520px for cards, switch to: with a selection show the **detail pane full-width**; with no selection show filters+grid; the detail has a close/back ×. If there is no filter sidebar, show grid + inspector down to ~820, then detail-only. **Grid pane**: header block: title 20px semibold + subtitle 11px muted (range/count/loading/error) + actions right (refresh, add, view toggle, prev/next if paginated); search/filter row (input fills; Small segmented source/filter; Small select; filter pills Small Primary/Ghost toggles; inline loading pill at top of grid while refreshing existing content); scroll container padding 14–18; virtualized rows of card grids: `inner = available − 2×padding`; `columns = max(1, floor((inner+12)/(min_card+12)))`; gap 12; row padding-bottom 12; min card widths 180 (compact items), 212–220 (media cards), 300 (rich event cards); row height estimate = card_width × aspect(16:9 or domain) + body height (104/160); keyed rows for scroll stability. **Card anatomy**: outer shell surface fill, 1px border, radius 12, padding 4; hover muted; pressed secondary; selected = surface mixed 7% accent + accent border (no hover change); inner media frame 16:9 (or domain aspect e.g. book 2:3) radius 8, border, background fill, overflow hidden; image fades in 140ms; skeleton while loading; placeholder: centered 22–30px muted semantic icon on plain background (no icon plate/colored plate), red warning icon only when a URL existed and failed after retries; optional corner marks/badges (e.g., 10px shared mark, status pill top-left/right with padding 4–6); body px 6 pt 7 pb 6 gap 3: title 13px semibold foreground (1 line truncate or 2-line clamp), secondary line 10.5px muted truncate (owner/creator), meta row 10.5px muted tabular (counts/date/badges). No per-card shadows. Cards are pointer-driven; click selects; double-click opens the primary action (if any). **Inspector**: same recipe as C; top close ×; preview image (16:9 contain/plain frame) if loaded; title 20px semibold, subtitle/owner 11–12px; badges row; description (emphasis rich text if user prose, 12.2px/18 muted-82%, selectable) under uppercase "DESCRIPTION"; fields under uppercase labels: Path, Record/ID, Updated, Tags wrap (first 10–12); action row: Copy link/Open page (primary/secondary Small; disabled-with-reason if unavailable), optional "Open in app" etc. **States**: full-pane loading (logo + "Loading X" + body) when no items; error + Retry when no items; empty (icon + title + hint) when no results; refreshing with items keeps grid + inline loading pill; thumbnails skeleton/placeholder; detail preview shows only when loaded (or spinner); no "one source down" clutter — show partial results silently unless total failure. **Keyboard**: search Enter; refresh F5/Mod+R; open item detail via click; compact detail close via its button/Escape? (use ×/Back; Escape reserved for overlays); if list is keyboard-driven, arrows move selection and Enter opens. **Reference**: Worlds (categories sidebar + cards + 380 detail + panorama), Discover (filters + cards + 360 detail + copy/open actions), Inventory icon view (folders + media cards + 300 detail), Events tab (event cards). **Pitfalls**: fixed card columns instead of formula; missing compact detail navigation; media frames without fixed aspect; text squeezed under thumbnails; inconsistent placeholder colours.
+
+### F. Data table page
+
+**When to use**: many structured records compared/sorted across several columns (files, transactions, logs, settings lists with columns). **Layout**: one pane filling the page; header block (title 20–21px + subtitle/count + actions right: refresh/export/add; search/filter row with input, segmented/all, category select, toggles); content scroll px 14–18 py 14 with a CPUI-style table inside: frame padding 1, 1px border, radius 6; header row 28–32px with 11px bold muted column labels, sortable columns interactive (arrow 12px after title or before for numeric right-aligned; asc/desc/none cycle; `aria-sort`); resizable columns (7px handle, accent glow on hover, 16px key steps, min 40px, persisted widths if useful); rows 28–36px, px 12, gap 12; use hover muted and optionally zebra rows (muted at 50% alpha in alternating rows) for long tables; selected row accent 14% tint; inline row actions ghost icon buttons 28px with tooltips; empty text centered muted (reserve 3-row height); scrollbar auto + 14px gutter; footer optional status/pagination row. Cell content: text 12–13px foreground, secondary/meta 11px muted, numeric/times tabular and right-aligned; status cells use small badges with text; row click selects, double-click/Enter opens detail or secondary pane. Keyboard: table is one Tab stop; Up/Down/PageUp/PageDown/Home/End move selection, Enter activates, Space toggles selection in multi-select with Ctrl/Cmd/Shift; Cmd/Ctrl+A select all; focused header Space/Enter cycles sort; focused resize handle Left/Right/Enter. **States**: loading (spinner/logo or skeleton rows — use 56px logo+text for initial full-pane, skeleton rows while refreshing with header visible); empty (empty message in table or full `ui.empty` with action); error + Retry; filtered-empty; selection preserved/cleared sensibly on filter. **Compact**: hide less important columns or convert rows to stacked cards below width; horizontal scroll inside table frame allowed, never at page level. **Reference**: Inventory details view (4 columns, folder-first sorting, striped, sortable, resizable, empty text), CPUI Table widget reference. **Pitfalls**: too-tall rows for dense data; unlabeled icon-only column actions; no empty state; horizontal page scroll; tiny sort targets.
+
+### G. Feed / timeline with tabs & filters
+
+**When to use**: chronological entries (activity log, notifications, changelog, updates, chat-less feed), possibly with a second tab of cards (e.g., events/calendar). **Layout**: one pane filling the page; header block centered max 860 (px 18 pt 14 pb 10 gap 8) for feed, or full-width header with tabs/actions. Title 20px semibold + subtitle 12.2px muted; right side: segmented tabs (Small, 28px; e.g., Feed/Events) + optional refresh icon button; second row (feed tab): Small segmented filter (All / category / category) + optional search/today button. Content: feed = centered column max 860 px 18 py 10; virtual list estimated row height 48 (day headers + events) or one list with sticky day grouping; day headers in `section_label` uppercase 11.5px muted (pt 8 pb 4); event row = row min-height 42, px 10, gap 10, radius 8, hover muted (instant), pressed secondary; time 11px muted tabular fixed-width 44; leading 22px avatar (if identity exists) or 15px semantic icon fallback in accent/palette hue; detail text 12.5px at 82% foreground single-line truncate (localized event sentence), click opens the related item if identity exists. Alternative "cards tab" (Events): header full width with tabs/refresh, subtitle "{count} upcoming events" / "Loading events"; grid of cards min 300px, gap 12, estimated row height = card_width × 16/9 + ~160; card = standard media card shell with 16:9 cover frame (fallback accent Globe icon 28px), body px 6 pt 8 pb 6 gap 4: top row when 10.5px accent tabular + spacer + date badge 10.5px muted (e.g., "2 JAN") + pin ghost Small icon button (28px, Pin/Unpin tooltip, state stays ghost) ; title 13px semibold line-clamp 2; meta 10.5px muted truncate; description 11px muted line-clamp 2; tags row gap 4 Neutral badges (max 2); card click opens external/primary URL. **States**: feed loading (spinner/logo if not local; local feeds load instantly); feed empty: `ui.empty("Nothing here yet")` + sentence describing what will appear; cards tab loading = centered 56 logo + "Loading events" + body; error no cards = `ui.empty(error + period?)` ("Could not load events.") + Retry; empty cards = empty icon History + "No events found" + sentence; refreshing keeps old content; time zone/language changes reload labels. **Keyboard**: segmented arrows/Home/End; rows pointer-only unless feed is primary (then make focusable); refreshing F5/Mod+R. **Reference**: Activity page (tabs Feed/Events, feed filters, 860 column, day headers, 42px rows; events grid). **Pitfalls**: giant day headers; grouping by raw UTC instead of local; no empty illustration/icon guidance; cards with too much text.
+
+### H. Auth / onboarding form
+
+**When to use**: sign-in, registration, account recovery, first-run setup wizard; also reuse the form column for a focused settings step. **Layout**: full-window page with optional 6px outer padding; two panes gap 6: optional brand/feature pane 360px (pane style; scroll; column px 28 pt clamp((height−chrome−420)/2,16,160) pb 16 gap 16: brand name 21px semibold + tagline 12.5px secondary, 1px separator, intro paragraph 12.5px secondary, feature list gap 9 with 14px accent icons + 12.2px labels — 3–4 features); form pane fills: scroll fill, centered row → column max 460px px 30 pt same top_pad pb 28 gap 18. Hide the feature pane below 860 available width. On narrow windows only the form pane remains. **Form column anatomy**: header gap 4: heading 24px semibold (or "Add another account" style variants) + subtitle 12.5px secondary; optional saved-accounts block: uppercase label 11.5px, full-width outline buttons 32px with leading 15px user icon "Continue as @name" (disabled while busy), no avatars/remove (keep simple; add a small overflow menu if removal is needed); optional mode-switch ghost small button with icon ("Back"); form fields column gap 14: field label 13px medium + input 32px + helper/error 11px; password field uses custom field frame row (h 32, px 8, gap 4, radius 6, surface, border; focus accent + ring; invalid danger border/ring) hosting unframed input + ghost small 28px eye toggle (tooltip Show/Hide password); optional secondary field (2FA code max_length 6, autofocus, description); optional link Small buttons to switch modes ("Use a two-factor code"/"Use password only"); general error as danger Alert (inline row px 12 py 10 gap 10 radius 6, 14% danger tint, readable danger text/icon 16px, 13px message); primary submit full-width 32px loading spinner + "Signing in…" label; disclaimer 11.5px secondary at bottom. Focus: autofocus first empty field (username if empty else password; 2FA when revealed); Enter moves username→password or submits; errors refocus their field; any edit clears errors; busy disables all controls at 0.5. **States**: normal, busy/loading, field error (danger border/ring + 11px message), general error (Alert), saved accounts present, alternate mode (2FA/back), compact (feature pane hidden). **Copy**: field labels "Username or email"/"Password"/"Two-factor code", placeholders as hints, errors specific ("Incorrect username or password.", "Enter your password.", "This account uses two-factor authentication. Enter your code.", "Could not reach …. Check your connection and try again.", "Your session expired. Sign in again."). **Reference**: Login page. **Pitfalls**: no error focus/refocus, buttons not disabled while busy, tiny link targets, unexplained 2FA state, losing current session when adding an account.
+
+### I. Media / canvas viewer (full-window overlay or pane)
+
+**When to use**: viewing an image, document, map, 360 panorama, video frame or other zoomable/pannable surface with a toolbar. **Layout**: full-window overlay above panes/dialogs: scrim = theme scrim (optionally ×0.86 for image previews); top toolbar pill(s) offset 12/12: left/top-left status pill (surface, border, radius 10, padding 6/10, 12.5px medium: title or context); right/top-right toolbar pill (max-width min(window_w−24, 420), row gap 8, padding 6/10, radius 10, surface, border): title 12.5px medium truncate, zoom % 11px muted tabular, ghost small 28px icon buttons for zoom out/in (hold-to-repeat 400/80ms), original/reload (disabled while loading/ready), copy, save, close (×). Stage: centered content area with 24px margin and 56px top reserved; fit = min((area_w)/w, (area_h)/h, 1.0) never upscaling; zoom 0.25×–16× around pointer/pinch center, wheel factor exp(−scroll/200), keys +/−/0; pan by left drag clamped so content edges stay inside stage; click background outside content or Esc closes; loading spinner 24px centered until decoded; failure text 11px "… unavailable"; status pill for extra states ("Loading original image…" etc.); focusable stage with role Group, label title or "Image preview", description of keys. In-pane variant: pane fills page; toolbar row 42px px 10 gap 8 (left literal context label 10.5px muted; spacer; favorite/refresh/close ghost Small/32px icon buttons); content area (e.g., panorama 640/345 aspect, drag to pan, pinch to zoom FOV 35–110°, reset view via refresh button, loading logo 36px or Globe fallback 28px) + hint row px 12 py 6 10.5px muted "Drag to look around"; footer action row p 10 gap 6 wrap of Small buttons (Open primary, Copy link, Web page secondary). **Interaction**: pointer capture + grab cursor, drag threshold, throttled drag frames (half-res, ~60fps) vs full-res on release, keyboard zoom/reset, no keyboard pan unless you add it; always offer copy/save/download where applicable with toasts. **Keyboard**: Esc close, +/−/0 zoom, arrows optional pan; Tab cycles toolbar buttons; stage label announces keys. **Reference**: Chats image preview overlay, Worlds panorama pane. **Pitfalls**: upscaling small images past 100% by default; no loading/error state; invisible toolbar controls; blocking download/save behind hover; forgetting Escape.
+
+### J. Command palette / quick switcher (overlay)
+
+**When to use**: keyboard-first navigation/search across pages, settings, recent/favorite items, contacts/documents; optional for apps with ≥8 destinations or searchable domain items. **Layout**: full-window overlay scrim; panel width clamp(window_w−48, 320, 620), top clamp(window_h×0.12, 32, window_h×0.3), max-height max(window_h−top−24, 160), radius 12, surface, border, shadow; column: input row px 12 py 10 gap 8 (15px search icon muted + unframed text input fills with placeholder "Jump to a page, contact, …" + optional shortcut chip at end); 1px separator; results list max-height max(window_h×0.5, 160): virtualized rows 42px, px 12, gap 8, radius 0 (row highlight full-width muted; selected row muted + 14px accent icon), leading 14px icon (accent when selected, muted otherwise), title 13px truncate, spacer, subtitle 10.5px muted right-aligned truncate (group name or secondary identity); empty "No matching results" row py 14 px 12 11px muted; 1px separator; footer px 12 py 7 gap 12 items center: kbd chips (↑, ↓, Enter, Esc) each followed by 10.5px muted words (choose/open/close), plus a visually hidden summary text for screen readers. Groups & ordering: Pages, Settings tabs, Favorites (max ~24 when empty query), Recent (max ~8–20), Contacts/domain entities (with query, max ~20), Worlds/etc; filter case-insensitively across title+subtitle+group; empty query shows navigation groups; scroll selected row into view. **Behavior**: Mod+K toggles (blocked while another overlay open); open focuses input; typing resets selection to first; Up/Down wrap; Enter runs selected (navigate to page, open settings tab, open item/detail); Esc or click outside closes; click selects/runs; no recent-history persistence. **States**: empty query results; query with no matches; loading optional for server search (spinner in footer); very many results capped. **Accessibility**: input aria-label = palette title; result rows are buttons/list items with title/subtitle names; key hints labels; focus trapped in input/panel until closed; returns focus to prior element. **Reference**: Command palette (pages, 6 settings tabs, favorites, recent, contacts/worlds with query). **Pitfalls**: focusing rows instead of keeping input focus; no filter over subtitles; missing empty state; too-wide panel covering content.
+
+### K. Dialog & sheet flows
+
+**When to use**: short blocking decisions or forms that should not navigate away; use AlertDialog for confirmation, Dialog for small forms, Sheet/Drawer for side/bottom panels, Popconfirm for lightweight inline confirmation. **Dialog anatomy**: scrim full window over app (not over other modals); centered panel width 512 default (min(window−32,max)), padding 20, gap 16, radius 10, surface, 1px border, shadow 40/16 doubled alpha; rise 8px + fade over 233ms; title ~15px semibold (CPUI averages body/heading; in web 16px semibold) + optional muted description; body: content column gap 12–14: helper text 11px muted, fields (labels 11–13px, inputs 32px, autofocus first, Enter submits single-input), optional progress block (11px stage label + 6px progress bar, indeterminate when total unknown), optional danger error line 11px; footer row justify-end gap 8: Cancel (Secondary/Outline Medium 32px or Small 28px), primary/danger action matching the flow. Escape/scrim click dismisses only via dialog manager (alert dialogs ignore scrim, Escape cancels); focus trapped (autofocus first field; initial focus Confirm for non-danger alerts, Cancel for danger alerts/popconfirms); focus restored on close. Long-running work: keep dialog open, disable Cancel/confirm with focusable-when-disabled tooltips + reasons, keep Escape from closing while running (reopen/keep visible), update progress label/bar. **AlertDialog**: width 420, same panel; title + description; Cancel + Confirm buttons (Medium 32), danger variant for destructive; scrim click ignored; Escape cancels. **Popconfirm**: panel width 260 anchored below trigger (gap 4), title 13px medium, optional description 11px muted, buttons right gap 8: Cancel outline Small 28px + Confirm primary/danger Small 28px; initial focus Cancel when danger; Escape/outside cancels; fade 140ms. **Sheet/Drawer**: edge panel 384 wide (right/left) or 320 tall (bottom) / bottom drawer width 480 content, padding 20, gap 16, radius 10 (or top radius 15 for bottom drawer), floats 8px from window edges, slides over 233ms, scrim, title+description; bottom drawer has 36×4 drag handle radius 2, dismiss by dragging >min(120px, 1/3 height); Escape/scrim closes. **Form dialog examples**: single text input + Cancel/Create primary; destructive folder delete requires typed confirm phrase (input matching DELETE, case-insensitive, disabled danger Delete focusable with tooltip/aria reason "Type the confirmation phrase to delete."); migration/progress dialog. **Copy formulas**: titles name the object/action; descriptions state scope/irreversibility; buttons name the action, never OK/Yes. **Reference**: Add contact, New folder, Delete item, Confirm migration, Remove contact, Clear message history, Uninstall popconfirm. **Pitfalls**: two modals, closing a progress dialog on Escape, no autofocus, default focus on destructive button, vague copy, unescaped async errors leaving the dialog stuck.
+
+### L. Compact/mobile-like adaptation recipe (optional)
+
+If the app also runs in a narrow window (<~720px) or on a tablet/touch device: collapse the rail to a bottom tab bar or a slide-over navigation drawer (52px icon column if vertical space allows); each archetype collapses per its rule to one pane at a time (list ↔ detail) with a visible back; inspectors become bottom sheets or full-screen detail pages; settings sidebars become a top select/tabs; toolbars wrap and reduce secondary buttons to icon-only with tooltips; controls grow to 40px, touch targets 44px; cards recalc columns via the min-card formula (often 1 column); use bottom sheets for pickers/menus where hover cards fail; keep the same tokens, radius, type ladder shifted up one step if needed for legibility (body 14–15px), and all state/copy rules. Test touch and keyboard.
+
+
+
+## Accessibility & Interaction Contract
+
+### Keyboard shortcuts (authoritative)
+
+| Scope | Keys | Action |
+|---|---|---|
+| Global (main shell) | `F5`, `Mod+R` | Refresh current page (reload list/data; Home/Mod+K palette unaffected) |
+| Global | `Alt+Left` | Back: Chats/Contacts clears selection & editors; Inventory goes up a folder (mouse Back button also works in Inventory); otherwise no-op |
+| Global | `Mod+K` | Toggle command palette (blocked while image preview open) |
+| Global | `Mod+F` | Open in-chat find (Chats with selected conversation; blocked while palette/preview open) |
+| App-wide convention | `Mod` | `Ctrl` on Linux/Windows, `Cmd` on macOS |
+| Command palette | `Up`/`Down` | Move selection (wraps around) |
+| Command palette | `Enter` | Open selected entry (page, settings tab, contact, favorite/recent/world) |
+| Command palette | `Esc` | Close palette |
+| Command palette | type | Filter entries; query empty shows pages, settings tabs, favorites (max 24), recents (max 8); with query also contacts (max 20) and worlds (max 20) |
+| In-chat find bar | type | Recompute matches; jumps to last match and scrolls to it |
+| In-chat find | `Enter` / `Shift+Enter` | Next / previous match (wrap-around) |
+| In-chat find | `Esc` | Close find and clear state |
+| Chat composer | `Enter` | Send when allowed (trimmed non-empty, conversation selected, not recording); `Shift+Enter` not special (single-line input) |
+| Chat message | right-click | Context menu: Copy message, Reply |
+| Chat message hover | pointer within bubble row + 65px right reserve | Hover rail appears: Download (objects) or Copy + Reply |
+| Chat split divider | Left/Right / Home/End | Resize ±12px / 220 / 460 (when focused) |
+| Chat image preview | wheel / pinch | Zoom 0.25×–16× around pointer/pinch; wheel factor exp(−scroll/200) |
+| Image preview | `+`/`=`, `-`/`_`, `0` | Zoom in ×1.25 / out ÷1.25 / reset zoom & pan |
+| Image preview | left-drag (below toolbar) | Pan (clamped to stage) |
+| Image preview | `Esc` or click background | Close |
+| Image preview toolbar | hold zoom in/out | Repeat after 400ms then every 80ms |
+| Inventory | `Mod+C` | Copy `resrec:///` link of selected record + toast "Record link copied." |
+| Inventory | `Mod+V` | Paste a `resrec:///` link as a new Link record in the current folder (not read-only/demo) |
+| Inventory table | Up/Down/PageUp/PageDown/Home/End/Enter | Move selection / activate (CPUI Table keyboard) |
+| Inventory table header | Space/Enter on focused header | Cycle sort asc → desc → none |
+| Inventory table resize | Left/Right/Home? (step 16px, Enter reset on the focused handle) | Resize column |
+| Worlds detail panorama | left-drag | Pan yaw/pitch; pinch zoom FOV 35–110° (no keyboard pan) |
+| Worlds | `Esc`? | None; close via × button |
+| Settings | Tab / arrows on segmented controls | Move focus/selection; Space/Enter activates; `ui.sidebar_item` activates with Space/Enter |
+| Dialogs | `Esc` | Cancel/close (alert dialogs: cancels; dialogs: dismiss; migration running reopens) |
+| AlertDialog / Popconfirm | `Esc`, Tab between buttons, Enter/Space | Cancel (danger focuses Cancel first; non-danger alerts focus Confirm) |
+| Menus / dropdown / context | Up/Down/Left/Right/Home/End, Enter/Space, Esc | Navigate, activate, open submenu, close; Esc returns focus to trigger |
+| Segmented / tabs | arrows, Home/End, Space/Enter | Move selection/activation |
+| Number/date/time inputs (CPUI, not used) | standard arrows/typing | As CPUI widgets |
+| Sliders | arrows, Home/End, PageUp/PageDown (Shift × step) | Change by step (0.01 for opacity) |
+| Text inputs | arrows, Home/End, Backspace/Delete, Mod+A/C/X/V/Z, Shift+Cmd/Ctrl+Z, Shift+arrows, double-click word, triple-click line, right-click edit menu | Standard editing; `Enter` submits in single-line inputs (form-specific) |
+| Command buttons | `Tab` to focus, `Space`/`Enter` | Activate (icon-only buttons in title bar are `tab_stop(false)`) |
+| Focused splitter/toggle handle | Enter/Space | (splitter handles keys itself; sidebar toggle is a click container, not focusable) |
+
+### Focus order, tab stops and pointer-only controls
+
+- **Tab stops**: title-bar window controls are `tab_stop(false)` (pointer-only, still labelled); rail nav items and the account footer are pointer-only containers; conversation/person rows, world/discover/inventory/mod/event cards and activity rows are pointer-only (lists are scroll/wheel driven). All buttons, icon buttons outside the title bar, inputs, switches, segmented controls, checkboxes, tabs, sidebar items in Settings, selects, sliders, scrollable panels' controls, dialog buttons, palette rows (via palette keys), splitter, image preview stage and inventory table/header handles are keyboard reachable.
+- **Focus rings**: keyboard-origin focus only (pointer focus does not draw a ring), 3px `ring` accent following the corner radius, insets at clipped edges; fades over motion. Disabled controls skip Tab unless `focusable_when_disabled` (used for disabled Delete / Confirm migration / Open in Resonite / Copy record link / Open item page to expose a reason tooltip + aria-description).
+- **Modal focus**: dialogs/alert dialogs trap focus, focus initial control (danger→Cancel, Confirm otherwise; inputs autofocus), restore focus to the prior widget on close, ignore Escape/scrim where specified. Image preview/palette overlays are custom pages that take focus to their stage/input; Escape closes. Hover cards open on keyboard focus of the trigger; tooltips on focus.
+- **Selection and clipboard**: selectable rich text (message bodies, bios/descriptions, record names) supports drag selection, double-click word, triple-click line, copy; copy buttons show "Copied"/check for 2s; `ui.copy_text` writes clipboard on the next frame; inventory supports Ctrl+C/V link handling.
+- **Hover-only affordances have equivalents**: chat hover actions also exist in the right-click context menu; splitter reveals on keyboard focus; hover cards appear on focus; tooltips appear on focus.
+
+### ARIA roles, names, descriptions (patterns)
+
+- **Every button** has a visible label or (icon-only) a translated tooltip equal to its accessible name; CPUI debug-asserts tooltips on icon-only buttons. Labels come from Fluent keys (see copy inventory).
+- **Inputs**: every text input carries an `aria_label` (often same as placeholder) or is wrapped in `ui.field(label)` which links the label and error/description; placeholders are also exposed while empty; invalid state sets aria-invalid via field error; required asterisk when relevant.
+- **Switches**: `Role::Switch` with label `toggled`; Settings notifications use label-less switches with aria-label (the setting label) + aria-description (the description). `switch_row` uses label-left.
+- **Checkboxes**: `Role::CheckBox` with label, toggled, mixed; radio `Role::RadioButton`; segmented/tabs use RadioGroup/TabList/Tab roles with selected/expanded state.
+- **Splitter**: `Role::Splitter`, label "Resize conversation list", value = rounded width, range (220, 460); keyboard resize.
+- **Avatar**: `Role::Image` with full plain display name (or username/"?") as label; presence dot is visual only (status text duplicates it).
+- **Empty state**: title + description exposed as text; icon tile decorative.
+- **Dialogs**: Dialog/AlertDialog roles with modal=true, label = title, description = body; Popconfirm `Role::AlertDialog`; Buttons inside.
+- **Menus**: Menu / MenuItem / MenuItemCheckBox / ListBoxOption roles with selected/toggled/expanded; shortcuts exposed on items; separators/labels are plain.
+- **Toast**: `Role::Status` live Polite (Danger = Assertive), label=title, description=body; close button labelled "Close".
+- **Tooltip**: `Role::Tooltip`; tooltip text attached as the control's accessible description.
+- **Image preview stage**: `Role::Group`, label = image title or "Image preview", description = "+ and − zoom · 0 resets · Esc closes"; displayed image alt = title. 
+- **Inventory table**: Table role; sortable headers expose ColumnHeader + sort; resize handles Splitter with value/min/max/step 16 and label column title; rows selected state.
+- **Palette**: search input aria-label = "Command palette"; result rows are buttons/list items with title + subtitle text; footer key chips are labels; visually hidden summary text describes the shortcut keys.
+- **File dialog filters**: localized labels "Images"/"Audio"; folder dialog title "Select Resonite folder".
+
+### Colour, contrast, non-colour cues
+
+- Text contrast floors enforced in the theme builder: `muted_foreground` and `danger` ≥4.5:1 on background/frame/surface; accent ≥4.5:1; accent foreground chosen black/white by contrast; tone text readable on tone tint (≥4.5). CPUI `Tone::colors` computes readable tone text automatically.
+- Statuses are never colour-only: presence dots are paired with text labels ("Online", "In a session", "Last seen …"); connection dot paired with label; unread badges show numeric counts (or a dot + label context when collapsed rail); mod status pill shows text; delivery states show text; folder colour differences are backed by icons and labels; validation errors show text under fields and in alerts; selected rows are visually identifiable by fill + border/check.
+- Disabled state = 50% opacity + no interaction (plus focusable-with-reason where blocking); loading state includes spinner/logo + text label.
+- Target sizes: controls 28/32/36px high; icon-only buttons 28/32px squares; list rows 32–68px; switches 36×20 (28×16 small) with labels in the row; min window 860×540 ensures usable layout.
+
+### Motion accessibility
+
+Setting CPUI `theme.motion = 0` (and tests' reduced-motion setups) disables all transitions, page reveal fade, skeleton pulse, spinner rotation (static frame), progress sweep (stays centred) and the loading logo wave (static logo remains drawn); layout and state logic are unchanged. Backgrounding/unfocused pauses loading animations and avoids scheduling repaints. No essential information depends on animation.
 
 ## CPUI 0.5 Foundation (Platform & Rendering Contract)
 
@@ -1630,7 +2547,124 @@ This reference lists every CPUI 0.5 widget an agent may use to replicate Resonit
 | `ui.reveal(key, open)` | Fade content in/out over 0.14s; children receive shown 0–1; content inert while closing; restores focus to trigger. |
 | `ui.floating_panel` | See Layout. |
 
-## Page Specifications
+## Theme Catalogue & Custom Themes
+
+Resonitex ships **27 built-in palettes** (Flexoki by default) plus user JSON themes. Each palette provides a dark and a light `Palette` (14 semantic roles: `background`, `surface`, `muted`, `border`, `border_strong`, `foreground`, `muted_foreground`, `red`, `orange`, `yellow`, `green`, `cyan`, `blue`, `purple`). Some themes use the same palette for dark and light (e.g., Rosé Pine Moon, Tokyo Night Storm, Catppuccin Macchiato/Frappé/Mocha, Vague, many One Dark/Monokai variants) so they are effectively fixed-appearance. Picking a theme in Settings → Appearance → Color theme applies immediately (no restart); if a stored theme id is invalid/missing, Resonitex falls back to Flexoki and shows the danger toast "The selected theme is missing or invalid; switched back to Flexoki.".
+
+### Accents and derivation (normative)
+
+- **Accent hues**: six — Yellow, Green, Red, Purple, Cyan, Orange (codes `yellow, green, red, purple, cyan, orange`; legacy aliases `rose→red`, `blue→cyan`, `amber→orange`; unknown → Purple). Default Purple. In Settings → Appearance → Interface, six Small buttons show a 16×16 bitmap dot (radius 5px, 0.5px AA) in the accent hue for the current palette + appearance: Yellow, Green, Red, Purple, Cyan, Orange; selected is Primary, others Outline.
+- **Accent colour for dark/light**: takes the palette hue and pushes it toward white (dark) or black (light) in 1/32 steps until contrast ≥ **4.5:1** against all of background, frame and surface. Effective default Flexoki Purple = `#9286cb` dark / `#5e409d` light. Hover/active derived by CPUI `with_accent` (dark +16% white / −16% black; light −14% / −28% black); `accent_foreground` = white or black, whichever contrasts better with the accent (Flexoki dark accents use black, light accents use white).
+- **Frame**: dark = mix(bg, black, 0.35); light = mix(bg, foreground, 0.08). Flexoki dark #121211, light #ece9de.
+- **Muted foreground floor**: palette `muted_foreground` pushed toward white/black until ≥4.5:1 against background, frame and surface (Flexoki dark #878580→#92908c; light #6f6e69→#686762).
+- **Danger**: palette red pushed to 4.5:1 against background/frame/surface (Flexoki dark #d14d41→#da6e65; light #af3029). Hover mixes 16% toward white in dark / 14% toward black in light; active mixes 16% toward black. Danger foreground = black if luminance(danger) > 0.45 else white (Flexoki: white).
+- **Success** = palette green; **Warning** = palette orange; their foregrounds = black/white by luminance > 0.45. **Focus ring** = accent (full alpha). **Selection** = accent at 24% alpha dark / 22% light. **Shadow** = black at 65% dark / 12% light. **Scrim** = black at 68% dark / 32% light. **Tooltip**: dark surface mixed 12% toward foreground, foreground text; light foreground bg, background text.
+- **Folder colours**: computed by mixing palette background toward yellow/blue at (dark: bg 0.14 / border 0.38 / hover 0.20; light: 0.18 / 0.45 / 0.28); foreground = palette yellow/blue; labels: foreground on dark, mix(foreground, hue, 0.35) on light. Shared mark = palette cyan.
+- **Avatar fallback tint**: pick hue from [blue, orange, yellow, green, cyan, purple, red, red] by hash (bytes folded `sum*31+byte` mod 8), then mix palette background toward it by 0.35 (dark) / 0.22 (light).
+- **Presence**: online = palette green, away = yellow, busy = red, sociable = blue, offline/invisible = muted foreground mixed 35% into background.
+
+### Custom JSON themes
+
+- **Locations**: `$XDG_CONFIG_HOME/resonitex/themes/<name>.json` (preferred) or `$XDG_CONFIG_HOME/resonitex/<name>.theme.json` (fallback); config dir is the parent of `prefs.json` (Windows: `%APPDATA%\resonitex` when HOME-based path not used; the `resonitex/themes` subfolder is opened by the "Open theme folder" button, which creates it). Bad characters in file stems (`/`, `\`, `:`, NUL) and `.`/`..` are rejected.
+- **Size limit**: files > **256 KiB** rejected (logged warning). UTF-8 JSON only. Re-read from disk on every lookup (no cache); "Reload themes" rescans.
+- **Schema**:
+  ```json
+  {
+    "name": "My Theme",
+    "dark": {
+      "background": "#101010",
+      "foreground": "#f0f0f0",
+      "surface": "#181818",
+      "muted": "#202020",
+      "border": "#2a2a2a",
+      "border_strong": "#3a3a3a",
+      "muted_foreground": "#a0a0a0",
+      "red": "#ff5555", "orange": "#ffb86c", "yellow": "#f1fa8c",
+      "green": "#50fa7b", "cyan": "#8be9fd", "blue": "#bd93f9", "purple": "#ff79c6"
+    },
+    "light": { "background": "#fffcf0", "foreground": "#100f0f" }
+  }
+  ```
+  `background` and `foreground` are **required** for a palette (hex `#rrggbb`, case-insensitive; invalid hex rejects the palette). All other fields are optional and inherit computed defaults: `surface` = mix(bg, fg, 0.05), `muted` = mix(bg, fg, 0.10), `border` = mix(bg, fg, 0.14), `border_strong` = mix(bg, fg, 0.25), `muted_foreground` = mix(fg, bg, 0.35); hue roles (`red`…`purple`) default to the corresponding Flexoki fallback hue (FLEXOKI_DARK for dark, FLEXOKI_LIGHT for light). If only `dark` is given it is used for both appearances; if only `light`, likewise; if neither parses, the file is skipped with a warning. `name` defaults to the file stem. Theme id = `custom:<stem>`. Custom themes are listed after built-ins, sorted by lowercase name. Invalid/truncated JSON, bad colors, missing palettes, or unreadable/oversized files are ignored with a warning log; a broken file simply doesn't appear in the picker.
+- **Appearance mode**: "System" follows the desktop appearance (CPUI `Appearance::System`), "Light"/"Dark" force the corresponding CPUI theme. Theme transition cross-fades colors over 2× motion (0.28s).
+
+### Built-in themes and palettes (generated from `theme.rs`)
+
+#### Built-in theme list (27 themes)
+
+| # | id | Display name | Dark palette | Light palette |
+|---|---|---|---|---|
+| 1 | `flexoki` | Flexoki | FLEXOKI_DARK | FLEXOKI_LIGHT |
+| 2 | `rose-pine` | Rosé Pine | ROSE_PINE_DARK | ROSE_PINE_LIGHT |
+| 3 | `rose-pine-moon` | Rosé Pine Moon | ROSE_PINE_MOON_DARK | ROSE_PINE_MOON_DARK |
+| 4 | `rose-pine-dawn` | Rosé Pine Dawn | ROSE_PINE_LIGHT | ROSE_PINE_LIGHT |
+| 5 | `tokyo-night` | Tokyo Night | TOKYO_NIGHT_DARK | TOKYO_NIGHT_LIGHT |
+| 6 | `tokyo-night-storm` | Tokyo Night Storm | TOKYO_NIGHT_STORM_DARK | TOKYO_NIGHT_STORM_DARK |
+| 7 | `tokyo-night-day` | Tokyo Night Day | TOKYO_NIGHT_LIGHT | TOKYO_NIGHT_LIGHT |
+| 8 | `catppuccin` | Catppuccin | CATPPUCCIN_DARK | CATPPUCCIN_LIGHT |
+| 9 | `catppuccin-mocha` | Catppuccin Mocha | CATPPUCCIN_DARK | CATPPUCCIN_DARK |
+| 10 | `catppuccin-macchiato` | Catppuccin Macchiato | CATPPUCCIN_MACCHIATO_DARK | CATPPUCCIN_MACCHIATO_DARK |
+| 11 | `catppuccin-frappe` | Catppuccin Frappé | CATPPUCCIN_FRAPPE_DARK | CATPPUCCIN_FRAPPE_DARK |
+| 12 | `catppuccin-latte` | Catppuccin Latte | CATPPUCCIN_LIGHT | CATPPUCCIN_LIGHT |
+| 13 | `nord` | Nord | NORD_DARK | NORD_LIGHT |
+| 14 | `iceberg` | Iceberg | ICEBERG_DARK | ICEBERG_LIGHT |
+| 15 | `vague` | Vague | VAGUE_DARK | VAGUE_DARK |
+| 16 | `one-dark-pro` | One Dark Pro | ONE_DARK_PRO_DARK | ONE_DARK_PRO_LIGHT |
+| 17 | `one-dark-pro-darker` | One Dark Pro Darker | ONE_DARK_PRO_DARKER | ONE_DARK_PRO_DARKER |
+| 18 | `one-dark-pro-vivid` | One Dark Pro Vivid | ONE_DARK_PRO_VIVID | ONE_DARK_PRO_VIVID |
+| 19 | `one-dark-pro-vaporwave` | One Dark Pro Vaporwave | ONE_DARK_PRO_VAPORWAVE | ONE_DARK_PRO_VAPORWAVE |
+| 20 | `one-dark-pro-light` | One Dark Pro Light | ONE_DARK_PRO_LIGHT | ONE_DARK_PRO_LIGHT |
+| 21 | `monokai-pro` | Monokai Pro | MONOKAI_PRO_PRO_DARK | MONOKAI_PRO_LIGHT |
+| 22 | `monokai-pro-classic` | Monokai Pro Classic | MONOKAI_PRO_CLASSIC_DARK | MONOKAI_PRO_CLASSIC_DARK |
+| 23 | `monokai-pro-light` | Monokai Pro Light | MONOKAI_PRO_LIGHT | MONOKAI_PRO_LIGHT |
+| 24 | `monokai-pro-octagon` | Monokai Pro Octagon | MONOKAI_PRO_OCTAGON_DARK | MONOKAI_PRO_OCTAGON_DARK |
+| 25 | `monokai-pro-machine` | Monokai Pro Machine | MONOKAI_PRO_MACHINE_DARK | MONOKAI_PRO_MACHINE_DARK |
+| 26 | `monokai-pro-ristretto` | Monokai Pro Ristretto | MONOKAI_PRO_RISTRETTO_DARK | MONOKAI_PRO_RISTRETTO_DARK |
+| 27 | `monokai-pro-spectrum` | Monokai Pro Spectrum | MONOKAI_PRO_SPECTRUM_DARK | MONOKAI_PRO_SPECTRUM_DARK |
+
+#### Palette definitions
+
+Each line lists the 14 semantic roles in order: background, surface, muted, border, border_strong, foreground, muted_foreground, red, orange, yellow, green, cyan, blue, purple.
+
+```text
+CATPPUCCIN_DARK: #1e1e2e #313244 #45475a #45475a #585b70 #cdd6f4 #a6adc8 #f38ba8 #fab387 #f9e2af #a6e3a1 #94e2d5 #89b4fa #cba6f7
+CATPPUCCIN_FRAPPE_DARK: #303446 #414559 #51576d #51576d #626880 #c6d0f5 #a5adce #e78284 #ef9f76 #e5c890 #a6d189 #81c8be #8caaee #ca9ee6
+CATPPUCCIN_LIGHT: #eff1f5 #ccd0da #bcc0cc #bcc0cc #acb0be #4c4f69 #6c6f85 #d20f39 #fe640b #df8e1d #40a02b #179299 #1e66f5 #8839ef
+CATPPUCCIN_MACCHIATO_DARK: #24273a #363a4f #494d64 #494d64 #5b6078 #cad3f5 #a5adcb #ed8796 #f5a97f #eed49f #a6da95 #8bd5ca #8aadf4 #c6a0f6
+FLEXOKI_DARK: BASE_950 BASE_900 BASE_850 BASE_850 BASE_800 BASE_200 BASE_500 RED_400 ORANGE_400 YELLOW_400 GREEN_400 CYAN_400 BLUE_400 PURPLE_400
+FLEXOKI_LIGHT: PAPER BASE_50 BASE_100 BASE_150 BASE_300 BLACK BASE_600 RED_600 ORANGE_600 YELLOW_600 GREEN_600 CYAN_600 BLUE_600 PURPLE_600
+ICEBERG_DARK: #161821 #1e2132 #272c42 #242940 #3e445e #c6c8d1 #6b7089 #e27878 #e2a478 #e2a478 #b4be82 #89b8c2 #84a0c6 #a093c7
+ICEBERG_LIGHT: #e8e9ec #dcdfe7 #c9cdd7 #cad0de #a7b2cd #33374c #8389a3 #cc517a #c57339 #c57339 #668e3d #3f83a6 #2d539e #7759b4
+MONOKAI_PRO_CLASSIC_DARK: #272822 #1d1e19 #3b3c35 #3b3c35 #919288 #fdfff1 #919288 #f92672 #fd971f #e6db74 #a6e22e #66d9ef #66d9ef #ae81ff
+MONOKAI_PRO_LIGHT: #faf4f2 #ede7e5 #d3cdcc #bfb9ba #918c8e #29242a #918c8e #e14775 #e16032 #cc7a0a #269d69 #1c8ca8 #1c8ca8 #7058be
+MONOKAI_PRO_MACHINE_DARK: #273136 #1d2528 #3a4449 #3a4449 #8b9798 #f2fffc #8b9798 #ff6d7e #ffb270 #ffed72 #a2e57b #7cd5f1 #7cd5f1 #baa0f8
+MONOKAI_PRO_OCTAGON_DARK: #282a3a #1e1f2b #3a3d4b #3a3d4b #888d94 #eaf2f1 #888d94 #ff657a #ff9b5e #ffd76d #bad761 #9cd1bb #9cd1bb #c39ac9
+MONOKAI_PRO_PRO_DARK: #2d2a2e #221f22 #403e41 #403e41 #939293 #fcfcfa #939293 #ff6188 #fc9867 #ffd866 #a9dc76 #78dce8 #78dce8 #ab9df2
+MONOKAI_PRO_RISTRETTO_DARK: #2c2525 #211c1c #403838 #403838 #948a8b #fff1f3 #948a8b #fd6883 #f38d70 #f9cc6c #adda78 #85dacc #85dacc #a8a9eb
+MONOKAI_PRO_SPECTRUM_DARK: #222222 #191919 #363537 #363537 #8b888f #f7f1ff #8b888f #fc618d #fd9353 #fce566 #7bd88f #5ad4e6 #5ad4e6 #948ae3
+NORD_DARK: #2e3440 #3b4252 #434c5e #434c5e #4c566a #d8dee9 #8a94a7 #bf616a #d08770 #ebcb8b #a3be8c #88c0d0 #81a1c1 #b48ead
+NORD_LIGHT: #eceff4 #e5e9f0 #d8dee9 #d8dee9 #4c566a #2e3440 #4c566a #bf616a #d08770 #ebcb8b #a3be8c #88c0d0 #81a1c1 #b48ead
+ONE_DARK_PRO_DARK: #282c34 #21252b #2d313b #3b4048 #5c6370 #abb2bf #7f848e #e06c75 #d19a66 #e5c07b #98c379 #56b6c2 #61afef #c678dd
+ONE_DARK_PRO_DARKER: #000000 #0e0e0e #171717 #1f1f1f #434852 #abb2bf #7f848e #ef596f #d19a66 #e5c07b #89ca78 #2bbac5 #61afef #d55fde
+ONE_DARK_PRO_LIGHT: #fafafa #efefef #f4f4f4 #e7e7e7 #bebebe #6a6a6a #9b9fa6 #e05661 #ee9025 #eea825 #1da912 #56b6c2 #118dc3 #9a77cf
+ONE_DARK_PRO_VAPORWAVE: #222435 #1d1f2d #2a2c41 #30334b #585b89 #b4b7cf #7679a7 #e16765 #eaa041 #eae852 #75be78 #46a3af #25abe4 #c678dd
+ONE_DARK_PRO_VIVID: #282c34 #22252c #2e333c #3b4048 #5c6370 #abb2bf #7f848e #ef596f #d19a66 #e5c07b #89ca78 #2bbac5 #61afef #d55fde
+ROSE_PINE_DARK: #191724 #1f1d2e #21202e #403d52 #524f67 #e0def4 #908caa #eb6f92 #ebbcba #f6c177 #31748f #9ccfd8 #31748f #c4a7e7
+ROSE_PINE_LIGHT: #faf4ed #fffaf3 #f4ede8 #dfdad9 #cecacd #575279 #797593 #b4637a #d7827e #ea9d34 #286983 #56949f #286983 #907aa9
+ROSE_PINE_MOON_DARK: #232136 #2a273f #2a283e #44415a #56526e #e0def4 #908caa #eb6f92 #ea9a97 #f6c177 #3e8fb0 #9ccfd8 #3e8fb0 #c4a7e7
+TOKYO_NIGHT_DARK: #1a1b26 #16161e #1e202e #292e42 #414868 #c0caf5 #565f89 #f7768e #ff9e64 #e0af68 #9ece6a #7dcfff #7aa2f7 #bb9af7
+TOKYO_NIGHT_LIGHT: #e6e7ed #d6d8df #e1e2e8 #c1c2c7 #9da0ab #343b58 #6c6e75 #8c4351 #965027 #8f5e15 #385f0d #006c86 #2959aa #5a3e8e
+TOKYO_NIGHT_STORM_DARK: #24283b #1f2335 #292e42 #1b1e2e #414868 #c0caf5 #565f89 #f7768e #ff9e64 #e0af68 #9ece6a #7dcfff #7aa2f7 #bb9af7
+VAGUE_DARK: #141415 #1c1c24 #252530 #333738 #878787 #cdcdcd #606079 #d8647e #e0a363 #f3be7c #7fa563 #b4d4cf #6e94b2 #bb9dbd
+```
+
+Flexoki default values (already listed in Colors): dark background #1c1b1a / surface #282726 / muted #343331 / border #343331 / border_strong #403e3c / foreground #cecdc3 / muted_foreground #878580 / red #d14d41 / orange #da702c / yellow #d0a215 / green #879a39 / cyan #3aa99f / blue #4385be / purple #8b7ec8; light background #fffcf0 / surface #f2f0e5 / muted #e6e4d9 / border #dad8ce / border_strong #b7b5ac / foreground #100f0f / muted_foreground #6f6e69 / red #af3029 / orange #bc5215 / yellow #ad8301 / green #66800b / cyan #24837b / blue #205ea6 / purple #5e409d. The effective rendered theme then applies the readability adjustments described above (muted_foreground, danger, accent, hover/active, frame, folder colors).
+
+
+
+## Reference Implementation — Resonitex Pages
+
+> **What this chapter is for:** The pages below are one complete, production application built with this design system (Resonitex). Use them as a *worked reference* and source of exact defaults, not as a required page list. When designing your own app, start from **Page Archetypes & Recipes** and this chapter's measurements to see how an archetype is filled in for a real domain. All rules here are examples unless they also appear in the universal sections (Colors, Typography, Layout, Components, Do's and Don'ts).
 
 Every screen of Resonitex is specified below. Shared atoms (buttons, inputs, cards, bubbles, dialogs) follow the `Components` chapter; these sections define layout, exact sizes, page-specific components, states, interactions, keyboard shortcuts, and copy. Measurements are logical px at text scale 1 with the default Flexoki palette (dark values first; light values mirror via the palette — see Colors). For every page assume: pane background = `background` (`panel_bg`), pane border = 1px `border`, radius 10, 6px gaps; page text uses `foreground` unless noted; all copy is localized and quoted in English from `en/main.ftl`.
 
@@ -2221,7 +3255,9 @@ Column w_fill h_fill:
 - Folder watch reconciles external changes silently; selection dropped if its mod disappears.
 - Filesystem layout: mods install under Resonite `rml_mods`, `rml_libs`, `Libraries`; manifest cached with 6h TTL/stale fallback; machine-level `mods.db`.
 
-## Rich Text Rendering Policy
+## Reference Pattern — Rich Text Rendering Policy
+
+> **What this chapter is for:** Resonitex renders Resonite user content (inline rich text in messages, names, bios). Keep this chapter if your product ingests user-authored markup; otherwise treat it as a reusable policy example: strip styling in chrome, allow emphasis in user prose, clamp user-controlled size/colour in message bodies.
 
 Resonite user content (display names, messages, session/world titles, invite descriptions, profile bios, inventory names, mod descriptions, event descriptions, tags) may contain Resonite's inline markup (see the Resonite wiki "Text formatting"). Resonitex parses that markup in `crates/resonitex/src/ui/rtf.rs` and applies a **deliberate visual policy** so user content can never repaint the app chrome. The renderer is customized to CPUI's `RichText`; unknown tags are dropped but their text kept; malformed tags stay literal.
 
@@ -2292,122 +3328,9 @@ Cache: six slots (mode × truncate), keyed by source string, limits 192 KiB per 
 - **Highlight policy**: message bodies honour inline markup; names/chrome strip it; bios/descriptions allow emphasis only; all clamps above apply. Message mode does not check user colours for contrast (users may use low-contrast/transparent colours inside their own messages); the app's own text never uses user-controlled styling.
 - Selectable text (`.selectable()`) appears on message bodies, bios/descriptions, inventory record names, etc. Single-line contexts use `.truncate()`.
 
-## Theme Catalogue & Custom Themes
+## Reference Implementation — Iconography, Imagery & Assets
 
-Resonitex ships **27 built-in palettes** (Flexoki by default) plus user JSON themes. Each palette provides a dark and a light `Palette` (14 semantic roles: `background`, `surface`, `muted`, `border`, `border_strong`, `foreground`, `muted_foreground`, `red`, `orange`, `yellow`, `green`, `cyan`, `blue`, `purple`). Some themes use the same palette for dark and light (e.g., Rosé Pine Moon, Tokyo Night Storm, Catppuccin Macchiato/Frappé/Mocha, Vague, many One Dark/Monokai variants) so they are effectively fixed-appearance. Picking a theme in Settings → Appearance → Color theme applies immediately (no restart); if a stored theme id is invalid/missing, Resonitex falls back to Flexoki and shows the danger toast "The selected theme is missing or invalid; switched back to Flexoki.".
-
-### Accents and derivation (normative)
-
-- **Accent hues**: six — Yellow, Green, Red, Purple, Cyan, Orange (codes `yellow, green, red, purple, cyan, orange`; legacy aliases `rose→red`, `blue→cyan`, `amber→orange`; unknown → Purple). Default Purple. In Settings → Appearance → Interface, six Small buttons show a 16×16 bitmap dot (radius 5px, 0.5px AA) in the accent hue for the current palette + appearance: Yellow, Green, Red, Purple, Cyan, Orange; selected is Primary, others Outline.
-- **Accent colour for dark/light**: takes the palette hue and pushes it toward white (dark) or black (light) in 1/32 steps until contrast ≥ **4.5:1** against all of background, frame and surface. Effective default Flexoki Purple = `#9286cb` dark / `#5e409d` light. Hover/active derived by CPUI `with_accent` (dark +16% white / −16% black; light −14% / −28% black); `accent_foreground` = white or black, whichever contrasts better with the accent (Flexoki dark accents use black, light accents use white).
-- **Frame**: dark = mix(bg, black, 0.35); light = mix(bg, foreground, 0.08). Flexoki dark #121211, light #ece9de.
-- **Muted foreground floor**: palette `muted_foreground` pushed toward white/black until ≥4.5:1 against background, frame and surface (Flexoki dark #878580→#92908c; light #6f6e69→#686762).
-- **Danger**: palette red pushed to 4.5:1 against background/frame/surface (Flexoki dark #d14d41→#da6e65; light #af3029). Hover mixes 16% toward white in dark / 14% toward black in light; active mixes 16% toward black. Danger foreground = black if luminance(danger) > 0.45 else white (Flexoki: white).
-- **Success** = palette green; **Warning** = palette orange; their foregrounds = black/white by luminance > 0.45. **Focus ring** = accent (full alpha). **Selection** = accent at 24% alpha dark / 22% light. **Shadow** = black at 65% dark / 12% light. **Scrim** = black at 68% dark / 32% light. **Tooltip**: dark surface mixed 12% toward foreground, foreground text; light foreground bg, background text.
-- **Folder colours**: computed by mixing palette background toward yellow/blue at (dark: bg 0.14 / border 0.38 / hover 0.20; light: 0.18 / 0.45 / 0.28); foreground = palette yellow/blue; labels: foreground on dark, mix(foreground, hue, 0.35) on light. Shared mark = palette cyan.
-- **Avatar fallback tint**: pick hue from [blue, orange, yellow, green, cyan, purple, red, red] by hash (bytes folded `sum*31+byte` mod 8), then mix palette background toward it by 0.35 (dark) / 0.22 (light).
-- **Presence**: online = palette green, away = yellow, busy = red, sociable = blue, offline/invisible = muted foreground mixed 35% into background.
-
-### Custom JSON themes
-
-- **Locations**: `$XDG_CONFIG_HOME/resonitex/themes/<name>.json` (preferred) or `$XDG_CONFIG_HOME/resonitex/<name>.theme.json` (fallback); config dir is the parent of `prefs.json` (Windows: `%APPDATA%\resonitex` when HOME-based path not used; the `resonitex/themes` subfolder is opened by the "Open theme folder" button, which creates it). Bad characters in file stems (`/`, `\`, `:`, NUL) and `.`/`..` are rejected.
-- **Size limit**: files > **256 KiB** rejected (logged warning). UTF-8 JSON only. Re-read from disk on every lookup (no cache); "Reload themes" rescans.
-- **Schema**:
-  ```json
-  {
-    "name": "My Theme",
-    "dark": {
-      "background": "#101010",
-      "foreground": "#f0f0f0",
-      "surface": "#181818",
-      "muted": "#202020",
-      "border": "#2a2a2a",
-      "border_strong": "#3a3a3a",
-      "muted_foreground": "#a0a0a0",
-      "red": "#ff5555", "orange": "#ffb86c", "yellow": "#f1fa8c",
-      "green": "#50fa7b", "cyan": "#8be9fd", "blue": "#bd93f9", "purple": "#ff79c6"
-    },
-    "light": { "background": "#fffcf0", "foreground": "#100f0f" }
-  }
-  ```
-  `background` and `foreground` are **required** for a palette (hex `#rrggbb`, case-insensitive; invalid hex rejects the palette). All other fields are optional and inherit computed defaults: `surface` = mix(bg, fg, 0.05), `muted` = mix(bg, fg, 0.10), `border` = mix(bg, fg, 0.14), `border_strong` = mix(bg, fg, 0.25), `muted_foreground` = mix(fg, bg, 0.35); hue roles (`red`…`purple`) default to the corresponding Flexoki fallback hue (FLEXOKI_DARK for dark, FLEXOKI_LIGHT for light). If only `dark` is given it is used for both appearances; if only `light`, likewise; if neither parses, the file is skipped with a warning. `name` defaults to the file stem. Theme id = `custom:<stem>`. Custom themes are listed after built-ins, sorted by lowercase name. Invalid/truncated JSON, bad colors, missing palettes, or unreadable/oversized files are ignored with a warning log; a broken file simply doesn't appear in the picker.
-- **Appearance mode**: "System" follows the desktop appearance (CPUI `Appearance::System`), "Light"/"Dark" force the corresponding CPUI theme. Theme transition cross-fades colors over 2× motion (0.28s).
-
-### Built-in themes and palettes (generated from `theme.rs`)
-
-#### Built-in theme list (27 themes)
-
-| # | id | Display name | Dark palette | Light palette |
-|---|---|---|---|---|
-| 1 | `flexoki` | Flexoki | FLEXOKI_DARK | FLEXOKI_LIGHT |
-| 2 | `rose-pine` | Rosé Pine | ROSE_PINE_DARK | ROSE_PINE_LIGHT |
-| 3 | `rose-pine-moon` | Rosé Pine Moon | ROSE_PINE_MOON_DARK | ROSE_PINE_MOON_DARK |
-| 4 | `rose-pine-dawn` | Rosé Pine Dawn | ROSE_PINE_LIGHT | ROSE_PINE_LIGHT |
-| 5 | `tokyo-night` | Tokyo Night | TOKYO_NIGHT_DARK | TOKYO_NIGHT_LIGHT |
-| 6 | `tokyo-night-storm` | Tokyo Night Storm | TOKYO_NIGHT_STORM_DARK | TOKYO_NIGHT_STORM_DARK |
-| 7 | `tokyo-night-day` | Tokyo Night Day | TOKYO_NIGHT_LIGHT | TOKYO_NIGHT_LIGHT |
-| 8 | `catppuccin` | Catppuccin | CATPPUCCIN_DARK | CATPPUCCIN_LIGHT |
-| 9 | `catppuccin-mocha` | Catppuccin Mocha | CATPPUCCIN_DARK | CATPPUCCIN_DARK |
-| 10 | `catppuccin-macchiato` | Catppuccin Macchiato | CATPPUCCIN_MACCHIATO_DARK | CATPPUCCIN_MACCHIATO_DARK |
-| 11 | `catppuccin-frappe` | Catppuccin Frappé | CATPPUCCIN_FRAPPE_DARK | CATPPUCCIN_FRAPPE_DARK |
-| 12 | `catppuccin-latte` | Catppuccin Latte | CATPPUCCIN_LIGHT | CATPPUCCIN_LIGHT |
-| 13 | `nord` | Nord | NORD_DARK | NORD_LIGHT |
-| 14 | `iceberg` | Iceberg | ICEBERG_DARK | ICEBERG_LIGHT |
-| 15 | `vague` | Vague | VAGUE_DARK | VAGUE_DARK |
-| 16 | `one-dark-pro` | One Dark Pro | ONE_DARK_PRO_DARK | ONE_DARK_PRO_LIGHT |
-| 17 | `one-dark-pro-darker` | One Dark Pro Darker | ONE_DARK_PRO_DARKER | ONE_DARK_PRO_DARKER |
-| 18 | `one-dark-pro-vivid` | One Dark Pro Vivid | ONE_DARK_PRO_VIVID | ONE_DARK_PRO_VIVID |
-| 19 | `one-dark-pro-vaporwave` | One Dark Pro Vaporwave | ONE_DARK_PRO_VAPORWAVE | ONE_DARK_PRO_VAPORWAVE |
-| 20 | `one-dark-pro-light` | One Dark Pro Light | ONE_DARK_PRO_LIGHT | ONE_DARK_PRO_LIGHT |
-| 21 | `monokai-pro` | Monokai Pro | MONOKAI_PRO_PRO_DARK | MONOKAI_PRO_LIGHT |
-| 22 | `monokai-pro-classic` | Monokai Pro Classic | MONOKAI_PRO_CLASSIC_DARK | MONOKAI_PRO_CLASSIC_DARK |
-| 23 | `monokai-pro-light` | Monokai Pro Light | MONOKAI_PRO_LIGHT | MONOKAI_PRO_LIGHT |
-| 24 | `monokai-pro-octagon` | Monokai Pro Octagon | MONOKAI_PRO_OCTAGON_DARK | MONOKAI_PRO_OCTAGON_DARK |
-| 25 | `monokai-pro-machine` | Monokai Pro Machine | MONOKAI_PRO_MACHINE_DARK | MONOKAI_PRO_MACHINE_DARK |
-| 26 | `monokai-pro-ristretto` | Monokai Pro Ristretto | MONOKAI_PRO_RISTRETTO_DARK | MONOKAI_PRO_RISTRETTO_DARK |
-| 27 | `monokai-pro-spectrum` | Monokai Pro Spectrum | MONOKAI_PRO_SPECTRUM_DARK | MONOKAI_PRO_SPECTRUM_DARK |
-
-#### Palette definitions
-
-Each line lists the 14 semantic roles in order: background, surface, muted, border, border_strong, foreground, muted_foreground, red, orange, yellow, green, cyan, blue, purple.
-
-```text
-CATPPUCCIN_DARK: #1e1e2e #313244 #45475a #45475a #585b70 #cdd6f4 #a6adc8 #f38ba8 #fab387 #f9e2af #a6e3a1 #94e2d5 #89b4fa #cba6f7
-CATPPUCCIN_FRAPPE_DARK: #303446 #414559 #51576d #51576d #626880 #c6d0f5 #a5adce #e78284 #ef9f76 #e5c890 #a6d189 #81c8be #8caaee #ca9ee6
-CATPPUCCIN_LIGHT: #eff1f5 #ccd0da #bcc0cc #bcc0cc #acb0be #4c4f69 #6c6f85 #d20f39 #fe640b #df8e1d #40a02b #179299 #1e66f5 #8839ef
-CATPPUCCIN_MACCHIATO_DARK: #24273a #363a4f #494d64 #494d64 #5b6078 #cad3f5 #a5adcb #ed8796 #f5a97f #eed49f #a6da95 #8bd5ca #8aadf4 #c6a0f6
-FLEXOKI_DARK: BASE_950 BASE_900 BASE_850 BASE_850 BASE_800 BASE_200 BASE_500 RED_400 ORANGE_400 YELLOW_400 GREEN_400 CYAN_400 BLUE_400 PURPLE_400
-FLEXOKI_LIGHT: PAPER BASE_50 BASE_100 BASE_150 BASE_300 BLACK BASE_600 RED_600 ORANGE_600 YELLOW_600 GREEN_600 CYAN_600 BLUE_600 PURPLE_600
-ICEBERG_DARK: #161821 #1e2132 #272c42 #242940 #3e445e #c6c8d1 #6b7089 #e27878 #e2a478 #e2a478 #b4be82 #89b8c2 #84a0c6 #a093c7
-ICEBERG_LIGHT: #e8e9ec #dcdfe7 #c9cdd7 #cad0de #a7b2cd #33374c #8389a3 #cc517a #c57339 #c57339 #668e3d #3f83a6 #2d539e #7759b4
-MONOKAI_PRO_CLASSIC_DARK: #272822 #1d1e19 #3b3c35 #3b3c35 #919288 #fdfff1 #919288 #f92672 #fd971f #e6db74 #a6e22e #66d9ef #66d9ef #ae81ff
-MONOKAI_PRO_LIGHT: #faf4f2 #ede7e5 #d3cdcc #bfb9ba #918c8e #29242a #918c8e #e14775 #e16032 #cc7a0a #269d69 #1c8ca8 #1c8ca8 #7058be
-MONOKAI_PRO_MACHINE_DARK: #273136 #1d2528 #3a4449 #3a4449 #8b9798 #f2fffc #8b9798 #ff6d7e #ffb270 #ffed72 #a2e57b #7cd5f1 #7cd5f1 #baa0f8
-MONOKAI_PRO_OCTAGON_DARK: #282a3a #1e1f2b #3a3d4b #3a3d4b #888d94 #eaf2f1 #888d94 #ff657a #ff9b5e #ffd76d #bad761 #9cd1bb #9cd1bb #c39ac9
-MONOKAI_PRO_PRO_DARK: #2d2a2e #221f22 #403e41 #403e41 #939293 #fcfcfa #939293 #ff6188 #fc9867 #ffd866 #a9dc76 #78dce8 #78dce8 #ab9df2
-MONOKAI_PRO_RISTRETTO_DARK: #2c2525 #211c1c #403838 #403838 #948a8b #fff1f3 #948a8b #fd6883 #f38d70 #f9cc6c #adda78 #85dacc #85dacc #a8a9eb
-MONOKAI_PRO_SPECTRUM_DARK: #222222 #191919 #363537 #363537 #8b888f #f7f1ff #8b888f #fc618d #fd9353 #fce566 #7bd88f #5ad4e6 #5ad4e6 #948ae3
-NORD_DARK: #2e3440 #3b4252 #434c5e #434c5e #4c566a #d8dee9 #8a94a7 #bf616a #d08770 #ebcb8b #a3be8c #88c0d0 #81a1c1 #b48ead
-NORD_LIGHT: #eceff4 #e5e9f0 #d8dee9 #d8dee9 #4c566a #2e3440 #4c566a #bf616a #d08770 #ebcb8b #a3be8c #88c0d0 #81a1c1 #b48ead
-ONE_DARK_PRO_DARK: #282c34 #21252b #2d313b #3b4048 #5c6370 #abb2bf #7f848e #e06c75 #d19a66 #e5c07b #98c379 #56b6c2 #61afef #c678dd
-ONE_DARK_PRO_DARKER: #000000 #0e0e0e #171717 #1f1f1f #434852 #abb2bf #7f848e #ef596f #d19a66 #e5c07b #89ca78 #2bbac5 #61afef #d55fde
-ONE_DARK_PRO_LIGHT: #fafafa #efefef #f4f4f4 #e7e7e7 #bebebe #6a6a6a #9b9fa6 #e05661 #ee9025 #eea825 #1da912 #56b6c2 #118dc3 #9a77cf
-ONE_DARK_PRO_VAPORWAVE: #222435 #1d1f2d #2a2c41 #30334b #585b89 #b4b7cf #7679a7 #e16765 #eaa041 #eae852 #75be78 #46a3af #25abe4 #c678dd
-ONE_DARK_PRO_VIVID: #282c34 #22252c #2e333c #3b4048 #5c6370 #abb2bf #7f848e #ef596f #d19a66 #e5c07b #89ca78 #2bbac5 #61afef #d55fde
-ROSE_PINE_DARK: #191724 #1f1d2e #21202e #403d52 #524f67 #e0def4 #908caa #eb6f92 #ebbcba #f6c177 #31748f #9ccfd8 #31748f #c4a7e7
-ROSE_PINE_LIGHT: #faf4ed #fffaf3 #f4ede8 #dfdad9 #cecacd #575279 #797593 #b4637a #d7827e #ea9d34 #286983 #56949f #286983 #907aa9
-ROSE_PINE_MOON_DARK: #232136 #2a273f #2a283e #44415a #56526e #e0def4 #908caa #eb6f92 #ea9a97 #f6c177 #3e8fb0 #9ccfd8 #3e8fb0 #c4a7e7
-TOKYO_NIGHT_DARK: #1a1b26 #16161e #1e202e #292e42 #414868 #c0caf5 #565f89 #f7768e #ff9e64 #e0af68 #9ece6a #7dcfff #7aa2f7 #bb9af7
-TOKYO_NIGHT_LIGHT: #e6e7ed #d6d8df #e1e2e8 #c1c2c7 #9da0ab #343b58 #6c6e75 #8c4351 #965027 #8f5e15 #385f0d #006c86 #2959aa #5a3e8e
-TOKYO_NIGHT_STORM_DARK: #24283b #1f2335 #292e42 #1b1e2e #414868 #c0caf5 #565f89 #f7768e #ff9e64 #e0af68 #9ece6a #7dcfff #7aa2f7 #bb9af7
-VAGUE_DARK: #141415 #1c1c24 #252530 #333738 #878787 #cdcdcd #606079 #d8647e #e0a363 #f3be7c #7fa563 #b4d4cf #6e94b2 #bb9dbd
-```
-
-Flexoki default values (already listed in Colors): dark background #1c1b1a / surface #282726 / muted #343331 / border #343331 / border_strong #403e3c / foreground #cecdc3 / muted_foreground #878580 / red #d14d41 / orange #da702c / yellow #d0a215 / green #879a39 / cyan #3aa99f / blue #4385be / purple #8b7ec8; light background #fffcf0 / surface #f2f0e5 / muted #e6e4d9 / border #dad8ce / border_strong #b7b5ac / foreground #100f0f / muted_foreground #6f6e69 / red #af3029 / orange #bc5215 / yellow #ad8301 / green #66800b / cyan #24837b / blue #205ea6 / purple #5e409d. The effective rendered theme then applies the readability adjustments described above (muted_foreground, danger, accent, hover/active, frame, folder colors).
-
-
-
-## Iconography, Imagery & Assets
+> **What this chapter is for:** The exact icons, logo, tray icon, placeholder states and screenshot of the reference app. For a new app, reuse the iconography rules (24-grid stroke icons, monochrome, semantic colours, size ladder) and swap the asset set for your own brand.
 
 ### Icon system
 
@@ -2455,7 +3378,9 @@ Resonitex uses **CPUI's built-in vector icon set** (`cpui-icons 0.5`, 313 icons,
 
 ---
 
-## Desktop Integration
+## Desktop Integration Patterns (Reference: Resonitex)
+
+> **What this chapter is for:** Reusable desktop-app patterns (window lifecycle, framing, tray, notifications, update checks, demo data) with Resonitex's exact behaviour as the reference implementation. Keep the patterns; adapt the copy and labels.
 
 ### Window lifecycle, frame & transparency
 
@@ -2498,89 +3423,9 @@ Resonitex uses **CPUI's built-in vector icon set** (`cpui-icons 0.5`, 313 icons,
 - Fictional account "You" (@you, id U-DemoYou), contacts Mori (@mori, "In Neon Conservatory", session 8/32, client "2026.10.29.1239", registered 14 August 2021, bio none), Aster, Kite, Vale (and extra demo people in activity/mod lists). Demo messages include text with rich-text markup (bold/italic/underline/strike/colors/sizes/mark), session invite, voice message, object card, and multi-line CJK; conversations show unread counts, pinned order, today/yesterday/weekday/date timestamps. Demo worlds/sessions/events/inventory/mod items/status page/discover items are fictional sample data (see `src/demo.rs`, `discover.rs`, `mods.rs`). Mutating actions are blocked with demo toasts ("Uploads are disabled in demo mode.", "Demo mods are read-only", "Shared inventories require a signed-in account.", "Add account…" disabled).
 - The reference screenshot `docs/chat.png` was taken from demo mode (older build as noted).
 
-## Accessibility & Interaction Reference
+## Appendix — Reference Copy Inventory (Resonitex)
 
-### Keyboard shortcuts (authoritative)
-
-| Scope | Keys | Action |
-|---|---|---|
-| Global (main shell) | `F5`, `Mod+R` | Refresh current page (reload list/data; Home/Mod+K palette unaffected) |
-| Global | `Alt+Left` | Back: Chats/Contacts clears selection & editors; Inventory goes up a folder (mouse Back button also works in Inventory); otherwise no-op |
-| Global | `Mod+K` | Toggle command palette (blocked while image preview open) |
-| Global | `Mod+F` | Open in-chat find (Chats with selected conversation; blocked while palette/preview open) |
-| App-wide convention | `Mod` | `Ctrl` on Linux/Windows, `Cmd` on macOS |
-| Command palette | `Up`/`Down` | Move selection (wraps around) |
-| Command palette | `Enter` | Open selected entry (page, settings tab, contact, favorite/recent/world) |
-| Command palette | `Esc` | Close palette |
-| Command palette | type | Filter entries; query empty shows pages, settings tabs, favorites (max 24), recents (max 8); with query also contacts (max 20) and worlds (max 20) |
-| In-chat find bar | type | Recompute matches; jumps to last match and scrolls to it |
-| In-chat find | `Enter` / `Shift+Enter` | Next / previous match (wrap-around) |
-| In-chat find | `Esc` | Close find and clear state |
-| Chat composer | `Enter` | Send when allowed (trimmed non-empty, conversation selected, not recording); `Shift+Enter` not special (single-line input) |
-| Chat message | right-click | Context menu: Copy message, Reply |
-| Chat message hover | pointer within bubble row + 65px right reserve | Hover rail appears: Download (objects) or Copy + Reply |
-| Chat split divider | Left/Right / Home/End | Resize ±12px / 220 / 460 (when focused) |
-| Chat image preview | wheel / pinch | Zoom 0.25×–16× around pointer/pinch; wheel factor exp(−scroll/200) |
-| Image preview | `+`/`=`, `-`/`_`, `0` | Zoom in ×1.25 / out ÷1.25 / reset zoom & pan |
-| Image preview | left-drag (below toolbar) | Pan (clamped to stage) |
-| Image preview | `Esc` or click background | Close |
-| Image preview toolbar | hold zoom in/out | Repeat after 400ms then every 80ms |
-| Inventory | `Mod+C` | Copy `resrec:///` link of selected record + toast "Record link copied." |
-| Inventory | `Mod+V` | Paste a `resrec:///` link as a new Link record in the current folder (not read-only/demo) |
-| Inventory table | Up/Down/PageUp/PageDown/Home/End/Enter | Move selection / activate (CPUI Table keyboard) |
-| Inventory table header | Space/Enter on focused header | Cycle sort asc → desc → none |
-| Inventory table resize | Left/Right/Home? (step 16px, Enter reset on the focused handle) | Resize column |
-| Worlds detail panorama | left-drag | Pan yaw/pitch; pinch zoom FOV 35–110° (no keyboard pan) |
-| Worlds | `Esc`? | None; close via × button |
-| Settings | Tab / arrows on segmented controls | Move focus/selection; Space/Enter activates; `ui.sidebar_item` activates with Space/Enter |
-| Dialogs | `Esc` | Cancel/close (alert dialogs: cancels; dialogs: dismiss; migration running reopens) |
-| AlertDialog / Popconfirm | `Esc`, Tab between buttons, Enter/Space | Cancel (danger focuses Cancel first; non-danger alerts focus Confirm) |
-| Menus / dropdown / context | Up/Down/Left/Right/Home/End, Enter/Space, Esc | Navigate, activate, open submenu, close; Esc returns focus to trigger |
-| Segmented / tabs | arrows, Home/End, Space/Enter | Move selection/activation |
-| Number/date/time inputs (CPUI, not used) | standard arrows/typing | As CPUI widgets |
-| Sliders | arrows, Home/End, PageUp/PageDown (Shift × step) | Change by step (0.01 for opacity) |
-| Text inputs | arrows, Home/End, Backspace/Delete, Mod+A/C/X/V/Z, Shift+Cmd/Ctrl+Z, Shift+arrows, double-click word, triple-click line, right-click edit menu | Standard editing; `Enter` submits in single-line inputs (form-specific) |
-| Command buttons | `Tab` to focus, `Space`/`Enter` | Activate (icon-only buttons in title bar are `tab_stop(false)`) |
-| Focused splitter/toggle handle | Enter/Space | (splitter handles keys itself; sidebar toggle is a click container, not focusable) |
-
-### Focus order, tab stops and pointer-only controls
-
-- **Tab stops**: title-bar window controls are `tab_stop(false)` (pointer-only, still labelled); rail nav items and the account footer are pointer-only containers; conversation/person rows, world/discover/inventory/mod/event cards and activity rows are pointer-only (lists are scroll/wheel driven). All buttons, icon buttons outside the title bar, inputs, switches, segmented controls, checkboxes, tabs, sidebar items in Settings, selects, sliders, scrollable panels' controls, dialog buttons, palette rows (via palette keys), splitter, image preview stage and inventory table/header handles are keyboard reachable.
-- **Focus rings**: keyboard-origin focus only (pointer focus does not draw a ring), 3px `ring` accent following the corner radius, insets at clipped edges; fades over motion. Disabled controls skip Tab unless `focusable_when_disabled` (used for disabled Delete / Confirm migration / Open in Resonite / Copy record link / Open item page to expose a reason tooltip + aria-description).
-- **Modal focus**: dialogs/alert dialogs trap focus, focus initial control (danger→Cancel, Confirm otherwise; inputs autofocus), restore focus to the prior widget on close, ignore Escape/scrim where specified. Image preview/palette overlays are custom pages that take focus to their stage/input; Escape closes. Hover cards open on keyboard focus of the trigger; tooltips on focus.
-- **Selection and clipboard**: selectable rich text (message bodies, bios/descriptions, record names) supports drag selection, double-click word, triple-click line, copy; copy buttons show "Copied"/check for 2s; `ui.copy_text` writes clipboard on the next frame; inventory supports Ctrl+C/V link handling.
-- **Hover-only affordances have equivalents**: chat hover actions also exist in the right-click context menu; splitter reveals on keyboard focus; hover cards appear on focus; tooltips appear on focus.
-
-### ARIA roles, names, descriptions (patterns)
-
-- **Every button** has a visible label or (icon-only) a translated tooltip equal to its accessible name; CPUI debug-asserts tooltips on icon-only buttons. Labels come from Fluent keys (see copy inventory).
-- **Inputs**: every text input carries an `aria_label` (often same as placeholder) or is wrapped in `ui.field(label)` which links the label and error/description; placeholders are also exposed while empty; invalid state sets aria-invalid via field error; required asterisk when relevant.
-- **Switches**: `Role::Switch` with label `toggled`; Settings notifications use label-less switches with aria-label (the setting label) + aria-description (the description). `switch_row` uses label-left.
-- **Checkboxes**: `Role::CheckBox` with label, toggled, mixed; radio `Role::RadioButton`; segmented/tabs use RadioGroup/TabList/Tab roles with selected/expanded state.
-- **Splitter**: `Role::Splitter`, label "Resize conversation list", value = rounded width, range (220, 460); keyboard resize.
-- **Avatar**: `Role::Image` with full plain display name (or username/"?") as label; presence dot is visual only (status text duplicates it).
-- **Empty state**: title + description exposed as text; icon tile decorative.
-- **Dialogs**: Dialog/AlertDialog roles with modal=true, label = title, description = body; Popconfirm `Role::AlertDialog`; Buttons inside.
-- **Menus**: Menu / MenuItem / MenuItemCheckBox / ListBoxOption roles with selected/toggled/expanded; shortcuts exposed on items; separators/labels are plain.
-- **Toast**: `Role::Status` live Polite (Danger = Assertive), label=title, description=body; close button labelled "Close".
-- **Tooltip**: `Role::Tooltip`; tooltip text attached as the control's accessible description.
-- **Image preview stage**: `Role::Group`, label = image title or "Image preview", description = "+ and − zoom · 0 resets · Esc closes"; displayed image alt = title. 
-- **Inventory table**: Table role; sortable headers expose ColumnHeader + sort; resize handles Splitter with value/min/max/step 16 and label column title; rows selected state.
-- **Palette**: search input aria-label = "Command palette"; result rows are buttons/list items with title + subtitle text; footer key chips are labels; visually hidden summary text describes the shortcut keys.
-- **File dialog filters**: localized labels "Images"/"Audio"; folder dialog title "Select Resonite folder".
-
-### Colour, contrast, non-colour cues
-
-- Text contrast floors enforced in the theme builder: `muted_foreground` and `danger` ≥4.5:1 on background/frame/surface; accent ≥4.5:1; accent foreground chosen black/white by contrast; tone text readable on tone tint (≥4.5). CPUI `Tone::colors` computes readable tone text automatically.
-- Statuses are never colour-only: presence dots are paired with text labels ("Online", "In a session", "Last seen …"); connection dot paired with label; unread badges show numeric counts (or a dot + label context when collapsed rail); mod status pill shows text; delivery states show text; folder colour differences are backed by icons and labels; validation errors show text under fields and in alerts; selected rows are visually identifiable by fill + border/check.
-- Disabled state = 50% opacity + no interaction (plus focusable-with-reason where blocking); loading state includes spinner/logo + text label.
-- Target sizes: controls 28/32/36px high; icon-only buttons 28/32px squares; list rows 32–68px; switches 36×20 (28×16 small) with labels in the row; min window 860×540 ensures usable layout.
-
-### Motion accessibility
-
-Setting CPUI `theme.motion = 0` (and tests' reduced-motion setups) disables all transitions, page reveal fade, skeleton pulse, spinner rotation (static frame), progress sweep (stays centred) and the loading logo wave (static logo remains drawn); layout and state logic are unchanged. Backgrounding/unfocused pauses loading animations and avoids scheduling repaints. No essential information depends on animation.
-
-## Copy Inventory (English source, verbatim)
+> **What this appendix is for:** Every English string of the reference app, verbatim. In your project do not copy these strings wholesale; use the patterns and examples in **Voice & Content Strategy** and build your own catalog with the same key conventions. This appendix is also the lookup table for all quoted copy in the reference chapters.
 
 The canonical English strings live in `crates/resonitex/locales/en/main.ftl` (987 lines, 889 Fluent messages). 简体中文 (`zh-CN/main.ftl`) and 日本語 (`ja/main.ftl`) mirror every key (parity enforced by tests); English is the fallback. Messages use Fluent syntax: variables `{ $name }`, plural selects with `[one]`/`*[other]` categories, and multi-line indentation for plural forms. Below is the complete English inventory grouped by the file's own section comments, verbatim.
 
@@ -3701,7 +4546,7 @@ An agent can rebuild Resonitex from this document in this order. Each item inclu
 
 ### DESIGN.md conformance
 
-- Format: YAML front matter + interleaved `yaml` token blocks (each top-level key defined exactly once: `colors`, `typography`, `spacing`, `rounded`, `motion`, `components`), all ten standard sections in spec order (Overview, Colors, Typography, Layout, Elevation & Depth, Shapes, Motion & Micro-interaction, Voice & Content Strategy, Components, Do's and Don'ts) followed by additional project sections (CPUI Foundation, CPUI Widget Reference, Page Specifications, Rich Text Policy, Theme Catalogue, Iconography/Assets, Desktop Integration, Accessibility, Copy Inventory, Appendices). Unknown sections are preserved per spec.
+- Format: YAML front matter + interleaved `yaml` token blocks (each top-level key defined exactly once: `colors`, `typography`, `spacing`, `rounded`, `motion`, `components`), all ten standard sections in spec order (Overview, Colors, Typography, Layout, Elevation & Depth, Shapes, Motion & Micro-interaction, Voice & Content Strategy, Components, Do's and Don'ts) followed by additional sections: *Accessibility & Interaction Contract*, *Using This System in a New Project*, *Page Archetypes & Recipes*, CPUI Foundation, CPUI Widget Reference, Theme Catalogue, *Reference Implementation — Resonitex Pages*, *Reference Pattern — Rich Text*, *Reference Implementation — Iconography, Imagery & Assets*, *Desktop Integration Patterns*, *Appendix — Reference Copy Inventory*, and Appendices A–E. Unknown sections are preserved per spec.
 - Validation run: **`npx @google/design.md lint docs/DESIGN.md` → 0 errors**. 38 warnings remain by design:
   - **12 contrast-ratio warnings** where the component token uses a translucent or tinted token that the linter evaluates against the raw colour rather than the composited surface (e.g., `text-selection` uses an accent at 24% alpha; `segmented`/`sidebar-item`/`kbd` use muted backgrounds with muted-foreground text, which are only used as hover/selected fills behind foreground text; warning/danger badges use 16%/14% tint backgrounds whose readable tone text is computed by CPUI's `Tone::colors`). The actual rendered pairs use the readability-adjusted tokens documented in Colors.
   - **26 orphaned-token warnings** for palette/functional tokens defined for completeness but not referenced by a component token (e.g., `colors.light.border`, `colors.dark.success-foreground`, folder border/hover/label tokens, `focus-ring`). They are normative tokens for rendering states not expressible in the component token subset (`backgroundColor`/`textColor`/`rounded`/`padding`/`size`/`width`/`height`/`typography`).
@@ -3724,10 +4569,14 @@ An agent can rebuild Resonitex from this document in this order. Each item inclu
 - **Type**: UI Sarasa UI SC; mono Sarasa Mono SC; 24/21/20/18 page titles semibold; 15 section; 13.4 body; 12.2 small; 11 caption; 10.5 micro; 11.5 semibold uppercase labels; tabular numerals; truncate single-line.
 - **Controls**: radii 4/6/8/10/12/full; heights 28/32/36; buttons 10/14/18 px padding; inputs px 10 h 32; select px 12; menu rows h 32; list rows 62–76; focus ring 3px accent; disabled 0.5; hover/press 140ms ease-out.
 - **Motion**: theme motion 140ms ease-out (feedback/popup), REVEAL 233ms, sidebar 180ms, media fade 140ms, loading logo 1.25s 6-petal wave, skeleton 2s, spinner 1 turn/s, toast 4s/8s × 3, tooltip 100ms, hover card 500/300ms.
-- **Layouts**: rail 52↔184 (default expanded); list pane 304 (220–460); chat column max 820; detail panes 300 (chats/inventory), 260? (contact hover; panel max 720), 380 (worlds), 390 (mods), settings nav 188 / content max 880, status max 1140, activity max 860, login 360 feature + max 460 form; palettes grid min 180 (inventory), 212 (worlds), 220 (discover), 300 (events); breakpoints compact 860 (login), 1000 (inventory/mods), 1080 (worlds/discover), 900 (status columns), 720 (chat details).
-
-<!-- END -->
+- **Layouts**: rail 52↔184 (default expanded); list pane 304 (220–460); chat column max 820; detail panes 300 (chats/inventory), contact panel max 720, 380 (worlds), 390 (mods), settings nav 188 / content max 880, status max 1140, activity max 860, login 360 feature + max 460 form; palettes grid min 180 (inventory), 212 (worlds), 220 (discover), 300 (events); breakpoints compact 860 (login), 1000 (inventory/mods), 1080 (worlds/discover), 900 (status columns), 720 (chat details).
 
 
 
 
+
+
+### Appendix E — Document History
+
+- **2027-01-01 (v2)** — re-positioned as a portable design system: rewrote Overview and Do's/Don'ts as tiered guidance; added *Using This System in a New Project* (fit/tuning, bootstrap with a self-contained CPUI theme + shell scaffold, palette/font/theme recipes, archetype mapping, build order, microcopy formulas, glossary, accessibility baseline, test matrix, worked example *Lumen*, non-CPUI CSS/toolkit mapping, extension guide, design-review checklist); added *Page Archetypes & Recipes* (cross-cutting conventions + archetypes A–L); enriched Colors/Typography/Layout/Shapes/Motion/Voice/Components with portable recipes, selection tables, composition patterns, component template and failure-mode guidance; moved all Resonitex-specific chapters under clearly marked reference headings; corrected the unified 12px message-bubble radius (commit 0e4910f) and shared reveal/token timings.
+- **2027-01-01 (v1)** — initial exhaustive extraction of Resonitex (3733 lines).
