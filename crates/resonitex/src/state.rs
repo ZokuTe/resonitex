@@ -18103,7 +18103,7 @@ mod all_records_state_tests {
             None
         );
         let mut tagged = inv_record("R-tagged", "Tagged", "object", Some("Inventory"), false);
-        tagged.tags = vec!["message_item".into()];
+        tagged.tags = vec!["message_item".into(), "message_id:MSG-1".into()];
         assert_eq!(
             Root::move_block_key(&tagged),
             Some("all-records-move-message")

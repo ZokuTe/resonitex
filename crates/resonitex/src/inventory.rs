@@ -164,13 +164,18 @@ impl RecordCategory {
     }
 }
 
-/// Chat attachments and voice clips are stored as records without an Inventory
-/// path and tagged by Resonite. The same predicate drives their category,
-/// detail warning and delete warning.
+/// Chat attachments and voice clips are records tagged with both
+/// `message_item` and a non-empty `message_id:<id>` tag. The same predicate
+/// drives their category, detail warning and delete warning, so avatars or
+/// other items that merely carry generic `voice`/`message` tags are not
+/// misclassified.
 pub(crate) fn is_message_item(record: &Record) -> bool {
-    record.tags.iter().any(|tag| tag == "message_item")
-        || (record.tags.iter().any(|tag| tag == "voice")
-            && record.tags.iter().any(|tag| tag == "message"))
+    let has_marker = record.tags.iter().any(|tag| tag == "message_item");
+    let has_id = record.tags.iter().any(|tag| {
+        tag.strip_prefix("message_id:")
+            .is_some_and(|id| !id.trim().is_empty())
+    });
+    has_marker && has_id
 }
 
 /// The `path` every record inside the folder `parent_path` named `name` has.
@@ -1287,18 +1292,50 @@ mod tests {
             rec("R-blank", "Blank", "object", Some(" ")),
             {
                 let mut message = rec("R-message", "Shot", "object", None);
-                message.tags = vec!["message_item".into()];
+                message.tags = vec!["message_item".into(), "message_id:MSG-1".into()];
                 message
             },
             {
-                // Legacy voice clips without `message_item` still count.
+                // Avatars and other objects can carry generic voice/message tags.
+                let mut avatar = rec("R-avatar", "Komachi", "object", Some("Inventory"));
+                avatar.tags = vec!["voice".into(), "message".into(), "body".into()];
+                avatar
+            },
+            {
+                let mut tagged_audio = rec("R-tagged-audio", "Clip", "audio", Some("Inventory"));
+                tagged_audio.tags = vec!["voice".into(), "message".into()];
+                tagged_audio
+            },
+            {
+                // Voice clips also need both message tags.
                 let mut voice = rec("R-voice", "Voice", "audio", None);
-                voice.tags = vec!["voice".into(), "message".into()];
+                voice.tags = vec![
+                    "message_item".into(),
+                    "message_id:MSG-2".into(),
+                    "voice".into(),
+                    "message".into(),
+                ];
                 voice
             },
             {
+                // A missing or empty message id does not count.
+                let mut partial = rec("R-partial", "Marker only", "object", None);
+                partial.tags = vec!["message_item".into()];
+                partial
+            },
+            {
+                let mut id_only = rec("R-id-only", "Id only", "object", None);
+                id_only.tags = vec!["message_id:MSG-3".into()];
+                id_only
+            },
+            {
+                let mut empty_id = rec("R-empty-id", "Empty id", "object", None);
+                empty_id.tags = vec!["message_item".into(), "message_id: ".into()];
+                empty_id
+            },
+            {
                 let mut message = rec("R-path-message", "Tagged", "object", Some("Inventory"));
-                message.tags = vec!["message_item".into()];
+                message.tags = vec!["message_item".into(), "message_id:MSG-4".into()];
                 message
             },
             {
@@ -1309,7 +1346,7 @@ mod tests {
             {
                 let mut deleted_message = rec("R-deleted-message", "Old shot", "object", None);
                 deleted_message.is_deleted = true;
-                deleted_message.tags = vec!["message_item".into()];
+                deleted_message.tags = vec!["message_item".into(), "message_id:MSG-5".into()];
                 deleted_message
             },
         ];
@@ -1335,6 +1372,12 @@ mod tests {
         assert_eq!(category("R-blank"), RecordCategory::Special);
         assert_eq!(category("R-message"), RecordCategory::MessageItem);
         assert_eq!(category("R-voice"), RecordCategory::MessageItem);
+        // Avatars/objects with generic voice/message tags stay visible.
+        assert_eq!(category("R-avatar"), RecordCategory::Visible);
+        assert_eq!(category("R-tagged-audio"), RecordCategory::Visible);
+        assert_eq!(category("R-partial"), RecordCategory::Special);
+        assert_eq!(category("R-id-only"), RecordCategory::Special);
+        assert_eq!(category("R-empty-id"), RecordCategory::Special);
         // Message tags win over a path category.
         assert_eq!(category("R-path-message"), RecordCategory::MessageItem);
         // Deleted wins over message item.
@@ -1350,6 +1393,36 @@ mod tests {
             records
                 .iter()
                 .find(|record| record.id == "R-special")
+                .unwrap()
+        ));
+        assert!(!is_message_item(
+            records
+                .iter()
+                .find(|record| record.id == "R-avatar")
+                .unwrap()
+        ));
+        assert!(!is_message_item(
+            records
+                .iter()
+                .find(|record| record.id == "R-tagged-audio")
+                .unwrap()
+        ));
+        assert!(!is_message_item(
+            records
+                .iter()
+                .find(|record| record.id == "R-partial")
+                .unwrap()
+        ));
+        assert!(!is_message_item(
+            records
+                .iter()
+                .find(|record| record.id == "R-id-only")
+                .unwrap()
+        ));
+        assert!(!is_message_item(
+            records
+                .iter()
+                .find(|record| record.id == "R-empty-id")
                 .unwrap()
         ));
     }

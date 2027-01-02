@@ -152,7 +152,7 @@ links are resolved by path or record id.
 The **All records** view calls `GET /users/{id}/records` with no path. It
 classifies records with a pure reachability pass over `directory` records
 (starting at `Inventory`; links do not expand local paths), plus a shared
-message-item predicate (`message_item`, or both `voice` and `message`):
+message-item predicate (records tagged with both `message_item` and a non-empty `message_id:*`):
 deleted, then message item, then visible, broken path or no path (other special
 records). Message items keep their own status, filter and sorting block
 (`Broken path → Message item → No path → Deleted → Visible`) and cannot be

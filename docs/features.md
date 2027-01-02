@@ -104,7 +104,7 @@ shared folders all appear without a separate catalog.
   read/repair view backed by `/users/{id}/records` without a path. It lists
   every record the account owns and classifies each one as Visible, Broken
   path, Message item (chat image/file attachments and voice clips, recognised
-  by the shared `message_item` or `voice`+`message` tag rule), No path (other
+  by the shared `message_item` + `message_id:*` tag rule), No path (other
   pathless special records such as account icons) or Deleted. Deleted wins
   over Message item, which wins over the path categories. A segmented filter
   (All, Visible, Broken path, Message item, No path, Deleted), search across
