@@ -920,6 +920,7 @@ impl Root {
         let area_h = (window_h - IMAGE_PREVIEW_TOP - IMAGE_PREVIEW_MARGIN).max(1.0);
         let center = (window_w / 2.0, IMAGE_PREVIEW_TOP + area_h / 2.0);
         let pointer = ui.pointer();
+        let scale = ui.scale_factor();
         let base = dims.map(|(image_width, image_height)| {
             let image_width = image_width.max(1) as f32;
             let image_height = image_height.max(1) as f32;
@@ -963,7 +964,7 @@ impl Root {
                         ui.focus(&area);
                     }
                     let pinch = ui.pinch_on(&area);
-                    let mut display_size: Option<(f32, f32)> = None;
+                    let mut display_rect: Option<(f32, f32, f32, f32)> = None;
                     if let Some((base_w, base_h)) = base {
                         // Plain wheel zooms around the pointer; the overlay blocks the page's
                         // own scroll area, so this is the only consumer of the wheel here.
@@ -1023,16 +1024,17 @@ impl Root {
                             });
                         dragging_now = drag.dragging;
 
-                        let width = base_w * preview.zoom;
-                        let height = base_h * preview.zoom;
+                        let width = snap_physical_size(base_w * preview.zoom, scale);
+                        let height = snap_physical_size(base_h * preview.zoom, scale);
                         let max_pan_x = ((width - area_w) / 2.0).max(0.0);
                         let max_pan_y = ((height - area_h) / 2.0).max(0.0);
                         preview.pan.0 = preview.pan.0.clamp(-max_pan_x, max_pan_x);
                         preview.pan.1 = preview.pan.1.clamp(-max_pan_y, max_pan_y);
-                        display_size = Some((width, height));
-
-                        let image_left = center.0 + preview.pan.0 - width / 2.0;
-                        let image_top = center.1 + preview.pan.1 - height / 2.0;
+                        let image_left =
+                            snap_physical(center.0 + preview.pan.0 - width / 2.0, scale);
+                        let image_top =
+                            snap_physical(center.1 + preview.pan.1 - height / 2.0, scale);
+                        display_rect = Some((image_left, image_top, width, height));
                         pointer_inside_image = pointer.is_some_and(|(x, y)| {
                             x >= image_left
                                 && x <= image_left + width
@@ -1041,10 +1043,8 @@ impl Root {
                         });
                     }
                     background_clicked = area.clicked();
-                    match (&bitmap, display_size) {
-                        (Some(image), Some((width, height))) => {
-                            let image_left = center.0 + preview.pan.0 - width / 2.0;
-                            let image_top = center.1 + preview.pan.1 - height / 2.0;
+                    match (&bitmap, display_rect) {
+                        (Some(image), Some((image_left, image_top, width, height))) => {
                             ui.container(
                                 Style::default()
                                     .absolute()
@@ -1232,8 +1232,10 @@ impl Root {
                 });
             if zoom_changed {
                 if let Some((base_w, base_h)) = base {
-                    let max_pan_x = ((base_w * preview.zoom - area_w) / 2.0).max(0.0);
-                    let max_pan_y = ((base_h * preview.zoom - area_h) / 2.0).max(0.0);
+                    let width = snap_physical_size(base_w * preview.zoom, scale);
+                    let height = snap_physical_size(base_h * preview.zoom, scale);
+                    let max_pan_x = ((width - area_w) / 2.0).max(0.0);
+                    let max_pan_y = ((height - area_h) / 2.0).max(0.0);
                     preview.pan.0 = preview.pan.0.clamp(-max_pan_x, max_pan_x);
                     preview.pan.1 = preview.pan.1.clamp(-max_pan_y, max_pan_y);
                 }
@@ -1867,6 +1869,30 @@ fn reset_preview_zoom(preview: &mut ImagePreview) {
     preview.pan = (0.0, 0.0);
 }
 
+/// Snaps a logical coordinate to the physical pixel grid. CPUI keeps one
+/// averaged bitmap copy per drawn physical size; snapping keeps that size
+/// constant while the viewer pans instead of averaging a large image again
+/// whenever rounding crosses a pixel boundary.
+fn snap_physical(value: f32, scale: f32) -> f32 {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    (value * scale).round() / scale
+}
+
+/// Snaps a logical length to the physical pixel grid, keeping at least one
+/// physical pixel.
+fn snap_physical_size(value: f32, scale: f32) -> f32 {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    (value * scale).round().max(1.0) / scale
+}
+
 #[derive(Clone, Copy, Default)]
 struct PreviewDragState {
     dragging: bool,
@@ -2028,4 +2054,61 @@ fn image_size(dims: Option<(u32, u32)>) -> (f32, f32) {
     let display_w = (width * scale).clamp(160.0, 300.0);
     let display_h = (height * scale).clamp(80.0, 300.0);
     (display_w, display_h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{snap_physical, snap_physical_size};
+
+    fn drawn_physical_size(left: f32, top: f32, width: f32, height: f32, scale: f32) -> (i32, i32) {
+        let round = |value: f32| (value * scale).round() as i32;
+        (
+            round(left + width) - round(left),
+            round(top + height) - round(top),
+        )
+    }
+
+    #[test]
+    fn preview_image_geometry_keeps_one_physical_size_while_panning() {
+        // A large original image fit to the window has a fractional logical
+        // size, and zooming keeps it fractional. CPUI's downscaled copy cache
+        // is keyed by the rounded drawn physical size: if panning changes that
+        // size, every flip re-averages the whole image while dragging.
+        let bases = [(1232.0_f32, 820.0_f32), (1093.37, 612.81), (400.0, 300.0)];
+        let zooms = [1.0_f32, 1.37, 2.5];
+        let scales = [1.0_f32, 1.25, 1.5, 2.0];
+        let center = (640.5_f32, 468.25_f32);
+
+        for base in bases {
+            for zoom in zooms {
+                for scale in scales {
+                    let width = snap_physical_size(base.0 * zoom, scale);
+                    let height = snap_physical_size(base.1 * zoom, scale);
+                    let expected = (
+                        (width * scale).round() as i32,
+                        (height * scale).round() as i32,
+                    );
+                    assert_eq!(
+                        expected,
+                        drawn_physical_size(0.0, 0.0, width, height, scale)
+                    );
+
+                    let mut seen = None;
+                    for step in 0..400 {
+                        let pan = (step as f32 * 0.37 - 70.0, 30.0 - step as f32 * 0.23);
+                        let left = snap_physical(center.0 + pan.0 - width / 2.0, scale);
+                        let top = snap_physical(center.1 + pan.1 - height / 2.0, scale);
+                        let drawn = drawn_physical_size(left, top, width, height, scale);
+                        assert_eq!(
+                            drawn, expected,
+                            "base {base:?} zoom {zoom} scale {scale} pan {pan:?}"
+                        );
+                        assert_eq!(*seen.get_or_insert(drawn), drawn);
+                        assert_eq!((left * scale).fract(), 0.0);
+                        assert_eq!((top * scale).fract(), 0.0);
+                    }
+                }
+            }
+        }
+    }
 }
