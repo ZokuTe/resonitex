@@ -7,7 +7,10 @@
 
 use std::time::Duration;
 
-use cpui::{Align, Color, CursorIcon, Font, IconName, Rect, Response, Scrollbar, Side, Ui};
+use cpui::{
+    Align, Color, CursorIcon, Font, IconName, Key, Motion, Rect, Response, Scrollbar, Side, Sizing,
+    Ui,
+};
 
 use crate::i18n::Localizer;
 use crate::state::{ConnState, Page, Root, Screen, SettingsTab};
@@ -163,11 +166,6 @@ pub(crate) fn row_status(status: &TaskStatus) -> RowStatus {
     }
 }
 
-/// Sums unread counts across conversation threads, saturating on overflow.
-pub(crate) fn unread_total<I: IntoIterator<Item = u32>>(unreads: I) -> u32 {
-    unreads.into_iter().fold(0u32, u32::saturating_add)
-}
-
 /// Tone for a non-normal connection warning in the overview.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConnectionTone {
@@ -196,17 +194,70 @@ enum DrawerAction {
 }
 
 fn percent_label(l10n: &Localizer, percent: u32) -> String {
-    l10n.text_with(
-        "tasks-percent",
-        &[("percent", percent.to_string().as_str())],
-    )
+    let percent = percent.to_string();
+    l10n.text_with("tasks-percent", &[("percent", percent.as_str())])
 }
 
 fn active_count_label(l10n: &Localizer, active: usize) -> String {
-    l10n.text_with(
-        "tasks-active-count",
-        &[("count", active.to_string().as_str())],
-    )
+    let active = active.to_string();
+    l10n.text_with("tasks-active-count", &[("count", active.as_str())])
+}
+
+fn action_label(l10n: &Localizer, key: &str, title: &str) -> String {
+    format!("{}: {}", l10n.text(key), title)
+}
+
+fn settings_tab_label(l10n: &Localizer, tab: SettingsTab) -> String {
+    match tab {
+        SettingsTab::Account => l10n.text("settings-tab-account"),
+        SettingsTab::Appearance => l10n.text("settings-tab-appearance"),
+        SettingsTab::Notifications => l10n.text("settings-tab-notifications"),
+        SettingsTab::Game => l10n.text("settings-tab-game"),
+        SettingsTab::Data => l10n.text("settings-tab-data"),
+        SettingsTab::About => l10n.text("settings-tab-about"),
+    }
+}
+
+/// A localized description of where a row goes, for accessible names.
+pub(crate) fn task_route_label(l10n: &Localizer, route: TaskRoute) -> String {
+    match route.page {
+        Page::Chats => l10n.text("chats-title"),
+        Page::Worlds => l10n.text("nav-worlds"),
+        Page::Discover => l10n.text("discover-title"),
+        Page::Mods => l10n.text("mods-title"),
+        Page::Status => l10n.text("nav-status"),
+        Page::Inventory => l10n.text("nav-inventory"),
+        Page::Contacts => l10n.text("contacts-title"),
+        Page::Activity => l10n.text("activity-title"),
+        Page::Settings => match route.settings_tab {
+            Some(tab) => format!(
+                "{} — {}",
+                l10n.text("settings-title"),
+                settings_tab_label(l10n, tab)
+            ),
+            None => l10n.text("settings-title"),
+        },
+    }
+}
+
+/// Accessible name shared by clickable task and overview rows.
+pub(crate) fn row_accessible_label(l10n: &Localizer, title: &str, route: TaskRoute) -> String {
+    format!("{title} — {}", task_route_label(l10n, route))
+}
+
+/// Eases the trigger's determinate bar only while focused and with motion on;
+/// otherwise snaps to the fraction without asking for more frames.
+fn trigger_fraction(ui: &mut Ui<'_>, state: TriggerState) -> f32 {
+    let (target, determinate) = match state {
+        TriggerState::Determinate { fraction, .. } => (fraction, true),
+        _ => (0.0, false),
+    };
+    let animate = determinate && ui.window_focused() && ui.theme().motion > 0.0;
+    if animate {
+        ui.animate("tasks-trigger-fraction", target)
+    } else {
+        ui.animate_with("tasks-trigger-fraction", target, Motion::new(0.0))
+    }
 }
 
 impl Root {
@@ -234,12 +285,14 @@ impl Root {
             0 => String::new(),
             active => active_count_label(&self.l10n, active),
         };
+        let combined_text = match state {
+            TriggerState::Determinate { .. } => format!("{percent_text} · {count_text}"),
+            _ => String::new(),
+        };
         let value_text = match state {
-            TriggerState::Idle => version_text.clone(),
-            TriggerState::Determinate { .. } => {
-                format!("{percent_text} · {count_text}")
-            }
-            TriggerState::Indeterminate { .. } => count_text.clone(),
+            TriggerState::Idle => version_text.as_str(),
+            TriggerState::Determinate { .. } => combined_text.as_str(),
+            TriggerState::Indeterminate { .. } => count_text.as_str(),
         };
 
         let text_font = Font::ui(TRIGGER_FONT_SIZE);
@@ -263,12 +316,7 @@ impl Root {
         };
         let width = content_width.ceil() + TRIGGER_PADDING_X * 2.0;
 
-        let eased_fraction = match state {
-            TriggerState::Determinate { fraction, .. } => {
-                ui.animate("tasks-trigger-fraction", fraction)
-            }
-            _ => 0.0,
-        };
+        let eased_fraction = trigger_fraction(ui, state);
         let animate_sweep = ui.theme().motion > 0.0 && ui.window_focused();
         let sweep = if animate_sweep {
             let phase = (ui.elapsed().as_secs_f64() / f64::from(SWEEP_SECONDS)).fract() as f32;
@@ -287,8 +335,8 @@ impl Root {
                     .ghost()
                     .small()
                     .w(width)
-                    .aria_label(title.clone())
-                    .aria_value(value_text.clone())
+                    .aria_label(title.as_str())
+                    .aria_value(value_text)
                     .when_some(
                         match state {
                             TriggerState::Determinate { fraction, .. } => {
@@ -298,19 +346,16 @@ impl Root {
                         },
                         |button, (value, min, max)| button.aria_range(value, min, max),
                     )
-                    .tooltip(title.clone())
+                    .tooltip(title.as_str())
                     .response()
             });
             if trigger.hovered() {
                 ui.set_cursor(CursorIcon::Pointer);
             }
             let hovered = trigger.hovered();
-            let version_text = version_text.clone();
-            let percent_text = percent_text.clone();
-            let count_text = count_text.clone();
             ui.canvas(width, TRIGGER_HEIGHT)
                 .pointer_events_none()
-                .paint(move |p| {
+                .paint(|p| {
                     let (canvas_w, canvas_h) = p.size();
                     let theme = *p.theme();
                     let text_y = ((canvas_h - text_height) * 0.5).max(0.0);
@@ -440,7 +485,7 @@ impl Root {
     }
 
     fn tasks_drawer_body(
-        &self,
+        &mut self,
         ui: &mut Ui<'_>,
         show_overview: bool,
         action: &mut Option<DrawerAction>,
@@ -475,7 +520,8 @@ impl Root {
     }
 
     fn tasks_active_section(&self, ui: &mut Ui<'_>, action: &mut Option<DrawerAction>) {
-        let items: Vec<TaskItem> = self.tasks().active().to_vec();
+        let items = self.tasks().active();
+        let allow_navigation = self.screen != Screen::Login;
         ui.column().w_fill().gap(3).children(|ui| {
             if items.is_empty() {
                 ui.text(self.l10n.display("tasks-empty-active"))
@@ -485,23 +531,25 @@ impl Root {
                 return;
             }
             section_label(ui, &self.l10n.text("tasks-section-active"));
-            for item in &items {
-                active_task_row(ui, item, &self.l10n, action);
+            for item in items {
+                active_task_row(ui, item, &self.l10n, action, allow_navigation);
             }
         });
     }
 
-    fn tasks_overview_section(&self, ui: &mut Ui<'_>, action: &mut Option<DrawerAction>) {
+    fn tasks_overview_section(&mut self, ui: &mut Ui<'_>, action: &mut Option<DrawerAction>) {
+        let unread = self.cached_unread_total();
+        let online = self.cached_online_friend_count();
         let t = ui.theme();
-        let unread = unread_total(self.threads.iter().map(|thread| thread.unread));
-        let online = self.online_friend_count();
-        let storage = self.inventory_storage.clone();
+        let l10n = &self.l10n;
+        let storage = self.inventory_storage.as_ref();
         let update_version = self
             .update
             .available
             .as_ref()
-            .map(|info| info.version.clone());
+            .map(|info| info.version.as_str());
         let connection = connection_alert(&self.conn);
+        let conn_label = connection.map(|_| self.conn.label(l10n));
         if unread == 0
             && online == 0
             && storage.is_none()
@@ -511,85 +559,93 @@ impl Root {
             return;
         }
         ui.column().w_fill().gap(3).children(|ui| {
-            section_label(ui, &self.l10n.text("tasks-section-overview"));
+            section_label(ui, &l10n.text("tasks-section-overview"));
             if unread > 0 {
-                let label = self
-                    .l10n
-                    .text_with("chats-unread", &[("count", unread.to_string().as_str())]);
+                let count = unread.to_string();
+                let label = l10n.text_with("chats-unread", &[("count", count.as_str())]);
                 overview_row(
                     ui,
-                    "chat",
-                    &label,
-                    t.muted_foreground,
-                    Some(TaskRoute {
-                        page: Page::Chats,
-                        settings_tab: None,
-                    }),
+                    l10n,
+                    OverviewRowSpec {
+                        icon: "chat",
+                        label: &label,
+                        tone: t.muted_foreground,
+                        route: Some(TaskRoute {
+                            page: Page::Chats,
+                            settings_tab: None,
+                        }),
+                    },
                     action,
                     |_| {},
                 );
             }
             if online > 0 {
-                let label = self.l10n.text_with(
-                    "status-online-friends",
-                    &[("count", online.to_string().as_str())],
-                );
+                let count = online.to_string();
+                let label = l10n.text_with("status-online-friends", &[("count", count.as_str())]);
                 overview_row(
                     ui,
-                    "users",
-                    &label,
-                    t.muted_foreground,
-                    Some(TaskRoute {
-                        page: Page::Contacts,
-                        settings_tab: None,
-                    }),
+                    l10n,
+                    OverviewRowSpec {
+                        icon: "users",
+                        label: &label,
+                        tone: t.muted_foreground,
+                        route: Some(TaskRoute {
+                            page: Page::Contacts,
+                            settings_tab: None,
+                        }),
+                    },
                     action,
                     |_| {},
                 );
             }
-            if let Some(storage) = &storage {
+            if let Some(storage) = storage {
                 let used = crate::format::bytes(storage.used_bytes);
                 let total = crate::format::bytes(storage.ceiling());
-                let label = self.l10n.text_with(
+                let label = l10n.text_with(
                     "inventory-storage",
                     &[("used", used.as_str()), ("total", total.as_str())],
                 );
                 let fraction = storage.fraction();
                 overview_row(
                     ui,
-                    "inbox",
-                    &label,
-                    t.muted_foreground,
-                    Some(TaskRoute {
-                        page: Page::Inventory,
-                        settings_tab: None,
-                    }),
+                    l10n,
+                    OverviewRowSpec {
+                        icon: "inbox",
+                        label: &label,
+                        tone: t.muted_foreground,
+                        route: Some(TaskRoute {
+                            page: Page::Inventory,
+                            settings_tab: None,
+                        }),
+                    },
                     action,
-                    move |ui| {
+                    |ui| {
+                        let progress = ui
+                            .progress(Some(fraction as f64))
+                            .w(72)
+                            .aria_label(label.as_str());
                         if fraction >= 0.9 {
-                            ui.progress(Some(fraction as f64))
-                                .w(72)
-                                .tone(cpui::Tone::Danger);
+                            progress.tone(cpui::Tone::Danger);
                         } else {
-                            ui.progress(Some(fraction as f64)).w(72);
+                            drop(progress);
                         }
                     },
                 );
             }
-            if let Some(version) = &update_version {
-                let label = self.l10n.text_with(
-                    "settings-update-available",
-                    &[("version", version.as_str())],
-                );
+            if let Some(version) = update_version {
+                let label = l10n.text_with("settings-update-available", &[("version", version)]);
                 overview_row(
                     ui,
-                    "download",
-                    &label,
-                    t.accent,
-                    Some(TaskRoute {
-                        page: Page::Settings,
-                        settings_tab: Some(SettingsTab::About),
-                    }),
+                    l10n,
+                    OverviewRowSpec {
+                        icon: "download",
+                        label: &label,
+                        tone: t.accent,
+                        route: Some(TaskRoute {
+                            page: Page::Settings,
+                            settings_tab: Some(SettingsTab::About),
+                        }),
+                    },
                     action,
                     |_| {},
                 );
@@ -599,7 +655,7 @@ impl Root {
                     ConnectionTone::Warning => t.warning,
                     ConnectionTone::Danger => t.danger,
                 };
-                let label = self.conn.label(&self.l10n);
+                let label = conn_label.as_deref().unwrap_or_default();
                 ui.row()
                     .w_fill()
                     .min_h(34)
@@ -618,29 +674,102 @@ impl Root {
     }
 
     fn tasks_recent_section(&self, ui: &mut Ui<'_>, action: &mut Option<DrawerAction>) {
-        let history: Vec<TaskItem> = self.tasks().history().iter().cloned().collect();
+        let history = self.tasks().history();
         if history.is_empty() {
             return;
         }
+        let allow_navigation = self.screen != Screen::Login;
         ui.column().w_fill().gap(3).children(|ui| {
             ui.row().w_fill().items_center().gap(6).children(|ui| {
                 section_label(ui, &self.l10n.text("tasks-section-recent"));
                 ui.spacer();
                 let clear = self.l10n.text("tasks-clear");
                 if ui
-                    .button(clear.clone())
+                    .button(clear.as_str())
                     .ghost()
                     .small()
-                    .tooltip(clear)
+                    .tooltip(clear.as_str())
                     .clicked()
                 {
                     *action = Some(DrawerAction::ClearHistory);
                 }
             });
-            for item in &history {
-                recent_task_row(ui, item, &self.l10n, action);
+            for item in history {
+                recent_task_row(ui, item, &self.l10n, action, allow_navigation);
             }
         });
+    }
+}
+
+/// Size and padding of a drawer row's box.
+#[derive(Clone, Copy)]
+struct DrawerRowLayout {
+    min_h: f32,
+    px: f32,
+    py: f32,
+    gap: f32,
+}
+
+/// Shared shell for clickable drawer rows: the container handles pointer hover
+/// and presses, while a focusable transparent canvas provides an accessible
+/// link, a focus ring and Enter/Space activation without intercepting the
+/// inner action buttons.
+fn drawer_row<'a>(
+    ui: &mut Ui<'a>,
+    layout: DrawerRowLayout,
+    control: Option<(TaskRoute, &str)>,
+    action: &mut Option<DrawerAction>,
+    content: impl FnOnce(&mut Ui<'a>, &mut Option<DrawerAction>),
+) {
+    let t = ui.theme();
+    let hover_bg = t.muted;
+    let active_bg = t.secondary;
+    let route = control.map(|(route, _)| route);
+    let label = control.map(|(_, label)| label).unwrap_or_default();
+    let (_, response) = ui
+        .stack()
+        .w_fill()
+        .min_h(layout.min_h)
+        .rounded(8.0)
+        .when(route.is_some(), move |row| {
+            row.hover(move |s| s.bg(hover_bg))
+                .active(move |s| s.bg(active_bg))
+        })
+        .children_with_response(|ui| {
+            if let Some(route) = route {
+                let control = ui
+                    .canvas(Sizing::FILL, Sizing::FILL)
+                    .focusable()
+                    .keys(&[Key::Enter, Key::Space])
+                    .rounded(8.0)
+                    .aria_role(cpui::accesskit::Role::Link)
+                    .aria_label(label)
+                    .paint(|_| {});
+                if control.clicked()
+                    || ui.key_pressed_on(&control, Key::Enter)
+                    || ui.key_pressed_on(&control, Key::Space)
+                {
+                    *action = Some(DrawerAction::Navigate(route));
+                }
+            }
+            ui.row()
+                .w_fill()
+                .min_h(layout.min_h)
+                .px(layout.px)
+                .py(layout.py)
+                .gap(layout.gap)
+                .items_center()
+                .children(|ui| content(ui, action));
+        });
+    if route.is_some() {
+        if response.hovered() {
+            ui.set_cursor(CursorIcon::Pointer);
+        }
+        if response.clicked()
+            && let Some(route) = route
+        {
+            *action = Some(DrawerAction::Navigate(route));
+        }
     }
 }
 
@@ -651,64 +780,64 @@ fn active_task_row(
     item: &TaskItem,
     l10n: &Localizer,
     action: &mut Option<DrawerAction>,
+    allow_navigation: bool,
 ) {
-    let t = ui.theme();
-    let hover_bg = t.muted;
-    let active_bg = t.secondary;
-    let clickable = item.destination.is_some();
-    let route = item.destination.map(task_route);
-    let fraction = item.progress.fraction();
-    let (_, response) = ui
-        .row()
-        .w_fill()
-        .min_h(46)
-        .px(8)
-        .py(6)
-        .gap(9)
-        .items_center()
-        .rounded(8.0)
-        .when(clickable, move |row| {
-            row.hover(move |s| s.bg(hover_bg))
-                .active(move |s| s.bg(active_bg))
-        })
-        .children_with_response(|ui| {
-            ui.progress_ring(fraction.map(f64::from)).size(20.0);
-            ui.column().w_fill().min_w(0).gap(1).children(|ui| {
-                ui.text(item.title.as_str())
-                    .text_size(12.5)
-                    .font_medium()
-                    .truncate();
-                if let Some(detail) = &item.detail {
-                    ui.text(detail.as_str())
+    ui.key(item.id, |ui| {
+        let route = if allow_navigation {
+            item.destination.map(task_route)
+        } else {
+            None
+        };
+        let accessible = route.map(|route| row_accessible_label(l10n, &item.title, route));
+        let fraction = item.progress.fraction();
+        drawer_row(
+            ui,
+            DrawerRowLayout {
+                min_h: 46.0,
+                px: 8.0,
+                py: 6.0,
+                gap: 9.0,
+            },
+            route.zip(accessible.as_deref()),
+            action,
+            |ui, action| {
+                let ring = ui
+                    .progress_ring(fraction.map(f64::from))
+                    .size(20.0)
+                    .aria_label(item.title.as_str());
+                if let Some(fraction) = fraction {
+                    ring.aria_value(percent_label(l10n, percent_of(fraction)));
+                } else {
+                    drop(ring);
+                }
+                ui.column().w_fill().min_w(0).gap(1).children(|ui| {
+                    ui.text(item.title.as_str())
+                        .text_size(12.5)
+                        .font_medium()
+                        .truncate();
+                    if let Some(detail) = &item.detail {
+                        ui.text(detail.as_str())
+                            .text_size(11.0)
+                            .muted()
+                            .tabular_nums(true)
+                            .truncate();
+                    }
+                });
+                if let Some(fraction) = fraction {
+                    ui.text(percent_label(l10n, percent_of(fraction)))
                         .text_size(11.0)
                         .muted()
-                        .tabular_nums(true)
-                        .truncate();
+                        .tabular_nums(true);
                 }
-            });
-            if let Some(fraction) = fraction {
-                ui.text(percent_label(l10n, percent_of(fraction)))
-                    .text_size(11.0)
-                    .muted()
-                    .tabular_nums(true);
-            }
-            if item.can_cancel {
-                let cancel = l10n.text("tasks-cancel");
-                if icon_button_small(ui, "x", cancel) {
-                    *action = Some(DrawerAction::Cancel(item.id));
+                if item.can_cancel {
+                    let cancel = action_label(l10n, "tasks-cancel", &item.title);
+                    if icon_button_small(ui, "x", cancel) {
+                        *action = Some(DrawerAction::Cancel(item.id));
+                    }
                 }
-            }
-        });
-    if clickable {
-        if response.hovered() {
-            ui.set_cursor(CursorIcon::Pointer);
-        }
-        if response.clicked()
-            && let Some(route) = route
-        {
-            *action = Some(DrawerAction::Navigate(route));
-        }
-    }
+            },
+        );
+    });
 }
 
 /// A row for a finished task: status icon, title, error or detail line, a
@@ -718,125 +847,114 @@ fn recent_task_row(
     item: &TaskItem,
     l10n: &Localizer,
     action: &mut Option<DrawerAction>,
+    allow_navigation: bool,
 ) {
-    let t = ui.theme();
-    let hover_bg = t.muted;
-    let active_bg = t.secondary;
-    let status = row_status(&item.status);
-    let (icon_name, tone) = match status {
-        RowStatus::Succeeded => (IconName::Check, t.success),
-        RowStatus::Failed => (IconName::Warning, t.danger),
-        RowStatus::Cancelled => (IconName::Ban, t.muted_foreground),
-        RowStatus::Running => (IconName::Clock, t.accent),
-    };
-    let clickable = item.destination.is_some();
-    let route = item.destination.map(task_route);
-    let (_, response) = ui
-        .row()
-        .w_fill()
-        .min_h(42)
-        .px(8)
-        .py(5)
-        .gap(8)
-        .items_center()
-        .rounded(8.0)
-        .when(clickable, move |row| {
-            row.hover(move |s| s.bg(hover_bg))
-                .active(move |s| s.bg(active_bg))
-        })
-        .children_with_response(|ui| {
-            ui.icon(icon_name).size(14.0).text_color(tone);
-            ui.column().w_fill().min_w(0).gap(1).children(|ui| {
-                ui.text(item.title.as_str())
-                    .text_size(12.5)
-                    .font_medium()
-                    .truncate();
-                match &item.status {
-                    TaskStatus::Failed(error) if !error.is_empty() => {
-                        ui.text(error.as_str())
-                            .text_size(11.0)
-                            .text_color(t.danger)
-                            .truncate();
-                    }
-                    _ => {
-                        if let Some(detail) = &item.detail {
-                            ui.text(detail.as_str())
+    ui.key(item.id, |ui| {
+        let t = ui.theme();
+        let status = row_status(&item.status);
+        let (icon_name, tone) = match status {
+            RowStatus::Succeeded => (IconName::Check, t.success),
+            RowStatus::Failed => (IconName::Warning, t.danger),
+            RowStatus::Cancelled => (IconName::Ban, t.muted_foreground),
+            RowStatus::Running => (IconName::Clock, t.accent),
+        };
+        let route = if allow_navigation {
+            item.destination.map(task_route)
+        } else {
+            None
+        };
+        let accessible = route.map(|route| row_accessible_label(l10n, &item.title, route));
+        drawer_row(
+            ui,
+            DrawerRowLayout {
+                min_h: 42.0,
+                px: 8.0,
+                py: 5.0,
+                gap: 8.0,
+            },
+            route.zip(accessible.as_deref()),
+            action,
+            |ui, action| {
+                ui.icon(icon_name).size(14.0).text_color(tone);
+                ui.column().w_fill().min_w(0).gap(1).children(|ui| {
+                    ui.text(item.title.as_str())
+                        .text_size(12.5)
+                        .font_medium()
+                        .truncate();
+                    match &item.status {
+                        TaskStatus::Failed(error) if !error.is_empty() => {
+                            ui.text(error.as_str())
                                 .text_size(11.0)
-                                .muted()
-                                .tabular_nums(true)
+                                .text_color(t.danger)
                                 .truncate();
                         }
+                        _ => {
+                            if let Some(detail) = &item.detail {
+                                ui.text(detail.as_str())
+                                    .text_size(11.0)
+                                    .muted()
+                                    .tabular_nums(true)
+                                    .truncate();
+                            }
+                        }
+                    }
+                });
+                if item.can_retry
+                    && matches!(item.status, TaskStatus::Failed(_) | TaskStatus::Cancelled)
+                {
+                    let retry = action_label(l10n, "tasks-retry", &item.title);
+                    if icon_button_small(ui, "refresh", retry) {
+                        *action = Some(DrawerAction::Retry(item.id));
                     }
                 }
-            });
-            if item.can_retry
-                && matches!(item.status, TaskStatus::Failed(_) | TaskStatus::Cancelled)
-            {
-                let retry = l10n.text("tasks-retry");
-                if icon_button_small(ui, "refresh", retry) {
-                    *action = Some(DrawerAction::Retry(item.id));
+                let dismiss = action_label(l10n, "tasks-dismiss", &item.title);
+                if icon_button_small(ui, "x", dismiss) {
+                    *action = Some(DrawerAction::Dismiss(item.id));
                 }
-            }
-            let dismiss = l10n.text("tasks-dismiss");
-            if icon_button_small(ui, "x", dismiss) {
-                *action = Some(DrawerAction::Dismiss(item.id));
-            }
-        });
-    if clickable {
-        if response.hovered() {
-            ui.set_cursor(CursorIcon::Pointer);
-        }
-        if response.clicked()
-            && let Some(route) = route
-        {
-            *action = Some(DrawerAction::Navigate(route));
-        }
-    }
+            },
+        );
+    });
+}
+
+struct OverviewRowSpec<'a> {
+    icon: &'a str,
+    label: &'a str,
+    tone: Color,
+    route: Option<TaskRoute>,
 }
 
 /// A compact clickable overview row: icon, label filling the rest and optional
 /// trailing content (such as a storage progress bar).
-fn overview_row<'a>(
-    ui: &mut Ui<'a>,
-    icon_name: &str,
-    label: &str,
-    tone: Color,
-    route: Option<TaskRoute>,
+fn overview_row<'u, 'a>(
+    ui: &mut Ui<'u>,
+    l10n: &Localizer,
+    spec: OverviewRowSpec<'a>,
     action: &mut Option<DrawerAction>,
-    trailing: impl FnOnce(&mut Ui<'a>),
+    trailing: impl FnOnce(&mut Ui<'u>),
 ) {
-    let t = ui.theme();
-    let clickable = route.is_some();
-    let hover_bg = t.muted;
-    let active_bg = t.secondary;
-    let (_, response) = ui
-        .row()
-        .w_fill()
-        .min_h(34)
-        .px(8)
-        .py(5)
-        .gap(8)
-        .items_center()
-        .rounded(8.0)
-        .when(clickable, move |row| {
-            row.hover(move |s| s.bg(hover_bg))
-                .active(move |s| s.bg(active_bg))
-        })
-        .children_with_response(|ui| {
+    let OverviewRowSpec {
+        icon: icon_name,
+        label,
+        tone,
+        route,
+    } = spec;
+    let accessible = route.map(|route| row_accessible_label(l10n, label, route));
+    drawer_row(
+        ui,
+        DrawerRowLayout {
+            min_h: 34.0,
+            px: 8.0,
+            py: 5.0,
+            gap: 8.0,
+        },
+        route.zip(accessible.as_deref()),
+        action,
+        |ui, _action| {
             icon(ui, icon_name, 13.0, tone);
             ui.text(label).text_size(12.0).truncate().w_fill();
             trailing(ui);
-        });
-    if clickable {
-        if response.hovered() {
-            ui.set_cursor(CursorIcon::Pointer);
-        }
-        if response.clicked()
-            && let Some(route) = route
-        {
-            *action = Some(DrawerAction::Navigate(route));
-        }
-    }
+        },
+    );
 }
 
 #[cfg(test)]
@@ -986,6 +1104,91 @@ mod tests {
     }
 
     #[test]
+    fn row_accessible_labels_include_title_and_localized_destination() {
+        let l10n = Localizer::new(crate::i18n::Language::En);
+        let mods = task_route(TaskDestination::Mods);
+        assert_eq!(task_route_label(&l10n, mods), l10n.text("mods-title"));
+        let label = row_accessible_label(&l10n, "Downloading pack", mods);
+        assert_eq!(
+            label,
+            format!("Downloading pack — {}", l10n.text("mods-title"))
+        );
+        assert!(!label.contains("mods-title"), "raw key fallback: {label}");
+        let about = task_route(TaskDestination::SettingsAbout);
+        assert_eq!(
+            task_route_label(&l10n, about),
+            format!(
+                "{} — {}",
+                l10n.text("settings-title"),
+                l10n.text("settings-tab-about")
+            )
+        );
+    }
+
+    #[test]
+    fn drawer_strings_exist_in_every_language() {
+        let plain_keys = [
+            "app-name",
+            "tasks-title",
+            "tasks-empty-active",
+            "tasks-section-active",
+            "tasks-section-overview",
+            "tasks-section-recent",
+            "tasks-cancel",
+            "tasks-retry",
+            "tasks-dismiss",
+            "tasks-clear",
+            "chats-title",
+            "nav-worlds",
+            "discover-title",
+            "mods-title",
+            "nav-status",
+            "nav-inventory",
+            "contacts-title",
+            "activity-title",
+            "settings-title",
+            "settings-tab-account",
+            "settings-tab-appearance",
+            "settings-tab-notifications",
+            "settings-tab-game",
+            "settings-tab-data",
+            "settings-tab-about",
+        ];
+        let formatted_keys = [
+            ("tasks-percent", "percent", "50"),
+            ("tasks-active-count", "count", "3"),
+            ("chats-unread", "count", "2"),
+            ("status-online-friends", "count", "2"),
+            ("settings-update-available", "version", "1.2.3"),
+        ];
+        for language in crate::i18n::Language::ALL {
+            let l10n = Localizer::new(language);
+            for key in plain_keys {
+                let value = l10n.text(key);
+                assert!(!value.is_empty(), "{}: {key}", language.code());
+                assert_ne!(value, key, "{}: {key}", language.code());
+            }
+            for (key, arg, value) in formatted_keys {
+                let text = l10n.text_with(key, &[(arg, value)]);
+                assert_ne!(text, key, "{}: {key}", language.code());
+                assert!(
+                    text.contains(value),
+                    "{}: {key} did not include {value}: {text}",
+                    language.code()
+                );
+            }
+            let storage =
+                l10n.text_with("inventory-storage", &[("used", "1 GB"), ("total", "5 GB")]);
+            assert_ne!(storage, "inventory-storage", "{}", language.code());
+            assert!(
+                storage.contains("1 GB") && storage.contains("5 GB"),
+                "{}: {storage}",
+                language.code()
+            );
+        }
+    }
+
+    #[test]
     fn row_status_classifies_terminal_states() {
         assert_eq!(row_status(&TaskStatus::Running), RowStatus::Running);
         assert_eq!(row_status(&TaskStatus::Succeeded), RowStatus::Succeeded);
@@ -994,17 +1197,6 @@ mod tests {
             RowStatus::Failed
         );
         assert_eq!(row_status(&TaskStatus::Cancelled), RowStatus::Cancelled);
-    }
-
-    #[test]
-    fn unread_total_sums_and_saturates() {
-        assert_eq!(unread_total(std::iter::empty()), 0);
-        assert_eq!(unread_total([0u32, 2, 3]), 5);
-        assert_eq!(
-            unread_total([u32::MAX, 5]),
-            u32::MAX,
-            "sum must not overflow"
-        );
     }
 
     #[test]
@@ -1029,6 +1221,9 @@ mod tests {
 #[cfg(test)]
 mod harness_tests {
     use super::*;
+    use crate::i18n::Language;
+    use crate::state::ThreadView;
+    use crate::tasks::{StartTask, TaskKind, TaskProgress};
     use cpui::Key;
     use cpui_test::{Harness, Role, Setup};
 
@@ -1055,10 +1250,18 @@ mod harness_tests {
             session_cache: crate::state::test_session_cache(),
         };
         let mut root = Root::demo(backend);
-        root.l10n = crate::i18n::Localizer::new(crate::i18n::Language::En);
+        root.l10n = Localizer::new(Language::En);
         root.start();
         root.page = page;
         (Harness::with(setup, root), runtime)
+    }
+
+    fn open_drawer(harness: &mut Harness<Root>) -> String {
+        harness.frame();
+        let title = harness.app.l10n.text("tasks-title");
+        harness.click(Role::Button, &title);
+        harness.advance(std::time::Duration::from_millis(220));
+        title
     }
 
     #[test]
@@ -1078,6 +1281,7 @@ mod harness_tests {
         harness.click(Role::Button, &title);
         harness.advance(std::time::Duration::from_millis(220));
         let empty = harness.app.l10n.text("tasks-empty-active");
+        assert_ne!(empty, "tasks-empty-active");
         harness.get(Role::Label, &empty);
 
         // The demo storage row opens Inventory and closes the drawer.
@@ -1092,17 +1296,14 @@ mod harness_tests {
             "inventory-storage",
             &[("used", used.as_str()), ("total", total.as_str())],
         );
-        // The same storage summary also sits on the status bar; the drawer's
-        // row is the one above it.
-        let mut rows: Vec<_> = harness
-            .all(Role::Label)
-            .into_iter()
-            .filter(|element| element.name() == Some(storage_label.as_str()))
-            .collect();
-        rows.sort_by(|a, b| a.rect().y.total_cmp(&b.rect().y));
-        let storage_row = rows.first().expect("storage overview row");
-        assert!(rows.len() >= 2, "status bar and drawer both show storage");
-        harness.click_at(storage_row.center());
+        let storage_route = TaskRoute {
+            page: Page::Inventory,
+            settings_tab: None,
+        };
+        let storage_row = row_accessible_label(&harness.app.l10n, &storage_label, storage_route);
+        let row = harness.get(Role::Link, &storage_row);
+        assert!(row.rect().w > 0.0 && row.rect().h > 0.0);
+        harness.click(Role::Link, &storage_row);
         harness.advance(std::time::Duration::from_millis(220));
         assert_eq!(harness.app.page, Page::Inventory);
         assert!(harness.find(Role::Label, &empty).is_none());
@@ -1131,17 +1332,276 @@ mod harness_tests {
     }
 
     #[test]
-    fn every_drawer_button_has_an_accessible_name_on_main_and_login() {
-        let (mut harness, _runtime) = demo_harness(Setup::new().size(1160.0, 680.0), Page::Chats);
-        harness.frame();
-        let title = harness.app.l10n.text("tasks-title");
+    fn populated_drawer_shows_active_recent_overview_rows_and_controls() {
+        let (mut harness, _runtime) = demo_harness(Setup::new().size(1160.0, 900.0), Page::Worlds);
+        let active = harness.app.start_task_for_test(
+            StartTask::new(TaskKind::Download, "Downloading pack")
+                .detail("12 MiB of 24 MiB")
+                .progress(TaskProgress::Fraction(0.5))
+                .destination(TaskDestination::Mods)
+                .can_cancel(true),
+        );
+        harness.app.set_task_cancel(active, |_| {});
+        let failed = harness.app.start_task_for_test(
+            StartTask::new(TaskKind::Mods, "Install mod")
+                .progress(TaskProgress::Fraction(0.2))
+                .destination(TaskDestination::SettingsAbout)
+                .can_retry(true),
+        );
+        assert!(harness.app.fail_task(failed, "network down"));
+        harness.app.update.available = Some(crate::update::UpdateInfo {
+            version: "9.9.9".into(),
+            url: String::new(),
+        });
+        harness.app.threads = vec![std::sync::Arc::new(ThreadView {
+            peer_id: "U-DemoMori".into(),
+            name: "Mori".into(),
+            preview: "hello".into(),
+            at: chrono::Utc::now(),
+            unread: 2,
+            pinned: false,
+        })];
+        harness.app.threads_revision = harness.app.threads_revision.wrapping_add(1);
+
+        let title = open_drawer(&mut harness);
+        let l10n = Localizer::new(Language::En);
+        for key in [
+            "tasks-section-active",
+            "tasks-section-overview",
+            "tasks-section-recent",
+        ] {
+            let text = l10n.text(key);
+            assert_ne!(text, key);
+            let shown = text.to_uppercase();
+            assert_ne!(shown, key.to_uppercase(), "raw key fallback must not pass");
+            harness.get(Role::Label, &shown);
+        }
+
+        // Active row: formatted progress, labeled indicator, link control and
+        // contextual cancel button.
+        let active_route = task_route(TaskDestination::Mods);
+        let active_row = row_accessible_label(&l10n, "Downloading pack", active_route);
+        assert!(!active_row.contains("tasks-"));
+        harness.get(Role::Link, &active_row);
+        let percent = l10n.text_with("tasks-percent", &[("percent", "50")]);
+        assert_ne!(percent, "tasks-percent");
+        harness.get(Role::Label, &percent);
+        assert!(harness.find(Role::Label, "tasks-percent").is_none());
+        let ring = harness.get(Role::ProgressIndicator, "Downloading pack");
+        assert_eq!(ring.node.value(), Some(percent.as_str()));
+        assert_eq!(ring.node.numeric_value(), Some(0.5));
+        assert_eq!(ring.node.min_numeric_value(), Some(0.0));
+        assert_eq!(ring.node.max_numeric_value(), Some(1.0));
+        let cancel = format!("{}: {}", l10n.text("tasks-cancel"), "Downloading pack");
+        assert!(!cancel.contains("tasks-cancel"));
+        harness.get(Role::Button, &cancel);
+
+        // Recent row: error line, retry/dismiss actions, link control.
+        harness.get(Role::Label, "network down");
+        let retry = format!("{}: {}", l10n.text("tasks-retry"), "Install mod");
+        let dismiss = format!("{}: {}", l10n.text("tasks-dismiss"), "Install mod");
+        assert!(!retry.contains("tasks-retry"));
+        assert!(!dismiss.contains("tasks-dismiss"));
+        harness.get(Role::Button, &retry);
+        harness.get(Role::Button, &dismiss);
+        let recent_route = task_route(TaskDestination::SettingsAbout);
+        let recent_row = row_accessible_label(&l10n, "Install mod", recent_route);
+        assert!(!recent_row.contains("tasks-") && !recent_row.contains("settings-tab-about"));
+        harness.get(Role::Link, &recent_row);
+
+        // Overview rows: unread, online friends, storage (with labeled progress)
+        // and update available.
+        let unread_label = l10n.text_with("chats-unread", &[("count", "2")]);
+        let unread_route = TaskRoute {
+            page: Page::Chats,
+            settings_tab: None,
+        };
+        let unread_row = row_accessible_label(&l10n, &unread_label, unread_route);
+        harness.get(Role::Link, &unread_row);
+        let online = harness.app.online_friend_count();
+        assert!(online > 0, "demo has an online friend");
+        let online_count = online.to_string();
+        let online_label =
+            l10n.text_with("status-online-friends", &[("count", online_count.as_str())]);
+        let online_row = row_accessible_label(
+            &l10n,
+            &online_label,
+            TaskRoute {
+                page: Page::Contacts,
+                settings_tab: None,
+            },
+        );
+        harness.get(Role::Link, &online_row);
+        let storage = harness
+            .app
+            .inventory_storage
+            .as_ref()
+            .expect("demo storage");
+        let used = crate::format::bytes(storage.used_bytes);
+        let total = crate::format::bytes(storage.ceiling());
+        let storage_label = l10n.text_with(
+            "inventory-storage",
+            &[("used", used.as_str()), ("total", total.as_str())],
+        );
+        let storage_row = row_accessible_label(
+            &l10n,
+            &storage_label,
+            TaskRoute {
+                page: Page::Inventory,
+                settings_tab: None,
+            },
+        );
+        harness.get(Role::Link, &storage_row);
+        let storage_progress = harness.get(Role::ProgressIndicator, &storage_label);
+        assert_eq!(
+            storage_progress.node.numeric_value(),
+            Some(storage.fraction() as f64)
+        );
+        let update_label = l10n.text_with("settings-update-available", &[("version", "9.9.9")]);
+        let update_row = row_accessible_label(
+            &l10n,
+            &update_label,
+            TaskRoute {
+                page: Page::Settings,
+                settings_tab: Some(SettingsTab::About),
+            },
+        );
+        harness.get(Role::Link, &update_row);
+
+        // Every button in the populated drawer is named, and none name a raw key.
+        for button in harness.all(Role::Button) {
+            let name = button.name().expect("named button");
+            assert!(!name.is_empty());
+            assert_ne!(name, "tasks-cancel");
+            assert_ne!(name, "tasks-retry");
+            assert_ne!(name, "tasks-dismiss");
+            assert_ne!(name, "tasks-clear");
+        }
+
+        // Keyboard activation of an overview link closes the drawer and navigates.
+        harness.key(Key::Escape);
+        harness.advance(std::time::Duration::from_millis(220));
         harness.click(Role::Button, &title);
         harness.advance(std::time::Duration::from_millis(220));
+        let active_row_el = harness.get(Role::Link, &active_row);
+        // Focus directly with Tab from the layout's first control: the active
+        // row is the first link in the drawer after the trigger.
+        while harness
+            .focused()
+            .and_then(|f| f.name().map(str::to_string))
+            .as_deref()
+            != Some(active_row.as_str())
+        {
+            harness.key(Key::Tab);
+        }
+        assert_eq!(
+            harness.focused().and_then(|f| f.name().map(str::to_string)),
+            Some(active_row.clone())
+        );
+        assert!(active_row_el.rect().w > 0.0);
+        harness.key(Key::Enter);
+        harness.advance(std::time::Duration::from_millis(220));
+        assert_eq!(harness.app.page, Page::Mods);
+        assert!(harness.find(Role::Link, &active_row).is_none());
+    }
+
+    #[test]
+    fn clear_history_button_empties_recent_section() {
+        let (mut harness, _runtime) = demo_harness(Setup::new().size(1160.0, 680.0), Page::Worlds);
+        let failed = harness
+            .app
+            .start_task_for_test(StartTask::new(TaskKind::Mods, "Install mod").can_retry(true));
+        assert!(harness.app.fail_task(failed, "network down"));
+        assert!(!harness.app.tasks().history().is_empty());
+
+        open_drawer(&mut harness);
+        let l10n = Localizer::new(Language::En);
+        let clear = l10n.text("tasks-clear");
+        assert_ne!(clear, "tasks-clear");
+        harness.click(Role::Button, &clear);
+        harness.frame();
+        assert!(harness.app.tasks().history().is_empty());
+        assert!(
+            harness
+                .find(
+                    Role::Label,
+                    &l10n.text("tasks-section-recent").to_uppercase()
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn outside_click_dismisses_drawer() {
+        let (mut harness, _runtime) = demo_harness(Setup::new().size(1160.0, 680.0), Page::Worlds);
+        open_drawer(&mut harness);
+        let empty = harness.app.l10n.text("tasks-empty-active");
+        harness.get(Role::Label, &empty);
+        harness.click_at((24.0, 320.0));
+        harness.advance(std::time::Duration::from_millis(220));
+        assert!(harness.find(Role::Label, &empty).is_none());
+    }
+
+    #[test]
+    fn login_screen_rows_are_read_only_and_navigation_is_disabled() {
+        let (mut harness, _runtime) = demo_harness(Setup::new().size(1160.0, 680.0), Page::Worlds);
+        harness.app.start_task_for_test(
+            StartTask::new(TaskKind::Download, "Downloading pack")
+                .progress(TaskProgress::Fraction(0.5))
+                .destination(TaskDestination::Mods)
+                .can_cancel(true),
+        );
+        let failed = harness.app.start_task_for_test(
+            StartTask::new(TaskKind::Mods, "Install mod")
+                .destination(TaskDestination::SettingsAbout)
+                .can_retry(true),
+        );
+        assert!(harness.app.fail_task(failed, "network down"));
+        harness.app.screen = Screen::Login;
+
+        let _title = open_drawer(&mut harness);
+        let l10n = Localizer::new(Language::En);
+        let active_row =
+            row_accessible_label(&l10n, "Downloading pack", task_route(TaskDestination::Mods));
+        let recent_row = row_accessible_label(
+            &l10n,
+            "Install mod",
+            task_route(TaskDestination::SettingsAbout),
+        );
+        assert!(harness.find(Role::Link, &active_row).is_none());
+        assert!(harness.find(Role::Link, &recent_row).is_none());
+        let title = harness.get(Role::Label, "Downloading pack");
+        harness.click_at(title.center());
+        harness.advance(std::time::Duration::from_millis(220));
+        assert_eq!(harness.app.screen, Screen::Login);
+        assert_eq!(harness.app.page, Page::Worlds);
+        // Still open: clicking the row did not silently close the drawer.
+        harness.get(
+            Role::Label,
+            &l10n.text("tasks-section-active").to_uppercase(),
+        );
+        // Overview stays hidden on the login screen.
+        assert!(
+            harness
+                .find(
+                    Role::Label,
+                    &l10n.text("tasks-section-overview").to_uppercase()
+                )
+                .is_none()
+        );
+        // Inner actions remain available and named.
+        let cancel = format!("{}: {}", l10n.text("tasks-cancel"), "Downloading pack");
+        harness.get(Role::Button, &cancel);
+    }
+
+    #[test]
+    fn every_drawer_button_has_an_accessible_name_on_main_and_login() {
+        let (mut harness, _runtime) = demo_harness(Setup::new().size(1160.0, 680.0), Page::Chats);
+        let title = open_drawer(&mut harness);
         for button in harness.all(Role::Button) {
-            assert!(
-                button.name().is_some_and(|name| !name.is_empty()),
-                "every button in the drawer must carry an accessible name"
-            );
+            let name = button.name().expect("named button");
+            assert!(!name.is_empty());
+            assert!(!name.starts_with("tasks-"));
         }
         harness.key(Key::Escape);
         harness.advance(std::time::Duration::from_millis(220));
@@ -1153,8 +1613,116 @@ mod harness_tests {
         let empty = harness.app.l10n.text("tasks-empty-active");
         harness.get(Role::Label, &empty);
         // Overview is hidden on the login screen.
-        let overview = harness.app.l10n.text("tasks-section-overview");
+        let overview = harness
+            .app
+            .l10n
+            .text("tasks-section-overview")
+            .to_uppercase();
         assert!(harness.find(Role::Label, &overview).is_none());
+    }
+
+    struct TriggerFractionProbe {
+        target: f32,
+        shown: f32,
+    }
+
+    impl cpui::App for TriggerFractionProbe {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let state = trigger_state(OverallProgress {
+                fraction: Some(self.target),
+                active: 1,
+                indeterminate: 0,
+            });
+            self.shown = trigger_fraction(ui, state);
+        }
+    }
+
+    #[test]
+    fn trigger_fraction_animates_only_when_focused_with_motion() {
+        let mut harness = Harness::with(
+            Setup::new().motion(true),
+            TriggerFractionProbe {
+                target: 0.25,
+                shown: 0.0,
+            },
+        );
+        harness.frame();
+        assert!((harness.app.shown - 0.25).abs() < 1e-6);
+
+        harness.app.target = 0.75;
+        let output = harness.frame();
+        assert!(
+            output.repaint,
+            "focused motion should ease toward the target"
+        );
+        assert!(harness.app.shown < 0.75 - 1e-6);
+        assert!(harness.app.shown >= 0.25 - 1e-6);
+        let output = harness.settle();
+        assert!(!output.repaint);
+        assert!((harness.app.shown - 0.75).abs() < 1e-6);
+
+        // Unfocused: snap immediately without scheduling repaint frames.
+        harness.app.target = 0.1;
+        harness.ctx.set_window_focused(false);
+        let output = harness.frame();
+        assert!(
+            !output.repaint,
+            "unfocused trigger must not ease or request repaint"
+        );
+        assert!((harness.app.shown - 0.1).abs() < 1e-6);
+
+        // Motion disabled: snap immediately too.
+        let mut harness = Harness::with(
+            Setup::new(),
+            TriggerFractionProbe {
+                target: 0.2,
+                shown: 0.0,
+            },
+        );
+        harness.frame();
+        assert!((harness.app.shown - 0.2).abs() < 1e-6);
+        harness.app.target = 0.9;
+        let output = harness.frame();
+        assert!(
+            !output.repaint,
+            "motion-off trigger must not request repaint"
+        );
+        assert!((harness.app.shown - 0.9).abs() < 1e-6);
+    }
+
+    #[test]
+    fn determinate_trigger_reports_percent_and_indeterminate_has_none() {
+        let (mut harness, _runtime) = demo_harness(Setup::new().size(1160.0, 680.0), Page::Worlds);
+        harness.app.start_task_for_test(
+            StartTask::new(TaskKind::Download, "Downloading pack")
+                .progress(TaskProgress::Fraction(0.5)),
+        );
+        harness.frame();
+        let title = harness.app.l10n.text("tasks-title");
+        let percent = harness
+            .app
+            .l10n
+            .text_with("tasks-percent", &[("percent", "50")]);
+        let active = harness
+            .app
+            .l10n
+            .text_with("tasks-active-count", &[("count", "1")]);
+        let trigger = harness.get(Role::Button, &title);
+        let value = format!("{percent} · {active}");
+        assert_eq!(trigger.node.value(), Some(value.as_str()));
+        assert_eq!(trigger.node.numeric_value(), Some(0.5));
+
+        // Indeterminate work shows the active count with no fake percentage.
+        let (mut harness, _runtime) = demo_harness(Setup::new().size(1160.0, 680.0), Page::Worlds);
+        harness.app.start_task_for_test(
+            StartTask::new(TaskKind::Download, "Downloading pack")
+                .progress(TaskProgress::Indeterminate),
+        );
+        harness.frame();
+        let trigger = harness.get(Role::Button, &title);
+        assert_eq!(trigger.node.value(), Some(active.as_str()));
+        assert_eq!(trigger.node.numeric_value(), None);
+        assert!(!trigger.node.value().unwrap().contains('%'));
     }
 }
 
@@ -1166,13 +1734,20 @@ mod row_harness_tests {
     struct ActiveRowProbe {
         item: TaskItem,
         action: Option<DrawerAction>,
+        allow_navigation: bool,
     }
 
     impl cpui::App for ActiveRowProbe {
         fn ui(&mut self, ui: &mut Ui<'_>) {
             let l10n = Localizer::new(crate::i18n::Language::En);
             ui.column().w(300).children(|ui| {
-                active_task_row(ui, &self.item, &l10n, &mut self.action);
+                active_task_row(
+                    ui,
+                    &self.item,
+                    &l10n,
+                    &mut self.action,
+                    self.allow_navigation,
+                );
             });
         }
     }
@@ -1180,13 +1755,64 @@ mod row_harness_tests {
     struct RecentRowProbe {
         item: TaskItem,
         action: Option<DrawerAction>,
+        allow_navigation: bool,
     }
 
     impl cpui::App for RecentRowProbe {
         fn ui(&mut self, ui: &mut Ui<'_>) {
             let l10n = Localizer::new(crate::i18n::Language::En);
             ui.column().w(300).children(|ui| {
-                recent_task_row(ui, &self.item, &l10n, &mut self.action);
+                recent_task_row(
+                    ui,
+                    &self.item,
+                    &l10n,
+                    &mut self.action,
+                    self.allow_navigation,
+                );
+            });
+        }
+    }
+
+    struct OverviewRowProbe {
+        action: Option<DrawerAction>,
+    }
+
+    impl cpui::App for OverviewRowProbe {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let l10n = Localizer::new(crate::i18n::Language::En);
+            let tone = ui.theme().muted_foreground;
+            ui.column().w(300).children(|ui| {
+                overview_row(
+                    ui,
+                    &l10n,
+                    OverviewRowSpec {
+                        icon: "chat",
+                        label: "2 unread",
+                        tone,
+                        route: Some(TaskRoute {
+                            page: Page::Chats,
+                            settings_tab: None,
+                        }),
+                    },
+                    &mut self.action,
+                    |_| {},
+                );
+            });
+        }
+    }
+
+    struct KeyedRowsProbe {
+        items: Vec<TaskItem>,
+        action: Option<DrawerAction>,
+    }
+
+    impl cpui::App for KeyedRowsProbe {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let l10n = Localizer::new(crate::i18n::Language::En);
+            ui.column().w(300).children(|ui| {
+                for item in &self.items {
+                    active_task_row(ui, item, &l10n, &mut self.action, true);
+                }
             });
         }
     }
@@ -1208,19 +1834,29 @@ mod row_harness_tests {
     #[test]
     fn active_row_cancel_button_does_not_navigate_and_row_click_does() {
         let l10n = Localizer::new(crate::i18n::Language::En);
-        let cancel = l10n.text("tasks-cancel");
+        let cancel = format!("{}: {}", l10n.text("tasks-cancel"), "Downloading pack");
+        assert!(!cancel.contains("tasks-cancel"));
+        let row_label =
+            row_accessible_label(&l10n, "Downloading pack", task_route(TaskDestination::Mods));
         let mut harness = Harness::with(
             Setup::new().size(360.0, 120.0),
             ActiveRowProbe {
                 item: active_item(true),
                 action: None,
+                allow_navigation: true,
             },
         );
         harness.frame();
         let title = harness.get(Role::Label, "Downloading pack");
         assert!(title.rect().w > 0.0);
-        // Percent text uses the localized key until locales land.
-        harness.get(Role::Label, &l10n.text("tasks-percent"));
+        let percent = l10n.text_with("tasks-percent", &[("percent", "50")]);
+        assert_ne!(percent, "tasks-percent");
+        harness.get(Role::Label, &percent);
+        assert!(harness.find(Role::Label, "tasks-percent").is_none());
+        let ring = harness.get(Role::ProgressIndicator, "Downloading pack");
+        assert_eq!(ring.node.value(), Some(percent.as_str()));
+        assert_eq!(ring.node.numeric_value(), Some(0.5));
+        harness.get(Role::Link, &row_label);
 
         harness.click(Role::Button, &cancel);
         assert!(matches!(harness.app.action, Some(DrawerAction::Cancel(7))));
@@ -1231,6 +1867,7 @@ mod row_harness_tests {
             ActiveRowProbe {
                 item: active_item(false),
                 action: None,
+                allow_navigation: true,
             },
         );
         harness.frame();
@@ -1247,32 +1884,115 @@ mod row_harness_tests {
     }
 
     #[test]
+    fn active_row_supports_keyboard_enter_space_and_inner_action_tab() {
+        let l10n = Localizer::new(crate::i18n::Language::En);
+        let row_label =
+            row_accessible_label(&l10n, "Downloading pack", task_route(TaskDestination::Mods));
+        let cancel = format!("{}: {}", l10n.text("tasks-cancel"), "Downloading pack");
+        let mut harness = Harness::with(
+            Setup::new().size(360.0, 120.0),
+            ActiveRowProbe {
+                item: active_item(true),
+                action: None,
+                allow_navigation: true,
+            },
+        );
+        harness.frame();
+        harness.key(Key::Tab);
+        assert_eq!(
+            harness.focused().and_then(|f| f.name().map(str::to_string)),
+            Some(row_label.clone())
+        );
+        harness.key(Key::Enter);
+        assert!(matches!(
+            harness.app.action,
+            Some(DrawerAction::Navigate(TaskRoute {
+                page: Page::Mods,
+                settings_tab: None,
+            }))
+        ));
+        harness.app.action = None;
+        harness.frame();
+        harness.key(Key::Space);
+        assert!(matches!(
+            harness.app.action,
+            Some(DrawerAction::Navigate(TaskRoute {
+                page: Page::Mods,
+                settings_tab: None,
+            }))
+        ));
+        harness.app.action = None;
+        harness.frame();
+        harness.key(Key::Tab);
+        assert_eq!(
+            harness.focused().and_then(|f| f.name().map(str::to_string)),
+            Some(cancel)
+        );
+        harness.key(Key::Enter);
+        assert!(matches!(harness.app.action, Some(DrawerAction::Cancel(7))));
+    }
+
+    #[test]
     fn active_row_without_destination_is_not_clickable() {
         let mut item = active_item(false);
         item.destination = None;
         item.progress = crate::tasks::TaskProgress::Indeterminate;
         let mut harness = Harness::with(
             Setup::new().size(360.0, 120.0),
-            ActiveRowProbe { item, action: None },
+            ActiveRowProbe {
+                item,
+                action: None,
+                allow_navigation: true,
+            },
         );
         harness.frame();
         let title = harness.get(Role::Label, "Downloading pack");
         harness.click_at(title.center());
         assert!(harness.app.action.is_none());
+        assert!(harness.all(Role::Link).is_empty());
         // No fake percentage for indeterminate work.
-        let l10n = Localizer::new(crate::i18n::Language::En);
         assert!(
-            harness
-                .find(Role::Label, &l10n.text("tasks-percent"))
-                .is_none()
+            harness.all(Role::Label).iter().all(|label| {
+                label
+                    .name()
+                    .is_none_or(|name| !name.contains('%') && name != "tasks-percent")
+            }),
+            "indeterminate task must not show a percent label"
         );
+        let ring = harness.get(Role::ProgressIndicator, "Downloading pack");
+        assert_eq!(ring.node.numeric_value(), None);
+        assert!(ring.node.value().is_none_or(|value| !value.contains('%')));
+    }
+
+    #[test]
+    fn active_row_on_login_is_not_a_link_and_does_not_navigate() {
+        let l10n = Localizer::new(crate::i18n::Language::En);
+        let row_label =
+            row_accessible_label(&l10n, "Downloading pack", task_route(TaskDestination::Mods));
+        let mut harness = Harness::with(
+            Setup::new().size(360.0, 120.0),
+            ActiveRowProbe {
+                item: active_item(true),
+                action: None,
+                allow_navigation: false,
+            },
+        );
+        harness.frame();
+        assert!(harness.find(Role::Link, &row_label).is_none());
+        let title = harness.get(Role::Label, "Downloading pack");
+        harness.click_at(title.center());
+        assert!(harness.app.action.is_none());
+        let cancel = format!("{}: {}", l10n.text("tasks-cancel"), "Downloading pack");
+        harness.get(Role::Button, &cancel);
     }
 
     #[test]
     fn recent_row_failed_shows_error_and_retry_and_dismiss_work() {
         let l10n = Localizer::new(crate::i18n::Language::En);
-        let retry = l10n.text("tasks-retry");
-        let dismiss = l10n.text("tasks-dismiss");
+        let retry = format!("{}: {}", l10n.text("tasks-retry"), "Install mod");
+        let dismiss = format!("{}: {}", l10n.text("tasks-dismiss"), "Install mod");
+        assert!(!retry.contains("tasks-retry"));
+        assert!(!dismiss.contains("tasks-dismiss"));
         let item = TaskItem {
             id: 9,
             kind: crate::tasks::TaskKind::Mods,
@@ -1284,13 +2004,23 @@ mod row_harness_tests {
             can_cancel: false,
             can_retry: true,
         };
+        let row_label = row_accessible_label(
+            &l10n,
+            "Install mod",
+            task_route(TaskDestination::SettingsAbout),
+        );
         let mut harness = Harness::with(
             Setup::new().size(360.0, 140.0),
-            RecentRowProbe { item, action: None },
+            RecentRowProbe {
+                item,
+                action: None,
+                allow_navigation: true,
+            },
         );
         harness.frame();
         harness.get(Role::Label, "network down");
         assert!(harness.find(Role::Label, "old detail").is_none());
+        harness.get(Role::Link, &row_label);
 
         harness.click(Role::Button, &retry);
         assert!(matches!(harness.app.action, Some(DrawerAction::Retry(9))));
@@ -1302,8 +2032,60 @@ mod row_harness_tests {
         // Clicking the row itself navigates instead of retrying or dismissing.
         harness.app.action = None;
         harness.frame();
-        let title = harness.get(Role::Label, "Install mod");
-        harness.click_at(title.center());
+        harness.click(Role::Link, &row_label);
+        assert!(matches!(
+            harness.app.action,
+            Some(DrawerAction::Navigate(TaskRoute {
+                page: Page::Settings,
+                settings_tab: Some(SettingsTab::About),
+            }))
+        ));
+    }
+
+    #[test]
+    fn recent_row_keyboard_activation_works() {
+        let l10n = Localizer::new(crate::i18n::Language::En);
+        let row_label = row_accessible_label(
+            &l10n,
+            "Install mod",
+            task_route(TaskDestination::SettingsAbout),
+        );
+        let item = TaskItem {
+            id: 9,
+            kind: crate::tasks::TaskKind::Mods,
+            title: "Install mod".into(),
+            detail: None,
+            progress: crate::tasks::TaskProgress::Indeterminate,
+            status: TaskStatus::Failed("network down".into()),
+            destination: Some(TaskDestination::SettingsAbout),
+            can_cancel: false,
+            can_retry: true,
+        };
+        let mut harness = Harness::with(
+            Setup::new().size(360.0, 140.0),
+            RecentRowProbe {
+                item,
+                action: None,
+                allow_navigation: true,
+            },
+        );
+        harness.frame();
+        harness.key(Key::Tab);
+        assert_eq!(
+            harness.focused().and_then(|f| f.name().map(str::to_string)),
+            Some(row_label)
+        );
+        harness.key(Key::Enter);
+        assert!(matches!(
+            harness.app.action,
+            Some(DrawerAction::Navigate(TaskRoute {
+                page: Page::Settings,
+                settings_tab: Some(SettingsTab::About),
+            }))
+        ));
+        harness.app.action = None;
+        harness.frame();
+        harness.key(Key::Space);
         assert!(matches!(
             harness.app.action,
             Some(DrawerAction::Navigate(TaskRoute {
@@ -1316,8 +2098,6 @@ mod row_harness_tests {
     #[test]
     fn recent_row_succeeded_and_cancelled_have_their_own_affordances() {
         let l10n = Localizer::new(crate::i18n::Language::En);
-        let retry = l10n.text("tasks-retry");
-        let dismiss = l10n.text("tasks-dismiss");
 
         let mut succeeded = TaskItem {
             id: 11,
@@ -1331,17 +2111,21 @@ mod row_harness_tests {
             can_retry: true,
         };
         succeeded.can_retry = false;
+        let retry_done = format!("{}: {}", l10n.text("tasks-retry"), "Done");
+        let dismiss_done = format!("{}: {}", l10n.text("tasks-dismiss"), "Done");
         let mut harness = Harness::with(
             Setup::new().size(360.0, 140.0),
             RecentRowProbe {
                 item: succeeded,
                 action: None,
+                allow_navigation: true,
             },
         );
         harness.frame();
         harness.get(Role::Label, "saved");
-        assert!(harness.find(Role::Button, &retry).is_none());
-        harness.get(Role::Button, &dismiss);
+        assert!(harness.find(Role::Button, &retry_done).is_none());
+        harness.get(Role::Button, &dismiss_done);
+        assert!(harness.all(Role::Link).is_empty());
 
         let cancelled = TaskItem {
             id: 12,
@@ -1354,15 +2138,130 @@ mod row_harness_tests {
             can_cancel: false,
             can_retry: true,
         };
+        let retry_cancelled = format!("{}: {}", l10n.text("tasks-retry"), "Cancelled");
+        let dismiss_cancelled = format!("{}: {}", l10n.text("tasks-dismiss"), "Cancelled");
         let mut harness = Harness::with(
             Setup::new().size(360.0, 140.0),
             RecentRowProbe {
                 item: cancelled,
                 action: None,
+                allow_navigation: true,
             },
         );
         harness.frame();
-        harness.get(Role::Button, &retry);
-        harness.get(Role::Button, &dismiss);
+        harness.get(Role::Button, &retry_cancelled);
+        harness.get(Role::Button, &dismiss_cancelled);
+    }
+
+    #[test]
+    fn overview_row_is_a_focusable_link_with_keyboard_activation() {
+        let l10n = Localizer::new(crate::i18n::Language::En);
+        let row_label = row_accessible_label(
+            &l10n,
+            "2 unread",
+            TaskRoute {
+                page: Page::Chats,
+                settings_tab: None,
+            },
+        );
+        let mut harness = Harness::with(
+            Setup::new().size(360.0, 100.0),
+            OverviewRowProbe { action: None },
+        );
+        harness.frame();
+        harness.get(Role::Link, &row_label);
+        harness.key(Key::Tab);
+        assert_eq!(
+            harness.focused().and_then(|f| f.name().map(str::to_string)),
+            Some(row_label.clone())
+        );
+        harness.key(Key::Enter);
+        assert!(matches!(
+            harness.app.action,
+            Some(DrawerAction::Navigate(TaskRoute {
+                page: Page::Chats,
+                settings_tab: None,
+            }))
+        ));
+        harness.app.action = None;
+        harness.frame();
+        harness.key(Key::Space);
+        assert!(matches!(
+            harness.app.action,
+            Some(DrawerAction::Navigate(TaskRoute {
+                page: Page::Chats,
+                settings_tab: None,
+            }))
+        ));
+        harness.app.action = None;
+        harness.frame();
+        harness.click(Role::Link, &row_label);
+        assert!(matches!(
+            harness.app.action,
+            Some(DrawerAction::Navigate(TaskRoute {
+                page: Page::Chats,
+                settings_tab: None,
+            }))
+        ));
+    }
+
+    #[test]
+    fn rows_keep_focus_with_task_id_across_list_mutations() {
+        let l10n = Localizer::new(crate::i18n::Language::En);
+        let first = TaskItem {
+            id: 1,
+            kind: crate::tasks::TaskKind::Download,
+            title: "First task".into(),
+            detail: None,
+            progress: crate::tasks::TaskProgress::Indeterminate,
+            status: TaskStatus::Running,
+            destination: Some(TaskDestination::Mods),
+            can_cancel: false,
+            can_retry: false,
+        };
+        let second = TaskItem {
+            id: 2,
+            kind: crate::tasks::TaskKind::Download,
+            title: "Second task".into(),
+            detail: None,
+            progress: crate::tasks::TaskProgress::Indeterminate,
+            status: TaskStatus::Running,
+            destination: Some(TaskDestination::Inventory),
+            can_cancel: false,
+            can_retry: false,
+        };
+        let first_row =
+            row_accessible_label(&l10n, "First task", task_route(TaskDestination::Mods));
+        let second_row =
+            row_accessible_label(&l10n, "Second task", task_route(TaskDestination::Inventory));
+        let mut harness = Harness::with(
+            Setup::new().size(360.0, 140.0),
+            KeyedRowsProbe {
+                items: vec![first, second],
+                action: None,
+            },
+        );
+        harness.frame();
+        harness.key(Key::Tab);
+        assert_eq!(
+            harness.focused().and_then(|f| f.name().map(str::to_string)),
+            Some(first_row.clone())
+        );
+        harness.app.items.swap(0, 1);
+        harness.frame();
+        harness.get(Role::Link, &second_row);
+        assert_eq!(
+            harness.focused().and_then(|f| f.name().map(str::to_string)),
+            Some(first_row),
+            "focus must follow the task id, not its list position"
+        );
+        harness.key(Key::Enter);
+        assert!(matches!(
+            harness.app.action,
+            Some(DrawerAction::Navigate(TaskRoute {
+                page: Page::Mods,
+                settings_tab: None,
+            }))
+        ));
     }
 }

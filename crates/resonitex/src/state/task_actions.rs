@@ -85,6 +85,11 @@ impl Root {
         self.prune_task_actions();
     }
 
+    #[cfg(test)]
+    pub(crate) fn start_task_for_test(&mut self, task: crate::tasks::StartTask) -> TaskId {
+        self.tasks.start(task)
+    }
+
     fn prune_task_actions(&mut self) {
         let tasks = &self.tasks;
         self.task_actions.retain(|id, actions| {
