@@ -154,6 +154,7 @@ pub enum Command {
         folders: Vec<(String, String)>,
     },
     UploadInventory {
+        upload_id: u64,
         path: String,
         local: PathBuf,
     },
@@ -244,6 +245,7 @@ pub enum Event {
         id: String,
     },
     MediaProgress {
+        id: String,
         stage: UploadStage,
         done: u64,
         total: u64,
@@ -302,17 +304,20 @@ pub enum Event {
         label: String,
     },
     InventoryFailed {
+        upload_id: Option<u64>,
         path: String,
         error: ApiError,
     },
     InventoryStorage(StorageQuota),
     InventoryProgress {
+        upload_id: Option<u64>,
         path: String,
         stage: UploadStage,
         done: u64,
         total: u64,
     },
     InventoryUploaded {
+        upload_id: Option<u64>,
         path: String,
         record: Record,
     },
@@ -476,6 +481,7 @@ struct MediaJob {
 }
 
 struct InventoryJob {
+    upload_id: u64,
     path: String,
     local: PathBuf,
 }
@@ -1370,7 +1376,11 @@ impl Actor {
                     match client.save_record(&record).await {
                         Ok(record) => {
                             bg.finish(move |actor| {
-                                actor.emit(Event::InventoryUploaded { path, record })
+                                actor.emit(Event::InventoryUploaded {
+                                    upload_id: None,
+                                    path,
+                                    record,
+                                })
                             })
                             .await
                         }
@@ -1379,7 +1389,11 @@ impl Actor {
                         }
                         Err(error) => {
                             bg.finish(move |actor| {
-                                actor.emit(Event::InventoryFailed { path, error })
+                                actor.emit(Event::InventoryFailed {
+                                    upload_id: None,
+                                    path,
+                                    error,
+                                })
                             })
                             .await
                         }
@@ -1398,7 +1412,11 @@ impl Actor {
                         }
                         Err(error) => {
                             bg.finish(move |actor| {
-                                actor.emit(Event::InventoryFailed { path, error })
+                                actor.emit(Event::InventoryFailed {
+                                    upload_id: None,
+                                    path,
+                                    error,
+                                })
                             })
                             .await
                         }
@@ -1456,7 +1474,11 @@ impl Actor {
                         }
                         Err(error) => {
                             bg.finish(move |actor| {
-                                actor.emit(Event::InventoryFailed { path, error })
+                                actor.emit(Event::InventoryFailed {
+                                    upload_id: None,
+                                    path,
+                                    error,
+                                })
                             })
                             .await;
                             return;
@@ -1485,7 +1507,11 @@ impl Actor {
                         }
                         Some(error) => {
                             bg.finish(move |actor| {
-                                actor.emit(Event::InventoryFailed { path, error })
+                                actor.emit(Event::InventoryFailed {
+                                    upload_id: None,
+                                    path,
+                                    error,
+                                })
                             })
                             .await
                         }
@@ -1607,8 +1633,16 @@ impl Actor {
                     }
                 });
             }
-            Command::UploadInventory { path, local } => {
-                self.enqueue_upload(UploadJob::Inventory(InventoryJob { path, local }));
+            Command::UploadInventory {
+                upload_id,
+                path,
+                local,
+            } => {
+                self.enqueue_upload(UploadJob::Inventory(InventoryJob {
+                    upload_id,
+                    path,
+                    local,
+                }));
             }
             Command::PasteInventoryLink { path, uri } => {
                 let Some(me) = self.me.clone() else {
@@ -1623,7 +1657,11 @@ impl Actor {
                     match outcome {
                         PasteLinkOutcome::Uploaded(record) => {
                             bg.finish(move |actor| {
-                                actor.emit(Event::InventoryUploaded { path, record })
+                                actor.emit(Event::InventoryUploaded {
+                                    upload_id: None,
+                                    path,
+                                    record,
+                                })
                             })
                             .await
                         }
@@ -1632,7 +1670,11 @@ impl Actor {
                         }
                         PasteLinkOutcome::Failed(error) => {
                             bg.finish(move |actor| {
-                                actor.emit(Event::InventoryFailed { path, error })
+                                actor.emit(Event::InventoryFailed {
+                                    upload_id: None,
+                                    path,
+                                    error,
+                                })
                             })
                             .await
                         }
@@ -2155,6 +2197,7 @@ impl Actor {
                 error: message.to_string(),
             }),
             UploadJob::Inventory(job) => self.emit(Event::InventoryFailed {
+                upload_id: Some(job.upload_id),
                 path: job.path,
                 error: ApiError::Local(message.to_string()),
             }),
@@ -2213,13 +2256,20 @@ impl Actor {
                     self.upload_active = true;
                     let client = self.client.clone();
                     let uid = self.uid.clone();
-                    let InventoryJob { path, local } = job;
+                    let InventoryJob {
+                        upload_id,
+                        path,
+                        local,
+                    } = job;
                     tokio::spawn(async move {
                         let result =
-                            run_inventory_upload(&client, &bg, &path, local, me, uid).await;
-                        if let Some(result) = result {
-                            bg.finish(move |actor| actor.finish_inventory_upload(path, result))
+                            run_inventory_upload(&client, &bg, upload_id, &path, local, me, uid)
                                 .await;
+                        if let Some(result) = result {
+                            bg.finish(move |actor| {
+                                actor.finish_inventory_upload(upload_id, path, result)
+                            })
+                            .await;
                         }
                     });
                     return;
@@ -2311,14 +2361,27 @@ impl Actor {
         self.start_next_upload();
     }
 
-    fn finish_inventory_upload(&mut self, path: String, result: Result<Record, ApiError>) {
+    fn finish_inventory_upload(
+        &mut self,
+        upload_id: u64,
+        path: String,
+        result: Result<Record, ApiError>,
+    ) {
         match result {
-            Ok(record) => self.emit(Event::InventoryUploaded { path, record }),
+            Ok(record) => self.emit(Event::InventoryUploaded {
+                upload_id: Some(upload_id),
+                path,
+                record,
+            }),
             Err(error) if is_auth_error(&error) => {
                 self.clear_session();
                 return;
             }
-            Err(error) => self.emit(Event::InventoryFailed { path, error }),
+            Err(error) => self.emit(Event::InventoryFailed {
+                upload_id: Some(upload_id),
+                path,
+                error,
+            }),
         }
         self.upload_active = false;
         self.start_next_upload();
@@ -2519,6 +2582,7 @@ async fn open_inventory_link(client: Client, bg: Bg, owner: String, target: Stri
             if let Err(message) = guard.begin(&owner, &target) {
                 bg.finish(move |actor| {
                     actor.emit(Event::InventoryFailed {
+                        upload_id: None,
                         path: target,
                         error: ApiError::Local(message),
                     })
@@ -2561,6 +2625,7 @@ async fn open_inventory_link(client: Client, bg: Bg, owner: String, target: Stri
                 Err(error) => {
                     bg.finish(move |actor| {
                         actor.emit(Event::InventoryFailed {
+                            upload_id: None,
                             path: target,
                             error,
                         })
@@ -2622,6 +2687,7 @@ async fn run_media_upload(client: &Client, bg: &Bg, job: MediaJob, me: String) {
         }
     };
     bg.progress(Event::MediaProgress {
+        id: id.clone(),
         stage: UploadStage::Preprocessing,
         done: 0,
         total: meta.len() as u64,
@@ -2655,6 +2721,7 @@ async fn run_media_upload(client: &Client, bg: &Bg, job: MediaJob, me: String) {
             return;
         }
         bg.progress(Event::MediaProgress {
+            id: id.clone(),
             stage: UploadStage::Uploading,
             done: uploaded as u64,
             total,
@@ -2683,6 +2750,7 @@ async fn run_media_upload(client: &Client, bg: &Bg, job: MediaJob, me: String) {
         return;
     }
     bg.progress(Event::MediaProgress {
+        id: id.clone(),
         stage: UploadStage::Saving,
         done: total,
         total,
@@ -2733,6 +2801,7 @@ async fn run_media_upload(client: &Client, bg: &Bg, job: MediaJob, me: String) {
 async fn run_inventory_upload(
     client: &Client,
     bg: &Bg,
+    upload_id: u64,
     path: &str,
     local: PathBuf,
     me: String,
@@ -2744,6 +2813,7 @@ async fn run_inventory_upload(
         .unwrap_or("upload")
         .to_string();
     bg.progress(Event::InventoryProgress {
+        upload_id: Some(upload_id),
         path: path.to_string(),
         stage: UploadStage::Reading,
         done: 0,
@@ -2816,6 +2886,7 @@ async fn run_inventory_upload(
         Err(error) => return Some(Err(stale_error(error))),
     };
     bg.progress(Event::InventoryProgress {
+        upload_id: Some(upload_id),
         path: path.to_string(),
         stage: UploadStage::Preprocessing,
         done: 0,
@@ -2845,6 +2916,7 @@ async fn run_inventory_upload(
             return None;
         }
         bg.progress(Event::InventoryProgress {
+            upload_id: Some(upload_id),
             path: path.to_string(),
             stage: UploadStage::Uploading,
             done,
@@ -2866,6 +2938,7 @@ async fn run_inventory_upload(
         return None;
     }
     bg.progress(Event::InventoryProgress {
+        upload_id: Some(upload_id),
         path: path.to_string(),
         stage: UploadStage::Saving,
         done,
@@ -3568,6 +3641,7 @@ mod tests {
         actor.upload_active = true;
         for index in 0..MAX_UPLOAD_QUEUE {
             actor.enqueue_upload(UploadJob::Inventory(InventoryJob {
+                upload_id: index as u64 + 1,
                 path: format!("Inventory/{index}"),
                 local: PathBuf::from("unused.bin"),
             }));
@@ -3576,11 +3650,17 @@ mod tests {
         assert!(events.try_recv().is_err());
 
         actor.enqueue_upload(UploadJob::Inventory(InventoryJob {
+            upload_id: 99,
             path: "Inventory/overflow".into(),
             local: PathBuf::from("unused.bin"),
         }));
         match events.try_recv().expect("inventory failure") {
-            Event::InventoryFailed { path, error } => {
+            Event::InventoryFailed {
+                upload_id,
+                path,
+                error,
+            } => {
+                assert_eq!(upload_id, Some(99));
                 assert_eq!(path, "Inventory/overflow");
                 assert!(error.to_string().contains("queue is full"));
             }
@@ -3615,6 +3695,7 @@ mod tests {
         actor
             .upload_queue
             .push_back(UploadJob::Inventory(InventoryJob {
+                upload_id: 1,
                 path: "Inventory".into(),
                 local: PathBuf::from("missing.bin"),
             }));
