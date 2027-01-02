@@ -33,6 +33,7 @@ use crate::store::{
 use crate::theme;
 
 mod background;
+mod task_actions;
 
 const MESSAGE_LIMIT: u32 = 600;
 pub(crate) const THREAD_PREVIEW_MAX_CHARS: usize = 160;
@@ -1618,6 +1619,8 @@ pub struct Root {
     pub(crate) window_hidden: bool,
     pub(crate) lifecycle: crate::lifecycle::LifecycleMachine,
     pub(crate) background: background::BackgroundState,
+    pub(crate) tasks: crate::tasks::TaskCenter,
+    pub(crate) task_actions: HashMap<crate::tasks::TaskId, crate::tasks::TaskActions>,
     pub(crate) started: bool,
     handler_depth: usize,
     in_drain: bool,
@@ -2033,6 +2036,8 @@ impl Root {
             window_hidden: false,
             lifecycle: crate::lifecycle::LifecycleMachine::new(),
             background: background::BackgroundState::default(),
+            tasks: crate::tasks::TaskCenter::default(),
+            task_actions: HashMap::new(),
             started: false,
             handler_depth: 0,
             in_drain: false,
