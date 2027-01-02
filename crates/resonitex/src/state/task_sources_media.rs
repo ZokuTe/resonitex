@@ -8,7 +8,7 @@
 use super::*;
 use crate::net::UploadStage;
 use crate::tasks::{StartTask, TaskDestination, TaskId, TaskKind, TaskProgress};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -16,10 +16,47 @@ use std::sync::Arc;
 pub(crate) struct MediaTaskSources {
     chat_uploads: HashSet<TaskId>,
     chat_uploads_by_message: HashMap<String, TaskId>,
-    inventory_uploads: HashMap<String, VecDeque<TaskId>>,
+    inventory_uploads: HashMap<u64, TaskId>,
+    next_inventory_upload_id: u64,
     record_actions: HashMap<u64, RecordActionTask>,
     downloads: HashSet<TaskId>,
     migration: Option<TaskId>,
+    migration_token_seq: u64,
+    migration_active_token: Option<u64>,
+}
+
+impl MediaTaskSources {
+    fn allocate_inventory_upload_id(&mut self) -> u64 {
+        self.next_inventory_upload_id = self.next_inventory_upload_id.wrapping_add(1);
+        self.next_inventory_upload_id
+    }
+
+    pub(crate) fn begin_migration_token(&mut self) -> u64 {
+        self.migration_token_seq = self.migration_token_seq.wrapping_add(1);
+        let token = self.migration_token_seq;
+        self.migration_active_token = Some(token);
+        token
+    }
+
+    pub(crate) fn migration_token_active(&self, token: u64) -> bool {
+        self.migration_active_token == Some(token)
+    }
+
+    pub(crate) fn chat_upload_message_known(&self, message_id: &str) -> bool {
+        self.chat_uploads_by_message.contains_key(message_id)
+    }
+
+    pub(crate) fn record_action_active(&self) -> bool {
+        !self.record_actions.is_empty()
+    }
+
+    pub(crate) fn inventory_upload_known(&self, upload_id: u64) -> bool {
+        self.inventory_uploads.contains_key(&upload_id)
+    }
+
+    fn clear_migration_token(&mut self) -> bool {
+        self.migration_active_token.take().is_some()
+    }
 }
 
 struct RecordActionTask {
@@ -47,9 +84,27 @@ fn upload_progress(stage: UploadStage, done: u64, total: u64) -> TaskProgress {
     match stage {
         UploadStage::Reading => TaskProgress::Fraction(0.05),
         UploadStage::Preprocessing => TaskProgress::Fraction(0.15),
-        UploadStage::Uploading if total > 0 => TaskProgress::Bytes { done, total },
-        UploadStage::Uploading => TaskProgress::Fraction(0.5),
+        UploadStage::Uploading => {
+            let ratio = if total > 0 {
+                done.min(total) as f32 / total as f32
+            } else {
+                0.0
+            };
+            // Keep uploading inside a stage band above preprocessing and below
+            // saving so done=0 never dips below the preprocessing floor.
+            TaskProgress::Fraction(0.15 + ratio * 0.75)
+        }
         UploadStage::Saving => TaskProgress::Fraction(0.95),
+    }
+}
+
+fn display_name(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw.chars().filter(|ch| !ch.is_control()).collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned.to_string()
     }
 }
 
@@ -58,18 +113,27 @@ impl Root {
     /// regular media preparation/upload flow. Also used by chat-upload retry.
     pub(crate) fn spawn_media_pick_read(&mut self, peer_id: String, path: PathBuf) {
         let generation = self.data_generation;
+        let fallback = self.l10n.text("inventory-type-file");
         let tx = self.ui_tx.clone();
         std::thread::spawn(move || {
-            let filename = path
+            let raw_filename = path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .unwrap_or("attachment")
-                .to_string();
+                .unwrap_or(fallback.as_str());
+            let filename = display_name(raw_filename, &fallback);
             let mime = crate::inventory::mime_for(&filename).to_string();
             if let Ok(metadata) = std::fs::metadata(&path)
                 && metadata.len() > 25 * 1024 * 1024
             {
                 tracing::warn!(path = %path.display(), "attachment is too large");
+                let _ = tx.send_blocking(UiEvent::MediaPickFailed {
+                    generation,
+                    peer_id,
+                    path,
+                    filename,
+                    too_large: true,
+                    error: String::new(),
+                });
                 return;
             }
             let source_path = path.clone();
@@ -87,15 +151,24 @@ impl Root {
                 }
                 Err(error) => {
                     tracing::warn!(%error, "could not read attachment");
+                    let _ = tx.send_blocking(UiEvent::MediaPickFailed {
+                        generation,
+                        peer_id,
+                        path,
+                        filename,
+                        too_large: false,
+                        error: error.to_string(),
+                    });
                 }
             }
         });
     }
 
     pub(crate) fn start_chat_upload_task(&mut self, source: ChatUploadSource) -> TaskId {
+        let fallback = self.l10n.text("inventory-type-file");
         let filename = match &source {
             ChatUploadSource::File { filename, .. } | ChatUploadSource::Bytes { filename, .. } => {
-                filename.clone()
+                display_name(filename, &fallback)
             }
         };
         let title = self
@@ -238,15 +311,21 @@ impl Root {
             done: 0,
             total: 1,
         });
+        let upload_id = self.task_sources.allocate_inventory_upload_id();
         if self.demo {
-            self.net.send(Command::UploadInventory { path, local });
+            self.net.send(Command::UploadInventory {
+                upload_id,
+                path,
+                local,
+            });
             return;
         }
-        let filename = local
+        let fallback = self.l10n.text("inventory-type-file");
+        let raw_filename = local
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or("upload")
-            .to_string();
+            .unwrap_or(fallback.as_str());
+        let filename = display_name(raw_filename, &fallback);
         let title = self.l10n.text_with(
             "task-inventory-upload-title",
             &[("name", filename.as_str())],
@@ -262,12 +341,14 @@ impl Root {
         );
         self.task_sources
             .inventory_uploads
-            .entry(path.clone())
-            .or_default()
-            .push_back(task_id);
+            .insert(upload_id, task_id);
         let retry_path = path.clone();
         let retry_local = local.clone();
-        self.net.send(Command::UploadInventory { path, local });
+        self.net.send(Command::UploadInventory {
+            upload_id,
+            path,
+            local,
+        });
         self.set_task_retry(task_id, move |root| {
             root.begin_inventory_upload(retry_path, retry_local);
         });
@@ -275,17 +356,12 @@ impl Root {
 
     pub(crate) fn on_inventory_upload_progress(
         &mut self,
-        path: &str,
+        upload_id: u64,
         stage: UploadStage,
         done: u64,
         total: u64,
     ) {
-        let Some(task_id) = self
-            .task_sources
-            .inventory_uploads
-            .get(path)
-            .and_then(|queue| queue.front().copied())
-        else {
+        let Some(&task_id) = self.task_sources.inventory_uploads.get(&upload_id) else {
             return;
         };
         let detail = match stage {
@@ -308,8 +384,8 @@ impl Root {
         });
     }
 
-    pub(crate) fn finish_inventory_upload_for_path(&mut self, path: &str) {
-        let Some(task_id) = self.pop_inventory_upload_task(path) else {
+    pub(crate) fn finish_inventory_upload(&mut self, upload_id: u64) {
+        let Some(task_id) = self.task_sources.inventory_uploads.remove(&upload_id) else {
             return;
         };
         let _ = self
@@ -318,23 +394,14 @@ impl Root {
         let _ = self.finish_task(task_id);
     }
 
-    pub(crate) fn fail_inventory_upload_for_path(&mut self, path: &str, error: &str) {
-        let Some(task_id) = self.pop_inventory_upload_task(path) else {
+    pub(crate) fn fail_inventory_upload(&mut self, upload_id: u64, error: &str) {
+        let Some(task_id) = self.task_sources.inventory_uploads.remove(&upload_id) else {
             return;
         };
         let detail = self
             .l10n
             .text_with("task-upload-failed", &[("error", error)]);
         let _ = self.fail_task(task_id, detail);
-    }
-
-    fn pop_inventory_upload_task(&mut self, path: &str) -> Option<TaskId> {
-        let queue = self.task_sources.inventory_uploads.get_mut(path)?;
-        let task_id = queue.pop_front();
-        if queue.is_empty() {
-            self.task_sources.inventory_uploads.remove(path);
-        }
-        task_id
     }
 
     fn start_download_task(
@@ -585,13 +652,47 @@ impl Root {
             .record_actions
             .insert(seq, RecordActionTask { task_id, total });
         if let Some(id) = repair_id {
-            self.set_task_retry(task_id, move |root| {
-                // A failed action can leave the list refresh marked busy until
-                // its result arrives; retrying is safe and starts a fresh action.
-                root.all_records_busy = false;
-                root.repair_all_record_path(&id);
-            });
+            self.set_repair_retry(task_id, id);
         }
+    }
+
+    fn set_repair_retry(&mut self, task_id: TaskId, id: String) {
+        self.set_task_retry(task_id, move |root| {
+            root.retry_repair_record_path(&id);
+        });
+    }
+
+    /// Starts a fresh repair task that immediately fails visibly. Used when
+    /// retry validation or a busy guard rejects the retried attempt.
+    pub(crate) fn start_failed_repair_retry_task(&mut self, id: &str, error: &str) {
+        let name = self.record_display_name(id);
+        let title = self
+            .l10n
+            .text_with("task-repair-title", &[("name", name.as_str())]);
+        let detail = self
+            .l10n
+            .text_with("task-action-failed", &[("error", error)]);
+        let task_id = self.tasks.start(
+            StartTask::new(TaskKind::Repair, title)
+                .detail(detail.clone())
+                .progress(TaskProgress::Steps { done: 0, total: 1 })
+                .destination(TaskDestination::Inventory)
+                .can_cancel(false)
+                .can_retry(true),
+        );
+        self.set_repair_retry(task_id, id.to_string());
+        let _ = self.fail_task(task_id, detail);
+    }
+
+    pub(crate) fn cancel_record_action_task(&mut self, seq: u64) {
+        let Some(entry) = self.task_sources.record_actions.remove(&seq) else {
+            return;
+        };
+        let _ = self.tasks.update(entry.task_id, |item| {
+            item.can_cancel = false;
+            item.can_retry = false;
+        });
+        let _ = self.mark_task_cancelled(entry.task_id);
     }
 
     pub(crate) fn finish_record_action_task(&mut self, seq: u64) {
@@ -637,6 +738,16 @@ impl Root {
             );
             return;
         }
+        self.start_game_migration_run(data_from, cache_from, data_to, cache_to);
+    }
+
+    fn start_game_migration_run(
+        &mut self,
+        data_from: PathBuf,
+        cache_from: PathBuf,
+        data_to: PathBuf,
+        cache_to: PathBuf,
+    ) {
         self.game_migration = GameMigration {
             running: true,
             label: String::new(),
@@ -644,6 +755,7 @@ impl Root {
             total: 0,
             error: None,
         };
+        let token = self.task_sources.begin_migration_token();
         self.start_migration_task(
             data_from.clone(),
             cache_from.clone(),
@@ -661,6 +773,7 @@ impl Root {
                 &cache_to_for_task,
                 |progress| {
                     let _ = tx.send_blocking(UiEvent::GameMigrationProgress {
+                        token,
                         label: progress.label,
                         copied: progress.copied,
                         total: progress.total,
@@ -668,11 +781,70 @@ impl Root {
                 },
             );
             let _ = tx.send_blocking(UiEvent::GameMigrationDone {
+                token,
                 result,
                 data_to: data_to_for_task,
                 cache_to: cache_to_for_task,
             });
         });
+    }
+
+    /// Retries a failed migration through validation. Validation/running
+    /// failures create a fresh failed task instead of silently consuming the
+    /// retry history entry.
+    pub(crate) fn retry_game_migration(
+        &mut self,
+        data_from: PathBuf,
+        cache_from: PathBuf,
+        data_to: PathBuf,
+        cache_to: PathBuf,
+    ) {
+        if self.game_migration.running {
+            let error = self.l10n.text("game-migration-running-reason");
+            self.start_failed_migration_retry_task(
+                &error, data_from, cache_from, data_to, cache_to,
+            );
+            return;
+        }
+        if let Err(error) =
+            crate::game::validate_migration(&data_from, &data_to, &cache_from, &cache_to)
+        {
+            self.notify_error(
+                self.l10n
+                    .text_with("game-migration-failed", &[("error", error.as_str())]),
+            );
+            self.start_failed_migration_retry_task(
+                &error, data_from, cache_from, data_to, cache_to,
+            );
+            return;
+        }
+        self.start_game_migration_run(data_from, cache_from, data_to, cache_to);
+    }
+
+    fn start_failed_migration_retry_task(
+        &mut self,
+        error: &str,
+        data_from: PathBuf,
+        cache_from: PathBuf,
+        data_to: PathBuf,
+        cache_to: PathBuf,
+    ) {
+        let title = self.l10n.text("game-migration-title");
+        let detail = self
+            .l10n
+            .text_with("game-migration-failed", &[("error", error)]);
+        let task_id = self.tasks.start(
+            StartTask::new(TaskKind::Migration, title)
+                .detail(detail.clone())
+                .progress(TaskProgress::Indeterminate)
+                .destination(TaskDestination::SettingsGame)
+                .can_cancel(false)
+                .can_retry(true),
+        );
+        self.set_task_retry(task_id, move |root| {
+            root.retry_game_migration(data_from, cache_from, data_to, cache_to);
+        });
+        let _ = self.fail_task(task_id, detail);
     }
 
     fn start_migration_task(
@@ -694,8 +866,7 @@ impl Root {
         );
         self.task_sources.migration = Some(task_id);
         self.set_task_retry(task_id, move |root| {
-            root.begin_game_migration(data_from, cache_from, data_to, cache_to);
-            // begin_game_migration consumes the captured paths once.
+            root.retry_game_migration(data_from, cache_from, data_to, cache_to);
         });
         task_id
     }
@@ -725,6 +896,7 @@ impl Root {
     }
 
     pub(crate) fn finish_migration_task(&mut self, bytes: u64) {
+        self.task_sources.clear_migration_token();
         let Some(task_id) = self.task_sources.migration.take() else {
             return;
         };
@@ -741,6 +913,7 @@ impl Root {
     }
 
     pub(crate) fn fail_migration_task(&mut self, error: &str) {
+        self.task_sources.clear_migration_token();
         let Some(task_id) = self.task_sources.migration.take() else {
             return;
         };
@@ -761,9 +934,12 @@ impl Root {
                 .drain()
                 .map(|(_, task_id)| task_id),
         );
-        for (_, queue) in self.task_sources.inventory_uploads.drain() {
-            ids.extend(queue);
-        }
+        ids.extend(
+            self.task_sources
+                .inventory_uploads
+                .drain()
+                .map(|(_, id)| id),
+        );
         ids.extend(
             self.task_sources
                 .record_actions
@@ -771,8 +947,12 @@ impl Root {
                 .map(|(_, entry)| entry.task_id),
         );
         ids.extend(self.task_sources.downloads.drain());
+        let had_active_migration = self.task_sources.clear_migration_token();
         if let Some(task_id) = self.task_sources.migration.take() {
             ids.push(task_id);
+        }
+        if had_active_migration {
+            self.game_migration = GameMigration::default();
         }
         ids.sort_unstable();
         ids.dedup();
@@ -878,7 +1058,8 @@ mod tests {
             total: 2,
         });
         let item = root.tasks().get(task_id).unwrap();
-        assert_eq!(item.progress, TaskProgress::Bytes { done: 1, total: 2 });
+        let progress = item.progress.fraction().expect("fraction");
+        assert!((progress - 0.525).abs() < 1e-6, "got {progress}");
         assert_eq!(
             item.detail.as_deref(),
             Some(root.l10n.text("media-stage-uploading").as_str())
@@ -990,14 +1171,24 @@ mod tests {
             duration_ms: None,
         });
         root.attach_chat_upload_message(Some(second), "MSG-timeout");
-        root.media_pending_id = Some("MSG-timeout".into());
-        root.media_deadline = Some(std::time::Instant::now() - Duration::from_secs(1));
+        root.media_pending.insert(
+            "MSG-timeout".into(),
+            std::time::Instant::now() - Duration::from_secs(1),
+        );
         root.on_ui_event(UiEvent::MediaTimeout("MSG-timeout".into()));
         assert!(matches!(
             root.tasks().get(second).map(|item| &item.status),
             Some(TaskStatus::Failed(_))
         ));
         assert!(!root.tasks().has_active());
+    }
+
+    fn inventory_upload_id_for(root: &Root, task_id: TaskId) -> u64 {
+        root.task_sources
+            .inventory_uploads
+            .iter()
+            .find_map(|(upload_id, id)| (*id == task_id).then_some(*upload_id))
+            .expect("upload id for task")
     }
 
     #[test]
@@ -1009,17 +1200,29 @@ mod tests {
         let task_id = active_task(&root, TaskKind::InventoryUpload)
             .expect("active upload task")
             .id;
+        let upload_id = inventory_upload_id_for(&root, task_id);
         let item = root.tasks().get(task_id).unwrap();
         assert_eq!(item.destination, Some(TaskDestination::Inventory));
         assert!(item.can_retry);
         root.on_net(net::Event::InventoryProgress {
+            upload_id: Some(upload_id),
+            path: "Inventory".into(),
+            stage: UploadStage::Uploading,
+            done: 0,
+            total: 3,
+        });
+        let item = root.tasks().get(task_id).unwrap();
+        assert_eq!(item.progress, TaskProgress::Fraction(0.15));
+        root.on_net(net::Event::InventoryProgress {
+            upload_id: Some(upload_id),
             path: "Inventory".into(),
             stage: UploadStage::Uploading,
             done: 1,
             total: 3,
         });
         let item = root.tasks().get(task_id).unwrap();
-        assert_eq!(item.progress, TaskProgress::Bytes { done: 1, total: 3 });
+        let progress = item.progress.fraction().expect("fraction");
+        assert!((progress - 0.4).abs() < 1e-6, "got {progress}");
         assert_eq!(
             item.detail.as_deref(),
             Some(
@@ -1031,9 +1234,16 @@ mod tests {
                     .as_str()
             )
         );
-        // An unrelated failure for another path does not affect this upload.
+        // Folder/link failures (no upload id) and failures for another upload
+        // id never affect this upload task.
         root.on_net(net::Event::InventoryFailed {
-            path: "Other".into(),
+            upload_id: None,
+            path: "Inventory".into(),
+            error: ApiError::Local("folder failed".into()),
+        });
+        root.on_net(net::Event::InventoryFailed {
+            upload_id: Some(upload_id.wrapping_add(99)),
+            path: "Inventory".into(),
             error: ApiError::Local("nope".into()),
         });
         assert!(
@@ -1042,6 +1252,17 @@ mod tests {
                 .is_some_and(|item| item.status == TaskStatus::Running)
         );
         root.on_net(net::Event::InventoryUploaded {
+            upload_id: None,
+            path: "Inventory".into(),
+            record: record("R-folder", "Folder", "directory", Some("Inventory")),
+        });
+        assert!(
+            root.tasks()
+                .get(task_id)
+                .is_some_and(|item| item.status == TaskStatus::Running)
+        );
+        root.on_net(net::Event::InventoryUploaded {
+            upload_id: Some(upload_id),
             path: "Inventory".into(),
             record: record("R-file", "note.txt", "object", Some("Inventory")),
         });
@@ -1054,7 +1275,9 @@ mod tests {
         let failed = active_task(&root, TaskKind::InventoryUpload)
             .expect("active upload")
             .id;
+        let failed_upload = inventory_upload_id_for(&root, failed);
         root.on_net(net::Event::InventoryFailed {
+            upload_id: Some(failed_upload),
             path: "Inventory".into(),
             error: ApiError::Local("upload boom".into()),
         });
@@ -1065,6 +1288,300 @@ mod tests {
         assert!(active_task(&root, TaskKind::InventoryUpload).is_some());
         root.cleanup_media_task_sources();
         assert!(!root.tasks().has_active());
+    }
+
+    #[test]
+    fn concurrent_same_path_inventory_uploads_are_independent() {
+        let runtime = runtime();
+        let mut root = test_root(&runtime, false);
+        root.inventory_path = "Inventory".into();
+        root.begin_inventory_upload("Inventory".into(), PathBuf::from("a.txt"));
+        let first = active_task(&root, TaskKind::InventoryUpload)
+            .expect("first upload")
+            .id;
+        let first_upload = inventory_upload_id_for(&root, first);
+        root.begin_inventory_upload("Inventory".into(), PathBuf::from("b.txt"));
+        let second = active_task(&root, TaskKind::InventoryUpload)
+            .expect("second upload")
+            .id;
+        let second_upload = inventory_upload_id_for(&root, second);
+        assert_ne!(first_upload, second_upload);
+
+        root.on_net(net::Event::InventoryProgress {
+            upload_id: Some(second_upload),
+            path: "Inventory".into(),
+            stage: UploadStage::Saving,
+            done: 1,
+            total: 1,
+        });
+        assert_eq!(
+            root.tasks().get(second).unwrap().progress,
+            TaskProgress::Fraction(0.95)
+        );
+        assert_eq!(
+            root.tasks().get(first).unwrap().progress,
+            TaskProgress::Fraction(0.05)
+        );
+        root.on_net(net::Event::InventoryUploaded {
+            upload_id: Some(first_upload),
+            path: "Inventory".into(),
+            record: record("R-a", "a.txt", "object", Some("Inventory")),
+        });
+        assert_eq!(
+            root.tasks().get(first).map(|item| item.status.clone()),
+            Some(TaskStatus::Succeeded)
+        );
+        assert!(
+            root.tasks()
+                .get(second)
+                .is_some_and(|item| item.status == TaskStatus::Running)
+        );
+        root.on_net(net::Event::InventoryFailed {
+            upload_id: Some(second_upload),
+            path: "Inventory".into(),
+            error: ApiError::Local("boom".into()),
+        });
+        assert!(matches!(
+            root.tasks().get(second).map(|item| &item.status),
+            Some(TaskStatus::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn concurrent_chat_uploads_track_each_message_and_timeouts() {
+        let runtime = runtime();
+        let mut root = test_root(&runtime, false);
+        let a = root.start_chat_upload_task(ChatUploadSource::Bytes {
+            peer_id: "U-peer".into(),
+            filename: "a.txt".into(),
+            mime: "text/plain".into(),
+            data: Arc::new(b"a".to_vec()),
+            duration_ms: None,
+        });
+        let b = root.start_chat_upload_task(ChatUploadSource::Bytes {
+            peer_id: "U-peer".into(),
+            filename: "b.txt".into(),
+            mime: "text/plain".into(),
+            data: Arc::new(b"b".to_vec()),
+            duration_ms: None,
+        });
+        root.attach_chat_upload_message(Some(a), "MSG-A");
+        root.attach_chat_upload_message(Some(b), "MSG-B");
+        root.media_pending.insert(
+            "MSG-A".into(),
+            std::time::Instant::now() + Duration::from_secs(120),
+        );
+        root.media_pending.insert(
+            "MSG-B".into(),
+            std::time::Instant::now() + Duration::from_secs(120),
+        );
+
+        // Out-of-order progress stays per message and per task.
+        root.on_net(net::Event::MediaProgress {
+            id: "MSG-B".into(),
+            stage: UploadStage::Uploading,
+            done: 1,
+            total: 2,
+        });
+        root.on_net(net::Event::MediaProgress {
+            id: "MSG-A".into(),
+            stage: UploadStage::Uploading,
+            done: 0,
+            total: 2,
+        });
+        assert_eq!(
+            root.tasks().get(a).unwrap().progress,
+            TaskProgress::Fraction(0.15)
+        );
+        assert!(
+            root.tasks().get(b).unwrap().progress.fraction().unwrap() > 0.15,
+            "B progress was overwritten"
+        );
+        assert!(
+            root.media_progress_by_id.contains_key("MSG-A")
+                && root.media_progress_by_id.contains_key("MSG-B")
+        );
+        assert!(root.media_progress.is_some());
+
+        // Failing B leaves A running with its progress visible.
+        root.on_net(net::Event::MediaFailed {
+            id: "MSG-B".into(),
+            error: "rejected".into(),
+        });
+        assert!(matches!(
+            root.tasks().get(b).map(|item| &item.status),
+            Some(TaskStatus::Failed(_))
+        ));
+        assert!(
+            root.tasks()
+                .get(a)
+                .is_some_and(|item| item.status == TaskStatus::Running)
+        );
+        assert!(!root.media_pending.contains_key("MSG-B"));
+        assert!(root.media_pending.contains_key("MSG-A"));
+        assert!(!root.media_progress_by_id.contains_key("MSG-B"));
+        assert!(root.media_progress.is_some());
+
+        // Stale timeout for the failed message does not touch A.
+        root.on_ui_event(UiEvent::MediaTimeout("MSG-B".into()));
+        assert!(
+            root.tasks()
+                .get(a)
+                .is_some_and(|item| item.status == TaskStatus::Running)
+        );
+        assert!(root.media_pending.contains_key("MSG-A"));
+        assert!(root.media_progress.is_some());
+
+        root.on_net(net::Event::MediaSent {
+            id: "MSG-A".into(),
+            thumbnail: None,
+        });
+        assert_eq!(
+            root.tasks().get(a).map(|item| item.status.clone()),
+            Some(TaskStatus::Succeeded)
+        );
+        assert!(root.media_pending.is_empty());
+        assert!(root.media_progress_by_id.is_empty());
+        assert!(root.media_progress.is_none());
+
+        // A stale queued timeout for the sent message is ignored.
+        let c = root.start_chat_upload_task(ChatUploadSource::Bytes {
+            peer_id: "U-peer".into(),
+            filename: "c.txt".into(),
+            mime: "text/plain".into(),
+            data: Arc::new(b"c".to_vec()),
+            duration_ms: None,
+        });
+        root.attach_chat_upload_message(Some(c), "MSG-C");
+        root.media_pending.insert(
+            "MSG-C".into(),
+            std::time::Instant::now() + Duration::from_secs(120),
+        );
+        root.on_ui_event(UiEvent::MediaTimeout("MSG-A".into()));
+        assert!(
+            root.tasks()
+                .get(c)
+                .is_some_and(|item| item.status == TaskStatus::Running)
+        );
+        assert!(root.media_pending.contains_key("MSG-C"));
+
+        // Progress refreshes only the matching message deadline.
+        root.media_pending.insert(
+            "MSG-C".into(),
+            std::time::Instant::now() - Duration::from_secs(1),
+        );
+        root.on_net(net::Event::MediaProgress {
+            id: "MSG-C".into(),
+            stage: UploadStage::Uploading,
+            done: 1,
+            total: 2,
+        });
+        assert!(
+            root.media_pending
+                .get("MSG-C")
+                .is_some_and(|deadline| *deadline > std::time::Instant::now())
+        );
+        root.on_ui_event(UiEvent::MediaTimeout("MSG-C".into()));
+        assert!(
+            root.tasks()
+                .get(c)
+                .is_some_and(|item| item.status == TaskStatus::Running)
+        );
+        assert!(root.media_progress.is_some());
+
+        // Expiring the deadline fails C and clears its progress.
+        root.media_pending.insert(
+            "MSG-C".into(),
+            std::time::Instant::now() - Duration::from_secs(1),
+        );
+        root.on_ui_event(UiEvent::MediaTimeout("MSG-C".into()));
+        assert!(matches!(
+            root.tasks().get(c).map(|item| &item.status),
+            Some(TaskStatus::Failed(_))
+        ));
+        assert!(root.media_pending.is_empty());
+        assert!(root.media_progress.is_none());
+        assert!(!root.tasks().has_active());
+    }
+
+    #[test]
+    fn chat_file_pick_read_failure_is_visible_and_retry_fails_visibly() {
+        let runtime = runtime();
+        let mut root = test_root(&runtime, false);
+        let base = std::env::temp_dir().join(format!(
+            "resonitex-chat-pick-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let missing = base.join("deleted.txt");
+        root.spawn_media_pick_read("U-peer".into(), missing);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let failed_id = loop {
+            root.drain_ui_events(None);
+            if let Some(item) = root.tasks().history().iter().find(|item| {
+                item.kind == TaskKind::ChatUpload && matches!(item.status, TaskStatus::Failed(_))
+            }) {
+                break item.id;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "deleted file pick did not fail visibly"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let item = root.tasks().get(failed_id).expect("failed task");
+        assert!(item.can_retry);
+        assert!(!root.tasks().has_active());
+
+        assert!(root.retry_task(failed_id));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let retried_id = loop {
+            root.drain_ui_events(None);
+            if let Some(item) = root.tasks().history().iter().find(|item| {
+                item.kind == TaskKind::ChatUpload
+                    && item.id != failed_id
+                    && matches!(item.status, TaskStatus::Failed(_))
+            }) {
+                break item.id;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "retry of deleted file produced no visible failure"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(root.tasks().get(failed_id).is_none());
+        assert!(
+            root.tasks()
+                .get(retried_id)
+                .is_some_and(|item| matches!(item.status, TaskStatus::Failed(_)) && item.can_retry)
+        );
+
+        // Too-large files fail visibly as well.
+        let large = base.join("too-large.bin");
+        let file = std::fs::File::create(&large).unwrap();
+        file.set_len(25 * 1024 * 1024 + 1).unwrap();
+        drop(file);
+        root.spawn_media_pick_read("U-peer".into(), large);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            root.drain_ui_events(None);
+            if let Some(item) = root.tasks().history().iter().find(|item| {
+                item.kind == TaskKind::ChatUpload
+                    && item.id != retried_id
+                    && matches!(&item.status, TaskStatus::Failed(error) if error.contains(&root.l10n.text("media-too-large")))
+            }) {
+                assert!(item.can_retry);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "too-large file pick did not fail visibly"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1243,10 +1760,110 @@ mod tests {
         let item = root.tasks().get(repair_task).expect("history");
         assert!(matches!(item.status, TaskStatus::Failed(_)));
         assert!(item.can_retry);
-        root.all_records_busy = false;
-        root.page = Page::Chats;
+        // The failure handler leaves a post-action refresh in flight and busy;
+        // retrying supersedes that refresh and starts a fresh guarded repair.
+        let stale_refresh_seq = root.all_records_seq;
+        assert!(root.all_records_busy);
         assert!(root.retry_task(repair_task));
-        assert!(active_task(&root, TaskKind::Repair).is_some());
+        let active_repair = active_task(&root, TaskKind::Repair)
+            .expect("retried repair")
+            .id;
+        assert!(root.all_records_busy);
+        // A stale AllRecords response must not clear busy for the new action.
+        root.on_net(net::Event::AllRecords {
+            seq: stale_refresh_seq,
+            records: Vec::new(),
+        });
+        assert!(root.all_records_busy);
+        assert!(
+            root.tasks()
+                .get(active_repair)
+                .is_some_and(|item| item.status == TaskStatus::Running)
+        );
+        root.cleanup_media_task_sources();
+        assert!(!root.tasks().has_active());
+    }
+
+    #[test]
+    fn retry_repair_validation_failure_leaves_visible_failed_task() {
+        let runtime = runtime();
+        let mut root = test_root(&runtime, false);
+        root.inventory_all_records = true;
+        root.all_records = Arc::new(vec![record(
+            "R-broken",
+            "Lost",
+            "object",
+            Some("Inventory\\Missing"),
+        )]);
+        root.repair_all_record_path("R-broken");
+        let failed = active_task(&root, TaskKind::Repair)
+            .expect("repair task")
+            .id;
+        let seq = root.all_records_action_seq;
+        root.on_net(net::Event::RecordAction {
+            seq,
+            kind: net::RecordActionKind::Repair,
+            error: Some(ApiError::Local("repair failed".into())),
+        });
+        assert!(root.tasks().get(failed).is_some_and(|item| item.can_retry));
+        // Make the retry validation fail by removing the record it targets.
+        root.all_records = Arc::new(Vec::new());
+        assert!(root.retry_task(failed));
+        assert!(root.tasks().get(failed).is_none());
+        let visible = active_task(&root, TaskKind::Repair);
+        assert!(visible.is_none());
+        let failed_retry = root
+            .tasks()
+            .history()
+            .iter()
+            .find(|item| item.id != failed && item.kind == TaskKind::Repair)
+            .expect("visible failed retry task");
+        assert!(matches!(failed_retry.status, TaskStatus::Failed(_)));
+        assert!(failed_retry.can_retry);
+        assert!(
+            failed_retry.detail.as_deref().is_some_and(
+                |detail| detail.contains(&root.l10n.text("all-records-repair-unavailable"))
+            ),
+            "unexpected detail: {:?}",
+            failed_retry.detail
+        );
+        assert!(!root.all_records_busy);
+    }
+
+    #[test]
+    fn superseded_record_action_completion_cancels_old_task() {
+        let runtime = runtime();
+        let mut root = test_root(&runtime, false);
+        root.start_repair_record_task(1, "R-old", 1);
+        let old_task = active_task(&root, TaskKind::Repair).expect("old repair").id;
+        root.start_repair_record_task(2, "R-new", 1);
+        let new_task = root
+            .tasks()
+            .active()
+            .iter()
+            .find(|item| item.kind == TaskKind::Repair && item.id != old_task)
+            .expect("new repair")
+            .id;
+        root.all_records_action_seq = 2;
+        root.on_net(net::Event::RecordAction {
+            seq: 1,
+            kind: net::RecordActionKind::Repair,
+            error: None,
+        });
+        assert!(matches!(
+            root.tasks().get(old_task).map(|item| &item.status),
+            Some(TaskStatus::Cancelled)
+        ));
+        assert!(
+            root.tasks()
+                .get(old_task)
+                .is_some_and(|item| !item.can_retry)
+        );
+        assert!(
+            root.tasks()
+                .get(new_task)
+                .is_some_and(|item| item.status == TaskStatus::Running)
+        );
         root.cleanup_media_task_sources();
         assert!(!root.tasks().has_active());
     }
@@ -1350,26 +1967,240 @@ mod tests {
     }
 
     #[test]
-    fn reset_data_clears_active_media_source_tasks() {
+    fn migration_retry_validation_failure_is_visible() {
+        let runtime = runtime();
+        let base = std::env::temp_dir().join(format!(
+            "resonitex-task-migration-invalid-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let data_from = base.join("data");
+        let cache_from = base.join("cache");
+        let data_to = base.join("data-new");
+        let cache_to = base.join("cache-new");
+        std::fs::create_dir_all(&data_from).unwrap();
+        std::fs::create_dir_all(&cache_from).unwrap();
+
+        let mut root = test_root(&runtime, false);
+        let failed = root.start_migration_task(
+            data_from.clone(),
+            cache_from.clone(),
+            data_to.clone(),
+            cache_to.clone(),
+        );
+        root.fail_migration_task("boom");
+        assert!(root.tasks().get(failed).is_some_and(|item| item.can_retry));
+        // Remove the source so retry validation fails.
+        std::fs::remove_dir_all(&data_from).unwrap();
+        assert!(root.retry_task(failed));
+        assert!(root.tasks().get(failed).is_none());
+        let visible = root
+            .tasks()
+            .history()
+            .iter()
+            .find(|item| item.id != failed && item.kind == TaskKind::Migration)
+            .expect("visible failed migration retry");
+        assert!(matches!(visible.status, TaskStatus::Failed(_)));
+        assert!(visible.can_retry);
+        let prefix = root
+            .l10n
+            .text_with("game-migration-failed", &[("error", "")]);
+        assert!(
+            visible
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.starts_with(prefix.trim_end()))
+        );
+        assert!(!root.game_migration.running);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn late_migration_events_after_reset_are_ignored() {
         let runtime = runtime();
         let mut root = test_root(&runtime, false);
-        let _chat = root.start_chat_upload_task(ChatUploadSource::File {
-            peer_id: "U-peer".into(),
-            path: PathBuf::from("note.txt"),
-            filename: "note.txt".into(),
+        let base = std::env::temp_dir().join(format!(
+            "resonitex-task-migration-late-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let data_from = base.join("data");
+        let cache_from = base.join("cache");
+        std::fs::create_dir_all(&data_from).unwrap();
+        std::fs::create_dir_all(&cache_from).unwrap();
+        let token = root.task_sources.begin_migration_token();
+        let _task = root.start_migration_task(
+            data_from.clone(),
+            cache_from.clone(),
+            base.join("data-new"),
+            base.join("cache-new"),
+        );
+        root.game_migration.running = true;
+        root.game_migration.label = "Copying".into();
+        root.game_migration.copied = 3;
+        root.game_migration.total = 10;
+        let data_before = root.game_data_path.clone();
+        let cache_before = root.game_cache_path.clone();
+        root.reset_data();
+        assert!(!root.task_sources.migration_token_active(token));
+        assert!(!root.game_migration.running);
+        assert!(root.game_migration.label.is_empty());
+        assert!(root.tasks().active().is_empty());
+        assert!(root.tasks().history().is_empty());
+
+        root.banner = None;
+        root.on_ui_event(UiEvent::GameMigrationProgress {
+            token,
+            label: "late.bin".into(),
+            copied: 9,
+            total: 10,
         });
-        let _download = root.start_download_task(
+        root.on_ui_event(UiEvent::GameMigrationDone {
+            token,
+            result: Ok(crate::game::MigrationReport {
+                files: 2,
+                bytes: 20,
+            }),
+            data_to: base.join("late-data"),
+            cache_to: base.join("late-cache"),
+        });
+        assert!(!root.game_migration.running);
+        assert!(root.game_migration.label.is_empty());
+        assert_eq!(root.game_migration.copied, 0);
+        assert_eq!(root.game_migration.total, 0);
+        assert_eq!(root.game_data_path, data_before);
+        assert_eq!(root.game_cache_path, cache_before);
+        assert!(root.banner.is_none());
+        assert!(root.tasks().active().is_empty());
+        assert!(root.tasks().history().is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reset_data_clears_active_and_failed_source_tasks_and_retry_callbacks() {
+        let runtime = runtime();
+        let mut root = test_root(&runtime, false);
+        root.inventory_path = "Inventory".into();
+        root.inventory_all_records = true;
+        root.all_records = Arc::new(vec![
+            record("R-broken", "Lost", "object", Some("Inventory\\Missing")),
+            record("R-one", "One", "object", Some("Inventory")),
+        ]);
+
+        // Failed chat upload holding captured bytes.
+        let data = Arc::new(b"secret attachment bytes".to_vec());
+        let chat = root.start_chat_upload_task(ChatUploadSource::Bytes {
+            peer_id: "U-peer".into(),
+            filename: "secret.txt".into(),
+            mime: "text/plain".into(),
+            data: Arc::clone(&data),
+            duration_ms: None,
+        });
+        root.attach_chat_upload_message(Some(chat), "MSG-failed");
+        root.on_net(net::Event::MediaFailed {
+            id: "MSG-failed".into(),
+            error: "rejected".into(),
+        });
+        assert_eq!(Arc::strong_count(&data), 2);
+        assert!(root.tasks().get(chat).is_some_and(|item| item.can_retry));
+
+        // Failed download with a retry callback.
+        let download = root.start_download_task(
             "task-download-title",
             "file.bin",
             TaskDestination::Inventory,
         );
+        root.set_task_retry(download, |root| {
+            root.start_download_task(
+                "task-download-title",
+                "again.bin",
+                TaskDestination::Inventory,
+            );
+        });
+        root.on_download_ready_task(Some(download), Some("network down"));
+        assert!(
+            root.tasks()
+                .get(download)
+                .is_some_and(|item| item.can_retry)
+        );
+
+        // Failed inventory upload.
+        root.begin_inventory_upload("Inventory".into(), PathBuf::from("failed.txt"));
+        let failed_upload = active_task(&root, TaskKind::InventoryUpload)
+            .expect("upload task")
+            .id;
+        let failed_upload_id = inventory_upload_id_for(&root, failed_upload);
+        root.on_net(net::Event::InventoryFailed {
+            upload_id: Some(failed_upload_id),
+            path: "Inventory".into(),
+            error: ApiError::Local("upload failed".into()),
+        });
+        assert!(
+            root.tasks()
+                .get(failed_upload)
+                .is_some_and(|item| item.can_retry)
+        );
+
+        // Failed repair.
+        root.repair_all_record_path("R-broken");
+        let repair = active_task(&root, TaskKind::Repair)
+            .expect("repair task")
+            .id;
+        let seq = root.all_records_action_seq;
+        root.on_net(net::Event::RecordAction {
+            seq,
+            kind: net::RecordActionKind::Repair,
+            error: Some(ApiError::Local("repair failed".into())),
+        });
+        assert!(root.tasks().get(repair).is_some_and(|item| item.can_retry));
+
+        // Active inventory upload and active chat upload too.
         root.begin_inventory_upload("Inventory".into(), PathBuf::from("file.txt"));
-        root.inventory_all_records = true;
-        root.repair_all_record_path("R-missing");
+        let upload = root.start_chat_upload_task(ChatUploadSource::File {
+            peer_id: "U-peer".into(),
+            path: PathBuf::from("note.txt"),
+            filename: "note.txt".into(),
+        });
+        root.attach_chat_upload_message(Some(upload), "MSG-active");
+        root.media_pending.insert(
+            "MSG-active".into(),
+            std::time::Instant::now() + Duration::from_secs(120),
+        );
         assert!(!root.tasks().active().is_empty());
+
         root.reset_data();
         assert!(root.tasks().active().is_empty());
-        root.cleanup_media_task_sources();
+        assert!(root.tasks().history().is_empty());
+        assert_eq!(Arc::strong_count(&data), 1);
+        assert!(!root.retry_task(chat));
+        assert!(!root.retry_task(download));
+        assert!(!root.retry_task(failed_upload));
+        assert!(!root.retry_task(repair));
+        assert!(root.task_sources.chat_uploads.is_empty());
+        assert!(root.task_sources.chat_uploads_by_message.is_empty());
+        assert!(root.task_sources.inventory_uploads.is_empty());
+        assert!(root.task_sources.record_actions.is_empty());
+        assert!(root.task_sources.downloads.is_empty());
+        assert!(root.task_sources.migration.is_none());
+        assert!(root.media_pending.is_empty());
+        assert!(root.media_progress_by_id.is_empty());
+        assert!(root.media_progress.is_none());
+
+        // Late events for old jobs are ignored and do not create/fail tasks.
+        root.on_net(net::Event::MediaFailed {
+            id: "MSG-active".into(),
+            error: "late".into(),
+        });
+        root.on_ui_event(UiEvent::MediaTimeout("MSG-active".into()));
+        root.on_net(net::Event::InventoryFailed {
+            upload_id: Some(1),
+            path: "Inventory".into(),
+            error: ApiError::Local("late upload".into()),
+        });
         assert!(root.tasks().active().is_empty());
+        assert!(root.tasks().history().is_empty());
+        assert!(root.inventory_upload.is_none());
+        assert!(root.inventory_error.is_none());
+        assert!(root.media_progress.is_none());
     }
 }

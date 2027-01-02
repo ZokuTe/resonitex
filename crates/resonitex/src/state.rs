@@ -1097,6 +1097,14 @@ pub enum UiEvent {
         duration_ms: Option<u64>,
         source_path: Option<PathBuf>,
     },
+    MediaPickFailed {
+        generation: u64,
+        peer_id: String,
+        path: PathBuf,
+        filename: String,
+        too_large: bool,
+        error: String,
+    },
     MediaPrepared {
         generation: u64,
         peer_id: String,
@@ -1171,11 +1179,13 @@ pub enum UiEvent {
         path: PathBuf,
     },
     GameMigrationProgress {
+        token: u64,
         label: String,
         copied: u64,
         total: u64,
     },
     GameMigrationDone {
+        token: u64,
         result: Result<crate::game::MigrationReport, String>,
         data_to: PathBuf,
         cache_to: PathBuf,
@@ -1780,8 +1790,9 @@ pub struct Root {
     audio_request_seq: u64,
     audio_latest: Arc<AtomicU64>,
     pub(crate) media_progress: Option<MediaProgressView>,
-    pub(crate) media_pending_id: Option<String>,
-    media_deadline: Option<std::time::Instant>,
+    media_progress_shown_id: Option<String>,
+    media_progress_by_id: HashMap<String, MediaProgressView>,
+    media_pending: HashMap<String, std::time::Instant>,
     pub(crate) voice_recorder: Option<crate::voice::VoiceRecorder>,
     voice_pending: Option<u64>,
     voice_peer: Option<String>,
@@ -2251,8 +2262,9 @@ impl Root {
             audio_request_seq: 0,
             audio_latest: Arc::new(AtomicU64::new(0)),
             media_progress: None,
-            media_pending_id: None,
-            media_deadline: None,
+            media_progress_shown_id: None,
+            media_progress_by_id: HashMap::new(),
+            media_pending: HashMap::new(),
             voice_recorder: None,
             voice_pending: None,
             voice_peer: None,
@@ -2713,6 +2725,35 @@ impl Root {
             UiEvent::MediaPicked { peer_id, path } => {
                 self.spawn_media_pick_read(peer_id, path);
             }
+            UiEvent::MediaPickFailed {
+                generation,
+                peer_id,
+                path,
+                filename,
+                too_large,
+                error,
+            } => {
+                if generation != self.data_generation {
+                    return;
+                }
+                let source = task_sources_media::ChatUploadSource::File {
+                    peer_id,
+                    path,
+                    filename,
+                };
+                let task_id = self.start_chat_upload_task(source);
+                let error = if too_large {
+                    self.l10n.text("media-too-large")
+                } else {
+                    error
+                };
+                self.fail_chat_upload_prepare(Some(task_id), &error);
+                self.notify_error(if too_large {
+                    self.l10n.text("media-too-large")
+                } else {
+                    self.l10n.text("media-failed")
+                });
+            }
             UiEvent::MediaReady {
                 generation,
                 peer_id,
@@ -3110,10 +3151,14 @@ impl Root {
                 self.flush_game_options();
             }
             UiEvent::GameMigrationProgress {
+                token,
                 label,
                 copied,
                 total,
             } => {
+                if !self.task_sources.migration_token_active(token) {
+                    return;
+                }
                 self.game_migration.running = true;
                 self.game_migration.label = label.clone();
                 self.game_migration.copied = copied;
@@ -3121,10 +3166,14 @@ impl Root {
                 self.on_migration_progress(&label, copied, total);
             }
             UiEvent::GameMigrationDone {
+                token,
                 result,
                 data_to,
                 cache_to,
             } => {
+                if !self.task_sources.migration_token_active(token) {
+                    return;
+                }
                 self.invalidate_game_derived();
                 self.game_migration.running = false;
                 match result {
@@ -3182,43 +3231,26 @@ impl Root {
                 self.asset_image_retry_at.remove(&url);
             }
             UiEvent::MediaTimeout(id) => {
-                let active = self.media_pending_id.as_deref() == Some(id.as_str());
-                if active
-                    && self
-                        .media_deadline
-                        .is_some_and(|deadline| std::time::Instant::now() < deadline)
-                {
+                // Late timeouts for an already finished/unknown message are
+                // ignored; never let them fail a newer upload.
+                let Some(deadline) = self.media_pending.get(&id).copied() else {
+                    return;
+                };
+                if std::time::Instant::now() < deadline {
                     return;
                 }
-                let failed = self
-                    .store
-                    .as_ref()
-                    .map(|store| store.mark_failed_if_pending(&id))
-                    .unwrap_or(false);
-                if active {
-                    self.fail_chat_upload_timeout(&id);
-                    self.media_pending_id = None;
-                    self.media_deadline = None;
-                    self.media_progress = None;
-                    if self.chats_visible() {
-                        self.reload_thread();
-                    } else {
-                        self.thread_view_key = None;
-                    }
-                    self.request_threads_refresh();
-                } else {
-                    self.fail_chat_upload_timeout(&id);
-                    if failed && self.media_pending_id.is_none() {
-                        self.media_deadline = None;
-                        self.media_progress = None;
-                        if self.chats_visible() {
-                            self.reload_thread();
-                        } else {
-                            self.thread_view_key = None;
-                        }
-                        self.request_threads_refresh();
-                    }
+                self.media_pending.remove(&id);
+                if let Some(store) = &self.store {
+                    store.mark_failed_if_pending(&id);
                 }
+                self.fail_chat_upload_timeout(&id);
+                self.clear_media_progress_for(&id);
+                if self.chats_visible() {
+                    self.reload_thread();
+                } else {
+                    self.thread_view_key = None;
+                }
+                self.request_threads_refresh();
             }
             UiEvent::SendTimeout(id) => {
                 let failed = self
@@ -3711,23 +3743,32 @@ impl Root {
                 done,
                 total,
             } => {
-                self.media_progress = Some(MediaProgressView { stage, done, total });
+                if !self.task_sources.chat_upload_message_known(&id)
+                    && !self.media_pending.contains_key(&id)
+                {
+                    return;
+                }
+                let progress = MediaProgressView { stage, done, total };
+                self.set_media_progress_for(&id, progress);
                 self.on_chat_upload_progress(&id, stage, done, total);
-                if let Some(pending) = self.media_pending_id.clone() {
-                    self.media_deadline =
-                        Some(std::time::Instant::now() + Duration::from_secs(120));
-                    self.spawn_media_timeout(pending);
+                if self.media_pending.contains_key(&id) {
+                    self.refresh_media_pending(&id);
+                    self.spawn_media_timeout(id);
                 }
             }
             net::Event::MediaFailed { id, error } => {
+                if !self.media_pending.contains_key(&id)
+                    && !self.task_sources.chat_upload_message_known(&id)
+                {
+                    return;
+                }
                 tracing::warn!(%error, %id, "media message failed");
                 self.on_chat_upload_failed(&id, &error);
                 if let Some(store) = &self.store {
                     store.mark_delivery(&id, Delivery::Failed);
                 }
-                self.media_pending_id = None;
-                self.media_deadline = None;
-                self.media_progress = None;
+                self.media_pending.remove(&id);
+                self.clear_media_progress_for(&id);
                 let visible_chats = self.chats_visible();
                 if visible_chats {
                     self.reload_thread();
@@ -3738,10 +3779,14 @@ impl Root {
                 self.notify_error(self.l10n.text("media-failed"));
             }
             net::Event::MediaSent { id, thumbnail } => {
+                if !self.media_pending.contains_key(&id)
+                    && !self.task_sources.chat_upload_message_known(&id)
+                {
+                    return;
+                }
                 self.on_chat_upload_sent(&id);
-                self.media_pending_id = None;
-                self.media_deadline = None;
-                self.media_progress = None;
+                self.media_pending.remove(&id);
+                self.clear_media_progress_for(&id);
                 if let Some(store) = &self.store {
                     store.mark_delivery(&id, Delivery::Sent);
                 }
@@ -3910,6 +3955,7 @@ impl Root {
             }
             net::Event::RecordAction { seq, kind, error } => {
                 if seq != self.all_records_action_seq {
+                    self.cancel_record_action_task(seq);
                     return;
                 }
                 if let Some(error) = error {
@@ -3972,7 +4018,16 @@ impl Root {
                 self.all_records_seq = self.all_records_seq.wrapping_add(1);
                 self.load_inventory();
             }
-            net::Event::InventoryFailed { path, error } => {
+            net::Event::InventoryFailed {
+                upload_id,
+                path,
+                error,
+            } => {
+                if upload_id
+                    .is_some_and(|upload_id| !self.task_sources.inventory_upload_known(upload_id))
+                {
+                    return;
+                }
                 if net::is_auth_error(&error) {
                     self.on_net(net::Event::LoggedOut);
                     return;
@@ -3985,8 +4040,10 @@ impl Root {
                     self.inventory_upload = None;
                 }
                 let text = self.error_text(&error);
-                self.fail_inventory_upload_for_path(&path, &text);
-                if upload_failed {
+                if let Some(upload_id) = upload_id {
+                    self.fail_inventory_upload(upload_id, &text);
+                }
+                if upload_failed || upload_id.is_some() {
                     self.desktop_notify(
                         NotificationKind::InventoryUpload,
                         self.l10n.text("notifications-upload-failed-title"),
@@ -4007,12 +4064,20 @@ impl Root {
                 self.inventory_storage = Some(storage);
             }
             net::Event::InventoryProgress {
+                upload_id,
                 path,
                 stage,
                 done,
                 total,
             } => {
-                self.on_inventory_upload_progress(&path, stage, done, total);
+                if upload_id
+                    .is_some_and(|upload_id| !self.task_sources.inventory_upload_known(upload_id))
+                {
+                    return;
+                }
+                if let Some(upload_id) = upload_id {
+                    self.on_inventory_upload_progress(upload_id, stage, done, total);
+                }
                 if path == self.inventory_path {
                     self.inventory_upload = Some(UploadView {
                         path: path.clone(),
@@ -4022,8 +4087,19 @@ impl Root {
                     });
                 }
             }
-            net::Event::InventoryUploaded { path, record } => {
-                self.finish_inventory_upload_for_path(&path);
+            net::Event::InventoryUploaded {
+                upload_id,
+                path,
+                record,
+            } => {
+                if upload_id
+                    .is_some_and(|upload_id| !self.task_sources.inventory_upload_known(upload_id))
+                {
+                    return;
+                }
+                if let Some(upload_id) = upload_id {
+                    self.finish_inventory_upload(upload_id);
+                }
                 if self
                     .inventory_upload
                     .as_ref()
@@ -4461,8 +4537,9 @@ impl Root {
         self.stop_voice_recording();
         self.stop_audio_playback();
         self.media_progress = None;
-        self.media_pending_id = None;
-        self.media_deadline = None;
+        self.media_progress_shown_id = None;
+        self.media_progress_by_id.clear();
+        self.media_pending.clear();
 
         clear_status_view_cache();
         self.status_data = None;
@@ -4527,6 +4604,7 @@ impl Root {
         self.note_editing = false;
         self.note_edit_peer = None;
         self.cleanup_media_task_sources();
+        self.clear_task_history();
     }
 
     fn load_cached(&mut self) {
@@ -5814,6 +5892,38 @@ impl Root {
         !self.window_hidden && self.page == Page::Chats
     }
 
+    fn set_media_progress_for(&mut self, id: &str, progress: MediaProgressView) {
+        self.media_progress_by_id
+            .insert(id.to_string(), progress.clone());
+        self.media_progress = Some(progress);
+        self.media_progress_shown_id = Some(id.to_string());
+    }
+
+    fn clear_media_progress_for(&mut self, id: &str) {
+        self.media_progress_by_id.remove(id);
+        if self.media_progress_shown_id.as_deref() != Some(id) {
+            return;
+        }
+        let next = self
+            .media_progress_by_id
+            .iter()
+            .next()
+            .map(|(next_id, view)| (next_id.clone(), view.clone()));
+        if let Some((next_id, view)) = next {
+            self.media_progress = Some(view);
+            self.media_progress_shown_id = Some(next_id);
+        } else {
+            self.media_progress = None;
+            self.media_progress_shown_id = None;
+        }
+    }
+
+    fn refresh_media_pending(&mut self, id: &str) {
+        if let Some(deadline) = self.media_pending.get_mut(id) {
+            *deadline = Instant::now() + Duration::from_secs(120);
+        }
+    }
+
     fn prepare_media_async(
         &mut self,
         peer_id: String,
@@ -5832,7 +5942,24 @@ impl Root {
             25 * 1024 * 1024
         };
         if data.len() > limit {
-            self.notify_error(self.l10n.text("media-too-large"));
+            let source = match source_path {
+                Some(path) => task_sources_media::ChatUploadSource::File {
+                    peer_id,
+                    path,
+                    filename,
+                },
+                None => task_sources_media::ChatUploadSource::Bytes {
+                    peer_id,
+                    filename,
+                    mime,
+                    data: Arc::new(data),
+                    duration_ms,
+                },
+            };
+            let task_id = self.start_chat_upload_task(source);
+            let error = self.l10n.text("media-too-large");
+            self.fail_chat_upload_prepare(Some(task_id), &error);
+            self.notify_error(error);
             return;
         }
         let (source, worker_data) = match source_path {
@@ -5858,8 +5985,8 @@ impl Root {
                 )
             }
         };
-        let task_id = self.start_chat_upload_task(source);
         let id = format!("MSG-{}", uuid::Uuid::new_v4());
+        let task_id = self.start_chat_upload_task(source);
         let at = Utc::now();
         let generation = self.data_generation;
         let id_for_worker = id.clone();
@@ -5869,11 +5996,14 @@ impl Root {
         let is_image = mime.starts_with("image/");
         let runtime = self.runtime.clone();
         let tx = self.ui_tx.clone();
-        self.media_progress = Some(MediaProgressView {
-            stage: UploadStage::Reading,
-            done: 0,
-            total: 1,
-        });
+        self.set_media_progress_for(
+            &id,
+            MediaProgressView {
+                stage: UploadStage::Reading,
+                done: 0,
+                total: 1,
+            },
+        );
         runtime.spawn(async move {
             let decode_permit = if is_image {
                 Some(crate::media::decode_permit().await)
@@ -5952,7 +6082,7 @@ impl Root {
             Err(error) => {
                 tracing::warn!(%error, "could not prepare media message");
                 self.fail_chat_upload_prepare(task_id, &error);
-                self.media_progress = None;
+                self.clear_media_progress_for(&id);
                 self.notify_error(self.l10n.text("media-failed"));
                 return;
             }
@@ -5992,19 +6122,24 @@ impl Root {
                 store.mark_delivery(&id, Delivery::Sent);
             }
             self.finish_chat_upload_on_demo(task_id);
-            self.media_progress = None;
+            self.clear_media_progress_for(&id);
             self.reload_thread();
             self.refresh_threads();
             return;
         }
         self.attach_chat_upload_message(task_id, &id);
-        self.media_progress = Some(MediaProgressView {
-            stage: UploadStage::Reading,
-            done: 0,
-            total: 1,
-        });
-        self.media_pending_id = Some(id.clone());
-        self.media_deadline = Some(std::time::Instant::now() + Duration::from_secs(120));
+        self.set_media_progress_for(
+            &id,
+            MediaProgressView {
+                stage: UploadStage::Reading,
+                done: 0,
+                total: 1,
+            },
+        );
+        self.media_pending.insert(
+            id.clone(),
+            std::time::Instant::now() + Duration::from_secs(120),
+        );
         self.net.send(Command::SendMedia {
             peer_id,
             id: id.clone(),
@@ -7300,6 +7435,10 @@ impl Root {
     }
 
     fn next_record_action_seq(&mut self) -> u64 {
+        // Starting a record action supersedes any in-flight list refresh so a
+        // stale AllRecords response cannot clear busy for the new operation.
+        self.all_records_seq = self.all_records_seq.wrapping_add(1);
+        self.all_records_loading = false;
         self.all_records_action_seq = self.all_records_action_seq.wrapping_add(1);
         self.all_records_action_seq
     }
@@ -7399,20 +7538,12 @@ impl Root {
         });
     }
 
-    pub(crate) fn repair_all_record_path(&mut self, id: &str) {
-        if self.all_records_busy {
-            return;
-        }
-        let Some(record) = self
-            .all_records
-            .iter()
-            .find(|record| record.id == id)
-            .cloned()
-        else {
-            return;
+    fn repair_folders_for(&self, id: &str) -> Result<Vec<(String, String)>, &'static str> {
+        let Some(record) = self.all_records.iter().find(|record| record.id == id) else {
+            return Err("all-records-repair-unavailable");
         };
-        if record.is_deleted || crate::inventory::is_message_item(&record) {
-            return;
+        if record.is_deleted || crate::inventory::is_message_item(record) {
+            return Err("all-records-repair-unavailable");
         }
         let Some(path) = record
             .path
@@ -7420,13 +7551,49 @@ impl Root {
             .map(str::trim)
             .filter(|path| !path.is_empty())
         else {
-            return;
+            return Err("all-records-repair-unavailable");
         };
         let folders = crate::inventory::missing_ancestors(&self.all_records, path);
         if folders.is_empty() {
+            return Err("all-records-repair-unavailable");
+        }
+        Ok(folders)
+    }
+
+    pub(crate) fn repair_all_record_path(&mut self, id: &str) {
+        if self.all_records_busy {
             return;
         }
-        let folder_count = folders.len() as u64;
+        let Ok(folders) = self.repair_folders_for(id) else {
+            return;
+        };
+        self.run_repair_record_path(id, folders);
+    }
+
+    /// Retries a failed repair without clobbering an active action's busy
+    /// state. Any in-flight post-failure refresh is superseded first, and
+    /// validation failures leave a fresh failed task visible.
+    pub(crate) fn retry_repair_record_path(&mut self, id: &str) {
+        if self.task_sources.record_action_active() {
+            let error = self.l10n.text("all-records-busy-reason");
+            self.start_failed_repair_retry_task(id, &error);
+            return;
+        }
+        // Invalidate any pending AllRecords refresh so its late response is
+        // ignored and cannot clear busy for the retried operation.
+        self.all_records_seq = self.all_records_seq.wrapping_add(1);
+        self.all_records_loading = false;
+        self.all_records_busy = false;
+        match self.repair_folders_for(id) {
+            Ok(folders) => self.run_repair_record_path(id, folders),
+            Err(key) => {
+                let error = self.l10n.text(key);
+                self.start_failed_repair_retry_task(id, &error);
+            }
+        }
+    }
+
+    fn run_repair_record_path(&mut self, id: &str, folders: Vec<(String, String)>) {
         if self.demo {
             let current_path = self.inventory_path.clone();
             let mut created = Vec::new();
@@ -7452,6 +7619,7 @@ impl Root {
             self.notify_info(self.l10n.text("all-records-repaired"));
             return;
         }
+        let folder_count = folders.len() as u64;
         self.all_records_busy = true;
         let seq = self.next_record_action_seq();
         self.start_repair_record_task(seq, id, folder_count);
@@ -13294,6 +13462,7 @@ mod view_scope_tests {
         root.open_inventory_path("Inventory\\Current".into());
         assert!(root.inventory_upload.is_some());
         root.on_net(net::Event::InventoryProgress {
+            upload_id: None,
             path: "Inventory\\Other".into(),
             stage: UploadStage::Uploading,
             done: 2,
@@ -13301,6 +13470,7 @@ mod view_scope_tests {
         });
         assert_eq!(root.inventory_upload.as_ref().unwrap().done, 0);
         root.on_net(net::Event::InventoryFailed {
+            upload_id: None,
             path: "Inventory\\Current".into(),
             error: resonite_api::Error::Local("denied".into()),
         });
@@ -13316,6 +13486,7 @@ mod view_scope_tests {
         }))
         .expect("record");
         root.on_net(net::Event::InventoryUploaded {
+            upload_id: None,
             path: "Inventory\\Current".into(),
             record,
         });
@@ -13335,6 +13506,7 @@ mod view_scope_tests {
 
         root.inventory_path = "Inventory\\Other".into();
         root.on_net(net::Event::InventoryProgress {
+            upload_id: None,
             path: "Inventory\\Other".into(),
             stage: UploadStage::Uploading,
             done: 3,
@@ -13345,6 +13517,7 @@ mod view_scope_tests {
         assert_eq!(upload.stage, UploadStage::Uploading);
         assert_eq!(upload.done, 3);
         root.on_net(net::Event::InventoryFailed {
+            upload_id: None,
             path: "Inventory\\Other".into(),
             error: resonite_api::Error::Local("denied".into()),
         });
@@ -14157,26 +14330,29 @@ mod media_state_tests {
     #[test]
     fn reset_data_clears_media_progress_and_pending() {
         let (mut root, _runtime) = demo_root();
-        root.media_progress = progress();
-        root.media_pending_id = Some("MSG-1".into());
-        root.media_deadline = Some(std::time::Instant::now() + Duration::from_secs(120));
+        root.set_media_progress_for("MSG-1", progress().unwrap());
+        root.media_pending.insert(
+            "MSG-1".into(),
+            std::time::Instant::now() + Duration::from_secs(120),
+        );
         root.reset_data();
         assert!(root.media_progress.is_none());
-        assert!(root.media_pending_id.is_none());
-        assert!(root.media_deadline.is_none());
+        assert!(root.media_pending.is_empty());
+        assert!(root.media_progress_by_id.is_empty());
     }
 
     #[test]
     fn timeout_for_pending_media_clears_progress_without_store() {
         let (mut root, _runtime) = demo_root();
         root.store = None;
-        root.media_pending_id = Some("MSG-1".into());
-        root.media_progress = progress();
-        root.media_deadline = Some(std::time::Instant::now() - Duration::from_secs(1));
+        root.set_media_progress_for("MSG-1", progress().unwrap());
+        root.media_pending.insert(
+            "MSG-1".into(),
+            std::time::Instant::now() - Duration::from_secs(1),
+        );
         root.on_ui_event(UiEvent::MediaTimeout("MSG-1".into()));
-        assert!(root.media_pending_id.is_none());
+        assert!(root.media_pending.is_empty());
         assert!(root.media_progress.is_none());
-        assert!(root.media_deadline.is_none());
     }
 
     #[test]
@@ -14193,11 +14369,13 @@ mod media_state_tests {
             Delivery::Pending,
             "Object",
         );
-        root.media_pending_id = Some(id.into());
-        root.media_progress = progress();
-        root.media_deadline = Some(std::time::Instant::now() - Duration::from_secs(1));
+        root.set_media_progress_for(id, progress().unwrap());
+        root.media_pending.insert(
+            id.into(),
+            std::time::Instant::now() - Duration::from_secs(1),
+        );
         root.on_ui_event(UiEvent::MediaTimeout(id.into()));
-        assert!(root.media_pending_id.is_none());
+        assert!(root.media_pending.is_empty());
         assert!(root.media_progress.is_none());
         let messages = root
             .store
@@ -14221,31 +14399,36 @@ mod media_state_tests {
             Delivery::Pending,
             "Object",
         );
-        root.media_pending_id = Some("MSG-new".into());
-        root.media_progress = progress();
-        root.media_deadline = Some(std::time::Instant::now() + Duration::from_secs(120));
+        root.set_media_progress_for("MSG-new", progress().unwrap());
+        root.media_pending.insert(
+            "MSG-new".into(),
+            std::time::Instant::now() + Duration::from_secs(120),
+        );
         root.on_ui_event(UiEvent::MediaTimeout("MSG-old".into()));
-        assert_eq!(root.media_pending_id.as_deref(), Some("MSG-new"));
+        assert!(root.media_pending.contains_key("MSG-new"));
         assert!(root.media_progress.is_some());
-        assert!(root.media_deadline.is_some());
     }
 
     #[test]
     fn renewed_deadline_suppresses_stale_timeout() {
         let (mut root, _runtime) = demo_root();
-        root.media_pending_id = Some("MSG-1".into());
-        root.media_progress = progress();
-        root.media_deadline = Some(std::time::Instant::now() + Duration::from_secs(120));
+        root.set_media_progress_for("MSG-1", progress().unwrap());
+        root.media_pending.insert(
+            "MSG-1".into(),
+            std::time::Instant::now() + Duration::from_secs(120),
+        );
         root.on_ui_event(UiEvent::MediaTimeout("MSG-1".into()));
-        assert_eq!(root.media_pending_id.as_deref(), Some("MSG-1"));
+        assert!(root.media_pending.contains_key("MSG-1"));
         assert!(root.media_progress.is_some());
     }
 
     #[test]
     fn media_progress_renews_the_active_deadline() {
         let (mut root, _runtime) = demo_root();
-        root.media_pending_id = Some("MSG-1".into());
-        root.media_deadline = Some(std::time::Instant::now() - Duration::from_secs(1));
+        root.media_pending.insert(
+            "MSG-1".into(),
+            std::time::Instant::now() - Duration::from_secs(1),
+        );
         root.on_net(net::Event::MediaProgress {
             id: "MSG-1".into(),
             stage: UploadStage::Uploading,
@@ -14253,8 +14436,9 @@ mod media_state_tests {
             total: 2,
         });
         assert!(
-            root.media_deadline
-                .is_some_and(|deadline| deadline > std::time::Instant::now())
+            root.media_pending
+                .get("MSG-1")
+                .is_some_and(|deadline| *deadline > std::time::Instant::now())
         );
         assert!(root.media_progress.is_some());
     }
@@ -14266,6 +14450,7 @@ mod media_state_tests {
         root.inventory_loading = true;
         root.inventory_error = None;
         root.on_net(net::Event::InventoryFailed {
+            upload_id: None,
             path: "R-123".into(),
             error: ApiError::Local("link loop".into()),
         });
@@ -14715,13 +14900,18 @@ mod optimization_tests {
         root.dialog_shown = Some("new-folder");
         root.file_dialog_request = Some(FileDialogRequest::ModsPath);
         root.file_dialog_active = Some(FileDialogRequest::ModsPath);
-        root.media_progress = Some(MediaProgressView {
-            stage: UploadStage::Reading,
-            done: 0,
-            total: 1,
-        });
-        root.media_pending_id = Some("MSG-1".into());
-        root.media_deadline = Some(std::time::Instant::now() + Duration::from_secs(30));
+        root.set_media_progress_for(
+            "MSG-1",
+            MediaProgressView {
+                stage: UploadStage::Reading,
+                done: 0,
+                total: 1,
+            },
+        );
+        root.media_pending.insert(
+            "MSG-1".into(),
+            std::time::Instant::now() + Duration::from_secs(30),
+        );
         root.voice_pending = Some(3);
         root.voice_peer = Some("U-A".into());
         root.threads_dirty = true;
@@ -14809,8 +14999,8 @@ mod optimization_tests {
         assert!(root.file_dialog_request.is_none());
         assert!(root.file_dialog_active.is_none());
         assert!(root.media_progress.is_none());
-        assert!(root.media_pending_id.is_none());
-        assert!(root.media_deadline.is_none());
+        assert!(root.media_pending.is_empty());
+        assert!(root.media_progress_by_id.is_empty());
         assert!(root.voice_pending.is_none());
         assert!(root.voice_peer.is_none());
         assert!(!root.threads_dirty);
