@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::net::UploadStage;
-use crate::tasks::{StartTask, TaskDestination, TaskId, TaskKind, TaskProgress};
+use crate::tasks::{StartTask, TaskDestination, TaskId, TaskKind, TaskProgress, TaskStatus};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,6 +16,7 @@ use std::sync::Arc;
 pub(crate) struct MediaTaskSources {
     chat_uploads: HashSet<TaskId>,
     chat_uploads_by_message: HashMap<String, TaskId>,
+    chat_failed_message_tasks: HashMap<String, TaskId>,
     inventory_uploads: HashMap<u64, TaskId>,
     next_inventory_upload_id: u64,
     record_actions: HashMap<u64, RecordActionTask>,
@@ -23,6 +24,7 @@ pub(crate) struct MediaTaskSources {
     migration: Option<TaskId>,
     migration_token_seq: u64,
     migration_active_token: Option<u64>,
+    migration_worker_token: Option<u64>,
 }
 
 impl MediaTaskSources {
@@ -52,6 +54,16 @@ impl MediaTaskSources {
 
     pub(crate) fn inventory_upload_known(&self, upload_id: u64) -> bool {
         self.inventory_uploads.contains_key(&upload_id)
+    }
+
+    pub(crate) fn migration_worker_alive(&self) -> bool {
+        self.migration_worker_token.is_some()
+    }
+
+    pub(crate) fn finish_migration_worker(&mut self, token: u64) {
+        if self.migration_worker_token == Some(token) {
+            self.migration_worker_token = None;
+        }
     }
 
     fn clear_migration_token(&mut self) -> bool {
@@ -216,6 +228,9 @@ impl Root {
             return;
         }
         self.task_sources
+            .chat_failed_message_tasks
+            .remove(message_id);
+        self.task_sources
             .chat_uploads_by_message
             .insert(message_id.to_string(), task_id);
         let detail = self.l10n.text("media-stage-preprocessing");
@@ -264,13 +279,23 @@ impl Root {
     }
 
     pub(crate) fn on_chat_upload_sent(&mut self, message_id: &str) {
-        if let Some(task_id) = self.task_sources.chat_uploads_by_message.remove(message_id) {
+        let active = self.task_sources.chat_uploads_by_message.remove(message_id);
+        let failed = self
+            .task_sources
+            .chat_failed_message_tasks
+            .remove(message_id);
+        if let Some(task_id) = active {
             self.finish_chat_upload_task(task_id);
+        } else if let Some(task_id) = failed {
+            self.reconcile_failed_chat_upload_sent(task_id);
         }
     }
 
     pub(crate) fn on_chat_upload_failed(&mut self, message_id: &str, error: &str) {
         if let Some(task_id) = self.task_sources.chat_uploads_by_message.remove(message_id) {
+            self.task_sources
+                .chat_failed_message_tasks
+                .insert(message_id.to_string(), task_id);
             let detail = self
                 .l10n
                 .text_with("task-upload-failed", &[("error", error)]);
@@ -280,15 +305,73 @@ impl Root {
 
     pub(crate) fn fail_chat_upload_timeout(&mut self, message_id: &str) {
         if let Some(task_id) = self.task_sources.chat_uploads_by_message.remove(message_id) {
+            self.task_sources
+                .chat_failed_message_tasks
+                .insert(message_id.to_string(), task_id);
             let detail = self.l10n.text("task-upload-timeout");
             self.fail_chat_upload_task(task_id, detail);
         }
+    }
+
+    fn reconcile_failed_chat_upload_sent(&mut self, task_id: TaskId) {
+        let Some(item) = self.tasks.get(task_id).cloned() else {
+            return;
+        };
+        if self
+            .tasks
+            .active()
+            .iter()
+            .any(|active| active.id == task_id)
+        {
+            self.finish_chat_upload_task(task_id);
+            return;
+        }
+        if !matches!(item.status, TaskStatus::Failed(_) | TaskStatus::Cancelled) {
+            return;
+        }
+        let _ = self.dismiss_task(task_id);
+        let replacement = self.tasks.start(
+            StartTask::new(TaskKind::ChatUpload, item.title)
+                .progress(TaskProgress::Fraction(1.0))
+                .destination(item.destination.unwrap_or(TaskDestination::Chats))
+                .can_cancel(false)
+                .can_retry(false),
+        );
+        if let Some(detail) = item.detail {
+            let _ = self.tasks.set_detail(replacement, detail);
+        }
+        let _ = self.finish_task(replacement);
+    }
+
+    /// Records a chat upload failure that has no useful retry payload, so no
+    /// large captured buffer is retained by a retry callback.
+    pub(crate) fn fail_chat_upload_without_retry(&mut self, filename: &str, error: &str) {
+        let fallback = self.l10n.text("inventory-type-file");
+        let filename = display_name(filename, &fallback);
+        let title = self
+            .l10n
+            .text_with("task-chat-upload-title", &[("name", filename.as_str())]);
+        let detail = self
+            .l10n
+            .text_with("task-upload-failed", &[("error", error)]);
+        let task_id = self.tasks.start(
+            StartTask::new(TaskKind::ChatUpload, title)
+                .detail(detail.clone())
+                .progress(TaskProgress::Fraction(0.05))
+                .destination(TaskDestination::Chats)
+                .can_cancel(false)
+                .can_retry(false),
+        );
+        let _ = self.fail_task(task_id, detail);
     }
 
     fn finish_chat_upload_task(&mut self, task_id: TaskId) {
         self.task_sources.chat_uploads.remove(&task_id);
         self.task_sources
             .chat_uploads_by_message
+            .retain(|_, id| *id != task_id);
+        self.task_sources
+            .chat_failed_message_tasks
             .retain(|_, id| *id != task_id);
         let _ = self
             .tasks
@@ -729,6 +812,10 @@ impl Root {
         if self.game_migration.running {
             return;
         }
+        if self.task_sources.migration_worker_alive() {
+            self.notify_error(self.l10n.text("game-migration-running-reason"));
+            return;
+        }
         if let Err(error) =
             crate::game::validate_migration(&data_from, &data_to, &cache_from, &cache_to)
         {
@@ -748,6 +835,9 @@ impl Root {
         data_to: PathBuf,
         cache_to: PathBuf,
     ) {
+        if self.task_sources.migration_worker_alive() {
+            return;
+        }
         self.game_migration = GameMigration {
             running: true,
             label: String::new(),
@@ -756,6 +846,7 @@ impl Root {
             error: None,
         };
         let token = self.task_sources.begin_migration_token();
+        self.task_sources.migration_worker_token = Some(token);
         self.start_migration_task(
             data_from.clone(),
             cache_from.clone(),
@@ -799,7 +890,7 @@ impl Root {
         data_to: PathBuf,
         cache_to: PathBuf,
     ) {
-        if self.game_migration.running {
+        if self.game_migration.running || self.task_sources.migration_worker_alive() {
             let error = self.l10n.text("game-migration-running-reason");
             self.start_failed_migration_retry_task(
                 &error, data_from, cache_from, data_to, cache_to,
@@ -936,6 +1027,12 @@ impl Root {
         );
         ids.extend(
             self.task_sources
+                .chat_failed_message_tasks
+                .drain()
+                .map(|(_, task_id)| task_id),
+        );
+        ids.extend(
+            self.task_sources
                 .inventory_uploads
                 .drain()
                 .map(|(_, id)| id),
@@ -966,6 +1063,13 @@ impl Root {
             });
             let _ = self.mark_task_cancelled(task_id);
         }
+    }
+
+    /// Central reset/logout cleanup: cancel active source tasks, drop their
+    /// retry callbacks, and clear stale history so nothing remains retryable.
+    pub(crate) fn cleanup_task_sources_on_reset(&mut self) {
+        self.cleanup_media_task_sources();
+        self.clear_task_history();
     }
 }
 
@@ -1585,6 +1689,131 @@ mod tests {
     }
 
     #[test]
+    fn late_media_sent_after_timeout_reconciles_store_and_tasks() {
+        let runtime = runtime();
+        let mut root = test_root(&runtime, false);
+        root.store = Some(Store::in_memory().expect("store"));
+        let me = root.me_id.clone();
+        let id = "MSG-late-sent";
+        root.store.as_ref().expect("store").insert_outgoing_kind(
+            &me,
+            "U-peer",
+            "body",
+            id,
+            Utc::now(),
+            Delivery::Pending,
+            "Object",
+        );
+        let task_id = root.start_chat_upload_task(ChatUploadSource::Bytes {
+            peer_id: "U-peer".into(),
+            filename: "note.txt".into(),
+            mime: "text/plain".into(),
+            data: Arc::new(b"hello".to_vec()),
+            duration_ms: None,
+        });
+        root.attach_chat_upload_message(Some(task_id), id);
+        root.media_pending.insert(
+            id.into(),
+            std::time::Instant::now() - Duration::from_secs(1),
+        );
+        root.on_ui_event(UiEvent::MediaTimeout(id.into()));
+        assert!(matches!(
+            root.tasks().get(task_id).map(|item| &item.status),
+            Some(TaskStatus::Failed(_))
+        ));
+        let messages = root
+            .store
+            .as_ref()
+            .expect("store")
+            .messages_between("U-peer", 10);
+        assert_eq!(messages[0].delivery, Delivery::Failed);
+        assert!(root.task_sources.chat_uploads_by_message.is_empty());
+        assert!(root.task_sources.chat_failed_message_tasks.contains_key(id));
+
+        // A late MediaSent must still reconcile delivery, history, and UI.
+        root.on_net(net::Event::MediaSent {
+            id: id.into(),
+            thumbnail: None,
+        });
+        let messages = root
+            .store
+            .as_ref()
+            .expect("store")
+            .messages_between("U-peer", 10);
+        assert_eq!(messages[0].delivery, Delivery::Sent);
+        assert!(root.tasks().get(task_id).is_none());
+        assert!(!root.retry_task(task_id));
+        assert!(root.tasks().active().is_empty());
+        assert!(root.tasks().history().iter().any(|item| {
+            item.kind == TaskKind::ChatUpload
+                && item.status == TaskStatus::Succeeded
+                && !item.can_retry
+        }));
+        assert!(!root.tasks().history().iter().any(|item| {
+            item.kind == TaskKind::ChatUpload && matches!(item.status, TaskStatus::Failed(_))
+        }));
+        assert!(root.task_sources.chat_failed_message_tasks.is_empty());
+        assert!(root.media_pending.is_empty());
+        assert!(root.media_progress.is_none());
+
+        // Even with no pending/task tracking at all, MediaSent updates store.
+        let orphan = "MSG-orphan-sent";
+        root.store.as_ref().expect("store").insert_outgoing_kind(
+            &me,
+            "U-peer",
+            "body",
+            orphan,
+            Utc::now(),
+            Delivery::Pending,
+            "Object",
+        );
+        root.on_net(net::Event::MediaSent {
+            id: orphan.into(),
+            thumbnail: None,
+        });
+        let messages = root
+            .store
+            .as_ref()
+            .expect("store")
+            .messages_between("U-peer", 10);
+        assert_eq!(
+            messages
+                .iter()
+                .find(|message| message.id == orphan)
+                .expect("orphan message")
+                .delivery,
+            Delivery::Sent
+        );
+    }
+
+    #[test]
+    fn too_large_byte_upload_fails_without_retaining_retry_payload() {
+        let runtime = runtime();
+        let mut root = test_root(&runtime, false);
+        let data = vec![0u8; crate::voice::MAX_VOICE_WAV_BYTES + 1];
+        root.prepare_media_async(
+            "U-peer".into(),
+            "voice.wav".into(),
+            "audio/wav".into(),
+            data,
+            Some(1),
+            None,
+        );
+        let item = root
+            .tasks()
+            .history()
+            .iter()
+            .find(|item| item.kind == TaskKind::ChatUpload)
+            .expect("failed chat upload task");
+        assert!(matches!(item.status, TaskStatus::Failed(_)));
+        assert!(!item.can_retry);
+        assert!(!root.task_actions.contains_key(&item.id));
+        assert!(!root.retry_task(item.id));
+        assert!(root.tasks().active().is_empty());
+        assert!(root.task_sources.chat_uploads.is_empty());
+    }
+
+    #[test]
     fn inventory_upload_demo_shortcut_does_not_spawn_task() {
         let runtime = runtime();
         let mut root = test_root(&runtime, true);
@@ -2073,6 +2302,122 @@ mod tests {
         assert!(root.banner.is_none());
         assert!(root.tasks().active().is_empty());
         assert!(root.tasks().history().is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn old_migration_worker_blocks_new_run_until_late_done() {
+        let runtime = runtime();
+        let base = std::env::temp_dir().join(format!(
+            "resonitex-task-migration-worker-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let data_from = base.join("data");
+        let cache_from = base.join("cache");
+        let data_to = base.join("data-new");
+        let cache_to = base.join("cache-new");
+        std::fs::create_dir_all(&data_from).unwrap();
+        std::fs::create_dir_all(&cache_from).unwrap();
+        std::fs::write(data_from.join("file.bin"), b"hello").unwrap();
+        std::fs::write(cache_from.join("cache.bin"), b"cache").unwrap();
+
+        let mut root = test_root(&runtime, false);
+        let old_token = root.task_sources.begin_migration_token();
+        let _old_task = root.start_migration_task(
+            data_from.clone(),
+            cache_from.clone(),
+            data_to.clone(),
+            cache_to.clone(),
+        );
+        root.task_sources.migration_worker_token = Some(old_token);
+        root.game_migration.running = true;
+        root.game_migration.label = "Copying".into();
+        root.game_migration.copied = 3;
+        root.game_migration.total = 10;
+        let data_before = root.game_data_path.clone();
+        let cache_before = root.game_cache_path.clone();
+        root.reset_data();
+        assert!(!root.game_migration.running);
+        assert!(root.task_sources.migration_worker_alive());
+        assert!(!root.task_sources.migration_token_active(old_token));
+        assert!(root.tasks().active().is_empty());
+        assert!(root.tasks().history().is_empty());
+
+        // New migration start is blocked while the old worker is still alive.
+        root.banner = None;
+        root.begin_game_migration(
+            data_from.clone(),
+            cache_from.clone(),
+            data_to.clone(),
+            cache_to.clone(),
+        );
+        assert!(!root.game_migration.running);
+        assert!(root.tasks().active().is_empty());
+        assert!(root.tasks().history().is_empty());
+        assert!(root.banner.is_some());
+
+        // Retry is blocked too, leaving a visible failed task but no worker.
+        root.retry_game_migration(
+            data_from.clone(),
+            cache_from.clone(),
+            data_to.clone(),
+            cache_to.clone(),
+        );
+        assert!(root.tasks().active().is_empty());
+        assert!(root.tasks().history().iter().any(|item| {
+            item.kind == TaskKind::Migration && matches!(item.status, TaskStatus::Failed(_))
+        }));
+        assert!(root.task_sources.migration_worker_alive());
+
+        // The old worker's Done clears the guard without applying results.
+        root.banner = None;
+        root.on_ui_event(UiEvent::GameMigrationDone {
+            token: old_token,
+            result: Ok(crate::game::MigrationReport {
+                files: 7,
+                bytes: 99,
+            }),
+            data_to: base.join("late-data"),
+            cache_to: base.join("late-cache"),
+        });
+        assert!(!root.task_sources.migration_worker_alive());
+        assert!(!root.game_migration.running);
+        assert!(root.game_migration.label.is_empty());
+        assert_eq!(root.game_migration.copied, 0);
+        assert_eq!(root.game_migration.total, 0);
+        assert_eq!(root.game_data_path, data_before);
+        assert_eq!(root.game_cache_path, cache_before);
+        assert!(root.banner.is_none());
+        assert!(!root.tasks().history().iter().any(|item| {
+            item.kind == TaskKind::Migration && item.status == TaskStatus::Succeeded
+        }));
+
+        // A new migration can now start and finish normally.
+        root.begin_game_migration(
+            data_from.clone(),
+            cache_from.clone(),
+            data_to.clone(),
+            cache_to.clone(),
+        );
+        assert!(root.game_migration.running);
+        assert!(root.task_sources.migration_worker_alive());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            root.drain_ui_events(None);
+            if root.tasks().history().iter().any(|item| {
+                item.kind == TaskKind::Migration && item.status == TaskStatus::Succeeded
+            }) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "new migration after late done did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!root.task_sources.migration_worker_alive());
+        assert!(data_to.join("file.bin").is_file());
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -3171,6 +3171,7 @@ impl Root {
                 data_to,
                 cache_to,
             } => {
+                self.task_sources.finish_migration_worker(token);
                 if !self.task_sources.migration_token_active(token) {
                     return;
                 }
@@ -3757,11 +3758,6 @@ impl Root {
                 }
             }
             net::Event::MediaFailed { id, error } => {
-                if !self.media_pending.contains_key(&id)
-                    && !self.task_sources.chat_upload_message_known(&id)
-                {
-                    return;
-                }
                 tracing::warn!(%error, %id, "media message failed");
                 self.on_chat_upload_failed(&id, &error);
                 if let Some(store) = &self.store {
@@ -3779,11 +3775,6 @@ impl Root {
                 self.notify_error(self.l10n.text("media-failed"));
             }
             net::Event::MediaSent { id, thumbnail } => {
-                if !self.media_pending.contains_key(&id)
-                    && !self.task_sources.chat_upload_message_known(&id)
-                {
-                    return;
-                }
                 self.on_chat_upload_sent(&id);
                 self.media_pending.remove(&id);
                 self.clear_media_progress_for(&id);
@@ -4603,8 +4594,7 @@ impl Root {
         self.user_menu_open = false;
         self.note_editing = false;
         self.note_edit_peer = None;
-        self.cleanup_media_task_sources();
-        self.clear_task_history();
+        self.cleanup_task_sources_on_reset();
     }
 
     fn load_cached(&mut self) {
@@ -5942,23 +5932,18 @@ impl Root {
             25 * 1024 * 1024
         };
         if data.len() > limit {
-            let source = match source_path {
-                Some(path) => task_sources_media::ChatUploadSource::File {
+            let error = self.l10n.text("media-too-large");
+            if let Some(path) = source_path {
+                let source = task_sources_media::ChatUploadSource::File {
                     peer_id,
                     path,
                     filename,
-                },
-                None => task_sources_media::ChatUploadSource::Bytes {
-                    peer_id,
-                    filename,
-                    mime,
-                    data: Arc::new(data),
-                    duration_ms,
-                },
-            };
-            let task_id = self.start_chat_upload_task(source);
-            let error = self.l10n.text("media-too-large");
-            self.fail_chat_upload_prepare(Some(task_id), &error);
+                };
+                let task_id = self.start_chat_upload_task(source);
+                self.fail_chat_upload_prepare(Some(task_id), &error);
+            } else {
+                self.fail_chat_upload_without_retry(&filename, &error);
+            }
             self.notify_error(error);
             return;
         }
