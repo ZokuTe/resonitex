@@ -141,6 +141,7 @@ impl Root {
                 let visible = !self.window_hidden && self.page == Page::Mods;
                 match result {
                     Ok(loaded) => {
+                        self.complete_mods_sync_task(None);
                         let summary = crate::state::ModsPrereqSummary::from_map(&loaded.mods);
                         if !visible {
                             self.apply_mods_prereq_summary(summary);
@@ -161,6 +162,7 @@ impl Root {
                     }
                     Err(error) => {
                         tracing::warn!(%error, "mod folder sync failed");
+                        self.complete_mods_sync_task(Some(&error));
                         if !visible {
                             self.drop_mods_map_state();
                             self.mods_folder_dirty = true;
@@ -176,6 +178,7 @@ impl Root {
                 version,
                 progress,
             } => {
+                self.on_mods_task_progress(&mod_id, &progress);
                 self.mods_progress = Some(ModProgressView {
                     mod_id,
                     name,
@@ -199,6 +202,7 @@ impl Root {
                 {
                     self.mods_progress = None;
                 }
+                self.on_mods_task_finished(&mod_id, &name, action, &result);
                 let success = result.is_ok();
                 match &result {
                     Ok(()) => {
@@ -328,8 +332,13 @@ impl Root {
         self.mods_syncing = true;
         self.mods_sync_seq = self.mods_sync_seq.wrapping_add(1);
         let seq = self.mods_sync_seq;
+        self.start_mods_sync_task();
         let manifest = self.mods_manifest_url();
         self.mods.sync(Some(base), manifest, seq);
+    }
+
+    pub(crate) fn retry_mods_sync(&mut self) {
+        self.sync_mods_folder();
     }
 
     fn sync_dirty_mods_folder(&mut self) {
@@ -388,6 +397,13 @@ impl Root {
             self.mods_operations
                 .insert(rmod.id.clone(), ModAction::Update);
             self.mods_batch_ids.insert(rmod.id.clone());
+            let version_text = version.to_string();
+            self.start_mods_operation_task(
+                &rmod.id,
+                &rmod.name,
+                ModAction::Update,
+                Some(&version_text),
+            );
             self.mods
                 .update(Some(base.clone()), manifest.clone(), rmod, version);
         }
@@ -437,6 +453,8 @@ impl Root {
         self.mods_operations.insert(rmod.id.clone(), action);
         self.mods_progress = None;
         self.mods_cancelling = false;
+        let version_text = target.to_string();
+        self.start_mods_operation_task(&rmod.id, &rmod.name, action, Some(&version_text));
         let manifest = self.mods_manifest_url();
         match action {
             ModAction::Install => self.mods.install(Some(base), manifest, rmod, target),
@@ -465,6 +483,7 @@ impl Root {
             .insert(rmod.id.clone(), ModAction::Uninstall);
         self.mods_progress = None;
         self.mods_cancelling = false;
+        self.start_mods_operation_task(&rmod.id, &rmod.name, ModAction::Uninstall, None);
         let manifest = self.mods_manifest_url();
         self.mods
             .uninstall(Some(base), manifest, rmod.as_ref().clone());

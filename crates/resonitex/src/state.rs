@@ -34,6 +34,7 @@ use crate::theme;
 
 mod background;
 mod task_actions;
+mod task_sources_mods_auth;
 
 const MESSAGE_LIMIT: u32 = 600;
 pub(crate) const THREAD_PREVIEW_MAX_CHARS: usize = 160;
@@ -1627,6 +1628,10 @@ pub struct Root {
     // Action callbacks are private too; only `state/task_actions.rs` (a child
     // module) and its tests touch them through the task wrappers.
     task_actions: HashMap<crate::tasks::TaskId, crate::tasks::TaskActions>,
+    // Task source integration state (see `state/task_sources_mods_auth.rs`).
+    pub(crate) mods_task_ids: HashMap<String, crate::tasks::TaskId>,
+    pub(crate) mods_sync_task: Option<crate::tasks::TaskId>,
+    pub(crate) login_task: Option<task_sources_mods_auth::LoginTaskState>,
     pub(crate) started: bool,
     handler_depth: usize,
     in_drain: bool,
@@ -2044,6 +2049,9 @@ impl Root {
             background: background::BackgroundState::default(),
             tasks: crate::tasks::TaskCenter::default(),
             task_actions: HashMap::new(),
+            mods_task_ids: HashMap::new(),
+            mods_sync_task: None,
+            login_task: None,
             started: false,
             handler_depth: 0,
             in_drain: false,
@@ -3299,6 +3307,7 @@ impl Root {
                 self.login_busy = false;
                 self.login_error = None;
                 self.reset_login_form();
+                self.on_login_ok_task();
                 self.prefs.set_auth(&user_id, &token, &username);
                 let mut report = Store::open_recovering(&user_db_path(&user_id));
                 self.store = report.store.take();
@@ -3352,11 +3361,15 @@ impl Root {
                     self.totp_input.clear();
                     self.login_focus = Some(LoginField::Totp);
                 }
-                self.login_error = Some(self.login_error_text(&error));
+                let text = self.login_error_text(&error);
+                self.login_error = Some(text.clone());
                 self.login_error_field = totp_related.then_some(LoginField::Totp);
+                self.fail_login_task(text);
             }
             net::Event::LoggedOut => {
                 let was_signed_in = self.screen != Screen::Login;
+                let expired = self.l10n.text("login-error-session-expired");
+                self.fail_login_task(expired);
                 self.adding_account = false;
                 self.prefs.clear_auth();
                 self.store = None;
@@ -3399,6 +3412,7 @@ impl Root {
                 }
                 self.me = Some(user);
                 self.screen = Screen::Main;
+                self.on_login_me_task();
             }
             net::Event::Contacts(contacts) => {
                 let first_load = !self.loaded_once;
@@ -3415,6 +3429,7 @@ impl Root {
                 if matches!(self.conn, ConnState::Connecting) {
                     self.conn = ConnState::Connected;
                 }
+                self.on_login_contacts_done_task();
             }
             net::Event::Telemetry { users, sessions } => {
                 self.telemetry = Some((users, sessions));
@@ -3624,6 +3639,7 @@ impl Root {
                     }
                 }
                 if peer_id.is_empty() {
+                    self.on_login_threads_loaded_task();
                     for message in &messages {
                         let peer = message.counter_party(&self.me_id).to_string();
                         if !self.people.contains_key(&peer) {
@@ -3836,6 +3852,7 @@ impl Root {
                 if seq != self.inventory_seq {
                     return;
                 }
+                self.on_login_storage_loaded_task();
                 if self.window_hidden || self.page != Page::Inventory {
                     self.inventory_loading = false;
                     return;
@@ -3865,6 +3882,10 @@ impl Root {
                 if net::is_auth_error(&error) {
                     self.on_net(net::Event::LoggedOut);
                     return;
+                }
+                if self.login_task.is_some() {
+                    let text = self.error_text(&error);
+                    self.fail_login_task(text);
                 }
                 self.inventory_loading = false;
                 if self.window_hidden || self.page != Page::Inventory {
@@ -4015,6 +4036,7 @@ impl Root {
             }
             net::Event::InventoryStorage(storage) => {
                 self.inventory_storage = Some(storage);
+                self.on_login_storage_loaded_task();
             }
             net::Event::InventoryProgress {
                 path,
@@ -4321,6 +4343,7 @@ impl Root {
                     return;
                 }
                 let text = self.error_text(&error);
+                self.fail_login_task(text.clone());
                 self.notify_error(text);
             }
         }
@@ -4507,6 +4530,7 @@ impl Root {
         self.discover_error = None;
         self.discover_seq = self.discover_seq.wrapping_add(1);
 
+        self.cancel_orphaned_mods_sync_task();
         self.mods.stop_watching();
         self.mods.invalidate_pending();
         self.mods_map = resonite_mod::ModIndex::new();
@@ -8384,6 +8408,7 @@ impl Root {
     }
 
     pub(crate) fn clear_mods_caches(&mut self) {
+        self.cancel_orphaned_mods_sync_task();
         self.mods.stop_watching();
         self.mods.invalidate_pending();
         self.refresh_mods_prereq_summary();
@@ -8870,6 +8895,7 @@ impl Root {
         self.login_busy = true;
         self.clear_login_error();
         self.login_focus = None;
+        self.start_sign_in_task(&username);
         self.net.send(Command::Login {
             username,
             password,
@@ -10437,6 +10463,7 @@ impl Root {
     }
 
     pub(crate) fn logout_stored(&mut self) {
+        self.cancel_login_task();
         self.adding_account = false;
         self.prefs.clear_auth();
         self.net.send(Command::Logout);
@@ -10541,6 +10568,7 @@ impl Root {
             self.notify_error(self.l10n.text("account-switch-unavailable"));
             return;
         };
+        self.start_switch_account_task();
         self.net.send(Command::Detach);
         self.leave_account_data();
         self.enter_account(&auth);
@@ -10559,6 +10587,7 @@ impl Root {
             self.notify_error(self.l10n.text("account-switch-unavailable"));
             return;
         };
+        self.start_continue_saved_account_task(&auth.username);
         self.adding_account = false;
         self.leave_account_data();
         self.enter_account(&auth);
@@ -10568,6 +10597,7 @@ impl Root {
         if self.demo || self.screen != Screen::Main || self.adding_account || self.login_busy {
             return;
         }
+        self.cancel_login_task();
         self.adding_account = true;
         self.net.send(Command::Detach);
         self.leave_account_data();
@@ -10588,7 +10618,9 @@ impl Root {
         if !self.adding_account {
             return;
         }
+        self.cancel_login_task();
         self.adding_account = false;
+        self.login_busy = false;
         self.reset_login_form();
         let Some(auth) = self.prefs.resolved_auth().cloned() else {
             self.screen = Screen::Login;
