@@ -34,6 +34,7 @@ use crate::theme;
 
 mod background;
 mod task_actions;
+mod task_sources_media;
 
 const MESSAGE_LIMIT: u32 = 600;
 pub(crate) const THREAD_PREVIEW_MAX_CHARS: usize = 160;
@@ -1094,12 +1095,14 @@ pub enum UiEvent {
         mime: String,
         data: Vec<u8>,
         duration_ms: Option<u64>,
+        source_path: Option<PathBuf>,
     },
     MediaPrepared {
         generation: u64,
         peer_id: String,
         id: String,
         at: DateTime<Utc>,
+        task_id: Option<crate::tasks::TaskId>,
         result: Result<Box<PreparedMedia>, String>,
     },
     VoiceStarted {
@@ -1142,6 +1145,7 @@ pub enum UiEvent {
         name: String,
         path: PathBuf,
         error: Option<String>,
+        task_id: Option<crate::tasks::TaskId>,
     },
     OriginalImageReady {
         request: u64,
@@ -1149,6 +1153,7 @@ pub enum UiEvent {
     },
     PreviewImageSaved {
         result: Result<Option<PathBuf>, String>,
+        task_id: Option<crate::tasks::TaskId>,
     },
     AudioReady {
         request: u64,
@@ -1627,6 +1632,7 @@ pub struct Root {
     // Action callbacks are private too; only `state/task_actions.rs` (a child
     // module) and its tests touch them through the task wrappers.
     task_actions: HashMap<crate::tasks::TaskId, crate::tasks::TaskActions>,
+    pub(crate) task_sources: task_sources_media::MediaTaskSources,
     pub(crate) started: bool,
     handler_depth: usize,
     in_drain: bool,
@@ -2044,6 +2050,7 @@ impl Root {
             background: background::BackgroundState::default(),
             tasks: crate::tasks::TaskCenter::default(),
             task_actions: HashMap::new(),
+            task_sources: task_sources_media::MediaTaskSources::default(),
             started: false,
             handler_depth: 0,
             in_drain: false,
@@ -2704,37 +2711,7 @@ impl Root {
                 }
             }
             UiEvent::MediaPicked { peer_id, path } => {
-                let generation = self.data_generation;
-                let tx = self.ui_tx.clone();
-                std::thread::spawn(move || {
-                    let filename = path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("attachment")
-                        .to_string();
-                    let mime = crate::inventory::mime_for(&filename).to_string();
-                    if let Ok(metadata) = std::fs::metadata(&path) {
-                        if metadata.len() > 25 * 1024 * 1024 {
-                            tracing::warn!(path = %path.display(), "attachment is too large");
-                            return;
-                        }
-                    }
-                    match std::fs::read(&path) {
-                        Ok(data) => {
-                            let _ = tx.send_blocking(UiEvent::MediaReady {
-                                generation,
-                                peer_id,
-                                filename,
-                                mime,
-                                data,
-                                duration_ms: None,
-                            });
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "could not read attachment");
-                        }
-                    }
-                });
+                self.spawn_media_pick_read(peer_id, path);
             }
             UiEvent::MediaReady {
                 generation,
@@ -2743,23 +2720,25 @@ impl Root {
                 mime,
                 data,
                 duration_ms,
+                source_path,
             } => {
                 if generation != self.data_generation {
                     return;
                 }
-                self.prepare_media_async(peer_id, filename, mime, data, duration_ms);
+                self.prepare_media_async(peer_id, filename, mime, data, duration_ms, source_path);
             }
             UiEvent::MediaPrepared {
                 generation,
                 peer_id,
                 id,
                 at,
+                task_id,
                 result,
             } => {
                 if generation != self.data_generation {
                     return;
                 }
-                self.finish_prepared_media(peer_id, id, at, result);
+                self.finish_prepared_media(peer_id, id, at, task_id, result);
             }
             UiEvent::VoiceStarted {
                 generation,
@@ -2812,6 +2791,7 @@ impl Root {
                             "audio/wav".into(),
                             data,
                             Some(duration_ms),
+                            None,
                         );
                     }
                     Err(crate::voice::VoiceError::TooLong) => {
@@ -2901,29 +2881,18 @@ impl Root {
                     return;
                 }
                 let path = self.inventory_path.clone();
-                self.inventory_upload = Some(UploadView {
-                    path: path.clone(),
-                    stage: UploadStage::Reading,
-                    done: 0,
-                    total: 1,
-                });
-                self.net.send(Command::UploadInventory { path, local });
+                self.begin_inventory_upload(path, local);
             }
             UiEvent::DownloadPicked { url, name, path } => {
-                let runtime = self.runtime.clone();
-                let tx = self.ui_tx.clone();
-                runtime.spawn(async move {
-                    let result = download_asset(&url, &path).await;
-                    let _ = tx
-                        .send(UiEvent::DownloadReady {
-                            name,
-                            path,
-                            error: result.err(),
-                        })
-                        .await;
-                });
+                self.begin_download_picked(url, name, path);
             }
-            UiEvent::DownloadReady { name, path, error } => {
+            UiEvent::DownloadReady {
+                name,
+                path,
+                error,
+                task_id,
+            } => {
+                self.on_download_ready_task(task_id, error.as_deref());
                 if let Some(error) = error {
                     self.notify_error(error.clone());
                     self.desktop_notify(
@@ -2973,32 +2942,35 @@ impl Root {
                     }
                 }
             }
-            UiEvent::PreviewImageSaved { result } => match result {
-                Ok(Some(path)) => {
-                    let path = path.display().to_string();
-                    let text = self
-                        .l10n
-                        .text_with("image-saved", &[("path", path.as_str())]);
-                    self.notify_info(text);
-                }
-                Ok(None) => {
-                    self.notify_error(self.l10n.text("image-not-image"));
-                    if let Some(preview) = self.image_preview.as_mut() {
-                        preview.original_state = OriginalImageState::NotImage;
-                        preview.original_request = None;
+            UiEvent::PreviewImageSaved { result, task_id } => {
+                self.on_preview_image_save_task(task_id, &result);
+                match result {
+                    Ok(Some(path)) => {
+                        let path = path.display().to_string();
+                        let text = self
+                            .l10n
+                            .text_with("image-saved", &[("path", path.as_str())]);
+                        self.notify_info(text);
+                    }
+                    Ok(None) => {
+                        self.notify_error(self.l10n.text("image-not-image"));
+                        if let Some(preview) = self.image_preview.as_mut() {
+                            preview.original_state = OriginalImageState::NotImage;
+                            preview.original_request = None;
+                        }
+                    }
+                    Err(error) => {
+                        let text = self
+                            .l10n
+                            .text_with("image-save-failed", &[("error", error.as_str())]);
+                        self.notify_error(text);
+                        if let Some(preview) = self.image_preview.as_mut() {
+                            preview.original_state = OriginalImageState::Failed;
+                            preview.original_request = None;
+                        }
                     }
                 }
-                Err(error) => {
-                    let text = self
-                        .l10n
-                        .text_with("image-save-failed", &[("error", error.as_str())]);
-                    self.notify_error(text);
-                    if let Some(preview) = self.image_preview.as_mut() {
-                        preview.original_state = OriginalImageState::Failed;
-                        preview.original_request = None;
-                    }
-                }
-            },
+            }
             UiEvent::AudioReady {
                 request,
                 id,
@@ -3143,9 +3115,10 @@ impl Root {
                 total,
             } => {
                 self.game_migration.running = true;
-                self.game_migration.label = label;
+                self.game_migration.label = label.clone();
                 self.game_migration.copied = copied;
                 self.game_migration.total = total;
+                self.on_migration_progress(&label, copied, total);
             }
             UiEvent::GameMigrationDone {
                 result,
@@ -3156,6 +3129,7 @@ impl Root {
                 self.game_migration.running = false;
                 match result {
                     Ok(report) => {
+                        self.finish_migration_task(report.bytes);
                         self.game_migration.copied = report.bytes;
                         self.game_migration.total = report.bytes;
                         self.game_migration.error = None;
@@ -3176,6 +3150,7 @@ impl Root {
                         self.flush_game_options();
                     }
                     Err(error) => {
+                        self.fail_migration_task(&error);
                         self.game_migration.error = Some(error.clone());
                         self.notify_error(
                             self.l10n
@@ -3221,6 +3196,7 @@ impl Root {
                     .map(|store| store.mark_failed_if_pending(&id))
                     .unwrap_or(false);
                 if active {
+                    self.fail_chat_upload_timeout(&id);
                     self.media_pending_id = None;
                     self.media_deadline = None;
                     self.media_progress = None;
@@ -3230,15 +3206,18 @@ impl Root {
                         self.thread_view_key = None;
                     }
                     self.request_threads_refresh();
-                } else if failed && self.media_pending_id.is_none() {
-                    self.media_deadline = None;
-                    self.media_progress = None;
-                    if self.chats_visible() {
-                        self.reload_thread();
-                    } else {
-                        self.thread_view_key = None;
+                } else {
+                    self.fail_chat_upload_timeout(&id);
+                    if failed && self.media_pending_id.is_none() {
+                        self.media_deadline = None;
+                        self.media_progress = None;
+                        if self.chats_visible() {
+                            self.reload_thread();
+                        } else {
+                            self.thread_view_key = None;
+                        }
+                        self.request_threads_refresh();
                     }
-                    self.request_threads_refresh();
                 }
             }
             UiEvent::SendTimeout(id) => {
@@ -3726,16 +3705,23 @@ impl Root {
                     self.window_active,
                 );
             }
-            net::Event::MediaProgress { stage, done, total } => {
+            net::Event::MediaProgress {
+                id,
+                stage,
+                done,
+                total,
+            } => {
                 self.media_progress = Some(MediaProgressView { stage, done, total });
-                if let Some(id) = self.media_pending_id.clone() {
+                self.on_chat_upload_progress(&id, stage, done, total);
+                if let Some(pending) = self.media_pending_id.clone() {
                     self.media_deadline =
                         Some(std::time::Instant::now() + Duration::from_secs(120));
-                    self.spawn_media_timeout(id);
+                    self.spawn_media_timeout(pending);
                 }
             }
             net::Event::MediaFailed { id, error } => {
                 tracing::warn!(%error, %id, "media message failed");
+                self.on_chat_upload_failed(&id, &error);
                 if let Some(store) = &self.store {
                     store.mark_delivery(&id, Delivery::Failed);
                 }
@@ -3752,6 +3738,7 @@ impl Root {
                 self.notify_error(self.l10n.text("media-failed"));
             }
             net::Event::MediaSent { id, thumbnail } => {
+                self.on_chat_upload_sent(&id);
                 self.media_pending_id = None;
                 self.media_deadline = None;
                 self.media_progress = None;
@@ -3931,8 +3918,10 @@ impl Root {
                         return;
                     }
                     let text = self.error_text(&error);
+                    self.fail_record_action_task(seq, &text);
                     self.notify_error(text);
                 } else {
+                    self.finish_record_action_task(seq);
                     let key = match kind {
                         net::RecordActionKind::Move => "all-records-moved",
                         net::RecordActionKind::Repair => "all-records-repaired",
@@ -3996,6 +3985,7 @@ impl Root {
                     self.inventory_upload = None;
                 }
                 let text = self.error_text(&error);
+                self.fail_inventory_upload_for_path(&path, &text);
                 if upload_failed {
                     self.desktop_notify(
                         NotificationKind::InventoryUpload,
@@ -4022,6 +4012,7 @@ impl Root {
                 done,
                 total,
             } => {
+                self.on_inventory_upload_progress(&path, stage, done, total);
                 if path == self.inventory_path {
                     self.inventory_upload = Some(UploadView {
                         path: path.clone(),
@@ -4032,6 +4023,7 @@ impl Root {
                 }
             }
             net::Event::InventoryUploaded { path, record } => {
+                self.finish_inventory_upload_for_path(&path);
                 if self
                     .inventory_upload
                     .as_ref()
@@ -4534,6 +4526,7 @@ impl Root {
         self.user_menu_open = false;
         self.note_editing = false;
         self.note_edit_peer = None;
+        self.cleanup_media_task_sources();
     }
 
     fn load_cached(&mut self) {
@@ -5747,6 +5740,7 @@ impl Root {
             "image/png".to_string(),
             image.into_png(),
             None,
+            None,
         );
     }
 
@@ -5827,6 +5821,7 @@ impl Root {
         mime: String,
         data: Vec<u8>,
         duration_ms: Option<u64>,
+        source_path: Option<PathBuf>,
     ) {
         if peer_id.is_empty() || self.me_id.is_empty() {
             return;
@@ -5840,6 +5835,30 @@ impl Root {
             self.notify_error(self.l10n.text("media-too-large"));
             return;
         }
+        let (source, worker_data) = match source_path {
+            Some(path) => (
+                task_sources_media::ChatUploadSource::File {
+                    peer_id: peer_id.clone(),
+                    path,
+                    filename: filename.clone(),
+                },
+                data,
+            ),
+            None => {
+                let shared = Arc::new(data);
+                (
+                    task_sources_media::ChatUploadSource::Bytes {
+                        peer_id: peer_id.clone(),
+                        filename: filename.clone(),
+                        mime: mime.clone(),
+                        data: Arc::clone(&shared),
+                        duration_ms,
+                    },
+                    (*shared).clone(),
+                )
+            }
+        };
+        let task_id = self.start_chat_upload_task(source);
         let id = format!("MSG-{}", uuid::Uuid::new_v4());
         let at = Utc::now();
         let generation = self.data_generation;
@@ -5869,7 +5888,7 @@ impl Root {
                         &id_for_worker,
                         &filename,
                         &mime,
-                        data,
+                        worker_data,
                         duration_ms,
                     )?;
                     // Show an image immediately from the bytes the user picked;
@@ -5913,6 +5932,7 @@ impl Root {
                     peer_id,
                     id,
                     at,
+                    task_id: Some(task_id),
                     result,
                 })
                 .await;
@@ -5924,12 +5944,14 @@ impl Root {
         peer_id: String,
         id: String,
         at: DateTime<Utc>,
+        task_id: Option<crate::tasks::TaskId>,
         result: Result<Box<PreparedMedia>, String>,
     ) {
         let prepared = match result {
             Ok(prepared) => prepared,
             Err(error) => {
                 tracing::warn!(%error, "could not prepare media message");
+                self.fail_chat_upload_prepare(task_id, &error);
                 self.media_progress = None;
                 self.notify_error(self.l10n.text("media-failed"));
                 return;
@@ -5969,11 +5991,13 @@ impl Root {
             if let Some(store) = &self.store {
                 store.mark_delivery(&id, Delivery::Sent);
             }
+            self.finish_chat_upload_on_demo(task_id);
             self.media_progress = None;
             self.reload_thread();
             self.refresh_threads();
             return;
         }
+        self.attach_chat_upload_message(task_id, &id);
         self.media_progress = Some(MediaProgressView {
             stage: UploadStage::Reading,
             done: 0,
@@ -7367,6 +7391,7 @@ impl Root {
         }
         self.all_records_busy = true;
         let seq = self.next_record_action_seq();
+        self.start_move_record_task(seq, &id);
         self.net.send(Command::MoveRecord {
             seq,
             id,
@@ -7401,6 +7426,7 @@ impl Root {
         if folders.is_empty() {
             return;
         }
+        let folder_count = folders.len() as u64;
         if self.demo {
             let current_path = self.inventory_path.clone();
             let mut created = Vec::new();
@@ -7428,6 +7454,7 @@ impl Root {
         }
         self.all_records_busy = true;
         let seq = self.next_record_action_seq();
+        self.start_repair_record_task(seq, id, folder_count);
         self.net.send(Command::EnsureFolders { seq, folders });
     }
 
@@ -7741,6 +7768,8 @@ impl Root {
         if all_records {
             self.all_records_busy = true;
             let seq = self.next_record_action_seq();
+            let total = ids.len() as u64;
+            self.start_delete_record_task(seq, &id, total);
             self.net.send(Command::DeleteRecords { seq, ids });
         } else if is_folder {
             self.net.send(Command::DeleteFolder {
@@ -7853,6 +7882,8 @@ impl Root {
         }
         self.all_records_busy = true;
         let seq = self.next_record_action_seq();
+        let total = plan.len() as u64;
+        self.start_delete_many_task(seq, total);
         self.net.send(Command::DeleteRecords { seq, ids: plan });
     }
 
@@ -7936,39 +7967,7 @@ impl Root {
                 strip_filename_extension(name).to_string()
             }
         };
-        let runtime = self.runtime.clone();
-        let tx = self.ui_tx.clone();
-        runtime.spawn(async move {
-            let result = async {
-                let image = if let Some(source_url) = source_url {
-                    let (_, inspection) = read_object_source(&source_url).await?;
-                    let media = inspection?;
-                    let Some(uri) = media.image_uri else {
-                        return Ok(None);
-                    };
-                    let url = resonite_api::models::asset_url(&uri)
-                        .ok_or_else(|| "Invalid image asset URI".to_string())?;
-                    let bytes = fetch_asset_bytes(&url).await?;
-                    Some((uri, bytes))
-                } else if let Some(url) = original_url {
-                    let bytes = fetch_asset_bytes(&url).await?;
-                    Some((url, bytes))
-                } else if let Some(url) = download_url {
-                    let bytes = fetch_asset_bytes(&url).await?;
-                    Some((url, bytes))
-                } else {
-                    None
-                };
-                let Some((uri, bytes)) = image else {
-                    return Ok(None);
-                };
-                let ext = image_file_extension(&uri, &bytes, "png");
-                let path = write_unique_download(&dir, &title, &ext, &bytes).await?;
-                Ok(Some(path))
-            }
-            .await;
-            let _ = tx.send(UiEvent::PreviewImageSaved { result }).await;
-        });
+        self.begin_preview_image_save(source_url, original_url, download_url, dir, title);
         true
     }
 
@@ -7989,22 +7988,7 @@ impl Root {
             }
         };
         let dir = crate::prefs::default_downloads_dir();
-        let runtime = self.runtime.clone();
-        let tx = self.ui_tx.clone();
-        runtime.spawn(async move {
-            let result = save_object_download(source_url, download_url, &title, &dir).await;
-            let (path, error) = match result {
-                Ok(path) => (path, None),
-                Err(error) => (PathBuf::new(), Some(error)),
-            };
-            let _ = tx
-                .send(UiEvent::DownloadReady {
-                    name: title,
-                    path,
-                    error,
-                })
-                .await;
-        });
+        self.begin_object_download(source_url, download_url, title, dir);
     }
 
     pub(crate) fn download_inventory_record(&mut self, id: &str) {
@@ -10152,46 +10136,7 @@ impl Root {
             self.notify_error(self.l10n.text("game-migration-needs-paths"));
             return;
         }
-        if let Err(error) =
-            crate::game::validate_migration(&data_from, &data_to, &cache_from, &cache_to)
-        {
-            self.notify_error(
-                self.l10n
-                    .text_with("game-migration-failed", &[("error", error.as_str())]),
-            );
-            return;
-        }
-
-        self.game_migration = GameMigration {
-            running: true,
-            label: String::new(),
-            copied: 0,
-            total: 0,
-            error: None,
-        };
-        let tx = self.ui_tx.clone();
-        let data_to_for_task = data_to.clone();
-        let cache_to_for_task = cache_to.clone();
-        std::thread::spawn(move || {
-            let result = crate::game::migrate_directories(
-                &data_from,
-                &data_to_for_task,
-                &cache_from,
-                &cache_to_for_task,
-                |progress| {
-                    let _ = tx.send_blocking(UiEvent::GameMigrationProgress {
-                        label: progress.label,
-                        copied: progress.copied,
-                        total: progress.total,
-                    });
-                },
-            );
-            let _ = tx.send_blocking(UiEvent::GameMigrationDone {
-                result,
-                data_to: data_to_for_task,
-                cache_to: cache_to_for_task,
-            });
-        });
+        self.begin_game_migration(data_from, cache_from, data_to, cache_to);
     }
 
     pub(crate) fn set_language(&mut self, choice: Option<Language>) {
@@ -14302,6 +14247,7 @@ mod media_state_tests {
         root.media_pending_id = Some("MSG-1".into());
         root.media_deadline = Some(std::time::Instant::now() - Duration::from_secs(1));
         root.on_net(net::Event::MediaProgress {
+            id: "MSG-1".into(),
             stage: UploadStage::Uploading,
             done: 1,
             total: 2,
@@ -14985,6 +14931,7 @@ mod optimization_tests {
             mime: "text/plain".into(),
             data: vec![1, 2, 3],
             duration_ms: None,
+            source_path: None,
         });
         assert!(root.media_progress.is_none());
         assert_eq!(root.store.as_ref().unwrap().message_count(), 0);
@@ -15000,6 +14947,7 @@ mod optimization_tests {
             peer_id: "U-peer".into(),
             id: "MSG-stale".into(),
             at: Utc::now(),
+            task_id: None,
             result: Err("stale failure".into()),
         });
         assert!(root.media_progress.is_some());
@@ -17851,6 +17799,7 @@ mod lifecycle_tests {
             "pic.png".into(),
             "image/png".into(),
             RED_PNG.to_vec(),
+            None,
             None,
         );
         let deadline = std::time::Instant::now() + Duration::from_secs(5);

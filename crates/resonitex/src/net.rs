@@ -244,6 +244,7 @@ pub enum Event {
         id: String,
     },
     MediaProgress {
+        id: String,
         stage: UploadStage,
         done: u64,
         total: u64,
@@ -2622,6 +2623,7 @@ async fn run_media_upload(client: &Client, bg: &Bg, job: MediaJob, me: String) {
         }
     };
     bg.progress(Event::MediaProgress {
+        id: id.clone(),
         stage: UploadStage::Preprocessing,
         done: 0,
         total: meta.len() as u64,
@@ -2655,6 +2657,7 @@ async fn run_media_upload(client: &Client, bg: &Bg, job: MediaJob, me: String) {
             return;
         }
         bg.progress(Event::MediaProgress {
+            id: id.clone(),
             stage: UploadStage::Uploading,
             done: uploaded as u64,
             total,
@@ -2683,6 +2686,7 @@ async fn run_media_upload(client: &Client, bg: &Bg, job: MediaJob, me: String) {
         return;
     }
     bg.progress(Event::MediaProgress {
+        id: id.clone(),
         stage: UploadStage::Saving,
         done: total,
         total,
