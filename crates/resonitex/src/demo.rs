@@ -985,6 +985,15 @@ pub fn all_records(inventory: &[Record], me: &str) -> Vec<Record> {
         false,
     ));
     records.push(base(
+        "R-demo-icon",
+        "Profile icon",
+        "texture",
+        None,
+        &["icon", "resonitex_file_size:48000"],
+        48_000,
+        false,
+    ));
+    records.push(base(
         "R-demo-deleted",
         "Old draft",
         "object",

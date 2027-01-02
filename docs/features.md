@@ -102,14 +102,19 @@ shared folders all appear without a separate catalog.
   removes everything inside the folder.
 - **All records**: an archive button in the personal inventory header opens a
   read/repair view backed by `/users/{id}/records` without a path. It lists
-  every record the account owns, including the three kinds that never appear in
-  an Inventory folder: records whose path cannot be reached from `Inventory`
-  (broken paths), records with no path such as chat attachments, voice clips
-  and account icons, and records marked deleted by Resonite (plus any world or
-  texture records outside a folder). A segmented filter (All, Visible, Broken
-  path, No path, Deleted), search across name, id, path and tags, and a summary
-  count keep the list navigable. Selecting a record shows its details and
-  category warnings. Broken-path records can be moved to any visible folder
+  every record the account owns and classifies each one as Visible, Broken
+  path, Message item (chat image/file attachments and voice clips, recognised
+  by the shared `message_item` or `voice`+`message` tag rule), No path (other
+  pathless special records such as account icons) or Deleted. Deleted wins
+  over Message item, which wins over the path categories. A segmented filter
+  (All, Visible, Broken path, Message item, No path, Deleted), search across
+  name, id, path and tags, and a summary count keep the list navigable. The
+  default order groups records into status blocks: broken paths, message
+  items, no-path specials, deleted records, then visible records; within a
+  block they sort by name and id. Selecting a record shows its details and
+  category warnings. Message items cannot be moved or path-repaired and are
+  deleted only through the chat-attachment warning. Broken-path records can be
+  moved to any visible folder
   (one full GET followed by one PUT that changes only `path`, bumping the
   local version) or repaired by creating the missing folder records along
   their path, shallowest first; folder records cannot be moved as a single

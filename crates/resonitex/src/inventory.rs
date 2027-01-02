@@ -147,6 +147,7 @@ pub fn prepare_upload(
 pub(crate) enum RecordCategory {
     Visible,
     BrokenPath,
+    MessageItem,
     Special,
     Deleted,
 }
@@ -155,11 +156,21 @@ impl RecordCategory {
     pub(crate) fn sort_rank(self) -> u8 {
         match self {
             Self::BrokenPath => 0,
-            Self::Special => 1,
-            Self::Deleted => 2,
-            Self::Visible => 3,
+            Self::MessageItem => 1,
+            Self::Special => 2,
+            Self::Deleted => 3,
+            Self::Visible => 4,
         }
     }
+}
+
+/// Chat attachments and voice clips are stored as records without an Inventory
+/// path and tagged by Resonite. The same predicate drives their category,
+/// detail warning and delete warning.
+pub(crate) fn is_message_item(record: &Record) -> bool {
+    record.tags.iter().any(|tag| tag == "message_item")
+        || (record.tags.iter().any(|tag| tag == "voice")
+            && record.tags.iter().any(|tag| tag == "message"))
 }
 
 /// The `path` every record inside the folder `parent_path` named `name` has.
@@ -210,6 +221,9 @@ pub(crate) fn reachable_folders(records: &[Record]) -> BTreeSet<String> {
 pub(crate) fn record_category(record: &Record, reachable: &BTreeSet<String>) -> RecordCategory {
     if record.is_deleted {
         return RecordCategory::Deleted;
+    }
+    if is_message_item(record) {
+        return RecordCategory::MessageItem;
     }
     let Some(path) = record
         .path
@@ -1238,12 +1252,34 @@ mod tests {
                 Some("Inventory\\Shared"),
             ),
             rec("R-miss", "Lost", "object", Some("Inventory\\Missing")),
-            rec("R-special", "Voice", "audio", None),
+            rec("R-special", "Icon", "texture", None),
             rec("R-blank", "Blank", "object", Some(" ")),
+            {
+                let mut message = rec("R-message", "Shot", "object", None);
+                message.tags = vec!["message_item".into()];
+                message
+            },
+            {
+                // Legacy voice clips without `message_item` still count.
+                let mut voice = rec("R-voice", "Voice", "audio", None);
+                voice.tags = vec!["voice".into(), "message".into()];
+                voice
+            },
+            {
+                let mut message = rec("R-path-message", "Tagged", "object", Some("Inventory"));
+                message.tags = vec!["message_item".into()];
+                message
+            },
             {
                 let mut deleted = rec("R-deleted", "Old", "object", Some("Inventory"));
                 deleted.is_deleted = true;
                 deleted
+            },
+            {
+                let mut deleted_message = rec("R-deleted-message", "Old shot", "object", None);
+                deleted_message.is_deleted = true;
+                deleted_message.tags = vec!["message_item".into()];
+                deleted_message
             },
         ];
         let reachable = reachable_folders(&records);
@@ -1266,7 +1302,25 @@ mod tests {
         assert_eq!(category("R-miss"), RecordCategory::BrokenPath);
         assert_eq!(category("R-special"), RecordCategory::Special);
         assert_eq!(category("R-blank"), RecordCategory::Special);
+        assert_eq!(category("R-message"), RecordCategory::MessageItem);
+        assert_eq!(category("R-voice"), RecordCategory::MessageItem);
+        // Message tags win over a path category.
+        assert_eq!(category("R-path-message"), RecordCategory::MessageItem);
+        // Deleted wins over message item.
         assert_eq!(category("R-deleted"), RecordCategory::Deleted);
+        assert_eq!(category("R-deleted-message"), RecordCategory::Deleted);
+        assert!(is_message_item(
+            records
+                .iter()
+                .find(|record| record.id == "R-message")
+                .unwrap()
+        ));
+        assert!(!is_message_item(
+            records
+                .iter()
+                .find(|record| record.id == "R-special")
+                .unwrap()
+        ));
     }
 
     #[test]

@@ -1518,7 +1518,7 @@ impl Root {
                     let is_deleted = record.as_ref().is_some_and(|record| record.is_deleted);
                     let is_chat = record
                         .as_ref()
-                        .is_some_and(crate::views::inventory::is_chat_attachment);
+                        .is_some_and(crate::inventory::is_message_item);
                     let broken = if all_records && record.is_some() {
                         let (_, categories, _) = self.all_records_view();
                         self.all_records
@@ -1956,6 +1956,10 @@ mod polish_tests {
                 .iter()
                 .any(|record| record.id == "R-demo-orphan")
         );
+        for filter in crate::state::AllRecordsFilter::ALL {
+            let label = harness.app.l10n.text(filter.label_key());
+            harness.get(Role::RadioButton, &label);
+        }
         for button in harness.all(Role::Button) {
             assert!(
                 button.name().is_some_and(|name| !name.is_empty()),

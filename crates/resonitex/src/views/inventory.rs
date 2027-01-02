@@ -75,15 +75,10 @@ fn category_label(l10n: &Localizer, category: RecordCategory) -> String {
     l10n.text(match category {
         RecordCategory::Visible => "all-records-category-visible",
         RecordCategory::BrokenPath => "all-records-category-broken",
+        RecordCategory::MessageItem => "all-records-category-message",
         RecordCategory::Special => "all-records-category-special",
         RecordCategory::Deleted => "all-records-category-deleted",
     })
-}
-
-pub(crate) fn is_chat_attachment(record: &Record) -> bool {
-    record.tags.iter().any(|tag| tag == "message_item")
-        || (record.tags.iter().any(|tag| tag == "voice")
-            && record.tags.iter().any(|tag| tag == "message"))
 }
 
 pub(crate) fn record_size(record: &Record, l10n: &Localizer) -> String {
@@ -895,6 +890,7 @@ impl Root {
         let total = counts.total.to_string();
         let visible = counts.visible.to_string();
         let broken = counts.broken_path.to_string();
+        let message = counts.message_items.to_string();
         let special = counts.special.to_string();
         let deleted = counts.deleted.to_string();
         let summary = self.l10n.text_with(
@@ -903,6 +899,7 @@ impl Root {
                 ("total", total.as_str()),
                 ("visible", visible.as_str()),
                 ("broken", broken.as_str()),
+                ("message", message.as_str()),
                 ("special", special.as_str()),
                 ("deleted", deleted.as_str()),
             ],
@@ -1077,7 +1074,6 @@ impl Root {
         let busy = self.all_records_busy;
         let busy_reason = self.l10n.text("all-records-busy-reason");
         let move_block = Root::move_block_key(record);
-        let chat_attachment = is_chat_attachment(record);
         let size = record_size(record, &self.l10n);
         let modified = record
             .last_modification_time
@@ -1184,7 +1180,7 @@ impl Root {
                 ui.text(self.l10n.display("all-records-deleted-warning"))
                     .text_sm()
                     .muted();
-            } else if chat_attachment {
+            } else if category == RecordCategory::MessageItem {
                 ui.text(self.l10n.display("all-records-chat-warning"))
                     .text_sm()
                     .muted();

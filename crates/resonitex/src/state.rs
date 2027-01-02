@@ -1314,15 +1314,17 @@ pub(crate) enum AllRecordsFilter {
     All,
     Visible,
     BrokenPath,
+    MessageItem,
     Special,
     Deleted,
 }
 
 impl AllRecordsFilter {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::All,
         Self::Visible,
         Self::BrokenPath,
+        Self::MessageItem,
         Self::Special,
         Self::Deleted,
     ];
@@ -1332,6 +1334,7 @@ impl AllRecordsFilter {
             Self::All => "all-records-filter-all",
             Self::Visible => "all-records-filter-visible",
             Self::BrokenPath => "all-records-filter-broken",
+            Self::MessageItem => "all-records-filter-message",
             Self::Special => "all-records-filter-special",
             Self::Deleted => "all-records-filter-deleted",
         }
@@ -1342,6 +1345,7 @@ impl AllRecordsFilter {
             Self::All => "all-records-filter-all-hint",
             Self::Visible => "all-records-filter-visible-hint",
             Self::BrokenPath => "all-records-filter-broken-hint",
+            Self::MessageItem => "all-records-filter-message-hint",
             Self::Special => "all-records-filter-special-hint",
             Self::Deleted => "all-records-filter-deleted-hint",
         }
@@ -1352,6 +1356,7 @@ impl AllRecordsFilter {
             Self::All => true,
             Self::Visible => category == crate::inventory::RecordCategory::Visible,
             Self::BrokenPath => category == crate::inventory::RecordCategory::BrokenPath,
+            Self::MessageItem => category == crate::inventory::RecordCategory::MessageItem,
             Self::Special => category == crate::inventory::RecordCategory::Special,
             Self::Deleted => category == crate::inventory::RecordCategory::Deleted,
         }
@@ -1363,6 +1368,7 @@ pub(crate) struct AllRecordsCounts {
     pub(crate) total: usize,
     pub(crate) visible: usize,
     pub(crate) broken_path: usize,
+    pub(crate) message_items: usize,
     pub(crate) special: usize,
     pub(crate) deleted: usize,
 }
@@ -7031,6 +7037,8 @@ impl Root {
     pub(crate) fn move_block_key(record: &Record) -> Option<&'static str> {
         if record.is_deleted {
             Some("all-records-move-deleted")
+        } else if crate::inventory::is_message_item(record) {
+            Some("all-records-move-message")
         } else if record.is_directory() {
             Some("all-records-move-directory")
         } else if record
@@ -7162,6 +7170,7 @@ impl Root {
             match category {
                 crate::inventory::RecordCategory::Visible => counts.visible += 1,
                 crate::inventory::RecordCategory::BrokenPath => counts.broken_path += 1,
+                crate::inventory::RecordCategory::MessageItem => counts.message_items += 1,
                 crate::inventory::RecordCategory::Special => counts.special += 1,
                 crate::inventory::RecordCategory::Deleted => counts.deleted += 1,
             }
@@ -7338,7 +7347,7 @@ impl Root {
         else {
             return;
         };
-        if record.is_deleted {
+        if record.is_deleted || crate::inventory::is_message_item(&record) {
             return;
         }
         let Some(path) = record
@@ -17840,7 +17849,8 @@ mod all_records_state_tests {
         assert_eq!(counts.total, root.all_records.len());
         assert_eq!(counts.visible, 2);
         assert_eq!(counts.broken_path, 4);
-        assert_eq!(counts.special, 3);
+        assert_eq!(counts.message_items, 2);
+        assert_eq!(counts.special, 2);
         assert_eq!(counts.deleted, 2);
         assert_eq!(order.len(), counts.total);
         let ranks: Vec<u8> = order
@@ -17861,8 +17871,40 @@ mod all_records_state_tests {
             crate::inventory::RecordCategory::Special
         );
         assert_eq!(
+            category_of(&mut root, "R-demo-attachment"),
+            crate::inventory::RecordCategory::MessageItem
+        );
+        assert_eq!(
+            category_of(&mut root, "R-demo-voice-msg"),
+            crate::inventory::RecordCategory::MessageItem
+        );
+        assert_eq!(
+            category_of(&mut root, "R-demo-icon"),
+            crate::inventory::RecordCategory::Special
+        );
+        assert_eq!(
             category_of(&mut root, "R-deleted"),
             crate::inventory::RecordCategory::Deleted
+        );
+        // Blocks run BrokenPath -> MessageItem -> Special -> Deleted -> Visible.
+        let blocks: Vec<crate::inventory::RecordCategory> = order
+            .iter()
+            .map(|&index| categories[index])
+            .fold(Vec::new(), |mut blocks, category| {
+                if blocks.last() != Some(&category) {
+                    blocks.push(category);
+                }
+                blocks
+            });
+        assert_eq!(
+            blocks,
+            vec![
+                crate::inventory::RecordCategory::BrokenPath,
+                crate::inventory::RecordCategory::MessageItem,
+                crate::inventory::RecordCategory::Special,
+                crate::inventory::RecordCategory::Deleted,
+                crate::inventory::RecordCategory::Visible,
+            ]
         );
 
         root.all_records_filter = AllRecordsFilter::BrokenPath;
@@ -17873,6 +17915,16 @@ mod all_records_state_tests {
             order
                 .iter()
                 .all(|&index| categories[index] == crate::inventory::RecordCategory::BrokenPath)
+        );
+
+        root.all_records_filter = AllRecordsFilter::MessageItem;
+        root.all_records_list_view = None;
+        let (order, categories, _) = root.all_records_view();
+        assert_eq!(order.len(), counts.message_items);
+        assert!(
+            order
+                .iter()
+                .all(|&index| categories[index] == crate::inventory::RecordCategory::MessageItem)
         );
 
         root.all_records_filter = AllRecordsFilter::All;
@@ -17904,7 +17956,7 @@ mod all_records_state_tests {
         root.open_all_records();
         assert_eq!(
             Root::move_block_key(all_record(&root, "R-demo-attachment")),
-            Some("all-records-move-special")
+            Some("all-records-move-message")
         );
         assert_eq!(
             Root::move_block_key(all_record(&root, "R-demo-orphan-dir")),
@@ -17913,6 +17965,27 @@ mod all_records_state_tests {
         assert_eq!(
             Root::move_block_key(all_record(&root, "R-demo-orphan")),
             None
+        );
+        let mut tagged = inv_record("R-tagged", "Tagged", "object", Some("Inventory"), false);
+        tagged.tags = vec!["message_item".into()];
+        assert_eq!(
+            Root::move_block_key(&tagged),
+            Some("all-records-move-message")
+        );
+        let mut deleted_tagged = tagged.clone();
+        deleted_tagged.is_deleted = true;
+        assert_eq!(
+            Root::move_block_key(&deleted_tagged),
+            Some("all-records-move-deleted")
+        );
+        Arc::make_mut(&mut root.all_records).push(tagged.clone());
+        root.all_records_revision = root.all_records_revision.wrapping_add(1);
+        root.all_records_list_view = None;
+        root.repair_all_record_path("R-tagged");
+        assert!(
+            root.all_records
+                .iter()
+                .all(|record| !(record.is_directory() && record.name == "Missing"))
         );
 
         // Repairing the deep orphan creates every missing folder in order.

@@ -151,10 +151,13 @@ links are resolved by path or record id.
 
 The **All records** view calls `GET /users/{id}/records` with no path. It
 classifies records with a pure reachability pass over `directory` records
-(starting at `Inventory`; links do not expand local paths): visible, broken
-path, no path (special records such as message attachments) and deleted. The
-classification, filter/search ordering and folder list are cached by a small
-revision in `Root`. Moving a record sends one `Command::MoveRecord`: the
+(starting at `Inventory`; links do not expand local paths), plus a shared
+message-item predicate (`message_item`, or both `voice` and `message`):
+deleted, then message item, then visible, broken path or no path (other special
+records). Message items keep their own status, filter and sorting block
+(`Broken path → Message item → No path → Deleted → Visible`) and cannot be
+moved or path-repaired. The classification, filter/search ordering and folder
+list are cached by a small revision in `Root`. Moving a record sends one `Command::MoveRecord`: the
 network actor fetches the full record (the listing omits `assetManifest`),
 changes only `path`, bumps the local version and PUTs it back. Repairing a
 broken path creates missing `directory` records shallowest first, validating
