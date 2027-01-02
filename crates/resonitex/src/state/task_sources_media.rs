@@ -330,6 +330,8 @@ impl Root {
             return;
         }
         let _ = self.dismiss_task(task_id);
+        // Replace the timed-out/failed entry with a clean success row: do not
+        // carry the old failure/timeout detail onto a succeeded task.
         let replacement = self.tasks.start(
             StartTask::new(TaskKind::ChatUpload, item.title)
                 .progress(TaskProgress::Fraction(1.0))
@@ -337,9 +339,6 @@ impl Root {
                 .can_cancel(false)
                 .can_retry(false),
         );
-        if let Some(detail) = item.detail {
-            let _ = self.tasks.set_detail(replacement, detail);
-        }
         let _ = self.finish_task(replacement);
     }
 

@@ -46,6 +46,41 @@ Everything below is user-facing behaviour. Implementation notes live in
   survive restarts and account switches; reopening a conversation restores its
   draft and a successful send clears it.
 
+## Task drawer
+
+- The bottom-right corner of the status bar (where the version lives) is a quiet
+  task trigger. Idle it shows `Resonitex <version>` with a small expand cue; when
+  work is running it shows a compact progress bar, percentage and task count
+  (an animated indeterminate bar and count when no task has a measurable
+  fraction).
+- Clicking opens an overlay drawer upward from the bottom-right corner (about
+  320 px wide, scrollable past 360 px, dismissed by clicking outside or Escape)
+  that never pushes the page content.
+- **Active tasks** each have a ring progress indicator on the left, a title,
+  optional phase/error detail, and a trailing percentage when determinate.
+  Rows with a destination jump to the relevant page; cancellable operations show
+  Cancel. The drawer tracks chat attachment uploads, inventory file uploads,
+  inventory and chat item downloads, all-records delete/move/repair actions,
+  Mods install/update/uninstall/manifest sync, game data migration, and account
+  login/switch/resync (until contacts, conversations and account data finish
+  loading). Ordinary page loads and list refreshes do not clutter it.
+- **Overview** (main screen only) shows unread messages and online friends
+  shortcuts, inventory storage usage with a small bar, an update row when a new
+  release is available, and a connection warning only while connecting,
+  reconnecting or offline.
+- **Recent** keeps the last five finished tasks for this run (newest first,
+  clearable): successes get a check mark, failures keep their error detail, and
+  cancellable failures can be retried. Retry is limited to safe operations
+  (uploads, downloads, Mods installs, repair, migration); destructive delete and
+  move failures only offer removal. Failed chat uploads that later confirm as
+  sent are reconciled to success instead of inviting a duplicate resend.
+- Progress summaries weight byte-based tasks by total bytes, average tasks
+  without byte totals, and count indeterminate tasks without letting them drag
+  down the percentage. Animations stop while unfocused or when motion is off,
+  and labels are localized in all three languages.
+- On the login screen the same drawer shows active sign-in/switch tasks, recent
+  history and the version footer, without the main-screen overview.
+
 ## Resonite rich text
 
 Resonite user content is not plain text. Display names, messages, session and

@@ -20,6 +20,7 @@ inventory, and Resonite mod management in one window.
 - **Mods** — Install, update and verify Resonite mods from the official manifest.
 - **Activity** — Presence and contact log, plus the community events calendar.
 - **Status** — Live platform stats, service uptime and Steam updates.
+- **Task drawer** — The bottom-right status bar corner tracks uploads, downloads, inventory actions, mods, migrations and account sign-in with an overall progress trigger; open it for per-task ring progress, quick status (unread messages, online friends, storage, updates, connection) and recent history.
 - **Desktop-native** — Notifications, tray, system keyring, command palette, CPU-rendered UI.
 - **Personal** — Curated colour themes, three languages, multi-account switching, local-first storage, no telemetry.
 
