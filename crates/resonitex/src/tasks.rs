@@ -158,9 +158,23 @@ pub struct TaskCenter {
 }
 
 impl TaskCenter {
+    fn contains_id(&self, id: TaskId) -> bool {
+        self.active.iter().any(|item| item.id == id)
+            || self.history.iter().any(|item| item.id == id)
+    }
+
+    fn allocate_id(&mut self) -> TaskId {
+        loop {
+            self.next_id = self.next_id.wrapping_add(1);
+            let id = self.next_id;
+            if !self.contains_id(id) {
+                return id;
+            }
+        }
+    }
+
     pub fn start(&mut self, task: StartTask) -> TaskId {
-        self.next_id = self.next_id.wrapping_add(1);
-        let id = self.next_id;
+        let id = self.allocate_id();
         let item = TaskItem {
             id,
             kind: task.kind,
@@ -203,6 +217,10 @@ impl TaskCenter {
         };
         let mut item = self.active.remove(index);
         item.status = status;
+        item.can_cancel = false;
+        if matches!(&item.status, TaskStatus::Succeeded) {
+            item.can_retry = false;
+        }
         self.history.push_front(item);
         self.history.truncate(HISTORY_LIMIT);
         true
@@ -231,6 +249,13 @@ impl TaskCenter {
 
     pub fn clear_history(&mut self) {
         self.history.clear();
+    }
+
+    pub fn get(&self, id: TaskId) -> Option<&TaskItem> {
+        self.active
+            .iter()
+            .find(|item| item.id == id)
+            .or_else(|| self.history.iter().find(|item| item.id == id))
     }
 
     pub fn active(&self) -> &[TaskItem] {
@@ -542,6 +567,113 @@ mod tests {
         assert_eq!(overall.indeterminate, 0);
         let fraction = overall.fraction.expect("determinate");
         assert!((fraction - 250.0 / 600.0).abs() < 1e-6, "got {fraction}");
+    }
+
+    #[test]
+    fn overall_zero_total_bytes_is_indeterminate_and_does_not_lower_fraction() {
+        let mut center = TaskCenter::default();
+        center.start(
+            task(TaskKind::Download, "Unknown size")
+                .progress(TaskProgress::Bytes { done: 5, total: 0 }),
+        );
+        center.start(task(TaskKind::Sync, "Sync").progress(TaskProgress::Fraction(0.5)));
+        let overall = center.overall();
+        assert_eq!(overall.active, 2);
+        assert_eq!(overall.indeterminate, 1);
+        assert_eq!(overall.fraction, Some(0.5));
+    }
+
+    #[test]
+    fn get_searches_active_then_history() {
+        let mut center = TaskCenter::default();
+        let active = center.start(task(TaskKind::Sync, "Active"));
+        let done = center.start(task(TaskKind::Sync, "Done"));
+        assert_eq!(
+            center.get(active).map(|item| item.title.as_str()),
+            Some("Active")
+        );
+        assert_eq!(
+            center.get(done).map(|item| item.status.clone()),
+            Some(TaskStatus::Running)
+        );
+        assert!(center.finish(done));
+        assert_eq!(
+            center.get(done).map(|item| item.title.as_str()),
+            Some("Done")
+        );
+        assert_eq!(
+            center.get(done).map(|item| item.status.clone()),
+            Some(TaskStatus::Succeeded)
+        );
+        assert!(center.get(9999).is_none());
+    }
+
+    #[test]
+    fn terminal_transitions_update_action_flags() {
+        let mut center = TaskCenter::default();
+        let succeeded = center.start(
+            task(TaskKind::Download, "Ok")
+                .can_cancel(true)
+                .can_retry(true),
+        );
+        let failed = center.start(
+            task(TaskKind::Download, "Fail")
+                .can_cancel(true)
+                .can_retry(true),
+        );
+        let cancelled = center.start(
+            task(TaskKind::Download, "Cancel")
+                .can_cancel(true)
+                .can_retry(true),
+        );
+        let failed_locked = center.start(task(TaskKind::Download, "Locked").can_cancel(true));
+
+        assert!(center.finish(succeeded));
+        assert!(center.fail(failed, "boom"));
+        assert!(center.cancel(cancelled));
+        assert!(center.fail(failed_locked, "boom"));
+
+        let item = center.get(succeeded).expect("succeeded in history");
+        assert_eq!(item.status, TaskStatus::Succeeded);
+        assert!(!item.can_cancel);
+        assert!(!item.can_retry);
+
+        let item = center.get(failed).expect("failed in history");
+        assert_eq!(item.status, TaskStatus::Failed("boom".into()));
+        assert!(!item.can_cancel);
+        assert!(item.can_retry);
+
+        let item = center.get(cancelled).expect("cancelled in history");
+        assert_eq!(item.status, TaskStatus::Cancelled);
+        assert!(!item.can_cancel);
+        assert!(item.can_retry);
+
+        let item = center.get(failed_locked).expect("failed in history");
+        assert!(!item.can_cancel);
+        assert!(!item.can_retry);
+    }
+
+    #[test]
+    fn ids_skip_existing_tasks_and_wrap() {
+        let mut center = TaskCenter {
+            next_id: u64::MAX,
+            ..Default::default()
+        };
+        let first = center.start(task(TaskKind::Sync, "First"));
+        assert_eq!(first, 0);
+        let second = center.start(task(TaskKind::Sync, "Second"));
+        assert_eq!(second, 1);
+
+        // Wrapping back into occupied ids skips them.
+        center.next_id = u64::MAX;
+        let third = center.start(task(TaskKind::Sync, "Third"));
+        assert_eq!(third, 2);
+
+        // Ids still present in history are skipped too.
+        assert!(center.finish(first));
+        center.next_id = u64::MAX;
+        let fourth = center.start(task(TaskKind::Sync, "Fourth"));
+        assert_eq!(fourth, 3);
     }
 
     #[test]

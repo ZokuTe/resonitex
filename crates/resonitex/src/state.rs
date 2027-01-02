@@ -1619,7 +1619,11 @@ pub struct Root {
     pub(crate) window_hidden: bool,
     pub(crate) lifecycle: crate::lifecycle::LifecycleMachine,
     pub(crate) background: background::BackgroundState,
-    pub(crate) tasks: crate::tasks::TaskCenter,
+    // Task state is private so views/UI only read it through `Root::tasks()`.
+    // State child modules may use `self.tasks` for start/update calls, but
+    // terminal/retry/dismiss/clear mutations go through the `Root` wrappers in
+    // `state/task_actions.rs` so action callbacks are pruned consistently.
+    tasks: crate::tasks::TaskCenter,
     pub(crate) task_actions: HashMap<crate::tasks::TaskId, crate::tasks::TaskActions>,
     pub(crate) started: bool,
     handler_depth: usize,
@@ -11029,6 +11033,12 @@ async fn download_asset(url: &str, path: &std::path::Path) -> std::result::Resul
 }
 
 impl Root {
+    /// Read-only view of the unified task center for UI and views.
+    #[allow(dead_code)] // Views consume this once the task drawer lands.
+    pub(crate) fn tasks(&self) -> &crate::tasks::TaskCenter {
+        &self.tasks
+    }
+
     fn login_error_text(&self, error: &ApiError) -> String {
         let raw = error.to_string().to_ascii_lowercase();
         if raw.contains("invalidcredentials") {
