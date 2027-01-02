@@ -7,17 +7,91 @@
 use semver::Version;
 
 use super::*;
-use crate::mods::ModAction;
+use crate::mods::{ModAction, is_operation_cancelled};
 use crate::tasks::{StartTask, TaskDestination, TaskId, TaskKind, TaskProgress};
 
 /// Active login/switch task plus the milestones still missing before the
 /// account is considered synced (contacts, conversation list, account data).
 #[derive(Debug, Clone)]
-pub(crate) struct LoginTaskState {
-    pub(crate) task_id: TaskId,
-    pub(crate) contacts_done: bool,
-    pub(crate) chats_done: bool,
-    pub(crate) storage_done: bool,
+pub(super) struct LoginTaskState {
+    task_id: TaskId,
+    contacts_done: bool,
+    chats_done: bool,
+    storage_done: bool,
+}
+
+/// Accumulates per-artifact backend progress into monotonic operation totals.
+#[derive(Debug, Default)]
+pub(super) struct ModsProgressTracker {
+    started: bool,
+    artifact_count: usize,
+    seen_index: usize,
+    seen_downloaded: u64,
+    seen_total: Option<u64>,
+    completed_downloaded: u64,
+    completed_total: Option<u64>,
+    max_done: u64,
+    last_total: Option<u64>,
+}
+
+impl ModsProgressTracker {
+    fn aggregate(
+        &mut self,
+        progress: &resonite_mod::InstallProgress,
+    ) -> resonite_mod::InstallProgress {
+        if !self.started || progress.artifact_count != self.artifact_count {
+            self.started = true;
+            self.artifact_count = progress.artifact_count;
+            self.seen_index = progress.artifact_index;
+            self.seen_downloaded = 0;
+            self.seen_total = None;
+            self.completed_downloaded = 0;
+            self.completed_total = (progress.artifact_index == 0).then_some(0);
+            self.max_done = 0;
+            self.last_total = None;
+        }
+        if progress.artifact_index < self.seen_index {
+            return resonite_mod::InstallProgress {
+                artifact_index: self.seen_index,
+                artifact_count: self.artifact_count,
+                filename: progress.filename.clone(),
+                downloaded: self.max_done,
+                total: self.last_total,
+            };
+        }
+        if progress.artifact_index > self.seen_index {
+            let skipped = progress.artifact_index > self.seen_index + 1;
+            self.completed_downloaded = self
+                .completed_downloaded
+                .saturating_add(self.seen_downloaded);
+            self.completed_total = match (self.completed_total, self.seen_total) {
+                (Some(done), Some(total)) if !skipped => Some(done.saturating_add(total)),
+                _ => None,
+            };
+            self.seen_index = progress.artifact_index;
+            self.seen_downloaded = 0;
+            self.seen_total = None;
+        }
+        self.seen_downloaded = self.seen_downloaded.max(progress.downloaded);
+        self.seen_total = progress.total.or(self.seen_total);
+        let raw_done = self
+            .completed_downloaded
+            .saturating_add(progress.downloaded);
+        let done = self.max_done.max(raw_done);
+        self.max_done = done;
+        let total = match (self.completed_total, progress.total) {
+            (Some(completed), Some(current)) => Some(completed.saturating_add(current).max(done)),
+            _ => None,
+        };
+        self.last_total = total;
+        resonite_mod::InstallProgress {
+            artifact_index: self.seen_index,
+            artifact_count: self.artifact_count,
+            filename: progress.filename.clone(),
+            downloaded: done,
+            total,
+        }
+    }
 }
 
 impl Root {
@@ -35,6 +109,8 @@ impl Root {
         if let Some(previous) = self.mods_task_ids.remove(mod_id) {
             self.mark_task_cancelled(previous);
         }
+        self.mods_cancelling.remove(mod_id);
+        self.mods_task_progress.remove(mod_id);
         let version_text = version.unwrap_or_default();
         let title = match action {
             ModAction::Install => self.l10n.text_with(
@@ -59,10 +135,11 @@ impl Root {
         );
         self.mods_task_ids.insert(mod_id.to_owned(), task_id);
         if cancellable {
+            let cancel_mod_id = mod_id.to_owned();
             self.set_task_cancel(task_id, move |root| {
                 let cancelling = root.l10n.text("mods-cancelling");
                 root.tasks.set_detail(task_id, cancelling);
-                root.cancel_mods_operation();
+                root.cancel_mods_operation(&cancel_mod_id);
             });
         }
         let retry_mod_id = mod_id.to_owned();
@@ -86,15 +163,21 @@ impl Root {
         }
     }
 
-    /// Updates the matching mod task from a backend `ModsEvent::Progress`.
+    /// Updates the matching mod task from a backend `ModsEvent::Progress`
+    /// and returns the aggregated (monotonic across artifacts) progress.
     pub(crate) fn on_mods_task_progress(
         &mut self,
         mod_id: &str,
         progress: &resonite_mod::InstallProgress,
-    ) {
+    ) -> resonite_mod::InstallProgress {
         let Some(&task_id) = self.mods_task_ids.get(mod_id) else {
-            return;
+            return progress.clone();
         };
+        let progress = self
+            .mods_task_progress
+            .entry(mod_id.to_owned())
+            .or_default()
+            .aggregate(progress);
         let downloaded = format::bytes(progress.downloaded);
         let detail = match progress.total {
             Some(total) => {
@@ -125,6 +208,7 @@ impl Root {
             _ => TaskProgress::Indeterminate,
         };
         self.tasks.set_progress(task_id, state);
+        progress
     }
 
     /// Completes/fails/cancels the task for a `ModsEvent::Finished` event.
@@ -139,6 +223,8 @@ impl Root {
         action: ModAction,
         result: &Result<(), String>,
     ) {
+        self.mods_cancelling.remove(mod_id);
+        self.mods_task_progress.remove(mod_id);
         let Some(task_id) = self.mods_task_ids.remove(mod_id) else {
             return;
         };
@@ -146,7 +232,7 @@ impl Root {
             Ok(()) => {
                 self.finish_task(task_id);
             }
-            Err(error) if error == "operation cancelled" => {
+            Err(error) if is_operation_cancelled(error) => {
                 self.mark_task_cancelled(task_id);
             }
             Err(error) => {
@@ -185,7 +271,6 @@ impl Root {
         );
         self.mods_sync_task = Some(task_id);
         self.set_task_retry(task_id, |root| {
-            root.mods_folder_dirty = true;
             root.retry_mods_sync();
         });
         task_id
@@ -214,6 +299,19 @@ impl Root {
         if let Some(task_id) = self.mods_sync_task.take() {
             self.mark_task_cancelled(task_id);
         }
+    }
+
+    /// Invalidates an in-flight folder sync before a reload or reset so its
+    /// ignored completion cannot leave the task running or block future syncs.
+    pub(crate) fn supersede_mods_sync(&mut self, requeue: bool) {
+        if self.mods_syncing || self.mods_sync_task.is_some() {
+            self.mods_syncing = false;
+            self.mods_sync_seq = self.mods_sync_seq.wrapping_add(1);
+            if requeue {
+                self.mods_folder_dirty = true;
+            }
+        }
+        self.cancel_orphaned_mods_sync_task();
     }
 
     // ------------------------------------------------------- login / account
@@ -554,7 +652,7 @@ mod tests {
         root.mods_operations
             .insert("mod.c".into(), ModAction::Install);
         assert!(root.cancel_task(task_id));
-        assert!(root.mods_cancelling);
+        assert!(root.mods_cancelling.contains("mod.c"));
         assert_eq!(
             root.tasks.get(task_id).map(|item| item.status.clone()),
             Some(TaskStatus::Running)
@@ -565,9 +663,9 @@ mod tests {
             name: "Mod C".into(),
             action: ModAction::Install,
             version: Some("1.0.0".into()),
-            result: Err("operation cancelled".into()),
+            result: Err(resonite_mod::CANCELLED_MESSAGE.into()),
         });
-        assert!(!root.mods_cancelling);
+        assert!(root.mods_cancelling.is_empty());
         let item = root.tasks.get(task_id).expect("history");
         assert_eq!(item.status, TaskStatus::Cancelled);
         assert!(item.can_retry);
@@ -663,12 +761,23 @@ mod tests {
         );
         assert!(item.can_retry);
 
-        // Retry keeps the callback: it re-arms the dirty flag and reruns sync
-        // (path missing here so no fresh sync starts, but callback is consumed
-        // without leaving stale action state).
+        // Retry with a missing folder replaces the history item with a fresh
+        // visibly failed task instead of silently consuming it.
         assert!(root.retry_task(task_id));
         assert!(!root.task_actions.contains_key(&task_id));
         assert!(root.tasks.get(task_id).is_none());
+        assert!(root.tasks.active().is_empty());
+        let failed = root.tasks.history().front().expect("retried task");
+        assert_eq!(failed.kind, TaskKind::Sync);
+        assert_eq!(
+            failed.status,
+            TaskStatus::Failed(root.l10n.text_with(
+                "mods-sync-failed",
+                &[("error", root.l10n.text("mods-path-missing").as_str())],
+            ))
+        );
+        assert!(failed.can_retry);
+        assert!(root.mods_sync_task.is_none());
     }
 
     #[test]
@@ -747,12 +856,12 @@ mod tests {
         assert!(!item.can_retry);
         assert!(!root.login_busy);
 
-        // A non-auth error during the post-login sync fails the task too.
+        // A non-auth failure of a post-login sync step fails the task.
         root.username_input = "alice".into();
         root.password_input = "secret".into();
         root.submit_login();
         let second = root.tasks.active()[0].id;
-        root.on_net(NetEvent::Error(ApiError::Network("offline".into())));
+        root.on_net(NetEvent::ThreadsFailed(ApiError::Network("offline".into())));
         assert!(root.tasks.active().is_empty());
         assert_eq!(
             root.tasks.get(second).map(|item| item.status.clone()),
@@ -845,5 +954,348 @@ mod tests {
         root.on_net(NetEvent::HubConnected);
         assert!(root.tasks.active().is_empty());
         assert!(root.tasks.history().is_empty());
+    }
+
+    fn start_login_task(root: &mut Root) -> TaskId {
+        root.username_input = "alice".into();
+        root.password_input = "secret".into();
+        root.submit_login();
+        root.tasks.active()[0].id
+    }
+
+    fn unique_mods_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "resonitex-mods-{tag}-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn post_login_sync_failures_fail_task_instead_of_hanging() {
+        // Storage refresh failure.
+        let (mut root, _runtime) = test_root(Screen::Login);
+        let storage_task = start_login_task(&mut root);
+        root.on_net(NetEvent::StorageFailed(ApiError::Network("offline".into())));
+        assert!(root.tasks.active().is_empty());
+        assert_eq!(
+            root.tasks.get(storage_task).map(|item| item.status.clone()),
+            Some(TaskStatus::Failed(root.l10n.text("error-network")))
+        );
+
+        // Initial conversation list failure.
+        let (mut root, _runtime) = test_root(Screen::Login);
+        let threads_task = start_login_task(&mut root);
+        root.on_net(NetEvent::ThreadsFailed(ApiError::Network("offline".into())));
+        assert!(root.tasks.active().is_empty());
+        assert_eq!(
+            root.tasks.get(threads_task).map(|item| item.status.clone()),
+            Some(TaskStatus::Failed(root.l10n.text("error-network")))
+        );
+
+        // Initial contacts failure.
+        let (mut root, _runtime) = test_root(Screen::Login);
+        let contacts_task = start_login_task(&mut root);
+        root.on_net(NetEvent::ContactsFailed(ApiError::Network(
+            "offline".into(),
+        )));
+        assert!(root.tasks.active().is_empty());
+        assert_eq!(
+            root.tasks
+                .get(contacts_task)
+                .map(|item| item.status.clone()),
+            Some(TaskStatus::Failed(root.l10n.text("error-network")))
+        );
+    }
+
+    #[test]
+    fn unrelated_error_does_not_fail_active_login_sync() {
+        let (mut root, _runtime) = test_root(Screen::Login);
+        let task_id = start_login_task(&mut root);
+        root.on_net(NetEvent::Error(ApiError::Network("unrelated".into())));
+        assert_eq!(
+            root.tasks.active_count(),
+            1,
+            "an unrelated generic error must not fail the active login task"
+        );
+        assert_eq!(
+            root.tasks.get(task_id).map(|item| item.status.clone()),
+            Some(TaskStatus::Running)
+        );
+
+        root.on_net(NetEvent::Me(user("U-alice", "alice")));
+        root.on_net(NetEvent::ContactsDone);
+        root.on_net(NetEvent::Thread {
+            peer_id: String::new(),
+            messages: Vec::new(),
+        });
+        root.on_net(NetEvent::InventoryStorage(StorageQuota::default()));
+        assert_eq!(
+            root.tasks.get(task_id).map(|item| item.status.clone()),
+            Some(TaskStatus::Succeeded)
+        );
+    }
+
+    #[test]
+    fn auth_failure_during_login_sync_clears_session_and_fails_task() {
+        let (mut root, _runtime) = test_root(Screen::Login);
+        let task_id = start_login_task(&mut root);
+        root.on_net(NetEvent::StorageFailed(ApiError::Api {
+            status: 401,
+            body: String::new(),
+        }));
+        assert!(root.tasks.active().is_empty());
+        assert_eq!(
+            root.tasks.get(task_id).map(|item| item.status.clone()),
+            Some(TaskStatus::Failed(
+                root.l10n.text("login-error-session-expired")
+            ))
+        );
+        assert_eq!(root.screen, Screen::Login);
+        assert!(!root.login_busy);
+    }
+
+    #[test]
+    fn mods_progress_aggregates_multi_artifact_bytes_monotonically() {
+        let (mut root, _runtime) = test_root(Screen::Main);
+        let task_id =
+            root.start_mods_operation_task("mod.m", "Mod M", ModAction::Install, Some("1.0.0"));
+        let total = Some(100);
+        root.on_mods_event(ModsEvent::Progress {
+            mod_id: "mod.m".into(),
+            name: "Mod M".into(),
+            version: "1.0.0".into(),
+            progress: InstallProgress {
+                artifact_index: 0,
+                artifact_count: 2,
+                filename: "a.dll".into(),
+                downloaded: 50,
+                total,
+            },
+        });
+        assert_eq!(
+            root.tasks.get(task_id).unwrap().progress,
+            TaskProgress::Bytes {
+                done: 50,
+                total: 100
+            }
+        );
+        root.on_mods_event(ModsEvent::Progress {
+            mod_id: "mod.m".into(),
+            name: "Mod M".into(),
+            version: "1.0.0".into(),
+            progress: InstallProgress {
+                artifact_index: 1,
+                artifact_count: 2,
+                filename: "b.dll".into(),
+                downloaded: 20,
+                total: Some(80),
+            },
+        });
+        assert_eq!(
+            root.tasks.get(task_id).unwrap().progress,
+            TaskProgress::Bytes {
+                done: 70,
+                total: 180
+            }
+        );
+        assert_eq!(root.mods_progress.as_ref().unwrap().progress.downloaded, 70);
+        root.on_mods_event(ModsEvent::Progress {
+            mod_id: "mod.m".into(),
+            name: "Mod M".into(),
+            version: "1.0.0".into(),
+            progress: InstallProgress {
+                artifact_index: 1,
+                artifact_count: 2,
+                filename: "b.dll".into(),
+                downloaded: 60,
+                total: Some(80),
+            },
+        });
+        assert_eq!(
+            root.tasks.get(task_id).unwrap().progress,
+            TaskProgress::Bytes {
+                done: 110,
+                total: 180
+            }
+        );
+        // Out-of-order stale progress must not move the bar backwards.
+        root.on_mods_event(ModsEvent::Progress {
+            mod_id: "mod.m".into(),
+            name: "Mod M".into(),
+            version: "1.0.0".into(),
+            progress: InstallProgress {
+                artifact_index: 0,
+                artifact_count: 2,
+                filename: "a.dll".into(),
+                downloaded: 10,
+                total: Some(100),
+            },
+        });
+        assert_eq!(
+            root.tasks.get(task_id).unwrap().progress,
+            TaskProgress::Bytes {
+                done: 110,
+                total: 180
+            }
+        );
+    }
+
+    #[test]
+    fn concurrent_update_all_cancel_one_and_start_another_uses_per_op_tokens() {
+        let (mut root, _runtime) = test_root(Screen::Main);
+        root.demo = false;
+        let dir = unique_mods_dir("concurrent");
+        root.prefs.mods_path = Some(dir.display().to_string());
+        root.mods_path_cache = None;
+        let mut map = ModIndex::new();
+        for (id, name) in [("mod.a", "Mod A"), ("mod.b", "Mod B"), ("mod.c", "Mod C")] {
+            map.insert(id.into(), mod_with_versions(id, name, Some("1.0.0")));
+        }
+        root.mods_map = map;
+        root.mods_loaded = true;
+        root.page = Page::Mods;
+        root.mods_folder_dirty = false;
+        root.mods_operations.clear();
+        root.mods_batch_updating = false;
+
+        root.update_all_mods();
+        let task_a = *root.mods_task_ids.get("mod.a").expect("task a");
+        let task_b = *root.mods_task_ids.get("mod.b").expect("task b");
+        assert_eq!(root.mods.cancel_state("mod.a"), Some(false));
+        assert_eq!(root.mods.cancel_state("mod.b"), Some(false));
+
+        assert!(root.cancel_task(task_a));
+        assert!(root.mods_cancelling.contains("mod.a"));
+        assert!(!root.mods_cancelling.contains("mod.b"));
+        assert_eq!(root.mods.cancel_state("mod.a"), Some(true));
+        assert_eq!(root.mods.cancel_state("mod.b"), Some(false));
+        let item_a = root.tasks.active().iter().find(|i| i.id == task_a).unwrap();
+        assert!(!item_a.can_cancel);
+        let item_b = root.tasks.active().iter().find(|i| i.id == task_b).unwrap();
+        assert!(item_b.can_cancel);
+
+        // Starting another operation keeps earlier cancellation tokens intact.
+        root.mods_request_install("mod.c", Some(Version::parse("2.0.0").unwrap()));
+        let task_c = *root.mods_task_ids.get("mod.c").expect("task c");
+        assert!(root.mods_cancelling.contains("mod.a"));
+        assert!(!root.mods_cancelling.contains("mod.c"));
+        assert_eq!(root.mods.cancel_state("mod.a"), Some(true));
+        assert_eq!(root.mods.cancel_state("mod.b"), Some(false));
+        assert_eq!(root.mods.cancel_state("mod.c"), Some(false));
+        assert_eq!(root.tasks.active_count(), 3);
+
+        // Finishing the cancelled member only clears its own state.
+        root.on_mods_event(ModsEvent::Finished {
+            mod_id: "mod.a".into(),
+            name: "Mod A".into(),
+            action: ModAction::Update,
+            version: Some("2.0.0".into()),
+            result: Err(resonite_mod::CANCELLED_MESSAGE.into()),
+        });
+        assert!(root.mods_cancelling.is_empty());
+        assert_eq!(
+            root.tasks.get(task_a).map(|item| item.status.clone()),
+            Some(TaskStatus::Cancelled)
+        );
+        assert_eq!(root.tasks.active_count(), 2);
+        assert_eq!(root.mods.cancel_state("mod.b"), Some(false));
+        assert_eq!(root.mods.cancel_state("mod.c"), Some(false));
+        let item_b = root.tasks.active().iter().find(|i| i.id == task_b).unwrap();
+        assert!(item_b.can_cancel);
+        let item_c = root.tasks.active().iter().find(|i| i.id == task_c).unwrap();
+        assert!(item_c.can_cancel);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_data_cancels_an_in_flight_sync_task() {
+        let (mut root, _runtime) = test_root(Screen::Main);
+        root.demo = false;
+        root.mods_syncing = true;
+        root.mods_sync_seq = 7;
+        let task_id = root.start_mods_sync_task();
+        assert_eq!(root.tasks.active_count(), 1);
+
+        root.reset_data();
+        assert!(!root.mods_syncing);
+        assert!(root.tasks.active().is_empty());
+        assert_eq!(
+            root.tasks.get(task_id).map(|item| item.status.clone()),
+            Some(TaskStatus::Cancelled)
+        );
+        assert!(root.mods_sync_task.is_none());
+    }
+
+    #[test]
+    fn reload_during_sync_supersedes_task_and_starts_fresh_sync() {
+        let (mut root, _runtime) = test_root(Screen::Main);
+        root.demo = false;
+        root.page = Page::Mods;
+        let dir = unique_mods_dir("reload-sync");
+        root.prefs.mods_path = Some(dir.display().to_string());
+        root.mods_path_cache = None;
+        root.mods_loaded = true;
+        root.mods_map = ModIndex::new();
+        root.mods_folder_dirty = false;
+        root.prefs.mods_auto_discovered = true;
+        root.mods_syncing = true;
+        root.mods_sync_seq = 5;
+        let old_task = root.start_mods_sync_task();
+        let old_seq = root.mods_sync_seq;
+
+        root.reload_mods(false);
+        assert!(!root.mods_syncing);
+        assert!(root.mods_folder_dirty);
+        assert!(root.mods_sync_seq > old_seq);
+        assert_eq!(root.tasks.active_count(), 0);
+        assert_eq!(
+            root.tasks.get(old_task).map(|item| item.status.clone()),
+            Some(TaskStatus::Cancelled)
+        );
+
+        let load_seq = root.mods_seq;
+        root.on_mods_event(ModsEvent::Loaded {
+            seq: load_seq,
+            result: Ok(LoadedMods {
+                mods: ModIndex::new(),
+            }),
+        });
+        assert!(root.mods_syncing);
+        assert_eq!(root.tasks.active_count(), 1);
+        let new_task = root.tasks.active()[0].id;
+        let new_seq = root.mods_sync_seq;
+        assert_ne!(new_task, old_task);
+
+        // Stale completion from the superseded sync must not touch the new task.
+        root.on_mods_event(ModsEvent::Synced {
+            seq: old_seq,
+            result: Ok(LoadedMods {
+                mods: ModIndex::new(),
+            }),
+        });
+        assert!(root.mods_syncing);
+        assert_eq!(root.tasks.active_count(), 1);
+        assert_eq!(
+            root.tasks.get(new_task).map(|item| item.status.clone()),
+            Some(TaskStatus::Running)
+        );
+
+        root.on_mods_event(ModsEvent::Synced {
+            seq: new_seq,
+            result: Ok(LoadedMods {
+                mods: ModIndex::new(),
+            }),
+        });
+        assert!(!root.mods_syncing);
+        assert_eq!(
+            root.tasks.get(new_task).map(|item| item.status.clone()),
+            Some(TaskStatus::Succeeded)
+        );
+        root.mods.stop_watching();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1629,9 +1629,10 @@ pub struct Root {
     // module) and its tests touch them through the task wrappers.
     task_actions: HashMap<crate::tasks::TaskId, crate::tasks::TaskActions>,
     // Task source integration state (see `state/task_sources_mods_auth.rs`).
-    pub(crate) mods_task_ids: HashMap<String, crate::tasks::TaskId>,
-    pub(crate) mods_sync_task: Option<crate::tasks::TaskId>,
-    pub(crate) login_task: Option<task_sources_mods_auth::LoginTaskState>,
+    mods_task_ids: HashMap<String, crate::tasks::TaskId>,
+    mods_sync_task: Option<crate::tasks::TaskId>,
+    login_task: Option<task_sources_mods_auth::LoginTaskState>,
+    mods_task_progress: HashMap<String, task_sources_mods_auth::ModsProgressTracker>,
     pub(crate) started: bool,
     handler_depth: usize,
     in_drain: bool,
@@ -1808,7 +1809,7 @@ pub struct Root {
     pub(crate) mods_batch_updating: bool,
     pub(crate) mods_batch_ids: HashSet<String>,
     pub(crate) mods_path_cache: Option<ModsPathCache>,
-    pub(crate) mods_cancelling: bool,
+    pub(crate) mods_cancelling: HashSet<String>,
     pub(crate) mods_manifest_input: String,
 
     pub(crate) update: crate::update::UpdateState,
@@ -2052,6 +2053,7 @@ impl Root {
             mods_task_ids: HashMap::new(),
             mods_sync_task: None,
             login_task: None,
+            mods_task_progress: HashMap::new(),
             started: false,
             handler_depth: 0,
             in_drain: false,
@@ -2340,7 +2342,7 @@ impl Root {
             mods_batch_updating: false,
             mods_batch_ids: HashSet::new(),
             mods_path_cache: None,
-            mods_cancelling: false,
+            mods_cancelling: HashSet::new(),
             mods_manifest_input: manifest_value,
             profile_worlds: Vec::new(),
             profile_worlds_for: None,
@@ -3431,6 +3433,15 @@ impl Root {
                 }
                 self.on_login_contacts_done_task();
             }
+            net::Event::ContactsFailed(error) => {
+                if net::is_auth_error(&error) {
+                    self.on_net(net::Event::LoggedOut);
+                    return;
+                }
+                let text = self.error_text(&error);
+                self.fail_login_task(text.clone());
+                self.notify_error(text);
+            }
             net::Event::Telemetry { users, sessions } => {
                 self.telemetry = Some((users, sessions));
             }
@@ -3679,6 +3690,15 @@ impl Root {
                     self.reload_thread();
                 }
                 let text = self.error_text(&error);
+                self.notify_error(text);
+            }
+            net::Event::ThreadsFailed(error) => {
+                if net::is_auth_error(&error) {
+                    self.on_net(net::Event::LoggedOut);
+                    return;
+                }
+                let text = self.error_text(&error);
+                self.fail_login_task(text.clone());
                 self.notify_error(text);
             }
             net::Event::SearchResults { query, users } => {
@@ -4038,6 +4058,15 @@ impl Root {
                 self.inventory_storage = Some(storage);
                 self.on_login_storage_loaded_task();
             }
+            net::Event::StorageFailed(error) => {
+                if net::is_auth_error(&error) {
+                    self.on_net(net::Event::LoggedOut);
+                    return;
+                }
+                let text = self.error_text(&error);
+                self.fail_login_task(text.clone());
+                self.notify_error(text);
+            }
             net::Event::InventoryProgress {
                 path,
                 stage,
@@ -4343,7 +4372,6 @@ impl Root {
                     return;
                 }
                 let text = self.error_text(&error);
-                self.fail_login_task(text.clone());
                 self.notify_error(text);
             }
         }
@@ -4545,7 +4573,7 @@ impl Root {
         self.mods_syncing = false;
         self.mods_folder_dirty = false;
         self.mods_progress = None;
-        self.mods_cancelling = false;
+        self.mods_cancelling.clear();
         self.mods_batch_updating = false;
         self.mods_batch_ids = HashSet::new();
         self.mods_seq = self.mods_seq.wrapping_add(1);

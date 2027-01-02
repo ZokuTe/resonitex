@@ -4,6 +4,9 @@ use std::path::PathBuf;
 use reqwest::StatusCode;
 use semver::Version;
 
+/// Error text produced by [`Error::Cancelled`].
+pub const CANCELLED_MESSAGE: &str = "operation cancelled";
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("HTTP request failed: {0}")]

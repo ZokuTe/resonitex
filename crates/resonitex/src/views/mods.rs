@@ -5,7 +5,9 @@ use resonite_mod::{Mod, ModVersion, unknown_version};
 use semver::Version;
 
 use crate::i18n::Language;
-use crate::mods::{HARMONY_MOD_ID, ModAction, ModsEvent, PrereqState, RML_MOD_ID};
+use crate::mods::{
+    HARMONY_MOD_ID, ModAction, ModsEvent, PrereqState, RML_MOD_ID, is_operation_cancelled,
+};
 use crate::state::{
     ModProgressView, ModSearchEntry, ModsDetailCache, ModsDetailPrepared, ModsFilter,
     ModsPathCache, ModsSnapshot, ModsViewCache, Page, Root,
@@ -178,7 +180,7 @@ impl Root {
                 version,
                 progress,
             } => {
-                self.on_mods_task_progress(&mod_id, &progress);
+                let progress = self.on_mods_task_progress(&mod_id, &progress);
                 self.mods_progress = Some(ModProgressView {
                     mod_id,
                     name,
@@ -194,7 +196,7 @@ impl Root {
                 result,
             } => {
                 self.mods_operations.remove(&mod_id);
-                self.mods_cancelling = false;
+                self.mods_cancelling.remove(&mod_id);
                 if self
                     .mods_progress
                     .as_ref()
@@ -218,7 +220,7 @@ impl Root {
                         }
                         self.notify_info(self.l10n.text_with(key, &args));
                     }
-                    Err(error) if error == "operation cancelled" => {
+                    Err(error) if is_operation_cancelled(error) => {
                         self.notify_info(self.l10n.text("mods-cancelled"));
                     }
                     Err(error) => {
@@ -280,6 +282,7 @@ impl Root {
             self.load_demo_mods();
             return;
         }
+        self.supersede_mods_sync(true);
         self.mods_seq = self.mods_seq.wrapping_add(1);
         let seq = self.mods_seq;
         self.mods_loading = true;
@@ -338,6 +341,29 @@ impl Root {
     }
 
     pub(crate) fn retry_mods_sync(&mut self) {
+        if self.demo {
+            return;
+        }
+        if self.mods_effective_path().is_none_or(|path| !path.is_dir()) {
+            self.mods_folder_dirty = false;
+            let error = if self.mods_effective_path().is_some() {
+                self.l10n.text("mods-path-invalid")
+            } else {
+                self.l10n.text("mods-path-missing")
+            };
+            let _ = self.start_mods_sync_task();
+            self.complete_mods_sync_task(Some(&error));
+            return;
+        }
+        if self.mods_syncing
+            || self.mods_loading
+            || self.mods_discovering
+            || !self.mods_operations.is_empty()
+        {
+            self.mods_folder_dirty = true;
+            return;
+        }
+        self.mods_folder_dirty = false;
         self.sync_mods_folder();
     }
 
@@ -452,7 +478,6 @@ impl Root {
         };
         self.mods_operations.insert(rmod.id.clone(), action);
         self.mods_progress = None;
-        self.mods_cancelling = false;
         let version_text = target.to_string();
         self.start_mods_operation_task(&rmod.id, &rmod.name, action, Some(&version_text));
         let manifest = self.mods_manifest_url();
@@ -482,19 +507,18 @@ impl Root {
         self.mods_operations
             .insert(rmod.id.clone(), ModAction::Uninstall);
         self.mods_progress = None;
-        self.mods_cancelling = false;
         self.start_mods_operation_task(&rmod.id, &rmod.name, ModAction::Uninstall, None);
         let manifest = self.mods_manifest_url();
         self.mods
             .uninstall(Some(base), manifest, rmod.as_ref().clone());
     }
 
-    pub(crate) fn cancel_mods_operation(&mut self) {
-        if self.mods_cancelling {
+    pub(crate) fn cancel_mods_operation(&mut self, mod_id: &str) {
+        if self.mods_cancelling.contains(mod_id) {
             return;
         }
-        self.mods_cancelling = true;
-        self.mods.cancel();
+        self.mods_cancelling.insert(mod_id.to_owned());
+        self.mods.cancel_mod(mod_id);
     }
 
     fn select_mod(&mut self, id: String) {
@@ -1348,7 +1372,8 @@ impl Root {
                 progress.progress.downloaded as f64 / total as f64
             }
         });
-        let cancelling = self.mods_cancelling;
+        let mod_id = progress.mod_id.clone();
+        let cancelling = self.mods_cancelling.contains(&mod_id);
         let accent = ui.theme().accent;
         ui.row()
             .w_fill()
@@ -1369,7 +1394,7 @@ impl Root {
                     .disabled(cancelling)
                     .clicked()
                 {
-                    self.cancel_mods_operation();
+                    self.cancel_mods_operation(&mod_id);
                 }
             });
     }
@@ -2280,7 +2305,7 @@ mod tests {
         root.mods_batch_updating = true;
         root.mods_batch_ids = HashSet::from(["c".to_string()]);
         root.mods_operations.insert("c".into(), ModAction::Install);
-        root.mods_cancelling = true;
+        root.mods_cancelling.insert("c".into());
         root.mods_progress = Some(ModProgressView {
             mod_id: "c".into(),
             name: "C".into(),
@@ -2299,10 +2324,10 @@ mod tests {
             name: "C".into(),
             action: ModAction::Install,
             version: None,
-            result: Err("operation cancelled".into()),
+            result: Err(resonite_mod::CANCELLED_MESSAGE.into()),
         });
         assert!(!root.mods_batch_updating);
-        assert!(!root.mods_cancelling);
+        assert!(root.mods_cancelling.is_empty());
         assert!(root.mods_progress.is_none());
         assert_eq!(root.mods_seq, seq_before + 1);
         let cancelled = root.l10n.text("mods-cancelled");

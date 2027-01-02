@@ -212,6 +212,10 @@ pub enum Event {
     Contacts(Vec<Contact>),
     ContactUpdated(Contact),
     ContactsDone,
+    /// Initial contact fetch for a login/resume session failed (non-auth).
+    ContactsFailed(ApiError),
+    /// Initial recent-message fetch for a login/resume session failed.
+    ThreadsFailed(ApiError),
     Telemetry {
         users: u64,
         sessions: u64,
@@ -306,6 +310,8 @@ pub enum Event {
         error: ApiError,
     },
     InventoryStorage(StorageQuota),
+    /// Account storage refresh failed (non-auth).
+    StorageFailed(ApiError),
     InventoryProgress {
         path: String,
         stage: UploadStage,
@@ -1349,9 +1355,18 @@ impl Actor {
             }
             Command::RefreshStorage => {
                 self.spawn_bg(|client, bg| async move {
-                    if let Ok(storage) = client.storage().await {
-                        bg.finish(move |actor| actor.emit(Event::InventoryStorage(storage)))
-                            .await;
+                    match client.storage().await {
+                        Ok(storage) => {
+                            bg.finish(move |actor| actor.emit(Event::InventoryStorage(storage)))
+                                .await
+                        }
+                        Err(error) if is_auth_error(&error) => {
+                            bg.finish(|actor| actor.clear_session()).await
+                        }
+                        Err(error) => {
+                            bg.finish(move |actor| actor.emit(Event::StorageFailed(error)))
+                                .await
+                        }
                     }
                 });
             }
@@ -1827,11 +1842,16 @@ impl Actor {
             return;
         }
         if contacts_ok {
-            if let Ok(messages) = self.client.recent_messages(100).await {
-                self.emit(Event::Thread {
+            match self.client.recent_messages(100).await {
+                Ok(messages) => self.emit(Event::Thread {
                     peer_id: String::new(),
                     messages,
-                });
+                }),
+                Err(error) if is_auth_error(&error) => {
+                    self.clear_session();
+                    return;
+                }
+                Err(error) => self.emit(Event::ThreadsFailed(error)),
             }
         }
         self.connect_hub();
@@ -1875,14 +1895,22 @@ impl Actor {
     /// and contact events from being applied.
     fn catch_up(&mut self) {
         self.spawn_keyed(RequestKey::CatchUp, |client, bg| async move {
-            if let Ok(messages) = client.recent_messages(100).await {
-                bg.finish(move |actor| {
-                    actor.emit(Event::Thread {
-                        peer_id: String::new(),
-                        messages,
+            match client.recent_messages(100).await {
+                Ok(messages) => {
+                    bg.finish(move |actor| {
+                        actor.emit(Event::Thread {
+                            peer_id: String::new(),
+                            messages,
+                        })
                     })
-                })
-                .await;
+                    .await;
+                }
+                Err(error) if is_auth_error(&error) => {
+                    bg.finish(|actor| actor.clear_session()).await;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "recent message catch-up failed");
+                }
             }
         });
     }
@@ -1908,7 +1936,7 @@ impl Actor {
                 false
             }
             Err(error) => {
-                self.emit(Event::Error(error));
+                self.emit(Event::ContactsFailed(error));
                 false
             }
         }

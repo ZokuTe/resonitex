@@ -4,6 +4,7 @@
 //! `resonite-mod` crate. This module wires it to Resonitex's Tokio runtime and
 //! UI event channel so the render thread never performs mod I/O.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -24,6 +25,11 @@ use crate::state::UiEvent;
 pub const RML_MOD_ID: &str = "com.resonitemodloader.ResoniteModLoader";
 pub const HARMONY_MOD_ID: &str = "net.pardeike.harmony";
 pub const RML_LAUNCH_ASSEMBLY: &str = "Libraries/ResoniteModLoader.dll";
+
+/// Whether a backend error string represents a user-requested cancellation.
+pub(crate) fn is_operation_cancelled(error: &str) -> bool {
+    error == resonite_mod::CANCELLED_MESSAGE
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrereqState {
@@ -101,12 +107,15 @@ struct FolderWatch {
 pub struct ModsHandle {
     manager: Arc<Mutex<Option<ModManager>>>,
     demo: bool,
-    cancel: Arc<AtomicBool>,
+    /// Per-operation cancellation tokens keyed by mod id. Starting another
+    /// operation never resets a token that belongs to a different mod.
+    cancels: Arc<StdMutex<HashMap<String, Arc<AtomicBool>>>>,
     runtime: Handle,
     ui_tx: Sender<UiEvent>,
     watch: Arc<StdMutex<Option<FolderWatch>>>,
     watch_generation: Arc<AtomicU64>,
     latest_load: Arc<AtomicU64>,
+    latest_sync: Arc<AtomicU64>,
     latest_discover: Arc<AtomicU64>,
 }
 
@@ -115,12 +124,13 @@ impl ModsHandle {
         Self {
             manager: Arc::new(Mutex::new(None)),
             demo,
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancels: Arc::new(StdMutex::new(HashMap::new())),
             runtime,
             ui_tx,
             watch: Arc::new(StdMutex::new(None)),
             watch_generation: Arc::new(AtomicU64::new(0)),
             latest_load: Arc::new(AtomicU64::new(0)),
+            latest_sync: Arc::new(AtomicU64::new(0)),
             latest_discover: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -158,12 +168,34 @@ impl ModsHandle {
         Ok(manager.clone())
     }
 
-    pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
+    /// Requests cancellation for one in-flight install/update operation.
+    /// Returns false when that mod has no cancellable operation.
+    pub fn cancel_mod(&self, mod_id: &str) -> bool {
+        let token = self
+            .cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(mod_id)
+            .cloned();
+        let Some(token) = token else {
+            return false;
+        };
+        token.store(true, Ordering::Relaxed);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cancel_state(&self, mod_id: &str) -> Option<bool> {
+        self.cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(mod_id)
+            .map(|token| token.load(Ordering::Relaxed))
     }
 
     pub fn invalidate_pending(&self) {
         self.latest_load.store(0, Ordering::SeqCst);
+        self.latest_sync.store(0, Ordering::SeqCst);
         self.latest_discover.store(0, Ordering::SeqCst);
     }
 
@@ -235,10 +267,10 @@ impl ModsHandle {
     }
 
     pub fn sync(&self, base_dest: Option<PathBuf>, manifest_url: Option<String>, seq: u64) {
-        self.latest_load.store(seq, Ordering::SeqCst);
+        self.latest_sync.store(seq, Ordering::SeqCst);
         let manager = self.manager.clone();
         let demo = self.demo;
-        let latest = self.latest_load.clone();
+        let latest = self.latest_sync.clone();
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             if !is_current(&latest, seq) {
@@ -397,8 +429,6 @@ impl ModsHandle {
         let manager = self.manager.clone();
         let demo = self.demo;
         let tx = self.ui_tx.clone();
-        let cancel = self.cancel.clone();
-        self.cancel.store(false, Ordering::Relaxed);
         let mod_id = rmod.id.clone();
         let name = rmod.name.clone();
         let version_text = version.to_string();
@@ -406,6 +436,13 @@ impl ModsHandle {
         let progress_mod_id = mod_id.clone();
         let progress_name = name.clone();
         let progress_version = version_text.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(mod_id.clone(), cancel.clone());
+        let cancels = self.cancels.clone();
+        let cancel_mod_id = mod_id.clone();
         let runtime = self.runtime.clone();
         runtime.spawn(async move {
             let progress = move |progress: InstallProgress| {
@@ -435,6 +472,17 @@ impl ModsHandle {
                 .map_err(|error| error.to_string())
             }
             .await;
+            {
+                let mut guard = cancels
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard
+                    .get(&cancel_mod_id)
+                    .is_some_and(|token| Arc::ptr_eq(token, &cancel))
+                {
+                    guard.remove(&cancel_mod_id);
+                }
+            }
             let _ = tx
                 .send(UiEvent::Mods(ModsEvent::Finished {
                     mod_id,
@@ -943,18 +991,118 @@ mod tests {
         let (tx, rx) = async_channel::unbounded();
         let handle = ModsHandle::new(runtime.handle().clone(), tx, true);
         handle.load_all(None, Some("file:///invalid".into()), false, 1);
+        handle.sync(None, Some("file:///invalid".into()), 4);
         handle.discover(None, Some("file:///invalid".into()), 2);
         assert_eq!(handle.latest_load.load(Ordering::SeqCst), 1);
+        assert_eq!(handle.latest_sync.load(Ordering::SeqCst), 4);
         assert_eq!(handle.latest_discover.load(Ordering::SeqCst), 2);
 
         handle.invalidate_pending();
         assert_eq!(handle.latest_load.load(Ordering::SeqCst), 0);
+        assert_eq!(handle.latest_sync.load(Ordering::SeqCst), 0);
         assert_eq!(handle.latest_discover.load(Ordering::SeqCst), 0);
         runtime.block_on(async {
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert!(rx.try_recv().is_err(), "stale workers must not emit events");
         });
         assert!(!handle.manager_initialized());
+    }
+
+    fn handle_mod(id: &str) -> Mod {
+        Mod {
+            id: id.into(),
+            name: id.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cancel_tokens_are_per_operation_and_not_reset_by_new_ops() {
+        let runtime = test_runtime();
+        let (tx, _rx) = async_channel::unbounded();
+        let handle = ModsHandle::new(runtime.handle().clone(), tx, true);
+        let version = Version::parse("1.0.0").unwrap();
+
+        handle.install(
+            None,
+            Some("file:///invalid".into()),
+            handle_mod("a"),
+            version.clone(),
+        );
+        handle.install(
+            None,
+            Some("file:///invalid".into()),
+            handle_mod("b"),
+            version.clone(),
+        );
+        assert_eq!(handle.cancel_state("a"), Some(false));
+        assert_eq!(handle.cancel_state("b"), Some(false));
+
+        assert!(handle.cancel_mod("a"));
+        assert_eq!(handle.cancel_state("a"), Some(true));
+        assert_eq!(handle.cancel_state("b"), Some(false));
+
+        handle.install(
+            None,
+            Some("file:///invalid".into()),
+            handle_mod("c"),
+            version,
+        );
+        assert_eq!(
+            handle.cancel_state("a"),
+            Some(true),
+            "starting another operation must not reset an existing cancel token"
+        );
+        assert_eq!(handle.cancel_state("b"), Some(false));
+        assert_eq!(handle.cancel_state("c"), Some(false));
+
+        assert!(handle.cancel_mod("b"));
+        assert_eq!(handle.cancel_state("b"), Some(true));
+        assert_eq!(handle.cancel_state("c"), Some(false));
+        assert!(!handle.cancel_mod("missing"));
+        assert_eq!(
+            resonite_mod::Error::Cancelled.to_string(),
+            resonite_mod::CANCELLED_MESSAGE
+        );
+    }
+
+    #[test]
+    fn sync_and_load_use_independent_latest_tokens() {
+        let runtime = test_runtime();
+        let (tx, rx) = async_channel::unbounded();
+        let handle = ModsHandle::new(runtime.handle().clone(), tx, true);
+        handle.sync(None, Some("file:///invalid".into()), 1);
+        handle.load_all(None, Some("file:///invalid".into()), false, 2);
+        assert_eq!(handle.latest_sync.load(Ordering::SeqCst), 1);
+        assert_eq!(handle.latest_load.load(Ordering::SeqCst), 2);
+
+        runtime.block_on(async {
+            let mut saw_sync = false;
+            let mut saw_load = false;
+            for _ in 0..2 {
+                let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("event timeout")
+                    .expect("event");
+                match event {
+                    UiEvent::Mods(ModsEvent::Synced {
+                        seq: 1,
+                        result: Err(_),
+                    }) => {
+                        saw_sync = true;
+                    }
+                    UiEvent::Mods(ModsEvent::Loaded {
+                        seq: 2,
+                        result: Err(_),
+                    }) => {
+                        saw_load = true;
+                    }
+                    _ => panic!("unexpected event"),
+                }
+            }
+            assert!(saw_sync, "load_all must not swallow an in-flight sync");
+            assert!(saw_load);
+        });
     }
 
     #[test]
