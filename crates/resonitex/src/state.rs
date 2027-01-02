@@ -7639,7 +7639,10 @@ impl Root {
         // original repair task started so retry works from other pages too.
         let folders = match self.repair_folders_for(id) {
             Ok(folders) => folders,
-            Err(_) if !snapshot.is_empty() => snapshot.to_vec(),
+            // Only fall back to the captured missing-folder list when the
+            // all-records list itself is gone (we left Inventory), not when a
+            // still-loaded list says the record is deleted or ineligible.
+            Err(_) if !snapshot.is_empty() && !self.inventory_all_records => snapshot.to_vec(),
             Err(key) => {
                 let error = self.l10n.text(key);
                 self.start_failed_repair_retry_task(id, snapshot.to_vec(), &error);

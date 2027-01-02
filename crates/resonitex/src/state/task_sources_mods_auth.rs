@@ -210,7 +210,10 @@ impl Root {
             self.fail_mods_retry_snapshot(None, mod_id, name, action, version, "mods-not-found");
             return;
         };
-        if rmod.is_unrecognized() {
+        // Refresh from the index when it is loaded; otherwise use the captured
+        // snapshot so retrying from another page still works.
+        let rmod = self.mods_map.get(&rmod.id).cloned().unwrap_or(rmod);
+        if matches!(action, ModAction::Install | ModAction::Update) && rmod.is_unrecognized() {
             self.fail_mods_retry_snapshot(
                 Some(rmod),
                 mod_id,
@@ -1061,6 +1064,40 @@ mod tests {
         );
         assert_eq!(root.tasks.active_count(), 1);
         assert!(root.tasks.active()[0].title.contains("Mod U"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mods_unrecognized_uninstall_retry_uses_snapshot() {
+        let (mut root, _runtime) = test_root(Screen::Main);
+        let dir = std::env::temp_dir().join(format!(
+            "resonitex-mods-retry-unrecognized-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        root.prefs.mods_path = Some(dir.display().to_string());
+        let id = "dev.gawdl3y.resolute.unrecognized.mod.a";
+        let mut map = ModIndex::new();
+        map.insert(
+            id.into(),
+            mod_with_versions(id, "Unknown Mod", Some("1.0.0")),
+        );
+        root.mods_map = map;
+        root.mods_loaded = true;
+        let task_id = root.start_mods_operation_task(id, "Unknown Mod", ModAction::Uninstall, None);
+        root.on_mods_event(ModsEvent::Finished {
+            mod_id: id.into(),
+            name: "Unknown Mod".into(),
+            action: ModAction::Uninstall,
+            version: None,
+            result: Err("file busy".into()),
+        });
+        root.clear_mods_caches();
+        assert!(root.retry_task(task_id));
+        assert_eq!(root.mods_operations.get(id), Some(&ModAction::Uninstall));
+        assert_eq!(root.tasks.active_count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -2074,12 +2074,16 @@ mod tests {
     }
 
     #[test]
-    fn repair_retry_without_record_or_snapshot_fails_visibly() {
+    fn repair_retry_without_loaded_record_does_not_replay_stale_snapshot() {
         let runtime = runtime();
         let mut root = test_root(&runtime, false);
         root.inventory_all_records = true;
         let error = root.l10n.text("all-records-repair-unavailable");
-        root.start_failed_repair_retry_task("R-missing", Vec::new(), &error);
+        root.start_failed_repair_retry_task(
+            "R-missing",
+            vec![("Inventory".into(), "Missing".into())],
+            &error,
+        );
         let failed = root.tasks().history().front().expect("failed task").id;
         assert!(root.tasks().get(failed).is_some_and(|item| item.can_retry));
         assert!(root.retry_task(failed));
