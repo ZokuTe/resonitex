@@ -872,6 +872,130 @@ pub fn server_status() -> crate::net::ServerStatusData {
     }
 }
 
+/// Every record shown by the "All records" view in demo mode: the account's
+/// own visible inventory records plus examples of each hidden category.
+pub fn all_records(inventory: &[Record], me: &str) -> Vec<Record> {
+    let now = Utc::now();
+    let mut records: Vec<Record> = inventory
+        .iter()
+        .filter(|record| record.owner_id.as_deref() == Some(me))
+        .cloned()
+        .collect();
+    let base = |id: &str,
+                name: &str,
+                kind: &str,
+                path: Option<&str>,
+                tags: &[&str],
+                size: u64,
+                deleted: bool|
+     -> Record {
+        Record {
+            id: id.into(),
+            owner_id: Some(me.into()),
+            owner_name: Some("You".into()),
+            asset_uri: (!matches!(kind, "directory" | "link"))
+                .then(|| format!("resdb:///{}.brson", "a".repeat(64))),
+            thumbnail_uri: None,
+            name: name.into(),
+            description: None,
+            record_type: Some(kind.into()),
+            path: path.map(str::to_string),
+            tags: tags.iter().map(|tag| (*tag).to_string()).collect(),
+            version: Some(RecordVersion {
+                global_version: 1,
+                local_version: 1,
+                last_modifying_user_id: Some(me.into()),
+                last_modifying_machine_id: None,
+            }),
+            asset_manifest: if size > 0 {
+                vec![DBAsset {
+                    hash: "a".repeat(64),
+                    bytes: size,
+                }]
+            } else {
+                Vec::new()
+            },
+            is_public: false,
+            is_for_patrons: false,
+            is_listed: false,
+            is_read_only: false,
+            is_deleted: deleted,
+            creation_time: Some(now - Duration::days(14)),
+            last_modification_time: Some(now - Duration::days(3)),
+            first_publish_time: None,
+            visits: 0,
+            rating: 0.0,
+            random_order: 0,
+        }
+    };
+    records.push(base(
+        "R-demo-orphan",
+        "Orphaned lamp",
+        "object",
+        Some("Inventory\\Lost Folder\\Lamps"),
+        &["lamp", "resonitex_file_size:1240000"],
+        1_240_000,
+        false,
+    ));
+    records.push(base(
+        "R-demo-orphan-dir",
+        "Old Projects",
+        "directory",
+        Some("Inventory\\Archive"),
+        &["archive"],
+        0,
+        false,
+    ));
+    records.push(base(
+        "R-demo-orphan-child",
+        "Old poster",
+        "object",
+        Some("Inventory\\Archive\\Old Projects"),
+        &["poster", "resonitex_file_size:860000"],
+        860_000,
+        false,
+    ));
+    records.push(base(
+        "R-demo-attachment",
+        "screenshot.png",
+        "object",
+        None,
+        &[
+            "message_item",
+            "message_id:MSG-demo-1",
+            "image",
+            "resonitex_file_size:340000",
+        ],
+        340_000,
+        false,
+    ));
+    records.push(base(
+        "R-demo-voice-msg",
+        "Voice Message",
+        "audio",
+        None,
+        &[
+            "message_item",
+            "message_id:MSG-demo-17",
+            "voice",
+            "message",
+            "resonitex_file_size:84000",
+        ],
+        84_000,
+        false,
+    ));
+    records.push(base(
+        "R-demo-deleted",
+        "Old draft",
+        "object",
+        Some("Inventory\\Tools"),
+        &["draft", "resonitex_file_size:60000"],
+        60_000,
+        true,
+    ));
+    records
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;

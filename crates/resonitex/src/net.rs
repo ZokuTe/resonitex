@@ -43,6 +43,7 @@ enum RequestKey {
     MyWorlds,
     GroupWorlds,
     Inventory,
+    AllRecords,
     Thread,
     Sessions,
     SessionDetail,
@@ -119,6 +120,9 @@ pub enum Command {
         owner: String,
         path: String,
     },
+    LoadAllRecords {
+        seq: u64,
+    },
     OpenInventoryLink {
         owner: String,
         target: String,
@@ -131,6 +135,23 @@ pub enum Command {
     DeleteRecord {
         path: String,
         id: String,
+    },
+    DeleteRecords {
+        seq: u64,
+        ids: Vec<String>,
+    },
+    DeleteFolder {
+        path: String,
+        id: String,
+    },
+    MoveRecord {
+        seq: u64,
+        id: String,
+        path: String,
+    },
+    EnsureFolders {
+        seq: u64,
+        folders: Vec<(String, String)>,
     },
     UploadInventory {
         path: String,
@@ -261,6 +282,19 @@ pub enum Event {
         path: String,
         error: ApiError,
     },
+    AllRecords {
+        seq: u64,
+        records: Vec<Record>,
+    },
+    AllRecordsFailed {
+        seq: u64,
+        error: ApiError,
+    },
+    RecordAction {
+        seq: u64,
+        kind: RecordActionKind,
+        error: Option<ApiError>,
+    },
     InventoryLink {
         owner: String,
         owner_name: String,
@@ -343,6 +377,13 @@ pub struct ServerStatusData {
     pub feed: Option<StatusFeed>,
     pub news: Vec<SteamNewsItem>,
     pub fetched_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordActionKind {
+    Move,
+    Repair,
+    Delete,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1284,6 +1325,25 @@ impl Actor {
                     }
                 });
             }
+            Command::LoadAllRecords { seq } => {
+                self.spawn_keyed(RequestKey::AllRecords, move |client, bg| async move {
+                    match client.records(None).await {
+                        Ok(records) => {
+                            bg.finish(move |actor| actor.emit(Event::AllRecords { seq, records }))
+                                .await
+                        }
+                        Err(error) if is_auth_error(&error) => {
+                            bg.finish(|actor| actor.clear_session()).await
+                        }
+                        Err(error) => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::AllRecordsFailed { seq, error })
+                            })
+                            .await
+                        }
+                    }
+                });
+            }
             Command::OpenInventoryLink { owner, target } => {
                 self.spawn_bg(move |client, bg| open_inventory_link(client, bg, owner, target));
             }
@@ -1339,6 +1399,208 @@ impl Actor {
                         Err(error) => {
                             bg.finish(move |actor| {
                                 actor.emit(Event::InventoryFailed { path, error })
+                            })
+                            .await
+                        }
+                    }
+                });
+            }
+            Command::DeleteRecords { seq, ids } => {
+                self.spawn_bg(move |client, bg| async move {
+                    let mut first_error = None;
+                    for id in ids {
+                        if bg.cancelled() {
+                            return;
+                        }
+                        if let Err(failure) = client.delete_record(&id).await {
+                            if is_auth_error(&failure) {
+                                bg.finish(|actor| actor.clear_session()).await;
+                                return;
+                            }
+                            if first_error.is_none() {
+                                first_error = Some(failure);
+                            }
+                        }
+                    }
+                    match first_error {
+                        None => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::RecordAction {
+                                    seq,
+                                    kind: RecordActionKind::Delete,
+                                    error: None,
+                                })
+                            })
+                            .await
+                        }
+                        Some(error) => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::RecordAction {
+                                    seq,
+                                    kind: RecordActionKind::Delete,
+                                    error: Some(error),
+                                })
+                            })
+                            .await
+                        }
+                    }
+                });
+            }
+            Command::DeleteFolder { path, id } => {
+                self.spawn_bg(move |client, bg| async move {
+                    let records = match client.records(None).await {
+                        Ok(records) => records,
+                        Err(error) if is_auth_error(&error) => {
+                            bg.finish(|actor| actor.clear_session()).await;
+                            return;
+                        }
+                        Err(error) => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::InventoryFailed { path, error })
+                            })
+                            .await;
+                            return;
+                        }
+                    };
+                    let ids = crate::inventory::delete_order(&records, &id);
+                    let mut first_error = None;
+                    for id in ids {
+                        if bg.cancelled() {
+                            return;
+                        }
+                        if let Err(failure) = client.delete_record(&id).await {
+                            if is_auth_error(&failure) {
+                                bg.finish(|actor| actor.clear_session()).await;
+                                return;
+                            }
+                            if first_error.is_none() {
+                                first_error = Some(failure);
+                            }
+                        }
+                    }
+                    match first_error {
+                        None => {
+                            bg.finish(move |actor| actor.emit(Event::InventoryDeleted { path }))
+                                .await
+                        }
+                        Some(error) => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::InventoryFailed { path, error })
+                            })
+                            .await
+                        }
+                    }
+                });
+            }
+            Command::MoveRecord { seq, id, path } => {
+                let Some(me) = self.me.clone() else {
+                    self.emit(Event::RecordAction {
+                        seq,
+                        kind: RecordActionKind::Move,
+                        error: Some(ApiError::Local("Not signed in.".into())),
+                    });
+                    return;
+                };
+                let machine = self.uid.clone();
+                self.spawn_bg(move |client, bg| async move {
+                    let result = async {
+                        let mut record = client.record_for(&me, &id).await?;
+                        if record.is_deleted
+                            || record.is_directory()
+                            || record
+                                .path
+                                .as_deref()
+                                .filter(|path| !path.trim().is_empty())
+                                .is_none()
+                        {
+                            return Err(ApiError::Local("Record cannot be moved.".into()));
+                        }
+                        record.path = Some(path);
+                        record.last_modification_time = Some(Utc::now());
+                        let version = record.version.get_or_insert_with(Default::default);
+                        version.local_version = version.local_version.saturating_add(1);
+                        version.last_modifying_user_id = Some(me.clone());
+                        version.last_modifying_machine_id = Some(machine.clone());
+                        client.save_record(&record).await?;
+                        Ok::<(), ApiError>(())
+                    }
+                    .await;
+                    match result {
+                        Ok(()) => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::RecordAction {
+                                    seq,
+                                    kind: RecordActionKind::Move,
+                                    error: None,
+                                })
+                            })
+                            .await
+                        }
+                        Err(error) if is_auth_error(&error) => {
+                            bg.finish(|actor| actor.clear_session()).await
+                        }
+                        Err(error) => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::RecordAction {
+                                    seq,
+                                    kind: RecordActionKind::Move,
+                                    error: Some(error),
+                                })
+                            })
+                            .await
+                        }
+                    }
+                });
+            }
+            Command::EnsureFolders { seq, folders } => {
+                let Some(me) = self.me.clone() else {
+                    self.emit(Event::RecordAction {
+                        seq,
+                        kind: RecordActionKind::Repair,
+                        error: Some(ApiError::Local("Not signed in.".into())),
+                    });
+                    return;
+                };
+                self.spawn_bg(move |client, bg| async move {
+                    let mut error = None;
+                    for (path, name) in folders {
+                        if bg.cancelled() {
+                            return;
+                        }
+                        let record = match crate::inventory::new_directory(&me, &path, &name) {
+                            Ok(record) => record,
+                            Err(detail) => {
+                                error = Some(ApiError::Local(detail));
+                                break;
+                            }
+                        };
+                        if let Err(failure) = client.save_record(&record).await {
+                            if is_auth_error(&failure) {
+                                bg.finish(|actor| actor.clear_session()).await;
+                                return;
+                            }
+                            error = Some(failure);
+                            break;
+                        }
+                    }
+                    match error {
+                        None => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::RecordAction {
+                                    seq,
+                                    kind: RecordActionKind::Repair,
+                                    error: None,
+                                })
+                            })
+                            .await
+                        }
+                        Some(error) => {
+                            bg.finish(move |actor| {
+                                actor.emit(Event::RecordAction {
+                                    seq,
+                                    kind: RecordActionKind::Repair,
+                                    error: Some(error),
+                                })
                             })
                             .await
                         }

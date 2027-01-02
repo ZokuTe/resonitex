@@ -989,7 +989,8 @@ pub enum Dialog {
     RemoveContact { peer_id: String },
     ClearHistory,
     NewFolder,
-    DeleteRecord { id: String },
+    DeleteRecord { id: String, all_records: bool },
+    MoveRecord { id: String },
     GameMigration,
 }
 
@@ -1308,6 +1309,75 @@ pub(crate) struct InventoryListView {
     pub(crate) files: Arc<Vec<usize>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AllRecordsFilter {
+    All,
+    Visible,
+    BrokenPath,
+    Special,
+    Deleted,
+}
+
+impl AllRecordsFilter {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Visible,
+        Self::BrokenPath,
+        Self::Special,
+        Self::Deleted,
+    ];
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::All => "all-records-filter-all",
+            Self::Visible => "all-records-filter-visible",
+            Self::BrokenPath => "all-records-filter-broken",
+            Self::Special => "all-records-filter-special",
+            Self::Deleted => "all-records-filter-deleted",
+        }
+    }
+
+    pub fn hint_key(self) -> &'static str {
+        match self {
+            Self::All => "all-records-filter-all-hint",
+            Self::Visible => "all-records-filter-visible-hint",
+            Self::BrokenPath => "all-records-filter-broken-hint",
+            Self::Special => "all-records-filter-special-hint",
+            Self::Deleted => "all-records-filter-deleted-hint",
+        }
+    }
+
+    pub fn matches(self, category: crate::inventory::RecordCategory) -> bool {
+        match self {
+            Self::All => true,
+            Self::Visible => category == crate::inventory::RecordCategory::Visible,
+            Self::BrokenPath => category == crate::inventory::RecordCategory::BrokenPath,
+            Self::Special => category == crate::inventory::RecordCategory::Special,
+            Self::Deleted => category == crate::inventory::RecordCategory::Deleted,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AllRecordsCounts {
+    pub(crate) total: usize,
+    pub(crate) visible: usize,
+    pub(crate) broken_path: usize,
+    pub(crate) special: usize,
+    pub(crate) deleted: usize,
+}
+
+pub(crate) struct AllRecordsListView {
+    pub(crate) revision: u64,
+    pub(crate) filter: AllRecordsFilter,
+    pub(crate) search: String,
+    pub(crate) order: Arc<Vec<usize>>,
+    pub(crate) categories: Arc<Vec<crate::inventory::RecordCategory>>,
+    pub(crate) folders: Arc<Vec<String>>,
+    pub(crate) reachable: Arc<std::collections::BTreeSet<String>>,
+    pub(crate) counts: AllRecordsCounts,
+}
+
 const INVENTORY_SPILL_SCHEMA: u32 = 1;
 const INVENTORY_SPILL_MAX_BYTES: usize = 4 * 1024 * 1024;
 const DISCOVER_SPILL_SCHEMA: u32 = 1;
@@ -1621,6 +1691,23 @@ pub struct Root {
     pub(crate) inventory_upload: Option<UploadView>,
     pub(crate) inventory_search: String,
     pub(crate) inventory_sort: Option<Sort>,
+    pub(crate) inventory_all_records: bool,
+    pub(crate) all_records: Arc<Vec<Record>>,
+    pub(crate) all_records_loading: bool,
+    pub(crate) all_records_error: Option<String>,
+    pub(crate) all_records_selected: Option<String>,
+    pub(crate) all_records_filter: AllRecordsFilter,
+    pub(crate) all_records_search: String,
+    pub(crate) all_records_revision: u64,
+    all_records_seq: u64,
+    all_records_action_seq: u64,
+    all_records_seeded: bool,
+    pub(crate) all_records_list_view: Option<AllRecordsListView>,
+    pub(crate) all_records_busy: bool,
+    pub(crate) move_folder_search: String,
+    pub(crate) move_folder_choice: Option<String>,
+    pub(crate) delete_stage: u8,
+    pub(crate) delete_ack: bool,
     pub(crate) single_instance: Option<cpui_desktop::SingleInstance>,
     pub(crate) applied_theme_key: Option<(Option<String>, Option<String>, Option<String>)>,
     pub(crate) theme_options: Vec<(String, String)>,
@@ -2069,6 +2156,23 @@ impl Root {
             inventory_upload: None,
             inventory_search: String::new(),
             inventory_sort: None,
+            inventory_all_records: false,
+            all_records: Arc::new(Vec::new()),
+            all_records_loading: false,
+            all_records_error: None,
+            all_records_selected: None,
+            all_records_filter: AllRecordsFilter::All,
+            all_records_search: String::new(),
+            all_records_revision: 0,
+            all_records_seq: 0,
+            all_records_action_seq: 0,
+            all_records_seeded: false,
+            all_records_list_view: None,
+            all_records_busy: false,
+            move_folder_search: String::new(),
+            move_folder_choice: None,
+            delete_stage: 1,
+            delete_ack: false,
             single_instance: None,
             applied_theme_key: None,
             theme_options,
@@ -3748,6 +3852,74 @@ impl Root {
                     self.notify_error(text);
                 }
             }
+            net::Event::AllRecords { seq, records } => {
+                if seq != self.all_records_seq {
+                    return;
+                }
+                self.all_records_loading = false;
+                self.all_records_busy = false;
+                if self.window_hidden || self.page != Page::Inventory || !self.inventory_all_records
+                {
+                    return;
+                }
+                self.all_records_error = None;
+                self.all_records = Arc::new(records);
+                self.all_records_revision = self.all_records_revision.wrapping_add(1);
+                self.all_records_list_view = None;
+                if let Some(id) = self.all_records_selected.clone()
+                    && !self.all_records.iter().any(|record| record.id == id)
+                {
+                    self.all_records_selected = None;
+                }
+            }
+            net::Event::AllRecordsFailed { seq, error } => {
+                if seq != self.all_records_seq {
+                    return;
+                }
+                self.all_records_busy = false;
+                if net::is_auth_error(&error) {
+                    self.on_net(net::Event::LoggedOut);
+                    return;
+                }
+                self.all_records_loading = false;
+                if self.window_hidden || self.page != Page::Inventory || !self.inventory_all_records
+                {
+                    return;
+                }
+                let text = self.error_text(&error);
+                self.all_records_error = Some(text.clone());
+                self.notify_error(text);
+            }
+            net::Event::RecordAction { seq, kind, error } => {
+                if seq != self.all_records_action_seq {
+                    return;
+                }
+                if let Some(error) = error {
+                    if net::is_auth_error(&error) {
+                        self.on_net(net::Event::LoggedOut);
+                        return;
+                    }
+                    let text = self.error_text(&error);
+                    self.notify_error(text);
+                } else {
+                    let key = match kind {
+                        net::RecordActionKind::Move => "all-records-moved",
+                        net::RecordActionKind::Repair => "all-records-repaired",
+                        net::RecordActionKind::Delete => "all-records-deleted",
+                    };
+                    self.notify_info(self.l10n.text(key));
+                }
+                if !self.window_hidden && self.page == Page::Inventory && self.inventory_all_records
+                {
+                    // Keep the busy flag until the refreshed list arrives.
+                    self.load_all_records();
+                } else {
+                    self.all_records_busy = false;
+                    if !self.window_hidden && self.page == Page::Inventory && !self.demo {
+                        self.load_inventory();
+                    }
+                }
+            }
             net::Event::InventoryLink {
                 owner,
                 owner_name,
@@ -3771,6 +3943,10 @@ impl Root {
                 self.inventory_selected = None;
                 self.inventory_storage = None;
                 self.inventory_upload = None;
+                self.inventory_all_records = false;
+                self.all_records_selected = None;
+                self.all_records_list_view = None;
+                self.all_records_seq = self.all_records_seq.wrapping_add(1);
                 self.load_inventory();
             }
             net::Event::InventoryFailed { path, error } => {
@@ -4161,6 +4337,8 @@ impl Root {
         self.note_input = String::new();
         self.folder_input = String::new();
         self.delete_confirm = String::new();
+        self.delete_stage = 1;
+        self.delete_ack = false;
         self.composer_drafts = HashMap::new();
         self.chat_search_open = false;
         self.chat_search_query.clear();
@@ -4228,6 +4406,21 @@ impl Root {
         self.inventory_upload = None;
         self.inventory_search = String::new();
         self.inventory_sort = None;
+        self.inventory_all_records = false;
+        self.all_records = Arc::new(Vec::new());
+        self.all_records_loading = false;
+        self.all_records_error = None;
+        self.all_records_selected = None;
+        self.all_records_filter = AllRecordsFilter::All;
+        self.all_records_search = String::new();
+        self.all_records_revision = self.all_records_revision.wrapping_add(1);
+        self.all_records_seq = self.all_records_seq.wrapping_add(1);
+        self.all_records_action_seq = self.all_records_action_seq.wrapping_add(1);
+        self.all_records_seeded = false;
+        self.all_records_list_view = None;
+        self.all_records_busy = false;
+        self.move_folder_search = String::new();
+        self.move_folder_choice = None;
         self.inventory_view = self
             .prefs
             .inventory_view
@@ -6768,15 +6961,28 @@ impl Root {
         self.inventory_list_view = None;
         self.inventory_revision = self.inventory_revision.wrapping_add(1);
         self.inventory_upload = None;
+        self.inventory_all_records = false;
+        self.all_records_selected = None;
+        self.all_records_list_view = None;
+        self.all_records_seq = self.all_records_seq.wrapping_add(1);
         self.load_inventory();
     }
 
     pub(crate) fn copy_inventory_selection(&mut self) {
-        let Some(record) = self.inventory_selected.as_ref().and_then(|id| {
-            self.inventory_records
-                .iter()
-                .find(|record| &record.id == id)
-        }) else {
+        let selected = if self.inventory_all_records {
+            self.all_records_selected.clone()
+        } else {
+            self.inventory_selected.clone()
+        };
+        let Some(id) = selected else {
+            return;
+        };
+        let record = if self.inventory_all_records {
+            self.all_records.iter().find(|record| record.id == id)
+        } else {
+            self.inventory_records.iter().find(|record| record.id == id)
+        };
+        let Some(record) = record else {
             return;
         };
         if let Some(url) = record.resrec_url() {
@@ -6815,7 +7021,366 @@ impl Root {
     }
 
     pub(crate) fn refresh_inventory(&mut self) {
+        if self.inventory_all_records {
+            self.load_all_records();
+        } else {
+            self.load_inventory();
+        }
+    }
+
+    pub(crate) fn move_block_key(record: &Record) -> Option<&'static str> {
+        if record.is_deleted {
+            Some("all-records-move-deleted")
+        } else if record.is_directory() {
+            Some("all-records-move-directory")
+        } else if record
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .is_none()
+        {
+            Some("all-records-move-special")
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn open_all_records(&mut self) {
+        if self.inventory_read_only || self.inventory_owner != self.me_id {
+            return;
+        }
+        self.inventory_all_records = true;
+        self.all_records_selected = None;
+        self.all_records_search.clear();
+        self.all_records_filter = AllRecordsFilter::All;
+        self.all_records_error = None;
+        self.all_records_list_view = None;
+        self.close_dialog_state();
+        if self.demo {
+            if !self.all_records_seeded {
+                self.all_records = Arc::new(crate::demo::all_records(
+                    &self.inventory_records,
+                    &self.me_id,
+                ));
+                self.all_records_seeded = true;
+                self.all_records_revision = self.all_records_revision.wrapping_add(1);
+            }
+            self.all_records_loading = false;
+        } else {
+            self.all_records = Arc::new(Vec::new());
+            self.load_all_records();
+        }
+    }
+
+    pub(crate) fn close_all_records(&mut self) {
+        if !self.inventory_all_records {
+            return;
+        }
+        self.inventory_all_records = false;
+        self.all_records_selected = None;
+        self.all_records_search.clear();
+        self.all_records_filter = AllRecordsFilter::All;
+        self.all_records_error = None;
+        self.all_records_loading = false;
+        self.all_records_list_view = None;
+        if !self.demo {
+            self.all_records = Arc::new(Vec::new());
+            self.all_records_seeded = false;
+        }
+        self.all_records_seq = self.all_records_seq.wrapping_add(1);
+        self.all_records_revision = self.all_records_revision.wrapping_add(1);
+        self.move_folder_search.clear();
+        self.move_folder_choice = None;
+        self.close_dialog_state();
         self.load_inventory();
+    }
+
+    pub(crate) fn close_dialog_state(&mut self) {
+        if !matches!(self.dialog, Dialog::None) {
+            self.dialog = Dialog::None;
+        }
+        self.delete_stage = 1;
+        self.delete_ack = false;
+        self.delete_confirm.clear();
+        self.move_folder_search.clear();
+        self.move_folder_choice = None;
+    }
+
+    pub(crate) fn load_all_records(&mut self) {
+        if self.demo {
+            if !self.all_records_seeded {
+                self.all_records = Arc::new(crate::demo::all_records(
+                    &self.inventory_records,
+                    &self.me_id,
+                ));
+                self.all_records_seeded = true;
+            }
+            self.all_records_loading = false;
+            self.all_records_error = None;
+            self.all_records_busy = false;
+            self.all_records_revision = self.all_records_revision.wrapping_add(1);
+            self.all_records_list_view = None;
+            return;
+        }
+        self.all_records_loading = true;
+        self.all_records_error = None;
+        self.all_records_seq = self.all_records_seq.wrapping_add(1);
+        let seq = self.all_records_seq;
+        self.net.send(Command::LoadAllRecords { seq });
+        self.net.send(Command::RefreshStorage);
+    }
+
+    pub(crate) fn all_records_view(
+        &mut self,
+    ) -> (
+        Arc<Vec<usize>>,
+        Arc<Vec<crate::inventory::RecordCategory>>,
+        AllRecordsCounts,
+    ) {
+        let revision = self.all_records_revision;
+        let filter = self.all_records_filter;
+        let search = self.all_records_search.clone();
+        if let Some(view) = &self.all_records_list_view
+            && view.revision == revision
+            && view.filter == filter
+            && view.search == search
+        {
+            return (view.order.clone(), view.categories.clone(), view.counts);
+        }
+        let records = self.all_records.clone();
+        let reachable = Arc::new(crate::inventory::reachable_folders(&records));
+        let categories: Vec<crate::inventory::RecordCategory> = records
+            .iter()
+            .map(|record| crate::inventory::record_category(record, &reachable))
+            .collect();
+        let mut counts = AllRecordsCounts {
+            total: records.len(),
+            ..AllRecordsCounts::default()
+        };
+        for category in &categories {
+            match category {
+                crate::inventory::RecordCategory::Visible => counts.visible += 1,
+                crate::inventory::RecordCategory::BrokenPath => counts.broken_path += 1,
+                crate::inventory::RecordCategory::Special => counts.special += 1,
+                crate::inventory::RecordCategory::Deleted => counts.deleted += 1,
+            }
+        }
+        let folders: Vec<String> = reachable.iter().cloned().collect();
+        let query = search.trim().to_lowercase();
+        let mut order: Vec<usize> = records
+            .iter()
+            .enumerate()
+            .filter(|(index, record)| {
+                filter.matches(categories[*index])
+                    && (query.is_empty()
+                        || record.name.to_lowercase().contains(&query)
+                        || record
+                            .path
+                            .as_deref()
+                            .is_some_and(|path| path.to_lowercase().contains(&query))
+                        || record.id.to_lowercase().contains(&query)
+                        || record
+                            .tags
+                            .iter()
+                            .any(|tag| tag.to_lowercase().contains(&query)))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        order.sort_by(|&a, &b| {
+            let left = &records[a];
+            let right = &records[b];
+            categories[a]
+                .sort_rank()
+                .cmp(&categories[b].sort_rank())
+                .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        let order = Arc::new(order);
+        let categories = Arc::new(categories);
+        self.all_records_list_view = Some(AllRecordsListView {
+            revision,
+            filter,
+            search,
+            order: order.clone(),
+            categories: categories.clone(),
+            folders: Arc::new(folders),
+            reachable,
+            counts,
+        });
+        (order, categories, counts)
+    }
+
+    pub(crate) fn all_records_folders(&mut self) -> Arc<Vec<String>> {
+        let _ = self.all_records_view();
+        self.all_records_list_view
+            .as_ref()
+            .map(|view| view.folders.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn all_records_reachable(&mut self) -> Arc<std::collections::BTreeSet<String>> {
+        let _ = self.all_records_view();
+        self.all_records_list_view
+            .as_ref()
+            .map(|view| view.reachable.clone())
+            .unwrap_or_default()
+    }
+
+    fn next_record_action_seq(&mut self) -> u64 {
+        self.all_records_action_seq = self.all_records_action_seq.wrapping_add(1);
+        self.all_records_action_seq
+    }
+
+    pub(crate) fn record_by_id(&self, id: &str) -> Option<Record> {
+        self.all_records
+            .iter()
+            .find(|record| record.id == id)
+            .cloned()
+            .or_else(|| {
+                self.inventory_records
+                    .iter()
+                    .find(|record| record.id == id)
+                    .cloned()
+            })
+    }
+
+    pub(crate) fn delete_record_ids(&self, id: &str, all_records: bool) -> Vec<String> {
+        if all_records {
+            crate::inventory::delete_order(&self.all_records, id)
+        } else {
+            vec![id.to_string()]
+        }
+    }
+
+    pub(crate) fn start_move_record(&mut self, id: String) {
+        if self.all_records_busy {
+            return;
+        }
+        let Some(record) = self.record_by_id(&id) else {
+            return;
+        };
+        if Self::move_block_key(&record).is_some() {
+            return;
+        }
+        self.dialog = Dialog::MoveRecord { id };
+        self.move_folder_search.clear();
+        self.move_folder_choice = None;
+    }
+
+    pub(crate) fn move_all_record(&mut self, id: String, target_path: String) {
+        if self.all_records_busy {
+            return;
+        }
+        let Some(record) = self
+            .all_records
+            .iter()
+            .find(|record| record.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        if Self::move_block_key(&record).is_some() {
+            return;
+        }
+        let reachable = crate::inventory::reachable_folders(&self.all_records);
+        if !reachable.contains(&target_path) {
+            return;
+        }
+        self.close_dialog_state();
+        if record.path.as_deref() == Some(target_path.as_str()) {
+            return;
+        }
+        if self.demo {
+            let now = Utc::now();
+            if let Some(saved) = Arc::make_mut(&mut self.all_records)
+                .iter_mut()
+                .find(|record| record.id == id)
+            {
+                saved.path = Some(target_path.clone());
+                saved.last_modification_time = Some(now);
+                let version = saved.version.get_or_insert_with(Default::default);
+                version.local_version = version.local_version.saturating_add(1);
+                version.last_modifying_user_id = Some(self.me_id.clone());
+            }
+            if let Some(saved) = Arc::make_mut(&mut self.inventory_records)
+                .iter_mut()
+                .find(|record| record.id == id)
+            {
+                saved.path = Some(target_path);
+                saved.last_modification_time = Some(now);
+            }
+            self.all_records_revision = self.all_records_revision.wrapping_add(1);
+            self.all_records_list_view = None;
+            self.inventory_revision = self.inventory_revision.wrapping_add(1);
+            self.inventory_list_view = None;
+            self.notify_info(self.l10n.text("all-records-moved"));
+            return;
+        }
+        self.all_records_busy = true;
+        let seq = self.next_record_action_seq();
+        self.net.send(Command::MoveRecord {
+            seq,
+            id,
+            path: target_path,
+        });
+    }
+
+    pub(crate) fn repair_all_record_path(&mut self, id: &str) {
+        if self.all_records_busy {
+            return;
+        }
+        let Some(record) = self
+            .all_records
+            .iter()
+            .find(|record| record.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        if record.is_deleted {
+            return;
+        }
+        let Some(path) = record
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        else {
+            return;
+        };
+        let folders = crate::inventory::missing_ancestors(&self.all_records, path);
+        if folders.is_empty() {
+            return;
+        }
+        if self.demo {
+            let current_path = self.inventory_path.clone();
+            let mut created = Vec::new();
+            for (parent, name) in folders {
+                match crate::inventory::new_directory(&self.me_id, &parent, &name) {
+                    Ok(directory) => created.push(directory),
+                    Err(error) => {
+                        self.notify_error(error);
+                        return;
+                    }
+                }
+            }
+            for directory in &created {
+                if directory.path.as_deref() == Some(current_path.as_str()) {
+                    Arc::make_mut(&mut self.inventory_records).push(directory.clone());
+                }
+            }
+            Arc::make_mut(&mut self.all_records).extend(created);
+            self.all_records_revision = self.all_records_revision.wrapping_add(1);
+            self.all_records_list_view = None;
+            self.inventory_revision = self.inventory_revision.wrapping_add(1);
+            self.inventory_list_view = None;
+            self.notify_info(self.l10n.text("all-records-repaired"));
+            return;
+        }
+        self.all_records_busy = true;
+        let seq = self.next_record_action_seq();
+        self.net.send(Command::EnsureFolders { seq, folders });
     }
 
     pub(crate) fn open_inventory_path(&mut self, path: String) {
@@ -7022,47 +7587,120 @@ impl Root {
         if self.inventory_read_only {
             return;
         }
-        let is_folder = self
-            .inventory_records
-            .iter()
-            .find(|record| record.id == id)
-            .is_some_and(Record::is_directory);
-        self.dialog = Dialog::DeleteRecord { id };
+        self.dialog = Dialog::DeleteRecord {
+            id,
+            all_records: false,
+        };
+        self.delete_stage = 1;
+        self.delete_ack = false;
         self.delete_confirm.clear();
-        let _ = is_folder;
     }
 
-    pub(crate) fn delete_inventory_record(&mut self, id: String) {
-        if self.inventory_read_only {
+    pub(crate) fn start_delete_all(&mut self, id: String) {
+        if !self.inventory_all_records
+            || self.all_records_busy
+            || !self.all_records.iter().any(|record| record.id == id)
+        {
             return;
         }
-        if let Some(record) = self
-            .inventory_records
-            .iter()
-            .find(|record| record.id == id)
-            .cloned()
+        self.dialog = Dialog::DeleteRecord {
+            id,
+            all_records: true,
+        };
+        self.delete_stage = 1;
+        self.delete_ack = false;
+        self.delete_confirm.clear();
+    }
+
+    pub(crate) fn confirm_delete(&mut self, id: String, all_records: bool) {
+        if self.delete_stage != 3
+            || !self.delete_ack
+            || !self
+                .delete_confirm
+                .trim()
+                .eq_ignore_ascii_case(crate::inventory::DELETE_CONFIRMATION)
+            || !matches!(
+                &self.dialog,
+                Dialog::DeleteRecord {
+                    id: dialog_id,
+                    all_records: dialog_all_records,
+                } if *dialog_id == id && *dialog_all_records == all_records
+            )
         {
-            if record.is_directory() {
-                let typed = self.delete_confirm.trim().to_string();
-                if !typed.eq_ignore_ascii_case(crate::inventory::DELETE_CONFIRMATION) {
-                    return;
-                }
+            return;
+        }
+        if all_records {
+            if !self.inventory_all_records || self.all_records_busy {
+                return;
             }
+        } else if self.inventory_read_only {
+            return;
+        }
+        let is_folder = self
+            .record_by_id(&id)
+            .is_some_and(|record| record.is_directory());
+        let ids = self.delete_record_ids(&id, all_records);
+        if self
+            .all_records_selected
+            .as_ref()
+            .is_some_and(|selected| ids.contains(selected))
+        {
+            self.all_records_selected = None;
         }
         self.dialog = Dialog::None;
+        self.delete_stage = 1;
+        self.delete_ack = false;
+        self.delete_confirm.clear();
         if self.demo {
-            Arc::make_mut(&mut self.inventory_records).retain(|record| record.id != id);
-            self.inventory_revision = self.inventory_revision.wrapping_add(1);
-            if self.inventory_selected.as_deref() == Some(id.as_str()) {
-                self.inventory_selected = None;
+            if all_records {
+                Arc::make_mut(&mut self.all_records).retain(|record| !ids.contains(&record.id));
+                Arc::make_mut(&mut self.inventory_records)
+                    .retain(|record| !ids.contains(&record.id));
+                if self
+                    .all_records_selected
+                    .as_ref()
+                    .is_some_and(|selected| ids.contains(selected))
+                {
+                    self.all_records_selected = None;
+                }
+                if self
+                    .inventory_selected
+                    .as_ref()
+                    .is_some_and(|selected| ids.contains(selected))
+                {
+                    self.inventory_selected = None;
+                }
+                self.all_records_revision = self.all_records_revision.wrapping_add(1);
+                self.all_records_list_view = None;
+                self.inventory_revision = self.inventory_revision.wrapping_add(1);
+                self.inventory_list_view = None;
+                self.notify_info(self.l10n.text("all-records-deleted"));
+            } else {
+                Arc::make_mut(&mut self.inventory_records).retain(|record| record.id != id);
+                self.inventory_revision = self.inventory_revision.wrapping_add(1);
+                self.inventory_list_view = None;
+                if self.inventory_selected.as_deref() == Some(id.as_str()) {
+                    self.inventory_selected = None;
+                }
+                self.notify_info(self.l10n.text("inventory-deleted"));
             }
-            self.notify_info(self.l10n.text("inventory-deleted"));
             return;
         }
-        self.net.send(Command::DeleteRecord {
-            path: self.inventory_path.clone(),
-            id,
-        });
+        if all_records {
+            self.all_records_busy = true;
+            let seq = self.next_record_action_seq();
+            self.net.send(Command::DeleteRecords { seq, ids });
+        } else if is_folder {
+            self.net.send(Command::DeleteFolder {
+                path: self.inventory_path.clone(),
+                id,
+            });
+        } else {
+            self.net.send(Command::DeleteRecord {
+                path: self.inventory_path.clone(),
+                id,
+            });
+        }
     }
 
     pub(crate) fn pick_inventory_upload(&mut self) {
@@ -7222,6 +7860,12 @@ impl Root {
             .iter()
             .find(|record| record.id == id)
             .cloned()
+            .or_else(|| {
+                self.all_records
+                    .iter()
+                    .find(|record| record.id == id)
+                    .cloned()
+            })
         else {
             return;
         };
@@ -7523,6 +8167,19 @@ impl Root {
         self.inventory_error = None;
         self.inventory_revision = self.inventory_revision.wrapping_add(1);
         self.inventory_seq = self.inventory_seq.wrapping_add(1);
+        self.inventory_all_records = false;
+        self.all_records = Arc::new(Vec::new());
+        self.all_records_loading = false;
+        self.all_records_error = None;
+        self.all_records_selected = None;
+        self.all_records_filter = AllRecordsFilter::All;
+        self.all_records_search = String::new();
+        self.all_records_revision = self.all_records_revision.wrapping_add(1);
+        self.all_records_seq = self.all_records_seq.wrapping_add(1);
+        self.all_records_seeded = false;
+        self.all_records_list_view = None;
+        self.move_folder_search = String::new();
+        self.move_folder_choice = None;
     }
 
     fn spill_demo_inventory(&self) {
@@ -17093,6 +17750,461 @@ mod lifecycle_tests {
         );
         assert!(!root.has_asset_image(&url, AssetVariant::Cover));
         assert!(!root.has_asset_image(&url, AssetVariant::Contain));
+    }
+}
+
+#[cfg(test)]
+mod all_records_state_tests {
+    use super::*;
+    use resonite_api::models::Record;
+
+    fn demo_root() -> (Root, tokio::runtime::Runtime) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let (raw_tx, raw_rx) = async_channel::unbounded::<UiEvent>();
+        let (net_tx, _net_rx) = tokio::sync::mpsc::unbounded_channel();
+        let net = Net::spawn(&handle, "U-test".into(), net_tx).expect("net");
+        let mods = ModsHandle::new(handle.clone(), raw_tx.clone(), true);
+        let backend = Backend {
+            runtime: handle,
+            net,
+            mods,
+            tx: raw_tx,
+            rx: Some(raw_rx),
+            prefs: Prefs::for_demo(),
+            demo: true,
+            wake: Arc::new(Mutex::new(None)),
+            session_cache: test_session_cache(),
+        };
+        let mut root = Root::demo(backend);
+        root.l10n = Localizer::new(Language::En);
+        root.page = Page::Inventory;
+        root.window_hidden = false;
+        (root, runtime)
+    }
+
+    fn inv_record(id: &str, name: &str, kind: &str, path: Option<&str>, deleted: bool) -> Record {
+        Record {
+            id: id.into(),
+            owner_id: Some("U-Demo".into()),
+            owner_name: Some("You".into()),
+            name: name.into(),
+            record_type: Some(kind.into()),
+            path: path.map(str::to_string),
+            is_deleted: deleted,
+            ..Record::default()
+        }
+    }
+
+    fn all_record<'a>(root: &'a Root, id: &str) -> &'a Record {
+        root.all_records
+            .iter()
+            .find(|record| record.id == id)
+            .expect("record in all records")
+    }
+
+    fn category_of(root: &mut Root, id: &str) -> crate::inventory::RecordCategory {
+        let (_, categories, _) = root.all_records_view();
+        let index = root
+            .all_records
+            .iter()
+            .position(|record| record.id == id)
+            .expect("record index");
+        categories[index]
+    }
+
+    #[test]
+    fn all_records_view_classifies_filters_searches_and_lists_folders() {
+        let (mut root, _runtime) = demo_root();
+        root.inventory_records = Arc::new(vec![
+            inv_record("R-folder", "Avatars", "directory", Some("Inventory"), false),
+            inv_record("R-in", "Hat", "object", Some("Inventory\\Avatars"), false),
+            inv_record(
+                "R-broken",
+                "Lost",
+                "object",
+                Some("Inventory\\Missing"),
+                false,
+            ),
+            inv_record("R-special", "Voice", "audio", None, false),
+            inv_record("R-deleted", "Old", "object", Some("Inventory"), true),
+        ]);
+        root.open_all_records();
+        assert!(root.inventory_all_records);
+
+        let (order, categories, counts) = root.all_records_view();
+        assert_eq!(counts.total, root.all_records.len());
+        assert_eq!(counts.visible, 2);
+        assert_eq!(counts.broken_path, 4);
+        assert_eq!(counts.special, 3);
+        assert_eq!(counts.deleted, 2);
+        assert_eq!(order.len(), counts.total);
+        let ranks: Vec<u8> = order
+            .iter()
+            .map(|&index| categories[index].sort_rank())
+            .collect();
+        assert!(ranks.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(
+            category_of(&mut root, "R-folder"),
+            crate::inventory::RecordCategory::Visible
+        );
+        assert_eq!(
+            category_of(&mut root, "R-broken"),
+            crate::inventory::RecordCategory::BrokenPath
+        );
+        assert_eq!(
+            category_of(&mut root, "R-special"),
+            crate::inventory::RecordCategory::Special
+        );
+        assert_eq!(
+            category_of(&mut root, "R-deleted"),
+            crate::inventory::RecordCategory::Deleted
+        );
+
+        root.all_records_filter = AllRecordsFilter::BrokenPath;
+        root.all_records_list_view = None;
+        let (order, categories, _) = root.all_records_view();
+        assert_eq!(order.len(), counts.broken_path);
+        assert!(
+            order
+                .iter()
+                .all(|&index| categories[index] == crate::inventory::RecordCategory::BrokenPath)
+        );
+
+        root.all_records_filter = AllRecordsFilter::All;
+        root.all_records_search = "orphaned lamp".into();
+        root.all_records_list_view = None;
+        let (order, _, _) = root.all_records_view();
+        let ids: Vec<&str> = order
+            .iter()
+            .map(|&index| root.all_records[index].id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["R-demo-orphan"]);
+
+        let folders = root.all_records_folders();
+        assert!(folders.iter().any(|path| path == "Inventory"));
+        assert!(folders.iter().any(|path| path == "Inventory\\Avatars"));
+        assert!(!folders.iter().any(|path| path == "Inventory\\Missing"));
+
+        // Search also matches tags, paths and ids.
+        root.all_records_search = "message_id:MSG-demo-17".into();
+        root.all_records_list_view = None;
+        let (order, _, _) = root.all_records_view();
+        assert_eq!(order.len(), 1);
+        assert_eq!(root.all_records[order[0]].id, "R-demo-voice-msg");
+    }
+
+    #[test]
+    fn move_and_repair_update_demo_records_and_reject_unsafe_targets() {
+        let (mut root, _runtime) = demo_root();
+        root.open_all_records();
+        assert_eq!(
+            Root::move_block_key(all_record(&root, "R-demo-attachment")),
+            Some("all-records-move-special")
+        );
+        assert_eq!(
+            Root::move_block_key(all_record(&root, "R-demo-orphan-dir")),
+            Some("all-records-move-directory")
+        );
+        assert_eq!(
+            Root::move_block_key(all_record(&root, "R-demo-orphan")),
+            None
+        );
+
+        // Repairing the deep orphan creates every missing folder in order.
+        root.repair_all_record_path("R-demo-orphan");
+        let reachable = crate::inventory::reachable_folders(&root.all_records);
+        assert!(reachable.contains("Inventory\\Lost Folder"));
+        assert!(reachable.contains("Inventory\\Lost Folder\\Lamps"));
+        assert_eq!(
+            category_of(&mut root, "R-demo-orphan"),
+            crate::inventory::RecordCategory::Visible
+        );
+
+        // Repairing an orphan folder makes the folder and its child visible.
+        root.repair_all_record_path("R-demo-orphan-dir");
+        let reachable = crate::inventory::reachable_folders(&root.all_records);
+        assert!(reachable.contains("Inventory\\Archive"));
+        assert!(reachable.contains("Inventory\\Archive\\Old Projects"));
+        assert_eq!(
+            category_of(&mut root, "R-demo-orphan-dir"),
+            crate::inventory::RecordCategory::Visible
+        );
+        assert_eq!(
+            category_of(&mut root, "R-demo-orphan-child"),
+            crate::inventory::RecordCategory::Visible
+        );
+        assert!(root.all_records.iter().any(|record| {
+            record.is_directory()
+                && record.name == "Archive"
+                && record.path.as_deref() == Some("Inventory")
+        }));
+
+        // Move to a visible folder, then reject invalid destinations and special records.
+        root.start_move_record("R-demo-orphan".into());
+        assert!(matches!(root.dialog, Dialog::MoveRecord { .. }));
+        root.move_all_record("R-demo-orphan".into(), "Inventory".into());
+        assert!(matches!(root.dialog, Dialog::None));
+        assert_eq!(
+            all_record(&root, "R-demo-orphan").path.as_deref(),
+            Some("Inventory")
+        );
+        root.move_all_record("R-demo-orphan".into(), "Inventory\\No Such Folder".into());
+        assert_eq!(
+            all_record(&root, "R-demo-orphan").path.as_deref(),
+            Some("Inventory")
+        );
+        root.move_all_record("R-demo-attachment".into(), "Inventory".into());
+        assert_eq!(all_record(&root, "R-demo-attachment").path, None);
+        root.move_all_record("R-demo-orphan-dir".into(), "Inventory".into());
+        assert_eq!(
+            all_record(&root, "R-demo-orphan-dir").path.as_deref(),
+            Some("Inventory\\Archive")
+        );
+    }
+
+    #[test]
+    fn delete_requires_three_stages_ack_and_phrase_then_removes_subtree() {
+        let (mut root, _runtime) = demo_root();
+        root.open_all_records();
+        root.all_records_selected = Some("R-demo-orphan-child".into());
+        let ids = root.delete_record_ids("R-demo-orphan-dir", true);
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&"R-demo-orphan-dir".to_string()));
+        assert!(ids.contains(&"R-demo-orphan-child".to_string()));
+
+        root.start_delete_all("R-demo-orphan-dir".into());
+        assert!(matches!(
+            root.dialog,
+            Dialog::DeleteRecord {
+                all_records: true,
+                ..
+            }
+        ));
+        assert_eq!(root.delete_stage, 1);
+        root.delete_confirm = "DELETE".into();
+        root.delete_ack = true;
+        root.confirm_delete("R-demo-orphan-dir".into(), true);
+        assert!(matches!(root.dialog, Dialog::DeleteRecord { .. }));
+        assert!(
+            root.all_records
+                .iter()
+                .any(|record| record.id == "R-demo-orphan-dir")
+        );
+
+        root.delete_stage = 2;
+        root.confirm_delete("R-demo-orphan-dir".into(), true);
+        assert!(matches!(root.dialog, Dialog::DeleteRecord { .. }));
+
+        root.delete_stage = 3;
+        root.delete_ack = false;
+        root.confirm_delete("R-demo-orphan-dir".into(), true);
+        assert!(matches!(root.dialog, Dialog::DeleteRecord { .. }));
+
+        root.delete_ack = true;
+        root.delete_confirm = "NOPE".into();
+        root.confirm_delete("R-demo-orphan-dir".into(), true);
+        assert!(matches!(root.dialog, Dialog::DeleteRecord { .. }));
+        assert!(
+            root.all_records
+                .iter()
+                .any(|record| record.id == "R-demo-orphan-dir")
+        );
+
+        root.delete_confirm = "DELETE".into();
+        root.confirm_delete("R-demo-orphan-dir".into(), true);
+        assert!(matches!(root.dialog, Dialog::None));
+        assert!(
+            !root
+                .all_records
+                .iter()
+                .any(|record| record.id == "R-demo-orphan-dir")
+        );
+        assert!(
+            !root
+                .all_records
+                .iter()
+                .any(|record| record.id == "R-demo-orphan-child")
+        );
+        assert!(root.all_records_selected.is_none());
+        assert_eq!(root.delete_stage, 1);
+        assert!(!root.delete_ack);
+        assert!(root.delete_confirm.is_empty());
+
+        // The regular inventory deletion uses the same confirmation layers,
+        // and refuses to run without its matching dialog.
+        root.inventory_records = Arc::new(vec![inv_record(
+            "R-folder",
+            "Folder",
+            "directory",
+            Some("Inventory"),
+            false,
+        )]);
+        assert_eq!(root.inventory_records.len(), 1);
+        root.start_delete("R-folder".into());
+        assert!(matches!(
+            root.dialog,
+            Dialog::DeleteRecord {
+                all_records: false,
+                ..
+            }
+        ));
+        root.dialog = Dialog::None;
+        root.delete_confirm = "DELETE".into();
+        root.delete_ack = true;
+        root.delete_stage = 3;
+        root.confirm_delete("R-folder".into(), false);
+        assert!(
+            root.inventory_records
+                .iter()
+                .any(|record| record.id == "R-folder")
+        );
+        root.start_delete("R-folder".into());
+        root.delete_confirm = "DELETE".into();
+        root.delete_ack = true;
+        root.delete_stage = 3;
+        root.confirm_delete("R-folder".into(), false);
+        assert!(
+            !root
+                .inventory_records
+                .iter()
+                .any(|record| record.id == "R-folder")
+        );
+    }
+
+    #[test]
+    fn demo_all_records_persists_edits_across_close_and_refresh() {
+        let (mut root, _runtime) = demo_root();
+        root.open_all_records();
+        root.start_move_record("R-demo-orphan".into());
+        root.move_all_record("R-demo-orphan".into(), "Inventory".into());
+        root.close_all_records();
+        assert!(!root.inventory_all_records);
+        root.open_all_records();
+        assert_eq!(
+            all_record(&root, "R-demo-orphan").path.as_deref(),
+            Some("Inventory")
+        );
+
+        root.start_delete_all("R-demo-attachment".into());
+        root.delete_confirm = "DELETE".into();
+        root.delete_ack = true;
+        root.delete_stage = 3;
+        root.confirm_delete("R-demo-attachment".into(), true);
+        assert!(
+            !root
+                .all_records
+                .iter()
+                .any(|record| record.id == "R-demo-attachment")
+        );
+        root.load_all_records();
+        assert!(
+            !root
+                .all_records
+                .iter()
+                .any(|record| record.id == "R-demo-attachment")
+        );
+        assert!(
+            root.all_records
+                .iter()
+                .any(|record| record.id == "R-demo-orphan")
+        );
+    }
+
+    #[test]
+    fn all_records_events_honour_seq_and_clear_stale_selection() {
+        let (mut root, _runtime) = demo_root();
+        root.inventory_all_records = true;
+        root.all_records_seq = 7;
+        root.all_records_selected = Some("R-gone".into());
+        root.all_records_loading = true;
+        root.on_net(net::Event::AllRecords {
+            seq: 7,
+            records: vec![inv_record(
+                "R-new",
+                "New",
+                "object",
+                Some("Inventory"),
+                false,
+            )],
+        });
+        assert!(!root.all_records_loading);
+        assert!(root.all_records_error.is_none());
+        assert_eq!(root.all_records.len(), 1);
+        assert!(root.all_records_selected.is_none());
+
+        root.all_records_seq = 8;
+        root.all_records_loading = true;
+        root.on_net(net::Event::AllRecords {
+            seq: 7,
+            records: vec![inv_record(
+                "R-stale",
+                "Stale",
+                "object",
+                Some("Inventory"),
+                false,
+            )],
+        });
+        assert!(root.all_records_loading);
+        assert_eq!(root.all_records[0].id, "R-new");
+
+        root.on_net(net::Event::AllRecordsFailed {
+            seq: 8,
+            error: ApiError::Local("boom".into()),
+        });
+        assert!(!root.all_records_loading);
+        assert_eq!(root.all_records_error.as_deref(), Some("boom"));
+
+        // Stale action completions are ignored; a matching one keeps busy
+        // until the refreshed list arrives.
+        root.demo = false;
+        root.all_records_seq = 8;
+        root.all_records_action_seq = 5;
+        root.all_records_busy = true;
+        root.on_net(net::Event::RecordAction {
+            seq: 4,
+            kind: net::RecordActionKind::Move,
+            error: None,
+        });
+        assert!(root.all_records_busy);
+        root.on_net(net::Event::RecordAction {
+            seq: 5,
+            kind: net::RecordActionKind::Move,
+            error: None,
+        });
+        assert!(root.all_records_busy);
+        assert!(root.all_records_loading);
+        assert_eq!(root.all_records_seq, 9);
+        root.on_net(net::Event::AllRecords {
+            seq: 9,
+            records: vec![inv_record(
+                "R-final",
+                "Final",
+                "object",
+                Some("Inventory"),
+                false,
+            )],
+        });
+        assert!(!root.all_records_busy);
+        assert!(!root.all_records_loading);
+        root.demo = true;
+
+        // Leaving the Inventory page clears the all-records view again.
+        root.inventory_records = Arc::new(vec![inv_record(
+            "R-new",
+            "New",
+            "object",
+            Some("Inventory"),
+            false,
+        )]);
+        root.clear_inventory_caches();
+        assert!(!root.inventory_all_records);
+        assert!(root.all_records.is_empty());
+        assert_eq!(root.all_records_filter, AllRecordsFilter::All);
     }
 }
 

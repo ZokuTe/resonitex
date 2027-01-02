@@ -5,7 +5,7 @@
 //! verbatim Resonite object dumps (MIT-licensed, from Cyberia) with placeholders
 //! for the source asset, file name, and image aspect ratio.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{Cursor, Read, Write};
 
 use chrono::Utc;
@@ -141,6 +141,193 @@ pub fn prepare_upload(
         random_order: 0,
     };
     Ok(InventoryUpload { record, assets })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordCategory {
+    Visible,
+    BrokenPath,
+    Special,
+    Deleted,
+}
+
+impl RecordCategory {
+    pub(crate) fn sort_rank(self) -> u8 {
+        match self {
+            Self::BrokenPath => 0,
+            Self::Special => 1,
+            Self::Deleted => 2,
+            Self::Visible => 3,
+        }
+    }
+}
+
+/// The `path` every record inside the folder `parent_path` named `name` has.
+pub(crate) fn child_record_path(parent_path: &str, name: &str) -> String {
+    if parent_path.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent_path}\\{name}")
+    }
+}
+
+/// Every folder path that can be reached from the personal Inventory root.
+///
+/// A folder is a `directory` record whose own `path` is reachable; its
+/// `path\name` then becomes reachable too. Links are shown as folders in the
+/// Inventory but never make a local path reachable.
+pub(crate) fn reachable_folders(records: &[Record]) -> BTreeSet<String> {
+    let mut reachable = BTreeSet::new();
+    reachable.insert("Inventory".to_string());
+    loop {
+        let mut changed = false;
+        for record in records {
+            if !record.is_directory() || record.is_deleted || record.name.is_empty() {
+                continue;
+            }
+            let Some(path) = record
+                .path
+                .as_deref()
+                .filter(|path| !path.trim().is_empty())
+            else {
+                continue;
+            };
+            if !reachable.contains(path) {
+                continue;
+            }
+            let child = child_record_path(path, &record.name);
+            if reachable.insert(child) {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    reachable
+}
+
+pub(crate) fn record_category(record: &Record, reachable: &BTreeSet<String>) -> RecordCategory {
+    if record.is_deleted {
+        return RecordCategory::Deleted;
+    }
+    let Some(path) = record
+        .path
+        .as_deref()
+        .filter(|path| !path.trim().is_empty())
+    else {
+        return RecordCategory::Special;
+    };
+    if reachable.contains(path) {
+        RecordCategory::Visible
+    } else {
+        RecordCategory::BrokenPath
+    }
+}
+
+/// The directory records that must exist before `target_path` becomes
+/// reachable, shallowest first. Paths outside `Inventory`, paths with names
+/// that cannot be used as folder records verbatim, and paths already reachable
+/// return an empty list.
+pub(crate) fn missing_ancestors(records: &[Record], target_path: &str) -> Vec<(String, String)> {
+    let reachable = reachable_folders(records);
+    missing_ancestors_from(records, &reachable, target_path)
+}
+
+pub(crate) fn missing_ancestors_from(
+    records: &[Record],
+    reachable: &BTreeSet<String>,
+    target_path: &str,
+) -> Vec<(String, String)> {
+    let segments: Vec<&str> = target_path.split('\\').collect();
+    if segments.first().copied() != Some("Inventory")
+        || segments.len() < 2
+        || segments.iter().any(|segment| segment.is_empty())
+    {
+        return Vec::new();
+    }
+    // `new_directory` trims and validates names. A segment that would be
+    // normalized differently cannot recreate the broken path verbatim.
+    if segments[1..]
+        .iter()
+        .any(|segment| !matches!(clean_filename(segment), Ok(clean) if clean == *segment))
+    {
+        return Vec::new();
+    }
+    let existing: BTreeSet<(String, String)> = records
+        .iter()
+        .filter(|record| record.is_directory() && !record.is_deleted && !record.name.is_empty())
+        .filter_map(|record| {
+            record
+                .path
+                .as_deref()
+                .map(|path| (path.to_string(), record.name.clone()))
+        })
+        .collect();
+    let mut current = "Inventory".to_string();
+    let mut missing = Vec::new();
+    for segment in &segments[1..] {
+        let candidate = child_record_path(&current, segment);
+        let already_exists = reachable.contains(&candidate)
+            || existing.contains(&(current.clone(), (*segment).to_string()));
+        if !already_exists {
+            missing.push((current.clone(), (*segment).to_string()));
+        }
+        current = candidate;
+    }
+    missing
+}
+
+/// Record ids to delete when removing `id`: every record below a directory
+/// (deepest first) and then the record itself. Links and items delete alone.
+pub(crate) fn delete_order(records: &[Record], id: &str) -> Vec<String> {
+    let Some(target) = records.iter().find(|record| record.id == id) else {
+        return vec![id.to_string()];
+    };
+    if !target.is_directory() {
+        return vec![id.to_string()];
+    }
+    // A pathless or nameless directory has no well-defined child prefix;
+    // treating one as a root could match unrelated records.
+    let Some(parent) = target
+        .path
+        .as_deref()
+        .filter(|path| !path.trim().is_empty())
+    else {
+        return vec![id.to_string()];
+    };
+    if target.name.trim().is_empty() {
+        return vec![id.to_string()];
+    }
+    let prefix = child_record_path(parent, &target.name);
+    let nested_prefix = format!("{prefix}\\");
+    let mut children: Vec<&Record> = records
+        .iter()
+        .filter(|record| {
+            record.id != target.id
+                && record
+                    .path
+                    .as_deref()
+                    .is_some_and(|path| path == prefix || path.starts_with(&nested_prefix))
+        })
+        .collect();
+    children.sort_by(|a, b| {
+        let depth_a = a
+            .path
+            .as_deref()
+            .map_or(0, |path| path.matches('\\').count());
+        let depth_b = b
+            .path
+            .as_deref()
+            .map_or(0, |path| path.matches('\\').count());
+        depth_b.cmp(&depth_a).then_with(|| a.id.cmp(&b.id))
+    });
+    let mut ids: Vec<String> = children
+        .into_iter()
+        .map(|record| record.id.clone())
+        .collect();
+    ids.push(target.id.clone());
+    ids
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1023,6 +1210,175 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn rec(id: &str, name: &str, kind: &str, path: Option<&str>) -> Record {
+        Record {
+            id: id.into(),
+            owner_id: Some("U-me".into()),
+            name: name.into(),
+            record_type: Some(kind.into()),
+            path: path.map(str::to_string),
+            ..Record::default()
+        }
+    }
+
+    #[test]
+    fn all_record_categories_classify_paths_and_deleted_records() {
+        let records = vec![
+            rec("R-root", "Notes", "object", Some("Inventory")),
+            rec("R-a", "Avatars", "directory", Some("Inventory")),
+            rec("R-b", "Sub", "directory", Some("Inventory\\Avatars")),
+            rec("R-item", "Hat", "object", Some("Inventory\\Avatars\\Sub")),
+            rec("R-link", "Shared", "link", Some("Inventory")),
+            rec(
+                "R-link-child",
+                "Inside",
+                "object",
+                Some("Inventory\\Shared"),
+            ),
+            rec("R-miss", "Lost", "object", Some("Inventory\\Missing")),
+            rec("R-special", "Voice", "audio", None),
+            rec("R-blank", "Blank", "object", Some(" ")),
+            {
+                let mut deleted = rec("R-deleted", "Old", "object", Some("Inventory"));
+                deleted.is_deleted = true;
+                deleted
+            },
+        ];
+        let reachable = reachable_folders(&records);
+        assert!(reachable.contains("Inventory"));
+        assert!(reachable.contains("Inventory\\Avatars"));
+        assert!(reachable.contains("Inventory\\Avatars\\Sub"));
+        assert!(!reachable.contains("Inventory\\Shared"));
+        let category = |id: &str| {
+            record_category(
+                records.iter().find(|record| record.id == id).unwrap(),
+                &reachable,
+            )
+        };
+        assert_eq!(category("R-root"), RecordCategory::Visible);
+        assert_eq!(category("R-a"), RecordCategory::Visible);
+        assert_eq!(category("R-b"), RecordCategory::Visible);
+        assert_eq!(category("R-item"), RecordCategory::Visible);
+        assert_eq!(category("R-link"), RecordCategory::Visible);
+        assert_eq!(category("R-link-child"), RecordCategory::BrokenPath);
+        assert_eq!(category("R-miss"), RecordCategory::BrokenPath);
+        assert_eq!(category("R-special"), RecordCategory::Special);
+        assert_eq!(category("R-blank"), RecordCategory::Special);
+        assert_eq!(category("R-deleted"), RecordCategory::Deleted);
+    }
+
+    #[test]
+    fn missing_ancestors_are_shallowest_first_and_limited_to_inventory() {
+        let mut records = vec![
+            rec("R-a", "A", "directory", Some("Inventory")),
+            rec("R-b", "B", "directory", Some("Inventory\\A")),
+        ];
+        assert_eq!(
+            missing_ancestors(&records, "Inventory\\A\\B\\C\\D"),
+            vec![
+                ("Inventory\\A\\B".to_string(), "C".to_string()),
+                ("Inventory\\A\\B\\C".to_string(), "D".to_string()),
+            ]
+        );
+        assert!(missing_ancestors(&records, "Inventory\\A\\B").is_empty());
+        assert!(missing_ancestors(&records, "Elsewhere\\A").is_empty());
+        assert!(missing_ancestors(&records, "Inventory\\\\A").is_empty());
+        records.push(rec("R-x", "X", "directory", Some("Inventory")));
+        assert_eq!(
+            missing_ancestors(&records, "Inventory\\X\\Y"),
+            vec![("Inventory\\X".to_string(), "Y".to_string())]
+        );
+    }
+
+    #[test]
+    fn deleted_directory_records_do_not_make_children_visible() {
+        let mut folder = rec("R-old", "Old", "directory", Some("Inventory"));
+        folder.is_deleted = true;
+        let records = vec![
+            folder,
+            rec("R-kid", "Kid", "object", Some("Inventory\\Old")),
+        ];
+        let reachable = reachable_folders(&records);
+        assert!(!reachable.contains("Inventory\\Old"));
+        assert_eq!(
+            record_category(&records[0], &reachable),
+            RecordCategory::Deleted
+        );
+        assert_eq!(
+            record_category(&records[1], &reachable),
+            RecordCategory::BrokenPath
+        );
+    }
+
+    #[test]
+    fn missing_ancestors_reuse_unreachable_folders_and_reject_unsafe_names() {
+        let records = vec![
+            // Exists but is currently unreachable because Z is missing.
+            rec("R-a", "A", "directory", Some("Inventory\\Z")),
+            rec("R-bad", " Bad", "directory", Some("Inventory")),
+        ];
+        assert_eq!(
+            missing_ancestors(&records, "Inventory\\Z\\A\\B"),
+            vec![
+                ("Inventory".to_string(), "Z".to_string()),
+                ("Inventory\\Z\\A".to_string(), "B".to_string()),
+            ]
+        );
+        assert!(missing_ancestors(&records, "Inventory\\ Bad\\Kid").is_empty());
+        assert!(missing_ancestors(&records, "Inventory\\..\\Kid").is_empty());
+        assert!(missing_ancestors(&records, "Inventory\\A\\").is_empty());
+        assert!(missing_ancestors(&records, "Inventory").is_empty());
+    }
+
+    #[test]
+    fn delete_order_does_not_expand_a_pathless_directory() {
+        let records = vec![
+            rec("R-pathless", "Inventory", "directory", None),
+            rec("R-root", "Root", "object", Some("Inventory")),
+            rec("R-child", "Child", "object", Some("Inventory\\Child")),
+            rec("R-plain", "Plain", "directory", Some("Inventory")),
+        ];
+        assert_eq!(delete_order(&records, "R-pathless"), vec!["R-pathless"]);
+        assert_eq!(delete_order(&records, "R-plain"), vec!["R-plain"]);
+        // A directory with a prefix-colliding sibling only takes its subtree.
+        let records = vec![
+            rec("R-a", "A", "directory", Some("Inventory")),
+            rec("R-ab", "AB", "directory", Some("Inventory")),
+            rec("R-a-child", "One", "object", Some("Inventory\\A")),
+            rec("R-ab-child", "Two", "object", Some("Inventory\\AB")),
+        ];
+        assert_eq!(delete_order(&records, "R-a"), vec!["R-a-child", "R-a"]);
+    }
+
+    #[test]
+    fn delete_order_removes_deepest_descendants_before_their_folder() {
+        let records = vec![
+            rec("R-a", "Root Folder", "directory", Some("Inventory")),
+            rec("R-b", "Nested", "directory", Some("Inventory\\Root Folder")),
+            rec(
+                "R-grandchild",
+                "Deep",
+                "object",
+                Some("Inventory\\Root Folder\\Nested"),
+            ),
+            rec("R-child", "Near", "object", Some("Inventory\\Root Folder")),
+            rec("R-other", "Other", "object", Some("Inventory")),
+            rec("R-link", "Link", "link", Some("Inventory")),
+        ];
+        let ids = delete_order(&records, "R-a");
+        assert_eq!(ids.last().map(String::as_str), Some("R-a"));
+        assert!(!ids.contains(&"R-other".to_string()));
+        assert!(!ids.contains(&"R-link".to_string()));
+        let pos = |id: &str| ids.iter().position(|candidate| candidate == id).unwrap();
+        assert!(pos("R-grandchild") < pos("R-b"));
+        assert!(pos("R-b") < pos("R-a"));
+        assert!(pos("R-child") < pos("R-a"));
+        assert_eq!(ids.len(), 4);
+        assert_eq!(delete_order(&records, "R-child"), vec!["R-child"]);
+        assert_eq!(delete_order(&records, "R-link"), vec!["R-link"]);
+        assert_eq!(delete_order(&records, "R-missing"), vec!["R-missing"]);
     }
 
     #[test]

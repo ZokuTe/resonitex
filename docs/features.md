@@ -100,6 +100,28 @@ shared folders all appear without a separate catalog.
 - **Create folder** and **delete record**. Every deletion opens a confirmation
   dialog. Folder deletion additionally requires typing `DELETE`, because it
   removes everything inside the folder.
+- **All records**: an archive button in the personal inventory header opens a
+  read/repair view backed by `/users/{id}/records` without a path. It lists
+  every record the account owns, including the three kinds that never appear in
+  an Inventory folder: records whose path cannot be reached from `Inventory`
+  (broken paths), records with no path such as chat attachments, voice clips
+  and account icons, and records marked deleted by Resonite (plus any world or
+  texture records outside a folder). A segmented filter (All, Visible, Broken
+  path, No path, Deleted), search across name, id, path and tags, and a summary
+  count keep the list navigable. Selecting a record shows its details and
+  category warnings. Broken-path records can be moved to any visible folder
+  (one full GET followed by one PUT that changes only `path`, bumping the
+  local version) or repaired by creating the missing folder records along
+  their path, shallowest first; folder records cannot be moved as a single
+  record. Deleting from this view removes a folder's hidden descendants first
+  and then the folder itself; deleting a folder from the normal folder view
+  does the same.
+- **Multi-step delete confirmation**: every record deletion (from the folder
+  view and the all-records view) now requires three stages: a warning screen
+  with category-specific consequences (chat attachment, folder subtree size,
+  already deleted, broken path), then an acknowledgement checkbox plus typing
+  `DELETE`, then a final confirmation. Demo mode shows sample visible, broken,
+  no-path attachment/voice and deleted records.
 - **Ctrl+C / Ctrl+V**: copy the selected record's `resrec` link, or paste a
   `resrec:///` folder link into the current folder to save it as a Resonite
   hyperlink record.

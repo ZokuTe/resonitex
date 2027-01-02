@@ -149,6 +149,24 @@ creation use the normal record API. Shared and group inventories are loaded
 read-only from `/groups/{id}/records` or `/users/{id}/records`; nested folder
 links are resolved by path or record id.
 
+The **All records** view calls `GET /users/{id}/records` with no path. It
+classifies records with a pure reachability pass over `directory` records
+(starting at `Inventory`; links do not expand local paths): visible, broken
+path, no path (special records such as message attachments) and deleted. The
+classification, filter/search ordering and folder list are cached by a small
+revision in `Root`. Moving a record sends one `Command::MoveRecord`: the
+network actor fetches the full record (the listing omits `assetManifest`),
+changes only `path`, bumps the local version and PUTs it back. Repairing a
+broken path creates missing `directory` records shallowest first, validating
+each segment with the same rules as `new_directory` and reusing unreachable
+directories that already exist. Deletion in this view expands a folder through
+`crate::inventory::delete_order` and deletes the descendants before the folder.
+Regular inventory folder deletion uses `Command::DeleteFolder`, which fetches
+the full record list and applies the same subtree order so no children are
+orphaned. All record deletions, including those from the normal inventory
+panel, go through the three-stage `Dialog::DeleteRecord` flow before a command
+is sent.
+
 ## Worlds and panorama
 
 Published and browsable world categories use `POST /records/pagedSearch`.

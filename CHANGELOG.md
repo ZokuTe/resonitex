@@ -4,6 +4,7 @@ Notable changes for each release. Entries are written in English.
 
 ## Unreleased
 
+- Inventory: an **All records** view loads `GET /users/{id}/records` for the whole account and shows visible, broken-path, no-path (chat attachments, voice clips, icons) and deleted records together. Filters, search, per-record details and demo samples cover every category. Broken-path records can be moved to a visible folder (single PUT after a full GET) or repaired by creating their missing folder records; folders are not moved as a whole. Every deletion — here and in the folder view — now goes through three confirmation stages, an acknowledgement checkbox and a typed `DELETE` phrase, and deleting a folder now resolves its subtree from the full record list and deletes descendants before the folder itself (in both the all-records and folder views).
 - Chats: the reply quote bar now uses the blue template colour (`mid.cyan`) instead of red.
 - Chats: all message bubbles and rich message cards now share the same 12 px corner radius.
 - Updates: finding a newer GitHub release now immediately shows a desktop notification, including from the startup check while the window is focused.

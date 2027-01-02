@@ -5,7 +5,7 @@ use cpui::{
     App, AppControl, CursorIcon, FileDialog, FileDialogOutcome, Locale, Motion, Style, Ui, Window,
     Window as CpuiWindow,
 };
-use resonite_api::models::OnlineStatus;
+use resonite_api::models::{OnlineStatus, Record};
 
 use crate::i18n::{Language, Localizer};
 use crate::prefs::{CloseAction, FriendOnlineThreshold};
@@ -177,14 +177,20 @@ impl App for Root {
             self.refresh_current_page();
         }
         if back_action && !preview_open && !palette_open {
-            match self.page {
-                Page::Inventory => self.inventory_up(),
-                Page::Chats | Page::Contacts => {
-                    self.selected_peer = None;
-                    self.page_contact = None;
-                    self.clear_person_editors();
+            if matches!(self.dialog, Dialog::None) {
+                match self.page {
+                    Page::Inventory if self.inventory_all_records => self.close_all_records(),
+                    Page::Inventory => self.inventory_up(),
+                    Page::Chats | Page::Contacts => {
+                        self.selected_peer = None;
+                        self.page_contact = None;
+                        self.clear_person_editors();
+                    }
+                    _ => {}
                 }
-                _ => {}
+            } else {
+                self.close_dialog_state();
+                self.dialog_shown = None;
             }
         }
         if palette_action && !preview_open {
@@ -1337,6 +1343,7 @@ impl Root {
             Dialog::ClearHistory => Some("clear-history"),
             Dialog::NewFolder => Some("new-folder"),
             Dialog::DeleteRecord { .. } => Some("delete-record"),
+            Dialog::MoveRecord { .. } => Some("move-record"),
             Dialog::GameMigration => Some("game-migration"),
         }
     }
@@ -1494,70 +1501,291 @@ impl Root {
                     self.dialog_shown = None;
                 }
             }
-            Dialog::DeleteRecord { id } => {
+            Dialog::DeleteRecord { id, all_records } => {
                 if ui.is_dialog_open(key) {
-                    ui.dialog(key)
-                        .title(self.l10n.text("inventory-delete-title"))
-                        .children(|ui| {
-                            let (is_folder, name) =
-                                match self.inventory_records.iter().find(|r| r.id == id) {
-                                    Some(record)
-                                        if resonite_api::models::Record::is_directory(record) =>
-                                    {
-                                        (true, None)
-                                    }
-                                    Some(record) => {
-                                        (false, Some(crate::ui::rtf::plain_text(&record.name)))
-                                    }
-                                    None => (false, Some(id.clone())),
-                                };
+                    let record = self.record_by_id(&id);
+                    let name = record
+                        .as_ref()
+                        .map(|record| crate::ui::rtf::plain_text(&record.name))
+                        .unwrap_or_else(|| id.clone());
+                    let kind = record
+                        .as_ref()
+                        .map(|record| {
+                            crate::views::inventory::record_type_label(&self.l10n, record.kind())
+                        })
+                        .unwrap_or_default();
+                    let is_folder = record.as_ref().is_some_and(Record::is_directory);
+                    let is_deleted = record.as_ref().is_some_and(|record| record.is_deleted);
+                    let is_chat = record
+                        .as_ref()
+                        .is_some_and(crate::views::inventory::is_chat_attachment);
+                    let broken = if all_records && record.is_some() {
+                        let (_, categories, _) = self.all_records_view();
+                        self.all_records
+                            .iter()
+                            .position(|candidate| candidate.id == id)
+                            .and_then(|index| categories.get(index).copied())
+                            == Some(crate::inventory::RecordCategory::BrokenPath)
+                    } else {
+                        false
+                    };
+                    let path = record
+                        .as_ref()
+                        .and_then(|record| record.path.clone())
+                        .filter(|path| !path.trim().is_empty())
+                        .unwrap_or_else(|| self.l10n.text("all-records-no-path"));
+                    let ids = self.delete_record_ids(&id, all_records);
+                    let descendant_count = ids.len().saturating_sub(1).to_string();
+                    let stage = self.delete_stage;
+                    let title = match stage {
+                        1 => self.l10n.text("delete-record-warning-title"),
+                        2 => self.l10n.text("delete-record-confirm-title"),
+                        _ => self.l10n.text("delete-record-final-title"),
+                    };
+                    ui.dialog(key).title(title).children(|ui| match stage {
+                        1 => {
+                            ui.text(format!("{name} · {kind}")).font_medium();
+                            ui.text(path.clone()).text_sm().muted().truncate_middle();
+                            ui.text(self.l10n.display("delete-record-warning-body"))
+                                .text_sm();
                             if is_folder {
-                                ui.text(self.l10n.text("inventory-delete-folder-body"))
-                                    .muted()
+                                if all_records {
+                                    let warning = self.l10n.text_with(
+                                        "delete-record-folder-warning",
+                                        &[("count", descendant_count.as_str())],
+                                    );
+                                    ui.text(warning).text_sm();
+                                } else {
+                                    ui.text(
+                                        self.l10n.display("delete-record-folder-warning-simple"),
+                                    )
                                     .text_sm();
-                                let delete_label = self.l10n.text("placeholder-delete-confirm");
-                                ui.text_input(&mut self.delete_confirm)
-                                    .placeholder(delete_label.as_str())
-                                    .aria_label(delete_label.as_str())
-                                    .reject_multiline_paste()
-                                    .autofocus();
-                            } else {
-                                let body = self.l10n.text_with(
-                                    "inventory-delete-body",
-                                    &[("name", name.as_deref().unwrap_or(id.as_str()))],
-                                );
-                                ui.text(body).muted().text_sm();
+                                }
                             }
-                            let can_delete = !is_folder
-                                || self
+                            if is_chat {
+                                ui.text(self.l10n.display("delete-record-chat-warning"))
+                                    .text_sm();
+                            }
+                            if is_deleted {
+                                ui.text(self.l10n.display("delete-record-already-deleted"))
+                                    .text_sm();
+                            }
+                            if broken {
+                                ui.text(self.l10n.display("delete-record-broken-warning"))
+                                    .text_sm();
+                            }
+                            ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                                if ui.button(self.l10n.text("common-cancel")).clicked() {
+                                    self.close_dialog_state();
+                                }
+                                if ui
+                                    .button(self.l10n.text("delete-record-continue"))
+                                    .danger()
+                                    .clicked()
+                                {
+                                    self.delete_stage = 2;
+                                }
+                            });
+                        }
+                        2 => {
+                            ui.text(format!("{name} · {kind}")).font_medium();
+                            ui.text(self.l10n.display("delete-record-confirm-hint"))
+                                .text_sm()
+                                .muted();
+                            ui.checkbox(
+                                &mut self.delete_ack,
+                                self.l10n.display("delete-record-ack"),
+                            );
+                            let phrase_label = self.l10n.text("delete-record-phrase-placeholder");
+                            ui.text_input(&mut self.delete_confirm)
+                                .placeholder(phrase_label.as_str())
+                                .aria_label(phrase_label.as_str())
+                                .reject_multiline_paste()
+                                .autofocus();
+                            let can_continue = self.delete_ack
+                                && self
                                     .delete_confirm
                                     .trim()
                                     .eq_ignore_ascii_case(crate::inventory::DELETE_CONFIRMATION);
-                            let delete_reason = self.l10n.text("inventory-delete-confirm-reason");
+                            let reason = if self.delete_ack {
+                                self.l10n.text("inventory-delete-confirm-reason")
+                            } else {
+                                self.l10n.text("delete-record-ack-reason")
+                            };
                             ui.row().w_fill().justify_end().gap(8).children(|ui| {
                                 if ui.button(self.l10n.text("common-cancel")).clicked() {
-                                    self.dialog = Dialog::None;
+                                    self.close_dialog_state();
                                 }
-                                let delete = ui
-                                    .button(self.l10n.text("common-delete"))
-                                    .danger()
-                                    .disabled(!can_delete);
-                                let delete = if can_delete {
-                                    delete
+                                let next = ui
+                                    .button(self.l10n.text("delete-record-next"))
+                                    .primary()
+                                    .disabled(!can_continue);
+                                let next = if can_continue {
+                                    next
                                 } else {
-                                    delete
-                                        .focusable_when_disabled(true)
-                                        .tooltip(delete_reason.clone())
-                                        .aria_description(delete_reason)
+                                    next.focusable_when_disabled(true)
+                                        .tooltip(reason.clone())
+                                        .aria_description(reason)
                                 };
-                                if delete.clicked() {
-                                    self.delete_inventory_record(id.clone());
+                                if next.clicked() {
+                                    self.delete_stage = 3;
+                                }
+                            });
+                        }
+                        _ => {
+                            let body = if is_folder && all_records {
+                                self.l10n.text_with(
+                                    "delete-record-final-folder-body",
+                                    &[
+                                        ("name", name.as_str()),
+                                        ("count", descendant_count.as_str()),
+                                    ],
+                                )
+                            } else {
+                                self.l10n.text_with(
+                                    "delete-record-final-body",
+                                    &[("name", name.as_str())],
+                                )
+                            };
+                            ui.text(body).text_sm();
+                            ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                                if ui.button(self.l10n.text("common-cancel")).clicked() {
+                                    self.close_dialog_state();
+                                }
+                                if ui
+                                    .button(self.l10n.text("delete-record-final"))
+                                    .danger()
+                                    .clicked()
+                                {
+                                    self.confirm_delete(id.clone(), all_records);
+                                }
+                            });
+                        }
+                    });
+                }
+                if ui.dialog_dismissed(key) {
+                    self.close_dialog_state();
+                    self.dialog_shown = None;
+                }
+            }
+            Dialog::MoveRecord { id } => {
+                if ui.is_dialog_open(key) {
+                    let record = self.record_by_id(&id);
+                    let name = record
+                        .as_ref()
+                        .map(|record| crate::ui::rtf::plain_text(&record.name))
+                        .unwrap_or_else(|| id.clone());
+                    let current_path = record.as_ref().and_then(|record| record.path.clone());
+                    let folders = self.all_records_folders();
+                    let query = self.move_folder_search.trim().to_lowercase();
+                    let body = self
+                        .l10n
+                        .text_with("all-records-move-to", &[("name", name.as_str())]);
+                    let search_label = self.l10n.text("all-records-move-search-placeholder");
+                    ui.dialog(key)
+                        .title(self.l10n.text("all-records-move-title"))
+                        .children(|ui| {
+                            ui.text(body).text_sm();
+                            ui.text_input(&mut self.move_folder_search)
+                                .placeholder(search_label.clone())
+                                .aria_label(search_label)
+                                .reject_multiline_paste()
+                                .autofocus();
+                            let mut shown = 0usize;
+                            ui.scroll().h(220.0).children(|ui| {
+                                ui.column().w_fill().gap(4).children(|ui| {
+                                    for folder in folders.iter() {
+                                        if !query.is_empty()
+                                            && !folder.to_lowercase().contains(&query)
+                                        {
+                                            continue;
+                                        }
+                                        shown += 1;
+                                        let is_current =
+                                            current_path.as_deref() == Some(folder.as_str());
+                                        let selected = self.move_folder_choice.as_deref()
+                                            == Some(folder.as_str());
+                                        let label = folder.clone();
+                                        let selected_text = self.l10n.text_with(
+                                            "all-records-move-selected",
+                                            &[("path", folder.as_str())],
+                                        );
+                                        let current_reason =
+                                            self.l10n.text("all-records-move-current");
+                                        let button = ui
+                                            .button(label)
+                                            .small()
+                                            .w_fill()
+                                            .disabled(is_current)
+                                            .when(selected, |button| button.outline());
+                                        let button = if selected {
+                                            button
+                                                .tooltip(selected_text.clone())
+                                                .aria_description(selected_text)
+                                        } else if is_current {
+                                            button
+                                                .focusable_when_disabled(true)
+                                                .tooltip(current_reason.clone())
+                                                .aria_description(current_reason)
+                                        } else {
+                                            button
+                                        };
+                                        if button.clicked() {
+                                            self.move_folder_choice = Some(folder.clone());
+                                        }
+                                    }
+                                    if shown == 0 {
+                                        ui.text(self.l10n.display("all-records-move-no-folders"))
+                                            .text_sm()
+                                            .muted();
+                                    }
+                                });
+                            });
+                            if let Some(choice) = self.move_folder_choice.clone() {
+                                let selected = self.l10n.text_with(
+                                    "all-records-move-selected",
+                                    &[("path", choice.as_str())],
+                                );
+                                ui.text(selected).text_sm().muted().truncate_middle();
+                            } else {
+                                ui.text(self.l10n.display("all-records-move-none"))
+                                    .text_sm()
+                                    .muted();
+                            }
+                            let (can_move, move_reason) = if self.all_records_busy {
+                                (false, Some(self.l10n.text("all-records-busy-reason")))
+                            } else if self.move_folder_choice.is_none() {
+                                (false, Some(self.l10n.text("all-records-move-none")))
+                            } else {
+                                (true, None)
+                            };
+                            let choice = self.move_folder_choice.clone();
+                            ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                                if ui.button(self.l10n.text("common-cancel")).clicked() {
+                                    self.close_dialog_state();
+                                }
+                                let confirm = ui
+                                    .button(self.l10n.text("all-records-move-confirm"))
+                                    .primary()
+                                    .disabled(!can_move);
+                                let confirm = if let Some(reason) = move_reason {
+                                    confirm
+                                        .focusable_when_disabled(true)
+                                        .tooltip(reason.clone())
+                                        .aria_description(reason)
+                                } else {
+                                    confirm
+                                };
+                                if confirm.clicked()
+                                    && let Some(path) = choice
+                                {
+                                    self.move_all_record(id.clone(), path);
                                 }
                             });
                         });
                 }
                 if ui.dialog_dismissed(key) {
-                    self.dialog = Dialog::None;
+                    self.close_dialog_state();
                     self.dialog_shown = None;
                 }
             }
@@ -1709,6 +1937,85 @@ mod polish_tests {
             let element = harness.get(Role::Label, &label);
             assert!(element.rect().h > 8.0, "{key} should be visible");
         }
+    }
+
+    #[test]
+    fn all_records_view_opens_moves_and_confirms_deletion() {
+        let (mut harness, _runtime) =
+            demo_harness(Setup::new().size(1280.0, 720.0), Page::Inventory);
+        harness.app.inventory_selected = None;
+        harness.frame();
+        let open_label = harness.app.l10n.text("all-records-open");
+        harness.click(Role::Button, &open_label);
+        harness.frame();
+        assert!(harness.app.inventory_all_records);
+        assert!(
+            harness
+                .app
+                .all_records
+                .iter()
+                .any(|record| record.id == "R-demo-orphan")
+        );
+        for button in harness.all(Role::Button) {
+            assert!(
+                button.name().is_some_and(|name| !name.is_empty()),
+                "every button in the all-records view must carry an accessible name"
+            );
+        }
+
+        harness.app.all_records_selected = Some("R-demo-orphan".into());
+        harness.frame();
+        let move_label = harness.app.l10n.text("all-records-move");
+        harness.click(Role::Button, &move_label);
+        harness.advance(std::time::Duration::from_millis(300));
+        assert!(matches!(
+            harness.app.dialog,
+            crate::state::Dialog::MoveRecord { .. }
+        ));
+        harness.app.move_folder_choice = Some("Inventory".into());
+        harness.advance(std::time::Duration::from_millis(100));
+        let confirm = harness.app.l10n.text("all-records-move-confirm");
+        harness.click(Role::Button, &confirm);
+        harness.advance(std::time::Duration::from_millis(100));
+        assert!(matches!(harness.app.dialog, crate::state::Dialog::None));
+        assert_eq!(
+            harness
+                .app
+                .all_records
+                .iter()
+                .find(|record| record.id == "R-demo-orphan")
+                .and_then(|record| record.path.as_deref()),
+            Some("Inventory")
+        );
+
+        harness.app.all_records_selected = Some("R-demo-attachment".into());
+        harness.frame();
+        let delete_label = harness.app.l10n.text("common-delete");
+        harness.click(Role::Button, &delete_label);
+        harness.advance(std::time::Duration::from_millis(300));
+        assert_eq!(harness.app.delete_stage, 1);
+        let continue_label = harness.app.l10n.text("delete-record-continue");
+        harness.click(Role::Button, &continue_label);
+        harness.frame();
+        assert_eq!(harness.app.delete_stage, 2);
+        harness.app.delete_ack = true;
+        harness.app.delete_confirm = "DELETE".into();
+        harness.frame();
+        let next_label = harness.app.l10n.text("delete-record-next");
+        harness.click(Role::Button, &next_label);
+        harness.frame();
+        assert_eq!(harness.app.delete_stage, 3);
+        let final_label = harness.app.l10n.text("delete-record-final");
+        harness.click(Role::Button, &final_label);
+        harness.frame();
+        assert!(matches!(harness.app.dialog, crate::state::Dialog::None));
+        assert!(
+            !harness
+                .app
+                .all_records
+                .iter()
+                .any(|record| record.id == "R-demo-attachment")
+        );
     }
 
     #[test]

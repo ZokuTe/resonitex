@@ -241,6 +241,7 @@ pub fn map_icon(name: &str) -> IconName {
     match name {
         "activity" => IconName::History,
         "alert" => IconName::Warning,
+        "archive" => IconName::Archive,
         "arrow-up" => IconName::ArrowUp,
         "chat" => IconName::MessageSquare,
         "check" => IconName::Check,

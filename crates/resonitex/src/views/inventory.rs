@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
+use crate::inventory::RecordCategory;
 use cpui::{FontWeight, Response, Style, Ui};
 use resonite_api::models::{Record, RecordKind};
 
 use crate::format;
 use crate::i18n::Localizer;
-use crate::state::{InventoryView, Root};
+use crate::state::{AllRecordsCounts, InventoryView, Root};
 use crate::theme;
 use crate::ui::rtf::{RtfOptions, plain_text, rtf_label};
 use crate::ui::widgets::{
@@ -70,6 +71,21 @@ pub(crate) fn record_type_label(l10n: &Localizer, kind: RecordKind) -> String {
     l10n.text(key)
 }
 
+fn category_label(l10n: &Localizer, category: RecordCategory) -> String {
+    l10n.text(match category {
+        RecordCategory::Visible => "all-records-category-visible",
+        RecordCategory::BrokenPath => "all-records-category-broken",
+        RecordCategory::Special => "all-records-category-special",
+        RecordCategory::Deleted => "all-records-category-deleted",
+    })
+}
+
+pub(crate) fn is_chat_attachment(record: &Record) -> bool {
+    record.tags.iter().any(|tag| tag == "message_item")
+        || (record.tags.iter().any(|tag| tag == "voice")
+            && record.tags.iter().any(|tag| tag == "message"))
+}
+
 pub(crate) fn record_size(record: &Record, l10n: &Localizer) -> String {
     let _ = l10n;
     if record.is_directory() {
@@ -85,6 +101,10 @@ pub(crate) fn record_size(record: &Record, l10n: &Localizer) -> String {
 
 impl Root {
     pub(crate) fn render_inventory(&mut self, ui: &mut Ui<'_>) {
+        if self.inventory_all_records {
+            self.render_all_records(ui);
+            return;
+        }
         let compact = ui.available_width() < 1000.0;
         let detail_open = self.inventory_detail_open && !compact;
         let need_selected =
@@ -192,13 +212,19 @@ impl Root {
             self.paste_inventory_link(text);
         }
         if ui.back_pressed() {
-            self.inventory_up();
+            if matches!(self.dialog, crate::state::Dialog::None) {
+                self.inventory_up();
+            } else {
+                self.close_dialog_state();
+                self.dialog_shown = None;
+            }
         }
     }
 
     fn render_inventory_header(&mut self, ui: &mut Ui<'_>) {
         let trail = self.inventory_trail.clone();
         let read_only = self.inventory_read_only;
+        let can_all_records = !read_only && self.inventory_owner == self.me_id;
         let view = self.inventory_view;
         let detail_open = self.inventory_detail_open;
         let can_up = trail.len() > 1;
@@ -226,6 +252,11 @@ impl Root {
                     .children(|ui| {
                         ui.text(title.clone()).text_size(20.0).font_semibold();
                         ui.spacer();
+                        if can_all_records
+                            && icon_button(ui, "archive", self.l10n.display("all-records-open"))
+                        {
+                            self.open_all_records();
+                        }
                         if !read_only {
                             if icon_button(
                                 ui,
@@ -756,6 +787,515 @@ impl Root {
                     self.activate_inventory(id);
                 }
             });
+        });
+    }
+
+    fn render_all_records(&mut self, ui: &mut Ui<'_>) {
+        let compact = ui.available_width() < 1000.0;
+        let detail_open = self.inventory_detail_open && !compact;
+        let selected_id = self.all_records_selected.clone();
+        let selected = selected_id
+            .as_ref()
+            .and_then(|id| self.all_records.iter().find(|record| &record.id == id))
+            .cloned();
+        let compact_detail = compact && selected.is_some();
+        let (order, categories, counts) = if compact_detail {
+            (
+                Arc::new(Vec::new()),
+                Arc::new(Vec::new()),
+                AllRecordsCounts::default(),
+            )
+        } else {
+            self.all_records_view()
+        };
+        let loading = self.all_records_loading;
+        let error = self.all_records_error.clone();
+        let records_empty = self.all_records.is_empty();
+        let t = ui.theme();
+
+        ui.container(pane_frame_style(&t)).children(|ui| {
+            if compact_detail {
+                ui.container(pane_style(&t).w_fill().min_w(0))
+                    .children(|ui| {
+                        ui.scroll().fill().children(|ui| {
+                            if let Some(record) = &selected {
+                                self.render_all_record_panel(ui, record);
+                            }
+                        });
+                    });
+                return;
+            }
+            ui.container(pane_style(&t).w_fill().min_w(0))
+                .children(|ui| {
+                    self.render_all_records_header(ui, counts);
+                    self.render_storage_bar(ui);
+                    if loading && records_empty {
+                        ui.column()
+                            .fill()
+                            .justify_center()
+                            .items_center()
+                            .gap(8)
+                            .children(|ui| {
+                                crate::ui::loading::loading_logo(ui, 56.0);
+                                ui.heading(self.l10n.display("all-records-loading"));
+                                ui.text(self.l10n.display("all-records-loading-body"))
+                                    .muted();
+                            });
+                    } else if let Some(error) = error {
+                        ui.empty(error).children(|ui| {
+                            if ui.button(self.l10n.display("common-retry")).clicked() {
+                                self.load_all_records();
+                            }
+                        });
+                    } else if order.is_empty() {
+                        ui.empty(self.l10n.display("all-records-empty"))
+                            .icon(cpui::IconName::Archive)
+                            .description(self.l10n.display("all-records-empty-body"));
+                    } else {
+                        self.render_all_records_table(ui, &order, &categories);
+                    }
+                });
+            if detail_open {
+                ui.container(pane_style(&t).w(300)).children(|ui| {
+                    ui.scroll().fill().children(|ui| {
+                        if let Some(record) = &selected {
+                            self.render_all_record_panel(ui, record);
+                        } else {
+                            ui.column().p(16).gap(6).children(|ui| {
+                                ui.text(self.l10n.display("all-records-select"))
+                                    .font_medium();
+                                ui.text(self.l10n.display("all-records-select-body"))
+                                    .text_sm()
+                                    .muted();
+                            });
+                        }
+                    });
+                });
+            }
+        });
+
+        if ui.key_pressed(cpui::Key::Copy) {
+            self.copy_inventory_selection();
+        }
+        if ui.back_pressed() {
+            if matches!(self.dialog, crate::state::Dialog::None) {
+                self.close_all_records();
+            } else {
+                self.close_dialog_state();
+                self.dialog_shown = None;
+            }
+        }
+    }
+
+    fn render_all_records_header(&mut self, ui: &mut Ui<'_>, counts: AllRecordsCounts) {
+        let total = counts.total.to_string();
+        let visible = counts.visible.to_string();
+        let broken = counts.broken_path.to_string();
+        let special = counts.special.to_string();
+        let deleted = counts.deleted.to_string();
+        let summary = self.l10n.text_with(
+            "all-records-summary",
+            &[
+                ("total", total.as_str()),
+                ("visible", visible.as_str()),
+                ("broken", broken.as_str()),
+                ("special", special.as_str()),
+                ("deleted", deleted.as_str()),
+            ],
+        );
+        ui.column()
+            .w_fill()
+            .px(18)
+            .pt(14)
+            .pb(10)
+            .gap(6)
+            .children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .gap(8)
+                    .flex_wrap()
+                    .children(|ui| {
+                        ui.text(self.l10n.display("all-records-title"))
+                            .text_size(20.0)
+                            .font_semibold();
+                        ui.spacer();
+                        if icon_button(ui, "refresh", self.l10n.display("common-refresh")) {
+                            self.load_all_records();
+                        }
+                        if icon_button(ui, "chevron-left", self.l10n.display("all-records-back")) {
+                            self.close_all_records();
+                        }
+                    });
+                ui.text(summary).text_size(11.0).muted().tabular_nums(true);
+                ui.row()
+                    .w_fill()
+                    .gap(6)
+                    .items_center()
+                    .flex_wrap()
+                    .children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .min_w(240)
+                            .max_w(396)
+                            .gap(6)
+                            .items_center()
+                            .children(|ui| {
+                                ui.text_input(&mut self.all_records_search)
+                                    .placeholder(
+                                        self.l10n.display("all-records-search-placeholder"),
+                                    )
+                                    .aria_label(self.l10n.display("all-records-search-placeholder"))
+                                    .reject_multiline_paste()
+                                    .w_fill();
+                            });
+                        let mut selected_filter = self.all_records_filter;
+                        let aria = self.l10n.text("all-records-filter-aria");
+                        if ui
+                            .segmented(&mut selected_filter)
+                            .small()
+                            .aria_label(aria)
+                            .children(|group| {
+                                for filter in crate::state::AllRecordsFilter::ALL {
+                                    group.item(filter, self.l10n.display(filter.label_key()));
+                                }
+                            })
+                        {
+                            self.all_records_filter = selected_filter;
+                            self.all_records_list_view = None;
+                        }
+                    });
+                ui.text(self.l10n.display(self.all_records_filter.hint_key()))
+                    .text_size(10.5)
+                    .muted();
+            });
+    }
+
+    fn render_all_records_table(
+        &mut self,
+        ui: &mut Ui<'_>,
+        order: &[usize],
+        categories: &[RecordCategory],
+    ) {
+        let records = self.all_records.clone();
+        let selected_id = self.all_records_selected.clone();
+        let selected_index = selected_id
+            .as_ref()
+            .and_then(|id| order.iter().position(|&index| records[index].id == *id));
+        let name_label = self.l10n.text("inventory-name");
+        let type_label = self.l10n.text("inventory-type");
+        let state_label = self.l10n.text("all-records-column-state");
+        let path_label = self.l10n.text("all-records-column-path");
+        let columns = [
+            cpui::TableColumn::new(&name_label),
+            cpui::TableColumn::new(&type_label),
+            cpui::TableColumn::new(&state_label),
+            cpui::TableColumn::new(&path_label),
+        ];
+        let mut selected_index = selected_index;
+        let mut selection_changed = false;
+        let mut activated = None;
+        ui.scroll().fill().children(|ui| {
+            ui.column().fill().p(14).children(|ui| {
+                let response = ui
+                    .table(&columns, order.len())
+                    .h_fill()
+                    .striped()
+                    .selected(&mut selected_index)
+                    .show(|row, index| {
+                        let record = &records[order[index]];
+                        let category = categories[order[index]];
+                        let typ = record_type_label(&self.l10n, record.kind());
+                        let state = category_label(&self.l10n, category);
+                        let path = record
+                            .path
+                            .clone()
+                            .filter(|path| !path.trim().is_empty())
+                            .unwrap_or_else(|| self.l10n.text("all-records-no-path"));
+                        row.text(plain_text(&record.name).replace(['\n', '\r'], " "));
+                        row.text(typ);
+                        row.text(state);
+                        row.text(path);
+                    });
+                selection_changed = response.changed();
+                activated = response.activated();
+            });
+        });
+        if selection_changed || activated.is_some() {
+            self.all_records_selected = selected_index
+                .and_then(|index| order.get(index))
+                .and_then(|&record_index| records.get(record_index))
+                .map(|record| record.id.clone());
+        }
+    }
+
+    fn render_all_record_panel(&mut self, ui: &mut Ui<'_>, record: &Record) {
+        let id = record.id.clone();
+        let kind = record_type_label(&self.l10n, record.kind());
+        let reachable = self.all_records_reachable();
+        let (_, categories, _) = self.all_records_view();
+        let category = self
+            .all_records
+            .iter()
+            .position(|candidate| candidate.id == id)
+            .and_then(|index| categories.get(index).copied())
+            .unwrap_or_else(|| crate::inventory::record_category(record, &reachable));
+        let category_text = category_label(&self.l10n, category);
+        let path = record.path.clone().filter(|path| !path.trim().is_empty());
+        let path_text = path
+            .clone()
+            .unwrap_or_else(|| self.l10n.text("all-records-no-path"));
+        let missing = path
+            .as_deref()
+            .map(|path| {
+                crate::inventory::missing_ancestors_from(&self.all_records, &reachable, path)
+            })
+            .unwrap_or_default();
+        let missing_text = missing
+            .iter()
+            .map(|(parent, name)| crate::inventory::child_record_path(parent, name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let repair_hint = self.l10n.text_with(
+            "all-records-repair-hint",
+            &[("folders", missing_text.as_str())],
+        );
+        let busy = self.all_records_busy;
+        let busy_reason = self.l10n.text("all-records-busy-reason");
+        let move_block = Root::move_block_key(record);
+        let chat_attachment = is_chat_attachment(record);
+        let size = record_size(record, &self.l10n);
+        let modified = record
+            .last_modification_time
+            .map(|time| format::full_date(time, &self.l10n))
+            .unwrap_or_else(|| "—".into());
+        let created = record
+            .creation_time
+            .map(|time| format::full_date(time, &self.l10n))
+            .unwrap_or_else(|| "—".into());
+        let owner = record
+            .owner_name
+            .clone()
+            .or_else(|| record.owner_id.clone())
+            .unwrap_or_default();
+        let resrec = record.resrec_url().unwrap_or_default();
+        let can_download = !self.demo && !record.is_directory() && record.download_uri().is_some();
+        let tags = record.tags.clone();
+        let preview_uri = record.image_url().or_else(|| record.thumbnail_url());
+        if let Some(url) = &preview_uri {
+            self.ensure_asset_image(url, crate::media::AssetVariant::Original);
+        }
+        let preview_image = preview_uri
+            .as_ref()
+            .and_then(|url| self.asset_image(url, crate::media::AssetVariant::Original));
+        let preview_dims = preview_uri
+            .as_ref()
+            .and_then(|url| self.asset_image_dims(url));
+
+        let move_reason = move_block
+            .map(|key| self.l10n.text(key))
+            .or_else(|| busy.then(|| busy_reason.clone()));
+        let repair_reason = if missing.is_empty() {
+            Some(self.l10n.text("all-records-repair-unavailable"))
+        } else if busy {
+            Some(busy_reason.clone())
+        } else {
+            None
+        };
+
+        ui.column().w_fill().p(16).gap(12).children(|ui| {
+            ui.row().w_fill().justify_end().children(|ui| {
+                if icon_button(ui, "x", self.l10n.display("all-records-close-details")) {
+                    self.all_records_selected = None;
+                }
+            });
+            if let Some(image) = &preview_image {
+                let (width, height) = detail_image_size(preview_dims);
+                ui.row().w_fill().justify_center().children(|ui| {
+                    ui.container(
+                        Style::column()
+                            .w(width)
+                            .h(height)
+                            .rounded(10.0)
+                            .bg(ui.theme().muted)
+                            .overflow_hidden(),
+                    )
+                    .children(|ui| {
+                        ui.image(image)
+                            .size(cpui::Sizing::Percent(1.0), cpui::Sizing::Percent(1.0));
+                    });
+                });
+            } else {
+                ui.row().w_fill().justify_center().py(4).children(|ui| {
+                    ui.container(
+                        Style::row()
+                            .w(44)
+                            .h(44)
+                            .rounded(10.0)
+                            .bg(ui.theme().muted)
+                            .justify_center()
+                            .items_center(),
+                    )
+                    .children(|ui| {
+                        let theme = ui.theme();
+                        crate::ui::widgets::icon(
+                            ui,
+                            record_icon(record.kind()),
+                            22.0,
+                            record_icon_color(&theme, record.kind()),
+                        );
+                    });
+                });
+            }
+            rtf_label(
+                ui,
+                &record.name,
+                RtfOptions::new(20.0, 26.0, theme::TEXT)
+                    .weight(FontWeight::SEMIBOLD)
+                    .message()
+                    .selectable(true),
+            );
+            ui.text(kind.clone()).text_size(12.2).muted();
+            ui.text(category_text.clone()).text_size(11.5).muted();
+            ui.text(path_text)
+                .text_size(11.5)
+                .muted()
+                .truncate_middle()
+                .selectable();
+            if category == RecordCategory::BrokenPath {
+                ui.text(self.l10n.display("all-records-broken-warning"))
+                    .text_sm()
+                    .muted();
+            } else if category == RecordCategory::Deleted {
+                ui.text(self.l10n.display("all-records-deleted-warning"))
+                    .text_sm()
+                    .muted();
+            } else if chat_attachment {
+                ui.text(self.l10n.display("all-records-chat-warning"))
+                    .text_sm()
+                    .muted();
+            } else if category == RecordCategory::Special {
+                ui.text(self.l10n.display("all-records-special-warning"))
+                    .text_sm()
+                    .muted();
+            }
+            ui.row().w_fill().gap(6).flex_wrap().children(|ui| {
+                if !resrec.is_empty()
+                    && ui
+                        .button(self.l10n.display("inventory-copy-url"))
+                        .small()
+                        .clicked()
+                {
+                    self.copy_to_clipboard(resrec.clone());
+                    self.notify_info(self.l10n.text("inventory-url-copied"));
+                }
+                if can_download
+                    && ui
+                        .button(self.l10n.display("inventory-download"))
+                        .small()
+                        .clicked()
+                {
+                    self.download_inventory_record(&id);
+                }
+                let move_label = self.l10n.text("all-records-move");
+                let move_button = ui
+                    .button(move_label)
+                    .small()
+                    .outline()
+                    .disabled(move_reason.is_some());
+                let move_button = if let Some(reason) = move_reason.clone() {
+                    move_button
+                        .focusable_when_disabled(true)
+                        .tooltip(reason.clone())
+                        .aria_description(reason)
+                } else {
+                    move_button
+                };
+                if move_button.clicked() {
+                    self.start_move_record(id.clone());
+                }
+                if category == RecordCategory::BrokenPath {
+                    let repair_label = self.l10n.text("all-records-repair");
+                    let repair_button = ui
+                        .button(repair_label)
+                        .small()
+                        .outline()
+                        .disabled(repair_reason.is_some());
+                    let repair_button = if let Some(reason) = repair_reason.clone() {
+                        repair_button
+                            .focusable_when_disabled(true)
+                            .tooltip(reason.clone())
+                            .aria_description(reason)
+                    } else {
+                        repair_button
+                    };
+                    if repair_button.clicked() {
+                        self.repair_all_record_path(&id);
+                    }
+                }
+                let delete_reason = busy.then(|| busy_reason.clone());
+                let delete_button = ui
+                    .button(self.l10n.display("common-delete"))
+                    .small()
+                    .danger()
+                    .disabled(delete_reason.is_some());
+                let delete_button = if let Some(reason) = delete_reason {
+                    delete_button
+                        .focusable_when_disabled(true)
+                        .tooltip(reason.clone())
+                        .aria_description(reason)
+                } else {
+                    delete_button
+                };
+                if delete_button.clicked() {
+                    self.start_delete_all(id.clone());
+                }
+            });
+            if category == RecordCategory::BrokenPath && !missing.is_empty() {
+                ui.text(repair_hint).text_size(10.5).muted().selectable();
+            }
+            ui.separator();
+            ui.description_list().children(|list| {
+                list.item(self.l10n.display("inventory-type")).text(kind);
+                list.item(self.l10n.display("all-records-column-state"))
+                    .text(category_text);
+                list.item(self.l10n.display("inventory-size"))
+                    .children(|ui| {
+                        ui.text(size.as_str()).w_fill().tabular_nums(true);
+                    });
+                list.item(self.l10n.display("inventory-modified"))
+                    .children(|ui| {
+                        ui.text(modified.as_str()).w_fill().tabular_nums(true);
+                    });
+                list.item(self.l10n.display("inventory-created"))
+                    .children(|ui| {
+                        ui.text(created.as_str()).w_fill().tabular_nums(true);
+                    });
+                list.item(self.l10n.display("inventory-owner")).text(owner);
+                list.item(self.l10n.display("inventory-record-id"))
+                    .text(id.clone());
+                if !record.is_directory() {
+                    if let Some(uri) = record.asset_uri.clone() {
+                        list.item(self.l10n.display("inventory-asset")).text(uri);
+                    }
+                }
+                if let Some(uri) = record.thumbnail_uri.clone().filter(|uri| !uri.is_empty()) {
+                    list.item(self.l10n.display("inventory-thumbnail"))
+                        .text(uri);
+                }
+            });
+            if let Some(description) = record.description.clone().filter(|d| !d.trim().is_empty()) {
+                section_label(ui, &self.l10n.text("inventory-description"));
+                ui.text(description).text_sm().muted().selectable();
+            }
+            if !tags.is_empty() {
+                section_label(ui, &self.l10n.text("inventory-tags"));
+                ui.row().w_fill().flex_wrap().gap(4).children(|ui| {
+                    for tag in tags.iter().take(24) {
+                        ui.badge(tag.clone());
+                    }
+                });
+            }
         });
     }
 
