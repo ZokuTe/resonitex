@@ -67,7 +67,10 @@ Everything below is user-facing behaviour. Implementation notes live in
 - **Overview** (main screen only) shows unread messages and online friends
   shortcuts, inventory storage usage with a small bar, an update row when a new
   release is available, and a connection warning only while connecting,
-  reconnecting or offline.
+  reconnecting or offline. Storage usage is always shown here (it survives
+  page changes, backgrounding, and viewing shared inventories; it refreshes on
+  sign-in, inventory loads and after uploads) instead of in the status bar; the
+  personal inventory page keeps its own storage bar at the top.
 - **Recent** keeps the last five finished tasks for this run (newest first,
   clearable): successes get a check mark, failures keep their error detail, and
   cancellable failures can be retried. Retry is limited to safe operations
@@ -121,7 +124,9 @@ shared folders all appear without a separate catalog.
   and links are faintly blue; public shared folders carry a small blue corner
   mark.
   Item cards have no extra icon plate — the card itself is the surface.
-- **Breadcrumbs, up, refresh, search, and storage usage**, with the same
+- **Breadcrumbs, up, refresh, search, and storage usage** in the top of the
+  page (the task drawer also keeps a permanent storage row, while the status
+  bar no longer duplicates it), with the same
   right-hand details panel as chats and contacts: a full, uncropped preview image
   (when the record has one), type, size, dates, owner, record id, asset URI,
   thumbnail URI, description, tags, and copy/open/delete actions.

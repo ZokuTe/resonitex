@@ -556,15 +556,6 @@ impl Root {
                 "status-online-friends",
                 &[("count", friends_count.as_str())],
             );
-            let storage = self.inventory_storage.as_ref().map(|storage| {
-                let used = crate::format::bytes(storage.used_bytes);
-                let total = crate::format::bytes(storage.ceiling());
-                let text = self.l10n.text_with(
-                    "inventory-storage",
-                    &[("used", used.as_str()), ("total", total.as_str())],
-                );
-                (storage.fraction(), text)
-            });
             ui.row()
                 .w_fill()
                 .h(26)
@@ -587,19 +578,6 @@ impl Root {
                         .text_color(muted)
                         .tabular_nums(true);
                     ui.spacer();
-                    if let Some((fraction, details)) = storage {
-                        ui.text(details)
-                            .text_size(11.0)
-                            .text_color(muted)
-                            .tabular_nums(true);
-                        if fraction >= 0.9 {
-                            ui.progress(Some(fraction as f64))
-                                .w(72)
-                                .tone(cpui::Tone::Danger);
-                        } else {
-                            ui.progress(Some(fraction as f64)).w(72);
-                        }
-                    }
                     self.render_tasks_trigger(ui)
                 })
         };

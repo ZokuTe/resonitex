@@ -1353,6 +1353,55 @@ mod harness_tests {
     }
 
     #[test]
+    fn storage_is_only_in_the_drawer_and_survives_leaving_inventory() {
+        let (mut harness, _runtime) = demo_harness(Setup::new().size(1160.0, 680.0), Page::Worlds);
+        harness.frame();
+        let storage = harness
+            .app
+            .inventory_storage
+            .as_ref()
+            .expect("demo storage")
+            .clone();
+        let used = crate::format::bytes(storage.used_bytes);
+        let total = crate::format::bytes(storage.ceiling());
+        let storage_label = harness.app.l10n.text_with(
+            "inventory-storage",
+            &[("used", used.as_str()), ("total", total.as_str())],
+        );
+        let storage_row = row_accessible_label(
+            &harness.app.l10n,
+            &storage_label,
+            TaskRoute {
+                page: Page::Inventory,
+                settings_tab: None,
+            },
+        );
+        // Closed drawer: the status bar must not duplicate storage usage.
+        assert!(harness.find(Role::Label, &storage_label).is_none());
+        assert!(harness.find(Role::Link, &storage_row).is_none());
+        assert!(
+            harness
+                .find(Role::ProgressIndicator, &storage_label)
+                .is_none()
+        );
+
+        let _title = open_drawer(&mut harness);
+        harness.get(Role::Link, &storage_row);
+
+        // Navigate to Inventory through the drawer, then leave again: storage
+        // stays available for the drawer even though the inventory page was
+        // unloaded.
+        harness.click(Role::Link, &storage_row);
+        harness.advance(std::time::Duration::from_millis(220));
+        assert_eq!(harness.app.page, Page::Inventory);
+        harness.app.set_page(Page::Worlds);
+        harness.frame();
+        assert!(harness.find(Role::Label, &storage_label).is_none());
+        let _title = open_drawer(&mut harness);
+        harness.get(Role::Link, &storage_row);
+    }
+
+    #[test]
     fn populated_drawer_shows_active_recent_overview_rows_and_controls() {
         let (mut harness, _runtime) = demo_harness(Setup::new().size(1160.0, 900.0), Page::Worlds);
         let active = harness.app.start_task_for_test(

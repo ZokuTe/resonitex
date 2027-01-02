@@ -3821,6 +3821,7 @@ impl Root {
             }
             net::Event::MediaSent { id, thumbnail } => {
                 self.on_chat_upload_sent(&id);
+                self.net.send(Command::RefreshStorage);
                 self.media_pending.remove(&id);
                 self.clear_media_progress_for(&id);
                 if let Some(store) = &self.store {
@@ -4048,7 +4049,6 @@ impl Root {
                 self.inventory_list_view = None;
                 self.inventory_revision = self.inventory_revision.wrapping_add(1);
                 self.inventory_selected = None;
-                self.inventory_storage = None;
                 self.inventory_upload = None;
                 self.inventory_all_records = false;
                 self.all_records_selected = None;
@@ -7181,7 +7181,6 @@ impl Root {
         self.inventory_trail = snapshot.trail;
         self.inventory_records = Arc::new(snapshot.records);
         self.inventory_selected = None;
-        self.inventory_storage = None;
         self.inventory_upload = None;
         self.inventory_list_view = None;
         self.inventory_revision = self.inventory_revision.wrapping_add(1);
@@ -8526,7 +8525,6 @@ impl Root {
         }
         self.inventory_records = Arc::new(Vec::new());
         self.inventory_list_view = None;
-        self.inventory_storage = None;
         self.inventory_selected = None;
         self.inventory_loading = false;
         self.inventory_error = None;
@@ -16975,7 +16973,7 @@ mod lifecycle_tests {
         root.set_page(Page::Activity);
         assert!(root.inventory_records.is_empty());
         assert!(root.inventory_list_view.is_none());
-        assert!(root.inventory_storage.is_none());
+        assert!(root.inventory_storage.is_some());
         assert!(root.inventory_selected.is_none());
         assert!(!root.inventory_loading);
         assert!(root.inventory_error.is_none());
