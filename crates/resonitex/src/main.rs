@@ -19,6 +19,7 @@ mod session_cache;
 mod spool;
 mod state;
 mod store;
+mod tasks;
 mod theme;
 mod tray;
 mod ui;
