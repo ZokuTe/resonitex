@@ -77,6 +77,7 @@ mod mods;
 pub(crate) mod palette;
 mod settings;
 mod status;
+mod tasks_drawer;
 mod worlds;
 
 impl App for Root {
@@ -528,10 +529,9 @@ impl Root {
     }
 
     fn render_status_bar(&mut self, ui: &mut Ui<'_>) {
-        const VERSION: &str = concat!("Resonitex ", env!("CARGO_PKG_VERSION"));
         let t = ui.theme();
         let muted = t.muted_foreground;
-        if self.screen == crate::state::Screen::Login {
+        let trigger = if self.screen == crate::state::Screen::Login {
             let status = self.l10n.text("login-status");
             ui.row()
                 .w_fill()
@@ -544,65 +544,66 @@ impl Root {
                         .text_size(11.0)
                         .text_color(muted);
                     ui.spacer();
-                    ui.text(VERSION).text_size(11.0).text_color(muted);
-                });
-            return;
-        }
-        let conn_text = self.conn.label(&self.l10n);
-        let online = self.online_status_text(self.online_status);
-        let dot = self.status_dot_color();
-        let username = self.me.as_ref().map(|user| format!("@{}", user.username));
-        let friends_count = self.cached_online_friend_count().to_string();
-        let friends_text = self.l10n.text_with(
-            "status-online-friends",
-            &[("count", friends_count.as_str())],
-        );
-        let storage = self.inventory_storage.as_ref().map(|storage| {
-            let used = crate::format::bytes(storage.used_bytes);
-            let total = crate::format::bytes(storage.ceiling());
-            let text = self.l10n.text_with(
-                "inventory-storage",
-                &[("used", used.as_str()), ("total", total.as_str())],
+                    self.render_tasks_trigger(ui)
+                })
+        } else {
+            let conn_text = self.conn.label(&self.l10n);
+            let online = self.online_status_text(self.online_status);
+            let dot = self.status_dot_color();
+            let username = self.me.as_ref().map(|user| format!("@{}", user.username));
+            let friends_count = self.cached_online_friend_count().to_string();
+            let friends_text = self.l10n.text_with(
+                "status-online-friends",
+                &[("count", friends_count.as_str())],
             );
-            (storage.fraction(), text)
-        });
-        ui.row()
-            .w_fill()
-            .h(26)
-            .px(14)
-            .gap(7)
-            .items_center()
-            .children(|ui| {
-                ui.container(Style::default().w(6).h(6).rounded(999.0).bg(dot));
-                ui.text(conn_text).text_size(11.0).text_color(muted);
-                ui.text("·").text_size(11.0).text_color(muted);
-                ui.text(online).text_size(11.0).text_color(muted);
-                if let Some(username) = username {
+            let storage = self.inventory_storage.as_ref().map(|storage| {
+                let used = crate::format::bytes(storage.used_bytes);
+                let total = crate::format::bytes(storage.ceiling());
+                let text = self.l10n.text_with(
+                    "inventory-storage",
+                    &[("used", used.as_str()), ("total", total.as_str())],
+                );
+                (storage.fraction(), text)
+            });
+            ui.row()
+                .w_fill()
+                .h(26)
+                .px(14)
+                .gap(7)
+                .items_center()
+                .children(|ui| {
+                    ui.container(Style::default().w(6).h(6).rounded(999.0).bg(dot));
+                    ui.text(conn_text).text_size(11.0).text_color(muted);
                     ui.text("·").text_size(11.0).text_color(muted);
-                    ui.text(username).text_size(11.0).text_color(t.foreground);
-                }
-                ui.text("·").text_size(11.0).text_color(muted);
-                crate::ui::widgets::icon(ui, "users", 12.0, muted);
-                ui.text(friends_text)
-                    .text_size(11.0)
-                    .text_color(muted)
-                    .tabular_nums(true);
-                ui.spacer();
-                if let Some((fraction, details)) = storage {
-                    ui.text(details)
+                    ui.text(online).text_size(11.0).text_color(muted);
+                    if let Some(username) = username {
+                        ui.text("·").text_size(11.0).text_color(muted);
+                        ui.text(username).text_size(11.0).text_color(t.foreground);
+                    }
+                    ui.text("·").text_size(11.0).text_color(muted);
+                    crate::ui::widgets::icon(ui, "users", 12.0, muted);
+                    ui.text(friends_text)
                         .text_size(11.0)
                         .text_color(muted)
                         .tabular_nums(true);
-                    if fraction >= 0.9 {
-                        ui.progress(Some(fraction as f64))
-                            .w(72)
-                            .tone(cpui::Tone::Danger);
-                    } else {
-                        ui.progress(Some(fraction as f64)).w(72);
+                    ui.spacer();
+                    if let Some((fraction, details)) = storage {
+                        ui.text(details)
+                            .text_size(11.0)
+                            .text_color(muted)
+                            .tabular_nums(true);
+                        if fraction >= 0.9 {
+                            ui.progress(Some(fraction as f64))
+                                .w(72)
+                                .tone(cpui::Tone::Danger);
+                        } else {
+                            ui.progress(Some(fraction as f64)).w(72);
+                        }
                     }
-                }
-                ui.text(VERSION).text_size(11.0).text_color(muted);
-            });
+                    self.render_tasks_trigger(ui)
+                })
+        };
+        self.render_tasks_drawer(ui, &trigger);
     }
 
     fn render_background_frame(&self, ui: &mut Ui<'_>) {
