@@ -13,7 +13,7 @@ pub mod paths;
 pub mod store;
 
 pub use discover::Discovery;
-pub use error::{Error, Result};
+pub use error::{CANCELLED_MESSAGE, Error, Result};
 pub use manager::{DiscoveryOutcome, InstallProgress, LoadedMods, ModManager};
 pub use manifest::{MANIFEST_URL, ManifestClient, ManifestConfig, ManifestData};
 pub use models::{

@@ -1065,11 +1065,12 @@ impl Root {
         }
     }
 
-    /// Central reset/logout cleanup: cancel active source tasks, drop their
-    /// retry callbacks, and clear stale history so nothing remains retryable.
+    /// Central reset/logout cleanup: cancel active source tasks and disable all
+    /// retry actions (dropping captured payloads) while preserving finished
+    /// entries in the recent history for context.
     pub(crate) fn cleanup_task_sources_on_reset(&mut self) {
         self.cleanup_media_task_sources();
-        self.clear_task_history();
+        self.disable_task_retries();
     }
 }
 
@@ -2275,7 +2276,8 @@ mod tests {
         assert!(!root.game_migration.running);
         assert!(root.game_migration.label.is_empty());
         assert!(root.tasks().active().is_empty());
-        assert!(root.tasks().history().is_empty());
+        assert!(root.tasks().history().iter().all(|item| !item.can_retry));
+        let history_len = root.tasks().history().len();
 
         root.banner = None;
         root.on_ui_event(UiEvent::GameMigrationProgress {
@@ -2301,7 +2303,7 @@ mod tests {
         assert_eq!(root.game_cache_path, cache_before);
         assert!(root.banner.is_none());
         assert!(root.tasks().active().is_empty());
-        assert!(root.tasks().history().is_empty());
+        assert_eq!(root.tasks().history().len(), history_len);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -2342,7 +2344,8 @@ mod tests {
         assert!(root.task_sources.migration_worker_alive());
         assert!(!root.task_sources.migration_token_active(old_token));
         assert!(root.tasks().active().is_empty());
-        assert!(root.tasks().history().is_empty());
+        assert!(root.tasks().history().iter().all(|item| !item.can_retry));
+        let reset_history_len = root.tasks().history().len();
 
         // New migration start is blocked while the old worker is still alive.
         root.banner = None;
@@ -2354,7 +2357,7 @@ mod tests {
         );
         assert!(!root.game_migration.running);
         assert!(root.tasks().active().is_empty());
-        assert!(root.tasks().history().is_empty());
+        assert_eq!(root.tasks().history().len(), reset_history_len);
         assert!(root.banner.is_some());
 
         // Retry is blocked too, leaving a visible failed task but no worker.
@@ -2422,7 +2425,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_data_clears_active_and_failed_source_tasks_and_retry_callbacks() {
+    fn reset_data_cancels_active_tasks_and_disables_failed_retry_callbacks() {
         let runtime = runtime();
         let mut root = test_root(&runtime, false);
         root.inventory_path = "Inventory".into();
@@ -2515,7 +2518,9 @@ mod tests {
 
         root.reset_data();
         assert!(root.tasks().active().is_empty());
-        assert!(root.tasks().history().is_empty());
+        assert!(!root.tasks().history().is_empty());
+        assert!(root.tasks().history().iter().all(|item| !item.can_retry));
+        let history_len = root.tasks().history().len();
         assert_eq!(Arc::strong_count(&data), 1);
         assert!(!root.retry_task(chat));
         assert!(!root.retry_task(download));
@@ -2543,7 +2548,7 @@ mod tests {
             error: ApiError::Local("late upload".into()),
         });
         assert!(root.tasks().active().is_empty());
-        assert!(root.tasks().history().is_empty());
+        assert_eq!(root.tasks().history().len(), history_len);
         assert!(root.inventory_upload.is_none());
         assert!(root.inventory_error.is_none());
         assert!(root.media_progress.is_none());

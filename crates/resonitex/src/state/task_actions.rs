@@ -85,6 +85,26 @@ impl Root {
         self.prune_task_actions();
     }
 
+    /// On logout/account switch, keep finished entries visible in history but
+    /// drop every retry action so stale uploads/downloads from the previous
+    /// session cannot be re-run with old credentials or captured bytes.
+    pub(crate) fn disable_task_retries(&mut self) {
+        let ids: Vec<_> = self
+            .tasks
+            .active()
+            .iter()
+            .chain(self.tasks.history().iter())
+            .map(|item| item.id)
+            .collect();
+        for id in ids {
+            self.tasks.update(id, |item| item.can_retry = false);
+        }
+        for actions in self.task_actions.values_mut() {
+            actions.retry = None;
+        }
+        self.prune_task_actions();
+    }
+
     #[cfg(test)]
     pub(crate) fn start_task_for_test(&mut self, task: crate::tasks::StartTask) -> TaskId {
         self.tasks.start(task)
