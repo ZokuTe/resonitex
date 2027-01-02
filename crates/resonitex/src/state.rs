@@ -1624,7 +1624,9 @@ pub struct Root {
     // terminal/retry/dismiss/clear mutations go through the `Root` wrappers in
     // `state/task_actions.rs` so action callbacks are pruned consistently.
     tasks: crate::tasks::TaskCenter,
-    pub(crate) task_actions: HashMap<crate::tasks::TaskId, crate::tasks::TaskActions>,
+    // Action callbacks are private too; only `state/task_actions.rs` (a child
+    // module) and its tests touch them through the task wrappers.
+    task_actions: HashMap<crate::tasks::TaskId, crate::tasks::TaskActions>,
     pub(crate) started: bool,
     handler_depth: usize,
     in_drain: bool,

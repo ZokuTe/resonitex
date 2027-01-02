@@ -92,8 +92,11 @@ impl Root {
                 if !item.can_cancel {
                     actions.cancel = None;
                 }
-                // Retry actions only belong to eligible history items.
-                actions.retry = None;
+                // Active retry callbacks stay registered while the task is
+                // retryable, so starting one early survives other transitions.
+                if !item.can_retry {
+                    actions.retry = None;
+                }
             } else if let Some(item) = tasks.history().iter().find(|item| item.id == *id) {
                 actions.cancel = None;
                 let retry_eligible = item.can_retry
@@ -369,7 +372,7 @@ mod tests {
         assert!(!root.task_actions.contains_key(&failed_locked));
 
         // Cancel callbacks still belong to active, cancelable tasks; retry
-        // callbacks do not belong to active tasks and are pruned on transition.
+        // callbacks for active tasks are dropped when can_retry is false.
         let active = root
             .tasks
             .start(StartTask::new(TaskKind::Move, "Active").can_cancel(true));
@@ -380,6 +383,38 @@ mod tests {
         let actions = root.task_actions.get(&active).expect("active cancel kept");
         assert!(actions.cancel.is_some());
         assert!(actions.retry.is_none());
+    }
+
+    #[test]
+    fn active_retry_callback_survives_other_finish_and_works_after_fail() {
+        let (mut root, _runtime) = test_root();
+        let retryable = root
+            .tasks
+            .start(StartTask::new(TaskKind::Download, "Retryable").can_retry(true));
+        let called = Arc::new(Mutex::new(0usize));
+        root.set_task_retry(retryable, {
+            let called = called.clone();
+            move |_| *called.lock().unwrap() += 1
+        });
+
+        let other = root.tasks.start(StartTask::new(TaskKind::Sync, "Other"));
+        assert!(root.finish_task(other));
+        assert!(
+            root.task_actions
+                .get(&retryable)
+                .is_some_and(|actions| actions.retry.is_some())
+        );
+
+        assert!(root.fail_task(retryable, "network"));
+        assert!(
+            root.task_actions
+                .get(&retryable)
+                .is_some_and(|actions| actions.cancel.is_none() && actions.retry.is_some())
+        );
+        assert!(root.retry_task(retryable));
+        assert_eq!(*called.lock().unwrap(), 1);
+        assert!(root.tasks.get(retryable).is_none());
+        assert!(!root.task_actions.contains_key(&retryable));
     }
 
     #[test]
