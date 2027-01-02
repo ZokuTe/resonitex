@@ -21,6 +21,7 @@ pub enum TaskKind {
     Migration,
     Login,
     Sync,
+    #[allow(dead_code)]
     Other,
 }
 
@@ -30,6 +31,7 @@ pub enum TaskDestination {
     Inventory,
     Mods,
     SettingsGame,
+    #[allow(dead_code)]
     SettingsAbout,
 }
 
@@ -266,10 +268,12 @@ impl TaskCenter {
         &self.history
     }
 
+    #[allow(dead_code)]
     pub fn active_count(&self) -> usize {
         self.active.len()
     }
 
+    #[allow(dead_code)]
     pub fn has_active(&self) -> bool {
         !self.active.is_empty()
     }

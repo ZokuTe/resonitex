@@ -7623,10 +7623,10 @@ impl Root {
     /// Retries a failed repair without clobbering an active action's busy
     /// state. Any in-flight post-failure refresh is superseded first, and
     /// validation failures leave a fresh failed task visible.
-    pub(crate) fn retry_repair_record_path(&mut self, id: &str) {
+    pub(crate) fn retry_repair_record_path(&mut self, id: &str, snapshot: &[(String, String)]) {
         if self.task_sources.record_action_active() {
             let error = self.l10n.text("all-records-busy-reason");
-            self.start_failed_repair_retry_task(id, &error);
+            self.start_failed_repair_retry_task(id, snapshot.to_vec(), &error);
             return;
         }
         // Invalidate any pending AllRecords refresh so its late response is
@@ -7634,13 +7634,19 @@ impl Root {
         self.all_records_seq = self.all_records_seq.wrapping_add(1);
         self.all_records_loading = false;
         self.all_records_busy = false;
-        match self.repair_folders_for(id) {
-            Ok(folders) => self.run_repair_record_path(id, folders),
+        // Recompute from the current record list when it is still loaded;
+        // otherwise fall back to the missing-folder snapshot captured when the
+        // original repair task started so retry works from other pages too.
+        let folders = match self.repair_folders_for(id) {
+            Ok(folders) => folders,
+            Err(_) if !snapshot.is_empty() => snapshot.to_vec(),
             Err(key) => {
                 let error = self.l10n.text(key);
-                self.start_failed_repair_retry_task(id, &error);
+                self.start_failed_repair_retry_task(id, snapshot.to_vec(), &error);
+                return;
             }
-        }
+        };
+        self.run_repair_record_path(id, folders);
     }
 
     fn run_repair_record_path(&mut self, id: &str, folders: Vec<(String, String)>) {
@@ -7672,7 +7678,8 @@ impl Root {
         let folder_count = folders.len() as u64;
         self.all_records_busy = true;
         let seq = self.next_record_action_seq();
-        self.start_repair_record_task(seq, id, folder_count);
+        let snapshot = folders.clone();
+        self.start_repair_record_task_with_folders(seq, id, folder_count, snapshot);
         self.net.send(Command::EnsureFolders { seq, folders });
     }
 
@@ -8586,7 +8593,7 @@ impl Root {
     }
 
     pub(crate) fn clear_mods_caches(&mut self) {
-        self.cancel_orphaned_mods_sync_task();
+        self.supersede_mods_sync(true);
         self.mods.stop_watching();
         self.mods.invalidate_pending();
         self.refresh_mods_prereq_summary();

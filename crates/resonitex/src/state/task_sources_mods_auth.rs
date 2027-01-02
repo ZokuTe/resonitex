@@ -109,13 +109,12 @@ impl Root {
         action: ModAction,
         version: Option<&str>,
     ) -> TaskId {
-        if let Some(previous) = self.mods_task_ids.remove(mod_id) {
-            self.mark_task_cancelled(previous);
-        }
-        self.mods_cancelling.remove(mod_id);
-        self.mods_task_progress.remove(mod_id);
-        let version_text = version.unwrap_or_default();
-        let title = match action {
+        let snapshot = self.mods_map.get(mod_id).cloned();
+        self.start_mods_operation_task_with_snapshot(mod_id, name, action, version, snapshot)
+    }
+
+    fn mods_operation_title(&self, action: ModAction, name: &str, version_text: &str) -> String {
+        match action {
             ModAction::Install => self.l10n.text_with(
                 "task-mods-installing",
                 &[("name", name), ("version", version_text)],
@@ -125,7 +124,40 @@ impl Root {
                 &[("name", name), ("version", version_text)],
             ),
             ModAction::Uninstall => self.l10n.text_with("task-mods-removing", &[("name", name)]),
-        };
+        }
+    }
+
+    fn mods_operation_failure_detail(&self, action: ModAction, name: &str, error: &str) -> String {
+        let action_label = self.l10n.text(match action {
+            ModAction::Install => "mods-action-install",
+            ModAction::Update => "mods-action-update",
+            ModAction::Uninstall => "mods-action-uninstall",
+        });
+        self.l10n.text_with(
+            "mods-op-failed",
+            &[
+                ("action", action_label.as_str()),
+                ("name", name),
+                ("error", error),
+            ],
+        )
+    }
+
+    fn start_mods_operation_task_with_snapshot(
+        &mut self,
+        mod_id: &str,
+        name: &str,
+        action: ModAction,
+        version: Option<&str>,
+        snapshot: Option<resonite_mod::Mod>,
+    ) -> TaskId {
+        if let Some(previous) = self.mods_task_ids.remove(mod_id) {
+            self.mark_task_cancelled(previous);
+        }
+        self.mods_cancelling.remove(mod_id);
+        self.mods_task_progress.remove(mod_id);
+        let version_text = version.unwrap_or_default();
+        let title = self.mods_operation_title(action, name, version_text);
         let detail = self.l10n.text("mods-working");
         let cancellable = matches!(action, ModAction::Install | ModAction::Update);
         let task_id = self.tasks.start(
@@ -146,24 +178,152 @@ impl Root {
             });
         }
         let retry_mod_id = mod_id.to_owned();
+        let retry_name = name.to_owned();
         let retry_version = Version::parse(version_text).ok();
         self.set_task_retry(task_id, move |root| {
-            root.retry_mods_operation_task(&retry_mod_id, action, retry_version.clone());
+            root.retry_mods_operation_snapshot(
+                snapshot,
+                &retry_mod_id,
+                &retry_name,
+                action,
+                retry_version,
+            );
         });
         task_id
     }
 
-    /// Re-runs the operation for the same mod/version from a task history retry.
-    pub(crate) fn retry_mods_operation_task(
+    /// Re-runs the operation for the same mod/version from a task history
+    /// retry. The snapshot captured at task start keeps this working after the
+    /// user has left the Mods page and its index cache was cleared.
+    pub(crate) fn retry_mods_operation_snapshot(
         &mut self,
+        snapshot: Option<resonite_mod::Mod>,
         mod_id: &str,
+        name: &str,
         action: ModAction,
         version: Option<Version>,
     ) {
-        match action {
-            ModAction::Uninstall => self.uninstall_mod(mod_id),
-            ModAction::Install | ModAction::Update => self.mods_request_install(mod_id, version),
+        if self.demo {
+            return;
         }
+        let Some(rmod) = snapshot else {
+            self.fail_mods_retry_snapshot(None, mod_id, name, action, version, "mods-not-found");
+            return;
+        };
+        if rmod.is_unrecognized() {
+            self.fail_mods_retry_snapshot(
+                Some(rmod),
+                mod_id,
+                name,
+                action,
+                version,
+                "mods-unrecognized",
+            );
+            return;
+        }
+        let Some(base) = self.mods_effective_path().filter(|path| path.is_dir()) else {
+            self.fail_mods_retry_snapshot(
+                Some(rmod),
+                mod_id,
+                name,
+                action,
+                version,
+                "mods-path-missing",
+            );
+            return;
+        };
+        if self.mods_operations.contains_key(&rmod.id) {
+            self.fail_mods_retry_snapshot(Some(rmod), mod_id, name, action, version, "mods-busy");
+            return;
+        }
+        let manifest = self.mods_manifest_url();
+        match action {
+            ModAction::Uninstall => {
+                self.mods_operations
+                    .insert(rmod.id.clone(), ModAction::Uninstall);
+                self.mods_progress = None;
+                self.start_mods_operation_task_with_snapshot(
+                    &rmod.id,
+                    &rmod.name,
+                    ModAction::Uninstall,
+                    None,
+                    Some(rmod.clone()),
+                );
+                self.mods.uninstall(Some(base), manifest, rmod);
+            }
+            ModAction::Install | ModAction::Update => {
+                let target = version
+                    .filter(|version| rmod.versions.contains_key(version))
+                    .or_else(|| rmod.latest_semver().cloned());
+                let Some(target) = target else {
+                    self.fail_mods_retry_snapshot(
+                        Some(rmod),
+                        mod_id,
+                        name,
+                        action,
+                        None,
+                        "mods-no-version",
+                    );
+                    return;
+                };
+                let target_text = target.to_string();
+                self.mods_operations.insert(rmod.id.clone(), action);
+                self.mods_progress = None;
+                self.start_mods_operation_task_with_snapshot(
+                    &rmod.id,
+                    &rmod.name,
+                    action,
+                    Some(&target_text),
+                    Some(rmod.clone()),
+                );
+                match action {
+                    ModAction::Install => self.mods.install(Some(base), manifest, rmod, target),
+                    ModAction::Update => self.mods.update(Some(base), manifest, rmod, target),
+                    ModAction::Uninstall => unreachable!(),
+                }
+            }
+        }
+    }
+
+    /// Leaves a fresh failed, retryable Mods task visible when a retry cannot
+    /// start (missing folder, busy operation, invalid snapshot).
+    pub(crate) fn fail_mods_retry_snapshot(
+        &mut self,
+        snapshot: Option<resonite_mod::Mod>,
+        mod_id: &str,
+        name: &str,
+        action: ModAction,
+        version: Option<Version>,
+        error_key: &str,
+    ) -> TaskId {
+        let error = self.l10n.text(error_key);
+        let version_text = version
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        let title = self.mods_operation_title(action, name, &version_text);
+        let detail = self.mods_operation_failure_detail(action, name, &error);
+        let task_id = self.tasks.start(
+            StartTask::new(TaskKind::Mods, title)
+                .detail(detail.clone())
+                .progress(TaskProgress::Indeterminate)
+                .destination(TaskDestination::Mods)
+                .can_cancel(false)
+                .can_retry(true),
+        );
+        let retry_mod_id = mod_id.to_owned();
+        let retry_name = name.to_owned();
+        self.set_task_retry(task_id, move |root| {
+            root.retry_mods_operation_snapshot(
+                snapshot,
+                &retry_mod_id,
+                &retry_name,
+                action,
+                version,
+            );
+        });
+        let _ = self.fail_task(task_id, detail);
+        task_id
     }
 
     /// Updates the matching mod task from a backend `ModsEvent::Progress`
@@ -239,19 +399,7 @@ impl Root {
                 self.mark_task_cancelled(task_id);
             }
             Err(error) => {
-                let action_label = self.l10n.text(match action {
-                    ModAction::Install => "mods-action-install",
-                    ModAction::Update => "mods-action-update",
-                    ModAction::Uninstall => "mods-action-uninstall",
-                });
-                let text = self.l10n.text_with(
-                    "mods-op-failed",
-                    &[
-                        ("action", action_label.as_str()),
-                        ("name", name),
-                        ("error", error.as_str()),
-                    ],
-                );
+                let text = self.mods_operation_failure_detail(action, name, error);
                 self.fail_task(task_id, text);
             }
         }
@@ -328,7 +476,9 @@ impl Root {
     /// Cancels every active mods/login task when the session is reset so no
     /// indeterminate spinner survives the state wipe or escapes via a late event.
     pub(crate) fn cleanup_mods_auth_tasks_on_reset(&mut self) {
-        self.cancel_login_task();
+        // The login/switch task must survive the account-data reset that
+        // happens right after LoginOk or account switching; explicit logout
+        // and back navigation already cancel/fail it before reset_data.
         self.cancel_orphaned_mods_sync_task();
         let ids: Vec<_> = self.mods_task_ids.drain().map(|(_, id)| id).collect();
         self.mods_task_progress.clear();
@@ -663,6 +813,11 @@ mod tests {
         assert!(item.can_retry);
         assert!(root.mods_operations.is_empty());
 
+        // Leaving the Mods page clears its index cache; the retry snapshot must
+        // still let the task re-run from the drawer on another page.
+        root.clear_mods_caches();
+        assert!(root.mods_map.is_empty());
+
         assert!(root.retry_task(task_id));
         assert!(root.tasks.get(task_id).is_none());
         assert_eq!(root.tasks.active_count(), 1);
@@ -815,6 +970,113 @@ mod tests {
             ))
         );
         assert!(failed.can_retry);
+        assert!(root.mods_sync_task.is_none());
+    }
+
+    #[test]
+    fn mods_retry_outside_page_fails_visibly_when_folder_is_missing() {
+        let (mut root, _runtime) = test_root(Screen::Main);
+        let dir = std::env::temp_dir().join(format!(
+            "resonitex-mods-retry-missing-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        root.prefs.mods_path = Some(dir.display().to_string());
+        let mut map = ModIndex::new();
+        map.insert(
+            "mod.a".into(),
+            mod_with_versions("mod.a", "Mod A", Some("1.0.0")),
+        );
+        root.mods_map = map;
+        root.mods_loaded = true;
+        let task_id =
+            root.start_mods_operation_task("mod.a", "Mod A", ModAction::Update, Some("2.0.0"));
+        root.on_mods_event(ModsEvent::Finished {
+            mod_id: "mod.a".into(),
+            name: "Mod A".into(),
+            action: ModAction::Update,
+            version: Some("2.0.0".into()),
+            result: Err("network down".into()),
+        });
+        root.clear_mods_caches();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(root.retry_task(task_id));
+        assert!(root.tasks.active().is_empty());
+        let failed = root
+            .tasks
+            .history()
+            .iter()
+            .find(|item| item.kind == TaskKind::Mods)
+            .expect("visible failed retry task");
+        assert!(matches!(failed.status, TaskStatus::Failed(_)));
+        assert!(failed.can_retry);
+        assert!(failed.title.contains("Mod A"));
+        assert!(
+            failed
+                .detail
+                .as_deref()
+                .is_some_and(|detail| { detail.contains(&root.l10n.text("mods-path-missing")) }),
+            "unexpected detail: {:?}",
+            failed.detail
+        );
+        assert!(root.mods_operations.is_empty());
+    }
+
+    #[test]
+    fn mods_uninstall_retry_outside_page_uses_snapshot() {
+        let (mut root, _runtime) = test_root(Screen::Main);
+        let dir = std::env::temp_dir().join(format!(
+            "resonitex-mods-retry-uninstall-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        root.prefs.mods_path = Some(dir.display().to_string());
+        let mut map = ModIndex::new();
+        map.insert(
+            "mod.u".into(),
+            mod_with_versions("mod.u", "Mod U", Some("1.0.0")),
+        );
+        root.mods_map = map;
+        root.mods_loaded = true;
+        let task_id = root.start_mods_operation_task("mod.u", "Mod U", ModAction::Uninstall, None);
+        root.on_mods_event(ModsEvent::Finished {
+            mod_id: "mod.u".into(),
+            name: "Mod U".into(),
+            action: ModAction::Uninstall,
+            version: None,
+            result: Err("file busy".into()),
+        });
+        root.clear_mods_caches();
+        assert!(root.tasks.get(task_id).is_some_and(|item| item.can_retry));
+
+        assert!(root.retry_task(task_id));
+        assert_eq!(
+            root.mods_operations.get("mod.u"),
+            Some(&ModAction::Uninstall)
+        );
+        assert_eq!(root.tasks.active_count(), 1);
+        assert!(root.tasks.active()[0].title.contains("Mod U"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leaving_mods_page_cancels_in_flight_sync_and_requeues_folder_sync() {
+        let (mut root, _runtime) = test_root(Screen::Main);
+        root.mods_syncing = true;
+        root.mods_folder_dirty = false;
+        let task_id = root.start_mods_sync_task();
+        root.clear_mods_caches();
+        assert!(!root.mods_syncing);
+        assert!(root.mods_folder_dirty);
+        assert_eq!(
+            root.tasks.get(task_id).map(|item| item.status.clone()),
+            Some(TaskStatus::Cancelled)
+        );
         assert!(root.mods_sync_task.is_none());
     }
 
@@ -1285,6 +1547,70 @@ mod tests {
         let item_c = root.tasks.active().iter().find(|i| i.id == task_c).unwrap();
         assert!(item_c.can_cancel);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_data_during_login_switch_keeps_login_task_until_sync_completes() {
+        // LoginOk resets account data after authentication; the task must stay
+        // active through contacts/threads/storage instead of being cancelled.
+        let (mut root, _runtime) = test_root(Screen::Login);
+        let task_id = root.start_sign_in_task("alice");
+        root.reset_data();
+        assert_eq!(
+            root.tasks.get(task_id).map(|item| item.status.clone()),
+            Some(TaskStatus::Running)
+        );
+        root.on_net(NetEvent::Me(user("U-alice", "alice")));
+        root.on_net(NetEvent::ContactsDone);
+        root.on_net(NetEvent::Thread {
+            peer_id: String::new(),
+            messages: Vec::new(),
+        });
+        assert_eq!(
+            root.tasks.get(task_id).map(|item| item.status.clone()),
+            Some(TaskStatus::Running)
+        );
+        root.on_net(NetEvent::InventoryStorage(StorageQuota::default()));
+        assert_eq!(
+            root.tasks.get(task_id).map(|item| item.status.clone()),
+            Some(TaskStatus::Succeeded)
+        );
+
+        // Switching accounts and continuing a saved account both call
+        // leave_account_data (reset_data) after starting the task.
+        let (mut root, _runtime) = test_root(Screen::Main);
+        let switch_id = root.start_switch_account_task();
+        root.leave_account_data();
+        assert_eq!(
+            root.tasks.get(switch_id).map(|item| item.status.clone()),
+            Some(TaskStatus::Running)
+        );
+        root.on_net(NetEvent::Me(user("U-bob", "bob")));
+        root.on_net(NetEvent::ContactsDone);
+        root.on_net(NetEvent::Thread {
+            peer_id: String::new(),
+            messages: Vec::new(),
+        });
+        root.on_net(NetEvent::InventoryStorage(StorageQuota::default()));
+        assert_eq!(
+            root.tasks.get(switch_id).map(|item| item.status.clone()),
+            Some(TaskStatus::Succeeded)
+        );
+
+        let (mut root, _runtime) = test_root(Screen::Login);
+        let continue_id = root.start_continue_saved_account_task("carol");
+        root.leave_account_data();
+        assert_eq!(
+            root.tasks.get(continue_id).map(|item| item.status.clone()),
+            Some(TaskStatus::Running)
+        );
+        root.on_net(NetEvent::LoggedOut);
+        assert_eq!(
+            root.tasks.get(continue_id).map(|item| item.status.clone()),
+            Some(TaskStatus::Failed(
+                root.l10n.text("login-error-session-expired")
+            ))
+        );
     }
 
     #[test]

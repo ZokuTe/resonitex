@@ -71,8 +71,8 @@ Everything below is user-facing behaviour. Implementation notes live in
 - **Recent** keeps the last five finished tasks for this run (newest first,
   clearable): successes get a check mark, failures keep their error detail, and
   cancellable failures can be retried. Retry is limited to safe operations
-  (uploads, downloads, Mods installs, repair, migration); destructive delete and
-  move failures only offer removal. Failed chat uploads that later confirm as
+  (uploads, downloads, Mods install/update/uninstall/manifest sync, repair,
+  migration); destructive delete and move failures only offer removal. Failed chat uploads that later confirm as
   sent are reconciled to success instead of inviting a duplicate resend.
 - Progress summaries weight byte-based tasks by total bytes, average tasks
   without byte totals, and count indeterminate tasks without letting them drag

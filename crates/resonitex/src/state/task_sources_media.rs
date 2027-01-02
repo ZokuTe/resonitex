@@ -706,12 +706,30 @@ impl Root {
         self.start_record_action_task(seq, TaskKind::Move, title, 1, None);
     }
 
+    #[cfg(test)]
     pub(crate) fn start_repair_record_task(&mut self, seq: u64, id: &str, total: u64) {
+        let folders = self.repair_folders_for(id).unwrap_or_default();
+        self.start_repair_record_task_with_folders(seq, id, total, folders);
+    }
+
+    pub(crate) fn start_repair_record_task_with_folders(
+        &mut self,
+        seq: u64,
+        id: &str,
+        total: u64,
+        folders: Vec<(String, String)>,
+    ) {
         let name = self.record_display_name(id);
         let title = self
             .l10n
             .text_with("task-repair-title", &[("name", name.as_str())]);
-        self.start_record_action_task(seq, TaskKind::Repair, title, total, Some(id.to_string()));
+        self.start_record_action_task(
+            seq,
+            TaskKind::Repair,
+            title,
+            total,
+            Some((id.to_string(), folders)),
+        );
     }
 
     fn start_record_action_task(
@@ -720,7 +738,7 @@ impl Root {
         kind: TaskKind,
         title: String,
         total: u64,
-        repair_id: Option<String>,
+        repair: Option<(String, Vec<(String, String)>)>,
     ) {
         let total = total.max(1);
         let task_id = self.tasks.start(
@@ -728,25 +746,30 @@ impl Root {
                 .progress(TaskProgress::Steps { done: 0, total })
                 .destination(TaskDestination::Inventory)
                 .can_cancel(false)
-                .can_retry(repair_id.is_some()),
+                .can_retry(repair.is_some()),
         );
         self.task_sources
             .record_actions
             .insert(seq, RecordActionTask { task_id, total });
-        if let Some(id) = repair_id {
-            self.set_repair_retry(task_id, id);
+        if let Some((id, folders)) = repair {
+            self.set_repair_retry(task_id, id, folders);
         }
     }
 
-    fn set_repair_retry(&mut self, task_id: TaskId, id: String) {
+    fn set_repair_retry(&mut self, task_id: TaskId, id: String, folders: Vec<(String, String)>) {
         self.set_task_retry(task_id, move |root| {
-            root.retry_repair_record_path(&id);
+            root.retry_repair_record_path(&id, &folders);
         });
     }
 
     /// Starts a fresh repair task that immediately fails visibly. Used when
     /// retry validation or a busy guard rejects the retried attempt.
-    pub(crate) fn start_failed_repair_retry_task(&mut self, id: &str, error: &str) {
+    pub(crate) fn start_failed_repair_retry_task(
+        &mut self,
+        id: &str,
+        folders: Vec<(String, String)>,
+        error: &str,
+    ) {
         let name = self.record_display_name(id);
         let title = self
             .l10n
@@ -762,7 +785,7 @@ impl Root {
                 .can_cancel(false)
                 .can_retry(true),
         );
-        self.set_repair_retry(task_id, id.to_string());
+        self.set_repair_retry(task_id, id.to_string(), folders);
         let _ = self.fail_task(task_id, detail);
     }
 
@@ -2014,7 +2037,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_repair_validation_failure_leaves_visible_failed_task() {
+    fn repair_retry_after_leaving_inventory_uses_captured_folders() {
         let runtime = runtime();
         let mut root = test_root(&runtime, false);
         root.inventory_all_records = true;
@@ -2035,8 +2058,30 @@ mod tests {
             error: Some(ApiError::Local("repair failed".into())),
         });
         assert!(root.tasks().get(failed).is_some_and(|item| item.can_retry));
-        // Make the retry validation fail by removing the record it targets.
-        root.all_records = Arc::new(Vec::new());
+
+        // Leaving Inventory clears all_records; the captured missing-folder
+        // snapshot still lets Retry start the repair from the drawer.
+        root.clear_inventory_caches();
+        root.page = Page::Chats;
+        assert!(root.all_records.is_empty());
+        assert!(root.retry_task(failed));
+        assert!(root.tasks().get(failed).is_none());
+        let active = active_task(&root, TaskKind::Repair).expect("retried repair");
+        assert_eq!(active.status, TaskStatus::Running);
+        assert!(root.all_records_busy);
+        assert!(root.task_sources.record_action_active());
+        root.cleanup_media_task_sources();
+    }
+
+    #[test]
+    fn repair_retry_without_record_or_snapshot_fails_visibly() {
+        let runtime = runtime();
+        let mut root = test_root(&runtime, false);
+        root.inventory_all_records = true;
+        let error = root.l10n.text("all-records-repair-unavailable");
+        root.start_failed_repair_retry_task("R-missing", Vec::new(), &error);
+        let failed = root.tasks().history().front().expect("failed task").id;
+        assert!(root.tasks().get(failed).is_some_and(|item| item.can_retry));
         assert!(root.retry_task(failed));
         assert!(root.tasks().get(failed).is_none());
         let visible = active_task(&root, TaskKind::Repair);
