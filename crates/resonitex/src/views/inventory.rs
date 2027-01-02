@@ -1455,18 +1455,11 @@ impl Root {
             if let Some(image) = &preview_image {
                 let (width, height) = detail_image_size(preview_dims);
                 ui.row().w_fill().justify_center().children(|ui| {
-                    ui.container(
-                        Style::column()
-                            .w(width)
-                            .h(height)
-                            .rounded(10.0)
-                            .bg(ui.theme().muted)
-                            .overflow_hidden(),
-                    )
-                    .children(|ui| {
-                        ui.image(image)
-                            .size(cpui::Sizing::Percent(1.0), cpui::Sizing::Percent(1.0));
-                    });
+                    ui.container(Style::column().w(width).h(height))
+                        .children(|ui| {
+                            ui.image(image)
+                                .size(cpui::Sizing::Percent(1.0), cpui::Sizing::Percent(1.0));
+                        });
                 });
             } else {
                 ui.row().w_fill().justify_center().py(4).children(|ui| {
