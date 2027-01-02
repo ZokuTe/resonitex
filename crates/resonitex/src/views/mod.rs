@@ -2019,6 +2019,24 @@ mod polish_tests {
     }
 
     #[test]
+    fn all_records_header_back_returns_without_stale_table_indices() {
+        let (mut harness, _runtime) =
+            demo_harness(Setup::new().size(1280.0, 720.0), Page::Inventory);
+        harness.app.inventory_selected = None;
+        harness.frame();
+        let open_label = harness.app.l10n.text("all-records-open");
+        harness.click(Role::Button, &open_label);
+        harness.frame();
+        assert!(harness.app.inventory_all_records);
+        assert!(!harness.app.all_records.is_empty());
+        let back_label = harness.app.l10n.text("all-records-back");
+        harness.click(Role::Button, &back_label);
+        harness.frame();
+        assert!(!harness.app.inventory_all_records);
+        assert!(!harness.app.inventory_records.is_empty());
+    }
+
+    #[test]
     fn worlds_join_disabled_button_carries_reason() {
         let (mut harness, _runtime) = demo_harness(Setup::new().size(1280.0, 720.0), Page::Worlds);
         let world = Record {

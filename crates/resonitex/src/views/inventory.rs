@@ -799,6 +799,7 @@ impl Root {
             .and_then(|id| self.all_records.iter().find(|record| &record.id == id))
             .cloned();
         let compact_detail = compact && selected.is_some();
+        let records_snapshot = self.all_records.clone();
         let (order, categories, counts) = if compact_detail {
             (
                 Arc::new(Vec::new()),
@@ -828,6 +829,9 @@ impl Root {
             ui.container(pane_style(&t).w_fill().min_w(0))
                 .children(|ui| {
                     self.render_all_records_header(ui, counts);
+                    if !self.inventory_all_records {
+                        return;
+                    }
                     self.render_storage_bar(ui);
                     if loading && records_empty {
                         ui.column()
@@ -852,10 +856,10 @@ impl Root {
                             .icon(cpui::IconName::Archive)
                             .description(self.l10n.display("all-records-empty-body"));
                     } else {
-                        self.render_all_records_table(ui, &order, &categories);
+                        self.render_all_records_table(ui, &records_snapshot, &order, &categories);
                     }
                 });
-            if detail_open {
+            if self.inventory_all_records && detail_open {
                 ui.container(pane_style(&t).w(300)).children(|ui| {
                     ui.scroll().fill().children(|ui| {
                         if let Some(record) = &selected {
@@ -974,14 +978,16 @@ impl Root {
     fn render_all_records_table(
         &mut self,
         ui: &mut Ui<'_>,
+        records: &Arc<Vec<Record>>,
         order: &[usize],
         categories: &[RecordCategory],
     ) {
-        let records = self.all_records.clone();
         let selected_id = self.all_records_selected.clone();
-        let selected_index = selected_id
-            .as_ref()
-            .and_then(|id| order.iter().position(|&index| records[index].id == *id));
+        let selected_index = selected_id.as_ref().and_then(|id| {
+            order
+                .iter()
+                .position(|&index| records.get(index).is_some_and(|record| record.id == *id))
+        });
         let name_label = self.l10n.text("inventory-name");
         let type_label = self.l10n.text("inventory-type");
         let state_label = self.l10n.text("all-records-column-state");
@@ -1003,8 +1009,16 @@ impl Root {
                     .striped()
                     .selected(&mut selected_index)
                     .show(|row, index| {
-                        let record = &records[order[index]];
-                        let category = categories[order[index]];
+                        let Some(&record_index) = order.get(index) else {
+                            return;
+                        };
+                        let Some(record) = records.get(record_index) else {
+                            return;
+                        };
+                        let category = categories
+                            .get(record_index)
+                            .copied()
+                            .unwrap_or(RecordCategory::Special);
                         let typ = record_type_label(&self.l10n, record.kind());
                         let state = category_label(&self.l10n, category);
                         let path = record
