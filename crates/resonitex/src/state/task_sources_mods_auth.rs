@@ -32,6 +32,7 @@ pub(super) struct ModsProgressTracker {
     completed_total: Option<u64>,
     max_done: u64,
     last_total: Option<u64>,
+    last_filename: String,
 }
 
 impl ModsProgressTracker {
@@ -49,12 +50,13 @@ impl ModsProgressTracker {
             self.completed_total = (progress.artifact_index == 0).then_some(0);
             self.max_done = 0;
             self.last_total = None;
+            self.last_filename.clear();
         }
         if progress.artifact_index < self.seen_index {
             return resonite_mod::InstallProgress {
                 artifact_index: self.seen_index,
                 artifact_count: self.artifact_count,
-                filename: progress.filename.clone(),
+                filename: self.last_filename.clone(),
                 downloaded: self.max_done,
                 total: self.last_total,
             };
@@ -84,6 +86,7 @@ impl ModsProgressTracker {
             _ => None,
         };
         self.last_total = total;
+        self.last_filename = progress.filename.clone();
         resonite_mod::InstallProgress {
             artifact_index: self.seen_index,
             artifact_count: self.artifact_count,
@@ -273,6 +276,27 @@ impl Root {
         self.set_task_retry(task_id, |root| {
             root.retry_mods_sync();
         });
+        task_id
+    }
+
+    /// Creates a fresh, visibly failed Sync task for a retry that cannot run
+    /// immediately (missing path or another mods operation is busy) without
+    /// disturbing the operation that is already active.
+    pub(crate) fn fail_mods_sync_retry(&mut self, error: &str) -> TaskId {
+        let title = self.l10n.text("task-mods-syncing");
+        let detail = self.l10n.text("task-mods-detail-syncing");
+        let task_id = self.tasks.start(
+            StartTask::new(TaskKind::Sync, title)
+                .detail(detail)
+                .progress(TaskProgress::Indeterminate)
+                .destination(TaskDestination::Mods)
+                .can_retry(true),
+        );
+        self.set_task_retry(task_id, |root| {
+            root.retry_mods_sync();
+        });
+        let text = self.l10n.text_with("mods-sync-failed", &[("error", error)]);
+        self.fail_task(task_id, text);
         task_id
     }
 
@@ -976,6 +1000,16 @@ mod tests {
 
     #[test]
     fn post_login_sync_failures_fail_task_instead_of_hanging() {
+        // Initial profile fetch failure.
+        let (mut root, _runtime) = test_root(Screen::Login);
+        let me_task = start_login_task(&mut root);
+        root.on_net(NetEvent::MeFailed(ApiError::Network("offline".into())));
+        assert!(root.tasks.active().is_empty());
+        assert_eq!(
+            root.tasks.get(me_task).map(|item| item.status.clone()),
+            Some(TaskStatus::Failed(root.l10n.text("error-network")))
+        );
+
         // Storage refresh failure.
         let (mut root, _runtime) = test_root(Screen::Login);
         let storage_task = start_login_task(&mut root);
@@ -1059,6 +1093,19 @@ mod tests {
     }
 
     #[test]
+    fn storage_failure_without_login_task_does_not_show_banner() {
+        let (mut root, _runtime) = test_root(Screen::Main);
+        root.banner = None;
+        root.on_net(NetEvent::StorageFailed(ApiError::Network("offline".into())));
+        assert!(root.tasks.active().is_empty());
+        assert!(root.tasks.history().is_empty());
+        assert!(
+            root.banner.is_none(),
+            "background storage refresh failures should not surface a banner"
+        );
+    }
+
+    #[test]
     fn mods_progress_aggregates_multi_artifact_bytes_monotonically() {
         let (mut root, _runtime) = test_root(Screen::Main);
         let task_id =
@@ -1122,7 +1169,8 @@ mod tests {
                 total: 180
             }
         );
-        // Out-of-order stale progress must not move the bar backwards.
+        // Out-of-order stale progress must not move the bar backwards or
+        // replace the displayed filename with the stale artifact's name.
         root.on_mods_event(ModsEvent::Progress {
             mod_id: "mod.m".into(),
             name: "Mod M".into(),
@@ -1135,12 +1183,26 @@ mod tests {
                 total: Some(100),
             },
         });
+        let item = root.tasks.get(task_id).unwrap();
         assert_eq!(
-            root.tasks.get(task_id).unwrap().progress,
+            item.progress,
             TaskProgress::Bytes {
                 done: 110,
                 total: 180
             }
+        );
+        let detail = item.detail.as_deref().unwrap_or_default();
+        assert!(
+            detail.contains("b.dll"),
+            "detail should keep the latest artifact name: {detail:?}"
+        );
+        assert!(
+            !detail.contains("a.dll"),
+            "stale filename leaked: {detail:?}"
+        );
+        assert_eq!(
+            root.mods_progress.as_ref().unwrap().progress.filename,
+            "b.dll"
         );
     }
 
@@ -1295,6 +1357,72 @@ mod tests {
             root.tasks.get(new_task).map(|item| item.status.clone()),
             Some(TaskStatus::Succeeded)
         );
+        root.mods.stop_watching();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_retry_while_busy_fails_new_task_and_starts_when_pending_finishes() {
+        let (mut root, _runtime) = test_root(Screen::Main);
+        root.demo = false;
+        root.page = Page::Mods;
+        let dir = unique_mods_dir("retry-busy");
+        root.prefs.mods_path = Some(dir.display().to_string());
+        root.mods_path_cache = None;
+        root.mods_loaded = true;
+        root.mods_map = ModIndex::new();
+        root.mods_folder_dirty = false;
+        root.prefs.mods_auto_discovered = true;
+
+        root.mods_syncing = true;
+        root.mods_sync_seq = 3;
+        let failed_task = root.start_mods_sync_task();
+        root.on_mods_event(ModsEvent::Synced {
+            seq: 3,
+            result: Err("offline".into()),
+        });
+        assert_eq!(
+            root.tasks.get(failed_task).map(|item| item.status.clone()),
+            Some(TaskStatus::Failed(
+                root.l10n
+                    .text_with("mods-sync-failed", &[("error", "offline")],)
+            ))
+        );
+
+        // Pretend a folder load is in flight when retry is requested.
+        root.mods_loading = true;
+        root.mods_seq = 9;
+        assert!(root.retry_task(failed_task));
+        assert!(root.tasks.get(failed_task).is_none());
+        assert!(root.mods_folder_dirty);
+        let retried = root
+            .tasks
+            .history()
+            .front()
+            .expect("new failed retry task")
+            .clone();
+        assert_ne!(retried.id, failed_task);
+        assert_eq!(retried.kind, TaskKind::Sync);
+        assert_eq!(
+            retried.status,
+            TaskStatus::Failed(root.l10n.text_with(
+                "mods-sync-failed",
+                &[("error", root.l10n.text("mods-busy").as_str())],
+            ))
+        );
+        assert!(retried.can_retry);
+
+        // The pending load finishing settles the queued dirty sync into a
+        // fresh running Sync task.
+        root.on_mods_event(ModsEvent::Loaded {
+            seq: 9,
+            result: Ok(LoadedMods {
+                mods: ModIndex::new(),
+            }),
+        });
+        assert!(root.mods_syncing);
+        assert_eq!(root.tasks.active_count(), 1);
+        assert_eq!(root.tasks.active()[0].kind, TaskKind::Sync);
         root.mods.stop_watching();
         let _ = std::fs::remove_dir_all(&dir);
     }

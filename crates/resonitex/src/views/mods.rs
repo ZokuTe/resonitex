@@ -351,8 +351,7 @@ impl Root {
             } else {
                 self.l10n.text("mods-path-missing")
             };
-            let _ = self.start_mods_sync_task();
-            self.complete_mods_sync_task(Some(&error));
+            self.fail_mods_sync_retry(&error);
             return;
         }
         if self.mods_syncing
@@ -361,6 +360,8 @@ impl Root {
             || !self.mods_operations.is_empty()
         {
             self.mods_folder_dirty = true;
+            let error = self.l10n.text("mods-busy");
+            self.fail_mods_sync_retry(&error);
             return;
         }
         self.mods_folder_dirty = false;

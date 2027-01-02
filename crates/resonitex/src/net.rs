@@ -209,6 +209,8 @@ pub enum Event {
     LoginFailed(ApiError),
     LoggedOut,
     Me(User),
+    /// Initial profile fetch for a login/resume session failed (non-auth).
+    MeFailed(ApiError),
     Contacts(Vec<Contact>),
     ContactUpdated(Contact),
     ContactsDone,
@@ -1834,7 +1836,7 @@ impl Actor {
                 self.clear_session();
                 return;
             }
-            Err(error) => self.emit(Event::Error(error)),
+            Err(error) => self.emit(Event::MeFailed(error)),
         }
 
         let contacts_ok = self.fetch_contacts().await;

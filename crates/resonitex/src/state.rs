@@ -3416,6 +3416,15 @@ impl Root {
                 self.screen = Screen::Main;
                 self.on_login_me_task();
             }
+            net::Event::MeFailed(error) => {
+                if net::is_auth_error(&error) {
+                    self.on_net(net::Event::LoggedOut);
+                    return;
+                }
+                let text = self.error_text(&error);
+                self.fail_login_task(text.clone());
+                self.notify_error(text);
+            }
             net::Event::Contacts(contacts) => {
                 let first_load = !self.loaded_once;
                 if let Some(store) = &self.store {
@@ -4063,9 +4072,13 @@ impl Root {
                     self.on_net(net::Event::LoggedOut);
                     return;
                 }
-                let text = self.error_text(&error);
-                self.fail_login_task(text.clone());
-                self.notify_error(text);
+                if self.login_task.is_some() {
+                    let text = self.error_text(&error);
+                    self.fail_login_task(text.clone());
+                    self.notify_error(text);
+                } else {
+                    tracing::warn!(%error, "account storage refresh failed");
+                }
             }
             net::Event::InventoryProgress {
                 path,
