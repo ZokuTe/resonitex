@@ -1057,3 +1057,16 @@ delete-record-phrase-placeholder = Type DELETE
 delete-record-final = Delete permanently
 delete-record-final-body = Delete “{ $name }” permanently? This is the last confirmation.
 delete-record-final-folder-body = Permanently delete “{ $name }” and everything below it? Descendants: { $count }. This is the last confirmation.
+
+all-records-multi-hint = Click a row to select it; Ctrl/Shift-click or Ctrl+A for multiple.
+all-records-selected-count = Selected: { $count }
+all-records-delete-selected = Delete selected
+all-records-clear-selection = Clear selection
+all-records-select-all = Select all shown
+all-records-select-none = No visible records to select.
+all-records-deleted-many = Selected records deleted.
+delete-many-warning-title = Delete selected records?
+delete-many-summary = Selected { $selected } records; { $total } records will be deleted, including folder descendants.
+delete-many-expanded-warning = Selected folders add { $count } descendant records; they are deleted first.
+delete-many-message-warning = Includes { $count } message items; deleting them breaks the matching attachments in conversations.
+delete-many-final-body = Permanently delete { $total } records? This is the last confirmation.

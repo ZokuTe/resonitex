@@ -823,7 +823,7 @@ impl Root {
             }
             ui.container(pane_style(&t).w_fill().min_w(0))
                 .children(|ui| {
-                    self.render_all_records_header(ui, counts);
+                    self.render_all_records_header(ui, counts, order.len());
                     if !self.inventory_all_records {
                         return;
                     }
@@ -886,7 +886,12 @@ impl Root {
         }
     }
 
-    fn render_all_records_header(&mut self, ui: &mut Ui<'_>, counts: AllRecordsCounts) {
+    fn render_all_records_header(
+        &mut self,
+        ui: &mut Ui<'_>,
+        counts: AllRecordsCounts,
+        visible_count: usize,
+    ) {
         let total = counts.total.to_string();
         let visible = counts.visible.to_string();
         let broken = counts.broken_path.to_string();
@@ -969,6 +974,79 @@ impl Root {
                 ui.text(self.l10n.display(self.all_records_filter.hint_key()))
                     .text_size(10.5)
                     .muted();
+                let checked_count = self.all_records_checked.len();
+                let busy = self.all_records_busy;
+                ui.row()
+                    .w_fill()
+                    .gap(8)
+                    .items_center()
+                    .flex_wrap()
+                    .children(|ui| {
+                        if checked_count > 0 {
+                            let count = checked_count.to_string();
+                            ui.text(self.l10n.text_with(
+                                "all-records-selected-count",
+                                &[("count", count.as_str())],
+                            ))
+                            .text_size(11.0)
+                            .muted()
+                            .tabular_nums(true);
+                            let delete_reason =
+                                busy.then(|| self.l10n.text("all-records-busy-reason"));
+                            let delete_button = ui
+                                .button(self.l10n.display("all-records-delete-selected"))
+                                .small()
+                                .danger()
+                                .disabled(delete_reason.is_some());
+                            let delete_button = if let Some(reason) = delete_reason {
+                                delete_button
+                                    .focusable_when_disabled(true)
+                                    .tooltip(reason.clone())
+                                    .aria_description(reason)
+                            } else {
+                                delete_button
+                            };
+                            if delete_button.clicked() {
+                                self.start_delete_selected_many();
+                            }
+                            if ui
+                                .button(self.l10n.display("all-records-clear-selection"))
+                                .small()
+                                .ghost()
+                                .clicked()
+                            {
+                                self.clear_all_records_selection();
+                            }
+                        } else {
+                            ui.text(self.l10n.display("all-records-multi-hint"))
+                                .text_size(10.5)
+                                .muted();
+                        }
+                        ui.spacer();
+                        let select_reason = if visible_count == 0 {
+                            Some(self.l10n.text("all-records-select-none"))
+                        } else if busy {
+                            Some(self.l10n.text("all-records-busy-reason"))
+                        } else {
+                            None
+                        };
+                        let select_button = ui
+                            .button(self.l10n.display("all-records-select-all"))
+                            .small()
+                            .ghost()
+                            .disabled(select_reason.is_some());
+                        let select_button = if let Some(reason) = select_reason {
+                            select_button
+                                .focusable_when_disabled(true)
+                                .tooltip(reason.clone())
+                                .aria_description(reason)
+                        } else {
+                            select_button
+                        };
+                        if select_button.clicked() {
+                            self.select_all_visible_all_records();
+                        }
+                    });
             });
     }
 
@@ -996,6 +1074,16 @@ impl Root {
             cpui::TableColumn::new(&path_label),
         ];
         let mut selected_index = selected_index;
+        let mut checked_indices: std::collections::BTreeSet<usize> = order
+            .iter()
+            .enumerate()
+            .filter_map(|(position, &record_index)| {
+                records
+                    .get(record_index)
+                    .filter(|record| self.all_records_checked.contains(&record.id))
+                    .map(|_| position)
+            })
+            .collect();
         let mut selection_changed = false;
         let mut activated = None;
         ui.scroll().fill().children(|ui| {
@@ -1005,6 +1093,7 @@ impl Root {
                     .h_fill()
                     .striped()
                     .selected(&mut selected_index)
+                    .selection(&mut checked_indices)
                     .show(|row, index| {
                         let Some(&record_index) = order.get(index) else {
                             return;
@@ -1032,9 +1121,21 @@ impl Root {
                 activated = response.activated();
             });
         });
+        for (position, &record_index) in order.iter().enumerate() {
+            if let Some(record) = records.get(record_index) {
+                if checked_indices.contains(&position) {
+                    self.all_records_checked.insert(record.id.clone());
+                } else {
+                    self.all_records_checked.remove(&record.id);
+                }
+            }
+        }
         if selection_changed || activated.is_some() {
-            self.all_records_selected = selected_index
-                .and_then(|index| order.get(index))
+            let selected_row = selected_index
+                .filter(|row| checked_indices.contains(row))
+                .or(activated);
+            self.all_records_selected = selected_row
+                .and_then(|row| order.get(row))
                 .and_then(|&record_index| records.get(record_index))
                 .map(|record| record.id.clone());
         }

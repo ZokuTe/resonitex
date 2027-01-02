@@ -239,6 +239,37 @@ pub(crate) fn record_category(record: &Record, reachable: &BTreeSet<String>) -> 
     }
 }
 
+/// Deletion order for several selected records: every record below selected
+/// folders (and selected descendants) is included once, deepest paths first so
+/// children are removed before their folder.
+pub(crate) fn delete_order_many(records: &[Record], ids: &[String]) -> Vec<String> {
+    let mut selected = BTreeSet::new();
+    for id in ids {
+        for record_id in delete_order(records, id) {
+            selected.insert(record_id);
+        }
+    }
+    let depths: HashMap<&str, usize> = records
+        .iter()
+        .map(|record| {
+            (
+                record.id.as_str(),
+                record
+                    .path
+                    .as_deref()
+                    .map_or(0, |path| path.matches('\\').count()),
+            )
+        })
+        .collect();
+    let mut ordered: Vec<String> = selected.into_iter().collect();
+    ordered.sort_by(|a, b| {
+        let depth_a = depths.get(a.as_str()).copied().unwrap_or(0);
+        let depth_b = depths.get(b.as_str()).copied().unwrap_or(0);
+        depth_b.cmp(&depth_a).then_with(|| a.cmp(b))
+    });
+    ordered
+}
+
 /// The directory records that must exist before `target_path` becomes
 /// reachable, shallowest first. Paths outside `Inventory`, paths with names
 /// that cannot be used as folder records verbatim, and paths already reachable
@@ -1433,6 +1464,34 @@ mod tests {
         assert_eq!(delete_order(&records, "R-child"), vec!["R-child"]);
         assert_eq!(delete_order(&records, "R-link"), vec!["R-link"]);
         assert_eq!(delete_order(&records, "R-missing"), vec!["R-missing"]);
+    }
+
+    #[test]
+    fn delete_order_many_dedupes_and_keeps_descendants_before_parents() {
+        let records = vec![
+            rec("R-a", "Folder", "directory", Some("Inventory")),
+            rec("R-b", "Nested", "directory", Some("Inventory\\Folder")),
+            rec(
+                "R-deep",
+                "Deep",
+                "object",
+                Some("Inventory\\Folder\\Nested"),
+            ),
+            rec("R-child", "Near", "object", Some("Inventory\\Folder")),
+            rec("R-msg", "Shot", "object", None),
+            rec("R-other", "Other", "object", Some("Inventory")),
+        ];
+        let ids = delete_order_many(
+            &records,
+            &["R-a".into(), "R-deep".into(), "R-msg".into(), "R-a".into()],
+        );
+        assert_eq!(ids.len(), 5);
+        let pos = |id: &str| ids.iter().position(|candidate| candidate == id).unwrap();
+        assert!(pos("R-deep") < pos("R-b"));
+        assert!(pos("R-b") < pos("R-a"));
+        assert!(pos("R-child") < pos("R-a"));
+        assert!(!ids.contains(&"R-other".to_string()));
+        assert!(ids.contains(&"R-msg".to_string()));
     }
 
     #[test]

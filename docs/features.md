@@ -111,8 +111,14 @@ shared folders all appear without a separate catalog.
   name, id, path and tags, and a summary count keep the list navigable. The
   default order groups records into status blocks: broken paths, message
   items, no-path specials, deleted records, then visible records; within a
-  block they sort by name and id. Selecting a record shows its details and
-  category warnings. Message items cannot be moved or path-repaired and are
+  block they sort by name and id. Rows support multi-selection (`Click`,
+  `Ctrl/Command-click`, `Shift-click`, `Ctrl/Command+A`, plus **Select all
+  shown** / **Clear selection** buttons). **Delete selected** opens a
+  three-stage bulk confirmation with the same checkbox and typed `DELETE`
+  requirement, listing how many records will be deleted, how many come from
+  folder descendants, and how many are message items; folders are expanded
+  deepest-first and deduplicated before deletion. Selecting a record shows its
+  details and category warnings. Message items cannot be moved or path-repaired and are
   deleted only through the chat-attachment warning. Broken-path records can be
   moved to any visible folder
   (one full GET followed by one PUT that changes only `path`, bumping the
@@ -121,12 +127,13 @@ shared folders all appear without a separate catalog.
   record. Deleting from this view removes a folder's hidden descendants first
   and then the folder itself; deleting a folder from the normal folder view
   does the same.
-- **Multi-step delete confirmation**: every record deletion (from the folder
-  view and the all-records view) now requires three stages: a warning screen
-  with category-specific consequences (chat attachment, folder subtree size,
-  already deleted, broken path), then an acknowledgement checkbox plus typing
+- **Multi-step delete confirmation**: every record deletion (single or
+  multi-selected, from the folder view and the all-records view) requires
+  three stages: a warning screen with category-specific consequences (message
+  item, folder subtree size, already deleted, broken path, how many selected
+  rows expand to descendants), then an acknowledgement checkbox plus typing
   `DELETE`, then a final confirmation. Demo mode shows sample visible, broken,
-  no-path attachment/voice and deleted records.
+  message-item attachment/voice, non-message no-path and deleted records.
 - **Ctrl+C / Ctrl+V**: copy the selected record's `resrec` link, or paste a
   `resrec:///` folder link into the current folder to save it as a Resonite
   hyperlink record.

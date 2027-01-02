@@ -166,9 +166,13 @@ directories that already exist. Deletion in this view expands a folder through
 `crate::inventory::delete_order` and deletes the descendants before the folder.
 Regular inventory folder deletion uses `Command::DeleteFolder`, which fetches
 the full record list and applies the same subtree order so no children are
-orphaned. All record deletions, including those from the normal inventory
-panel, go through the three-stage `Dialog::DeleteRecord` flow before a command
-is sent.
+orphaned. The all-records table binds CPUI's native multi-selection to a
+`BTreeSet` of checked record ids; bulk deletion expands the checked roots with
+`crate::inventory::delete_order_many`, deduplicates them and sorts deepest
+first, stores the plan in `Root`, and confirms through the three-stage
+`Dialog::DeleteMany` flow before sending `Command::DeleteRecords`. Single
+deletions, including those from the normal inventory panel, go through the
+three-stage `Dialog::DeleteRecord` flow before a command is sent.
 
 ## Worlds and panorama
 

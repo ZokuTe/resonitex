@@ -1343,6 +1343,7 @@ impl Root {
             Dialog::ClearHistory => Some("clear-history"),
             Dialog::NewFolder => Some("new-folder"),
             Dialog::DeleteRecord { .. } => Some("delete-record"),
+            Dialog::DeleteMany => Some("delete-many"),
             Dialog::MoveRecord { .. } => Some("move-record"),
             Dialog::GameMigration => Some("game-migration"),
         }
@@ -1658,6 +1659,145 @@ impl Root {
                                     .clicked()
                                 {
                                     self.confirm_delete(id.clone(), all_records);
+                                }
+                            });
+                        }
+                    });
+                }
+                if ui.dialog_dismissed(key) {
+                    self.close_dialog_state();
+                    self.dialog_shown = None;
+                }
+            }
+            Dialog::DeleteMany => {
+                if ui.is_dialog_open(key) {
+                    let selected_count = self.delete_many_roots.len();
+                    let total_count = self.delete_many_plan.len();
+                    let expanded = total_count.saturating_sub(selected_count);
+                    let plan_set: std::collections::HashSet<&str> =
+                        self.delete_many_plan.iter().map(String::as_str).collect();
+                    let message_count = self
+                        .all_records
+                        .iter()
+                        .filter(|record| {
+                            plan_set.contains(record.id.as_str())
+                                && crate::inventory::is_message_item(record)
+                        })
+                        .count();
+                    let selected_text = selected_count.to_string();
+                    let total_text = total_count.to_string();
+                    let expanded_text = expanded.to_string();
+                    let message_text = message_count.to_string();
+                    let summary = self.l10n.text_with(
+                        "delete-many-summary",
+                        &[
+                            ("selected", selected_text.as_str()),
+                            ("total", total_text.as_str()),
+                        ],
+                    );
+                    let expanded_warning = (expanded > 0).then(|| {
+                        self.l10n.text_with(
+                            "delete-many-expanded-warning",
+                            &[("count", expanded_text.as_str())],
+                        )
+                    });
+                    let message_warning = (message_count > 0).then(|| {
+                        self.l10n.text_with(
+                            "delete-many-message-warning",
+                            &[("count", message_text.as_str())],
+                        )
+                    });
+                    let stage = self.delete_stage;
+                    let title = match stage {
+                        1 => self.l10n.text("delete-many-warning-title"),
+                        2 => self.l10n.text("delete-record-confirm-title"),
+                        _ => self.l10n.text("delete-record-final-title"),
+                    };
+                    ui.dialog(key).title(title).children(|ui| match stage {
+                        1 => {
+                            ui.text(summary).font_medium();
+                            ui.text(self.l10n.display("delete-record-warning-body"))
+                                .text_sm();
+                            if let Some(warning) = expanded_warning.clone() {
+                                ui.text(warning).text_sm();
+                            }
+                            if let Some(warning) = message_warning.clone() {
+                                ui.text(warning).text_sm();
+                            }
+                            ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                                if ui.button(self.l10n.text("common-cancel")).clicked() {
+                                    self.close_dialog_state();
+                                }
+                                if ui
+                                    .button(self.l10n.text("delete-record-continue"))
+                                    .danger()
+                                    .clicked()
+                                {
+                                    self.delete_stage = 2;
+                                }
+                            });
+                        }
+                        2 => {
+                            ui.text(summary).font_medium();
+                            ui.text(self.l10n.display("delete-record-confirm-hint"))
+                                .text_sm()
+                                .muted();
+                            ui.checkbox(
+                                &mut self.delete_ack,
+                                self.l10n.display("delete-record-ack"),
+                            );
+                            let phrase_label = self.l10n.text("delete-record-phrase-placeholder");
+                            ui.text_input(&mut self.delete_confirm)
+                                .placeholder(phrase_label.as_str())
+                                .aria_label(phrase_label.as_str())
+                                .reject_multiline_paste()
+                                .autofocus();
+                            let can_continue = self.delete_ack
+                                && self
+                                    .delete_confirm
+                                    .trim()
+                                    .eq_ignore_ascii_case(crate::inventory::DELETE_CONFIRMATION);
+                            let reason = if self.delete_ack {
+                                self.l10n.text("inventory-delete-confirm-reason")
+                            } else {
+                                self.l10n.text("delete-record-ack-reason")
+                            };
+                            ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                                if ui.button(self.l10n.text("common-cancel")).clicked() {
+                                    self.close_dialog_state();
+                                }
+                                let next = ui
+                                    .button(self.l10n.text("delete-record-next"))
+                                    .primary()
+                                    .disabled(!can_continue);
+                                let next = if can_continue {
+                                    next
+                                } else {
+                                    next.focusable_when_disabled(true)
+                                        .tooltip(reason.clone())
+                                        .aria_description(reason)
+                                };
+                                if next.clicked() {
+                                    self.delete_stage = 3;
+                                }
+                            });
+                        }
+                        _ => {
+                            let body = self.l10n.text_with(
+                                "delete-many-final-body",
+                                &[("total", total_text.as_str())],
+                            );
+                            ui.text(body).text_sm();
+                            ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                                if ui.button(self.l10n.text("common-cancel")).clicked() {
+                                    self.close_dialog_state();
+                                }
+                                if ui
+                                    .button(self.l10n.text("delete-record-final"))
+                                    .danger()
+                                    .clicked()
+                                {
+                                    self.confirm_delete_many();
                                 }
                             });
                         }
@@ -2020,6 +2160,95 @@ mod polish_tests {
                 .iter()
                 .any(|record| record.id == "R-demo-attachment")
         );
+    }
+
+    #[test]
+    fn all_records_multi_select_and_bulk_delete_toolbar() {
+        let (mut harness, _runtime) =
+            demo_harness(Setup::new().size(1280.0, 720.0), Page::Inventory);
+        harness.app.inventory_selected = None;
+        harness.frame();
+        let open_label = harness.app.l10n.text("all-records-open");
+        harness.click(Role::Button, &open_label);
+        harness.frame();
+        let (order, _, _) = harness.app.all_records_view();
+        let first_id = harness.app.all_records[order[0]].id.clone();
+        let second_id = harness.app.all_records[order[1]].id.clone();
+        let mut rows = harness.all(Role::Row);
+        rows.sort_by(|a, b| a.rect().y.total_cmp(&b.rect().y));
+        assert!(rows.len() >= 2, "all records table has data rows");
+        let first_center = rows[0].center();
+        let second_center = rows[1].center();
+
+        harness.click_at(first_center);
+        harness.frame();
+        assert_eq!(harness.app.all_records_checked.len(), 1);
+        assert!(harness.app.all_records_checked.contains(&first_id));
+        assert_eq!(
+            harness.app.all_records_selected.as_deref(),
+            Some(first_id.as_str())
+        );
+
+        harness.hold_command(true);
+        harness.click_at(second_center);
+        harness.hold_command(false);
+        harness.frame();
+        assert_eq!(harness.app.all_records_checked.len(), 2);
+        assert!(harness.app.all_records_checked.contains(&first_id));
+        assert!(harness.app.all_records_checked.contains(&second_id));
+
+        let clear_label = harness.app.l10n.text("all-records-clear-selection");
+        harness.click(Role::Button, &clear_label);
+        harness.frame();
+        assert!(harness.app.all_records_checked.is_empty());
+        assert!(harness.app.all_records_selected.is_none());
+
+        let select_all = harness.app.l10n.text("all-records-select-all");
+        harness.click(Role::Button, &select_all);
+        harness.frame();
+        assert_eq!(
+            harness.app.all_records_checked.len(),
+            harness.app.all_records.len()
+        );
+        let count = harness.app.all_records.len().to_string();
+        let selected_label = harness
+            .app
+            .l10n
+            .text_with("all-records-selected-count", &[("count", count.as_str())]);
+        harness.get(Role::Label, &selected_label);
+
+        let delete_selected = harness.app.l10n.text("all-records-delete-selected");
+        harness.click(Role::Button, &delete_selected);
+        harness.advance(std::time::Duration::from_millis(300));
+        assert!(matches!(
+            harness.app.dialog,
+            crate::state::Dialog::DeleteMany
+        ));
+        let cancel_label = harness.app.l10n.text("common-cancel");
+        harness.click(Role::Button, &cancel_label);
+        harness.advance(std::time::Duration::from_millis(100));
+        assert!(matches!(harness.app.dialog, crate::state::Dialog::None));
+        assert!(!harness.app.all_records_checked.is_empty());
+
+        harness.click(Role::Button, &delete_selected);
+        harness.advance(std::time::Duration::from_millis(300));
+        let continue_label = harness.app.l10n.text("delete-record-continue");
+        harness.click(Role::Button, &continue_label);
+        harness.frame();
+        assert_eq!(harness.app.delete_stage, 2);
+        harness.app.delete_ack = true;
+        harness.app.delete_confirm = "DELETE".into();
+        harness.frame();
+        let next_label = harness.app.l10n.text("delete-record-next");
+        harness.click(Role::Button, &next_label);
+        harness.frame();
+        assert_eq!(harness.app.delete_stage, 3);
+        let final_label = harness.app.l10n.text("delete-record-final");
+        harness.click(Role::Button, &final_label);
+        harness.frame();
+        assert!(matches!(harness.app.dialog, crate::state::Dialog::None));
+        assert!(harness.app.all_records.is_empty());
+        assert!(harness.app.all_records_checked.is_empty());
     }
 
     #[test]

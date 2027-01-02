@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -990,6 +990,7 @@ pub enum Dialog {
     ClearHistory,
     NewFolder,
     DeleteRecord { id: String, all_records: bool },
+    DeleteMany,
     MoveRecord { id: String },
     GameMigration,
 }
@@ -1702,6 +1703,9 @@ pub struct Root {
     pub(crate) all_records_loading: bool,
     pub(crate) all_records_error: Option<String>,
     pub(crate) all_records_selected: Option<String>,
+    pub(crate) all_records_checked: BTreeSet<String>,
+    pub(crate) delete_many_roots: Vec<String>,
+    pub(crate) delete_many_plan: Vec<String>,
     pub(crate) all_records_filter: AllRecordsFilter,
     pub(crate) all_records_search: String,
     pub(crate) all_records_revision: u64,
@@ -2167,6 +2171,9 @@ impl Root {
             all_records_loading: false,
             all_records_error: None,
             all_records_selected: None,
+            all_records_checked: BTreeSet::new(),
+            delete_many_roots: Vec::new(),
+            delete_many_plan: Vec::new(),
             all_records_filter: AllRecordsFilter::All,
             all_records_search: String::new(),
             all_records_revision: 0,
@@ -3872,6 +3879,13 @@ impl Root {
                 self.all_records = Arc::new(records);
                 self.all_records_revision = self.all_records_revision.wrapping_add(1);
                 self.all_records_list_view = None;
+                let existing: HashSet<&str> = self
+                    .all_records
+                    .iter()
+                    .map(|record| record.id.as_str())
+                    .collect();
+                self.all_records_checked
+                    .retain(|id| existing.contains(id.as_str()));
                 if let Some(id) = self.all_records_selected.clone()
                     && !self.all_records.iter().any(|record| record.id == id)
                 {
@@ -3951,6 +3965,9 @@ impl Root {
                 self.inventory_upload = None;
                 self.inventory_all_records = false;
                 self.all_records_selected = None;
+                self.all_records_checked.clear();
+                self.delete_many_roots.clear();
+                self.delete_many_plan.clear();
                 self.all_records_list_view = None;
                 self.all_records_seq = self.all_records_seq.wrapping_add(1);
                 self.load_inventory();
@@ -4417,6 +4434,9 @@ impl Root {
         self.all_records_loading = false;
         self.all_records_error = None;
         self.all_records_selected = None;
+        self.all_records_checked = BTreeSet::new();
+        self.delete_many_roots = Vec::new();
+        self.delete_many_plan = Vec::new();
         self.all_records_filter = AllRecordsFilter::All;
         self.all_records_search = String::new();
         self.all_records_revision = self.all_records_revision.wrapping_add(1);
@@ -7060,6 +7080,9 @@ impl Root {
         }
         self.inventory_all_records = true;
         self.all_records_selected = None;
+        self.all_records_checked.clear();
+        self.delete_many_roots.clear();
+        self.delete_many_plan.clear();
         self.all_records_search.clear();
         self.all_records_filter = AllRecordsFilter::All;
         self.all_records_error = None;
@@ -7087,6 +7110,9 @@ impl Root {
         }
         self.inventory_all_records = false;
         self.all_records_selected = None;
+        self.all_records_checked.clear();
+        self.delete_many_roots.clear();
+        self.delete_many_plan.clear();
         self.all_records_search.clear();
         self.all_records_filter = AllRecordsFilter::All;
         self.all_records_error = None;
@@ -7111,6 +7137,8 @@ impl Root {
         self.delete_stage = 1;
         self.delete_ack = false;
         self.delete_confirm.clear();
+        self.delete_many_roots.clear();
+        self.delete_many_plan.clear();
         self.move_folder_search.clear();
         self.move_folder_choice = None;
     }
@@ -7649,6 +7677,10 @@ impl Root {
             .record_by_id(&id)
             .is_some_and(|record| record.is_directory());
         let ids = self.delete_record_ids(&id, all_records);
+        if all_records {
+            self.all_records_checked
+                .retain(|checked| !ids.contains(checked));
+        }
         if self
             .all_records_selected
             .as_ref()
@@ -7710,6 +7742,107 @@ impl Root {
                 id,
             });
         }
+    }
+
+    pub(crate) fn select_all_visible_all_records(&mut self) {
+        if !self.inventory_all_records || self.all_records_busy {
+            return;
+        }
+        let (order, _, _) = self.all_records_view();
+        let records = self.all_records.clone();
+        for &index in order.iter() {
+            if let Some(record) = records.get(index) {
+                self.all_records_checked.insert(record.id.clone());
+            }
+        }
+        if self.all_records_selected.is_none() {
+            self.all_records_selected = order
+                .first()
+                .and_then(|&index| records.get(index))
+                .map(|record| record.id.clone());
+        }
+    }
+
+    pub(crate) fn clear_all_records_selection(&mut self) {
+        self.all_records_checked.clear();
+        self.all_records_selected = None;
+    }
+
+    pub(crate) fn start_delete_selected_many(&mut self) {
+        if !self.inventory_all_records || self.all_records_busy {
+            return;
+        }
+        let roots: Vec<String> = self
+            .all_records
+            .iter()
+            .filter(|record| self.all_records_checked.contains(&record.id))
+            .map(|record| record.id.clone())
+            .collect();
+        if roots.is_empty() {
+            return;
+        }
+        let plan = crate::inventory::delete_order_many(&self.all_records, &roots);
+        if plan.is_empty() {
+            return;
+        }
+        self.delete_many_roots = roots;
+        self.delete_many_plan = plan;
+        self.dialog = Dialog::DeleteMany;
+        self.delete_stage = 1;
+        self.delete_ack = false;
+        self.delete_confirm.clear();
+    }
+
+    pub(crate) fn confirm_delete_many(&mut self) {
+        if self.delete_stage != 3
+            || !self.delete_ack
+            || !self
+                .delete_confirm
+                .trim()
+                .eq_ignore_ascii_case(crate::inventory::DELETE_CONFIRMATION)
+            || !matches!(self.dialog, Dialog::DeleteMany)
+            || !self.inventory_all_records
+            || self.all_records_busy
+            || self.delete_many_plan.is_empty()
+        {
+            return;
+        }
+        let plan = std::mem::take(&mut self.delete_many_plan);
+        self.delete_many_roots.clear();
+        self.dialog = Dialog::None;
+        self.delete_stage = 1;
+        self.delete_ack = false;
+        self.delete_confirm.clear();
+        let plan_set: HashSet<String> = plan.iter().cloned().collect();
+        if self
+            .all_records_selected
+            .as_ref()
+            .is_some_and(|selected| plan_set.contains(selected))
+        {
+            self.all_records_selected = None;
+        }
+        if self
+            .inventory_selected
+            .as_ref()
+            .is_some_and(|selected| plan_set.contains(selected))
+        {
+            self.inventory_selected = None;
+        }
+        if self.demo {
+            Arc::make_mut(&mut self.all_records).retain(|record| !plan_set.contains(&record.id));
+            Arc::make_mut(&mut self.inventory_records)
+                .retain(|record| !plan_set.contains(&record.id));
+            self.all_records_checked.retain(|id| !plan_set.contains(id));
+            self.all_records_revision = self.all_records_revision.wrapping_add(1);
+            self.all_records_list_view = None;
+            self.inventory_revision = self.inventory_revision.wrapping_add(1);
+            self.inventory_list_view = None;
+            self.notify_info(self.l10n.text("all-records-deleted-many"));
+            return;
+        }
+        self.all_records_busy = true;
+        let seq = self.next_record_action_seq();
+        self.net.send(Command::DeleteRecords { seq, ids: plan });
     }
 
     pub(crate) fn pick_inventory_upload(&mut self) {
@@ -8181,6 +8314,9 @@ impl Root {
         self.all_records_loading = false;
         self.all_records_error = None;
         self.all_records_selected = None;
+        self.all_records_checked = BTreeSet::new();
+        self.delete_many_roots = Vec::new();
+        self.delete_many_plan = Vec::new();
         self.all_records_filter = AllRecordsFilter::All;
         self.all_records_search = String::new();
         self.all_records_revision = self.all_records_revision.wrapping_add(1);
@@ -18186,6 +18322,99 @@ mod all_records_state_tests {
                 .iter()
                 .any(|record| record.id == "R-demo-orphan")
         );
+    }
+
+    #[test]
+    fn multi_select_delete_expands_dedupes_and_requires_confirmation() {
+        let (mut root, _runtime) = demo_root();
+        root.open_all_records();
+
+        // Select all rows of the current filtered list.
+        root.all_records_filter = AllRecordsFilter::BrokenPath;
+        root.all_records_list_view = None;
+        let (order, _, counts) = root.all_records_view();
+        let visible_ids: Vec<String> = order
+            .iter()
+            .map(|&index| root.all_records[index].id.clone())
+            .collect();
+        root.select_all_visible_all_records();
+        assert_eq!(root.all_records_checked.len(), counts.broken_path);
+        assert!(
+            visible_ids
+                .iter()
+                .all(|id| root.all_records_checked.contains(id))
+        );
+        assert!(root.all_records_selected.is_some());
+        root.clear_all_records_selection();
+        assert!(root.all_records_checked.is_empty());
+        assert!(root.all_records_selected.is_none());
+
+        // A folder, one of its children and a message item: the plan dedupes
+        // the child and keeps descendants before the folder.
+        for id in [
+            "R-demo-orphan-dir",
+            "R-demo-orphan-child",
+            "R-demo-attachment",
+        ] {
+            root.all_records_checked.insert(id.into());
+        }
+        root.all_records_selected = Some("R-demo-orphan-child".into());
+        root.start_delete_selected_many();
+        assert!(matches!(root.dialog, Dialog::DeleteMany));
+        assert_eq!(root.delete_many_roots.len(), 3);
+        assert_eq!(root.delete_many_plan.len(), 3);
+        let pos = |id: &str| {
+            root.delete_many_plan
+                .iter()
+                .position(|candidate| candidate == id)
+                .unwrap()
+        };
+        assert!(pos("R-demo-orphan-child") < pos("R-demo-orphan-dir"));
+        assert!(pos("R-demo-attachment") < root.delete_many_plan.len());
+
+        root.delete_stage = 2;
+        root.delete_ack = true;
+        root.delete_confirm = "DELETE".into();
+        root.confirm_delete_many();
+        assert!(matches!(root.dialog, Dialog::DeleteMany));
+
+        root.delete_stage = 3;
+        root.delete_ack = false;
+        root.confirm_delete_many();
+        assert!(matches!(root.dialog, Dialog::DeleteMany));
+
+        root.delete_ack = true;
+        root.delete_confirm = "NOPE".into();
+        root.confirm_delete_many();
+        assert!(matches!(root.dialog, Dialog::DeleteMany));
+
+        root.delete_confirm = "DELETE".into();
+        root.dialog = Dialog::None;
+        root.confirm_delete_many();
+        assert_eq!(root.delete_many_plan.len(), 3);
+        assert!(
+            root.all_records
+                .iter()
+                .any(|record| record.id == "R-demo-orphan-dir")
+        );
+
+        root.dialog = Dialog::DeleteMany;
+        root.confirm_delete_many();
+        assert!(matches!(root.dialog, Dialog::None));
+        assert!(root.delete_many_roots.is_empty());
+        assert!(root.delete_many_plan.is_empty());
+        for id in [
+            "R-demo-orphan-dir",
+            "R-demo-orphan-child",
+            "R-demo-attachment",
+        ] {
+            assert!(
+                !root.all_records.iter().any(|record| record.id == id),
+                "{id} should be deleted"
+            );
+            assert!(!root.all_records_checked.contains(id));
+        }
+        assert!(root.all_records_selected.is_none());
     }
 
     #[test]

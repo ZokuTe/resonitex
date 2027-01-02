@@ -1019,3 +1019,16 @@ delete-record-phrase-placeholder = DELETE と入力
 delete-record-final = 完全に削除
 delete-record-final-body = 「{ $name }」を完全に削除しますか？これが最後の確認です。
 delete-record-final-folder-body = 「{ $name }」と配下の { $count } 件のレコードを完全に削除しますか？これが最後の確認です。
+
+all-records-multi-hint = 行をクリックして選択。Ctrl/Shift クリックまたは Ctrl+A で複数選択できます。
+all-records-selected-count = 選択済み: { $count } 件
+all-records-delete-selected = 選択を削除
+all-records-clear-selection = 選択解除
+all-records-select-all = 表示中をすべて選択
+all-records-select-none = 選択できる表示中のレコードがありません。
+all-records-deleted-many = 選択したレコードを削除しました。
+delete-many-warning-title = 選択したレコードを削除しますか？
+delete-many-summary = 選択 { $selected } 件、実際に削除するレコードは { $total } 件（フォルダー配下を含む）です。
+delete-many-expanded-warning = 選択したフォルダーには配下のレコードが { $count } 件あり、先に削除されます。
+delete-many-message-warning = メッセージアイテムを { $count } 件含みます。削除すると会話内の対応する添付を開けなくなります。
+delete-many-final-body = { $total } 件のレコードを完全に削除しますか？これが最後の確認です。

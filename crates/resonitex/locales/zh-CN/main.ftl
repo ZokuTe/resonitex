@@ -1019,3 +1019,16 @@ delete-record-phrase-placeholder = 输入 DELETE
 delete-record-final = 永久删除
 delete-record-final-body = 要永久删除“{ $name }”吗？这是最后一次确认。
 delete-record-final-folder-body = 要永久删除“{ $name }”及其下的 { $count } 条记录吗？这是最后一次确认。
+
+all-records-multi-hint = 点击行选择；Ctrl/Shift 点击或 Ctrl+A 可多选。
+all-records-selected-count = 已选：{ $count } 条
+all-records-delete-selected = 删除所选
+all-records-clear-selection = 取消选择
+all-records-select-all = 全选当前列表
+all-records-select-none = 当前列表没有可选记录。
+all-records-deleted-many = 已删除所选记录。
+delete-many-warning-title = 删除所选记录？
+delete-many-summary = 已选 { $selected } 条记录；实际将删除 { $total } 条记录（含文件夹内的子记录）。
+delete-many-expanded-warning = 所选文件夹额外包含 { $count } 条子记录，它们会先被删除。
+delete-many-message-warning = 其中包含 { $count } 条消息物品；删除后对话中对应的附件将无法再打开。
+delete-many-final-body = 要永久删除 { $total } 条记录吗？这是最后一次确认。
