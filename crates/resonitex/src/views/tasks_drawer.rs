@@ -207,17 +207,6 @@ fn action_label(l10n: &Localizer, key: &str, title: &str) -> String {
     format!("{}: {}", l10n.text(key), title)
 }
 
-fn settings_tab_label(l10n: &Localizer, tab: SettingsTab) -> String {
-    match tab {
-        SettingsTab::Account => l10n.text("settings-tab-account"),
-        SettingsTab::Appearance => l10n.text("settings-tab-appearance"),
-        SettingsTab::Notifications => l10n.text("settings-tab-notifications"),
-        SettingsTab::Game => l10n.text("settings-tab-game"),
-        SettingsTab::Data => l10n.text("settings-tab-data"),
-        SettingsTab::About => l10n.text("settings-tab-about"),
-    }
-}
-
 /// A localized description of where a row goes, for accessible names.
 pub(crate) fn task_route_label(l10n: &Localizer, route: TaskRoute) -> String {
     match route.page {
@@ -233,7 +222,7 @@ pub(crate) fn task_route_label(l10n: &Localizer, route: TaskRoute) -> String {
             Some(tab) => format!(
                 "{} — {}",
                 l10n.text("settings-title"),
-                settings_tab_label(l10n, tab)
+                l10n.text(tab.label_key())
             ),
             None => l10n.text("settings-title"),
         },
@@ -500,11 +489,17 @@ impl Root {
             .scrollbar_gutter()
             .children(|ui| {
                 ui.column().w_fill().gap(10).children(|ui| {
-                    self.tasks_active_section(ui, action);
+                    ui.key("tasks-active", |ui| {
+                        self.tasks_active_section(ui, action);
+                    });
                     if show_overview {
-                        self.tasks_overview_section(ui, action);
+                        ui.key("tasks-overview", |ui| {
+                            self.tasks_overview_section(ui, action);
+                        });
                     }
-                    self.tasks_recent_section(ui, action);
+                    ui.key("tasks-recent", |ui| {
+                        self.tasks_recent_section(ui, action);
+                    });
                 });
             });
         ui.text(format_args!(
@@ -567,6 +562,7 @@ impl Root {
                     ui,
                     l10n,
                     OverviewRowSpec {
+                        key: "overview-unread",
                         icon: "chat",
                         label: &label,
                         tone: t.muted_foreground,
@@ -586,6 +582,7 @@ impl Root {
                     ui,
                     l10n,
                     OverviewRowSpec {
+                        key: "overview-online",
                         icon: "users",
                         label: &label,
                         tone: t.muted_foreground,
@@ -610,6 +607,7 @@ impl Root {
                     ui,
                     l10n,
                     OverviewRowSpec {
+                        key: "overview-storage",
                         icon: "inbox",
                         label: &label,
                         tone: t.muted_foreground,
@@ -638,6 +636,7 @@ impl Root {
                     ui,
                     l10n,
                     OverviewRowSpec {
+                        key: "overview-update",
                         icon: "download",
                         label: &label,
                         tone: t.accent,
@@ -917,6 +916,7 @@ fn recent_task_row(
 }
 
 struct OverviewRowSpec<'a> {
+    key: &'static str,
     icon: &'a str,
     label: &'a str,
     tone: Color,
@@ -933,28 +933,31 @@ fn overview_row<'u, 'a>(
     trailing: impl FnOnce(&mut Ui<'u>),
 ) {
     let OverviewRowSpec {
+        key,
         icon: icon_name,
         label,
         tone,
         route,
     } = spec;
-    let accessible = route.map(|route| row_accessible_label(l10n, label, route));
-    drawer_row(
-        ui,
-        DrawerRowLayout {
-            min_h: 34.0,
-            px: 8.0,
-            py: 5.0,
-            gap: 8.0,
-        },
-        route.zip(accessible.as_deref()),
-        action,
-        |ui, _action| {
-            icon(ui, icon_name, 13.0, tone);
-            ui.text(label).text_size(12.0).truncate().w_fill();
-            trailing(ui);
-        },
-    );
+    ui.key(key, |ui| {
+        let accessible = route.map(|route| row_accessible_label(l10n, label, route));
+        drawer_row(
+            ui,
+            DrawerRowLayout {
+                min_h: 34.0,
+                px: 8.0,
+                py: 5.0,
+                gap: 8.0,
+            },
+            route.zip(accessible.as_deref()),
+            action,
+            |ui, _action| {
+                icon(ui, icon_name, 13.0, tone);
+                ui.text(label).text_size(12.0).truncate().w_fill();
+                trailing(ui);
+            },
+        );
+    });
 }
 
 #[cfg(test)]
@@ -1264,6 +1267,24 @@ mod harness_tests {
         title
     }
 
+    fn focused_name<A: cpui::App>(harness: &Harness<A>) -> Option<String> {
+        harness.focused().and_then(|f| f.name().map(str::to_string))
+    }
+
+    fn focus_named<A: cpui::App>(harness: &mut Harness<A>, name: &str) {
+        for _ in 0..20 {
+            if focused_name(harness).as_deref() == Some(name) {
+                return;
+            }
+            harness.key(Key::Tab);
+        }
+        assert_eq!(
+            focused_name(harness).as_deref(),
+            Some(name),
+            "focus did not reach {name:?} within 20 Tab presses"
+        );
+    }
+
     #[test]
     fn status_bar_trigger_opens_drawer_navigates_and_escape_restores_focus() {
         let (mut harness, _runtime) = demo_harness(Setup::new().size(1160.0, 680.0), Page::Worlds);
@@ -1484,25 +1505,197 @@ mod harness_tests {
         harness.click(Role::Button, &title);
         harness.advance(std::time::Duration::from_millis(220));
         let active_row_el = harness.get(Role::Link, &active_row);
-        // Focus directly with Tab from the layout's first control: the active
-        // row is the first link in the drawer after the trigger.
-        while harness
-            .focused()
-            .and_then(|f| f.name().map(str::to_string))
-            .as_deref()
-            != Some(active_row.as_str())
-        {
-            harness.key(Key::Tab);
-        }
-        assert_eq!(
-            harness.focused().and_then(|f| f.name().map(str::to_string)),
-            Some(active_row.clone())
-        );
+        focus_named(&mut harness, &active_row);
+        assert_eq!(focused_name(&harness).as_deref(), Some(active_row.as_str()));
         assert!(active_row_el.rect().w > 0.0);
         harness.key(Key::Enter);
         harness.advance(std::time::Duration::from_millis(220));
         assert_eq!(harness.app.page, Page::Mods);
         assert!(harness.find(Role::Link, &active_row).is_none());
+    }
+
+    #[test]
+    fn overview_row_focus_survives_dynamic_overview_changes() {
+        let (mut harness, _runtime) = demo_harness(Setup::new().size(1160.0, 900.0), Page::Worlds);
+        harness.app.threads = vec![std::sync::Arc::new(ThreadView {
+            peer_id: "U-DemoMori".into(),
+            name: "Mori".into(),
+            preview: "hello".into(),
+            at: chrono::Utc::now(),
+            unread: 2,
+            pinned: false,
+        })];
+        harness.app.threads_revision = harness.app.threads_revision.wrapping_add(1);
+        harness.app.update.available = None;
+        let _title = open_drawer(&mut harness);
+        let l10n = Localizer::new(Language::En);
+
+        let online = harness.app.online_friend_count();
+        assert!(online > 0, "demo has an online friend");
+        let online_count = online.to_string();
+        let online_label =
+            l10n.text_with("status-online-friends", &[("count", online_count.as_str())]);
+        let online_row = row_accessible_label(
+            &l10n,
+            &online_label,
+            TaskRoute {
+                page: Page::Contacts,
+                settings_tab: None,
+            },
+        );
+        let unread_label = l10n.text_with("chats-unread", &[("count", "2")]);
+        let unread_row = row_accessible_label(
+            &l10n,
+            &unread_label,
+            TaskRoute {
+                page: Page::Chats,
+                settings_tab: None,
+            },
+        );
+        harness.get(Role::Link, &unread_row);
+        harness.get(Role::Link, &online_row);
+        focus_named(&mut harness, &online_row);
+
+        // Unread row before online disappears: online keeps focus via its key.
+        harness.app.threads.clear();
+        harness.app.threads_revision = harness.app.threads_revision.wrapping_add(1);
+        harness.frame();
+        assert!(harness.find(Role::Link, &unread_row).is_none());
+        assert_eq!(
+            focused_name(&harness).as_deref(),
+            Some(online_row.as_str()),
+            "overview row focus must follow its stable key"
+        );
+
+        // Unread returns and update appears (None -> Some): still on online.
+        harness.app.threads = vec![std::sync::Arc::new(ThreadView {
+            peer_id: "U-DemoMori".into(),
+            name: "Mori".into(),
+            preview: "hello".into(),
+            at: chrono::Utc::now(),
+            unread: 2,
+            pinned: false,
+        })];
+        harness.app.threads_revision = harness.app.threads_revision.wrapping_add(1);
+        harness.app.update.available = Some(crate::update::UpdateInfo {
+            version: "9.9.9".into(),
+            url: String::new(),
+        });
+        harness.frame();
+        let update_label = l10n.text_with("settings-update-available", &[("version", "9.9.9")]);
+        let update_row = row_accessible_label(
+            &l10n,
+            &update_label,
+            TaskRoute {
+                page: Page::Settings,
+                settings_tab: Some(SettingsTab::About),
+            },
+        );
+        harness.get(Role::Link, &update_row);
+        assert_eq!(focused_name(&harness).as_deref(), Some(online_row.as_str()));
+
+        // Focus update, remove the unread row before it, and activate it.
+        focus_named(&mut harness, &update_row);
+        harness.app.threads.clear();
+        harness.app.threads_revision = harness.app.threads_revision.wrapping_add(1);
+        harness.frame();
+        assert!(harness.find(Role::Link, &unread_row).is_none());
+        assert_eq!(
+            focused_name(&harness).as_deref(),
+            Some(update_row.as_str()),
+            "update overview row focus must survive sibling removal"
+        );
+        harness.key(Key::Enter);
+        harness.advance(std::time::Duration::from_millis(220));
+        assert_eq!(harness.app.page, Page::Settings);
+        assert_eq!(harness.app.settings_tab, SettingsTab::About);
+    }
+
+    #[test]
+    fn row_focus_survives_sections_appearing_and_disappearing() {
+        // Overview section appears before a focused recent row.
+        let (mut harness, _runtime) = demo_harness(Setup::new().size(1160.0, 900.0), Page::Worlds);
+        harness.app.start_task_for_test(
+            StartTask::new(TaskKind::Download, "Downloading pack")
+                .progress(TaskProgress::Fraction(0.5))
+                .destination(TaskDestination::Mods)
+                .can_cancel(true),
+        );
+        let failed = harness.app.start_task_for_test(
+            StartTask::new(TaskKind::Mods, "Install mod")
+                .destination(TaskDestination::SettingsAbout)
+                .can_retry(true),
+        );
+        assert!(harness.app.fail_task(failed, "network down"));
+        let storage = harness.app.inventory_storage.take().expect("demo storage");
+        harness.app.threads.clear();
+        harness.app.threads_revision = harness.app.threads_revision.wrapping_add(1);
+        harness.app.people.clear();
+        harness.app.people_revision = harness.app.people_revision.wrapping_add(1);
+        harness.app.update.available = None;
+        let _title = open_drawer(&mut harness);
+        let l10n = Localizer::new(Language::En);
+        let overview_heading = l10n.text("tasks-section-overview").to_uppercase();
+        assert!(harness.find(Role::Label, &overview_heading).is_none());
+        let recent_row = row_accessible_label(
+            &l10n,
+            "Install mod",
+            task_route(TaskDestination::SettingsAbout),
+        );
+        focus_named(&mut harness, &recent_row);
+
+        harness.app.inventory_storage = Some(storage);
+        harness.frame();
+        harness.get(Role::Label, &overview_heading);
+        assert_eq!(
+            focused_name(&harness).as_deref(),
+            Some(recent_row.as_str()),
+            "recent row focus must survive the overview section appearing"
+        );
+
+        // Recent section disappears after a focused active row, and the active
+        // row keeps focus and activates its own destination.
+        let (mut harness, _runtime) = demo_harness(Setup::new().size(1160.0, 900.0), Page::Worlds);
+        harness.app.start_task_for_test(
+            StartTask::new(TaskKind::Download, "Downloading pack")
+                .progress(TaskProgress::Fraction(0.5))
+                .destination(TaskDestination::Mods)
+                .can_cancel(true),
+        );
+        let failed = harness.app.start_task_for_test(
+            StartTask::new(TaskKind::Mods, "Install mod")
+                .destination(TaskDestination::SettingsAbout)
+                .can_retry(true),
+        );
+        assert!(harness.app.fail_task(failed, "network down"));
+        let _title = open_drawer(&mut harness);
+        let active_row =
+            row_accessible_label(&l10n, "Downloading pack", task_route(TaskDestination::Mods));
+        let recent_row = row_accessible_label(
+            &l10n,
+            "Install mod",
+            task_route(TaskDestination::SettingsAbout),
+        );
+        focus_named(&mut harness, &active_row);
+        assert!(harness.app.dismiss_task(failed));
+        harness.frame();
+        assert!(
+            harness
+                .find(
+                    Role::Label,
+                    &l10n.text("tasks-section-recent").to_uppercase()
+                )
+                .is_none()
+        );
+        assert!(harness.find(Role::Link, &recent_row).is_none());
+        assert_eq!(
+            focused_name(&harness).as_deref(),
+            Some(active_row.as_str()),
+            "active row focus must survive the recent section disappearing"
+        );
+        harness.key(Key::Enter);
+        harness.advance(std::time::Duration::from_millis(220));
+        assert_eq!(harness.app.page, Page::Mods);
     }
 
     #[test]
@@ -1786,6 +1979,7 @@ mod row_harness_tests {
                     ui,
                     &l10n,
                     OverviewRowSpec {
+                        key: "overview-unread",
                         icon: "chat",
                         label: "2 unread",
                         tone,
